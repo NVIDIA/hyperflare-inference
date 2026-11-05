@@ -14,7 +14,7 @@ NVMe, then the manager. A handover drops the source after the destination
 commits. DRAM paths transfer root-first and keep their ancestry after a failed
 put. The local NVMe tier drops invalid or oversized records and retries a
 budget or in-flight refusal once. See
-[host retention](../docs/prefix-cache-offload.md#215-sharing-through-a-pool). GPU eviction does not initiate a late copy.
+[host retention](../docs/prefix-cache-offload.md#214-sharing-through-a-pool). GPU eviction does not initiate a late copy.
 The [shutdown drain](../docs/prefix-cache-offload.md#25-transfers-slabs-and-record-files)
 is opt-in and off by default; shutdown without it drains accesses before releasing memory.
 A GPU cache hit refreshes a local host record's recency, but cannot

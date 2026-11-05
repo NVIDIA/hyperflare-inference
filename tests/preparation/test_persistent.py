@@ -59,7 +59,7 @@ def packed_storage(monkeypatch):
         assert device == storage.device
         return SimpleNamespace(cuda_stream=0x1234)
     monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
-    storage.cuda, storage.granularity, storage.gpudirect = memory, 128, True
+    storage.cuda, storage.granularity = memory, 128
     storage.DEVICE_BASE = memory.address
     storage.RESERVATION_BYTES = memory.capacity * 2
     storage._device_cursor = memory.address
@@ -95,7 +95,7 @@ def test_growing_persistent_mapping_keeps_addresses_and_independent_storage(pack
                                                        (address + 320, address + 384)]
     assert storage.mappings[address].nbytes == 384
     assert len(storage.memory.mapped) == 2
-    assert all(flags == (0, 1, 0, 0, 0, 0, 0, 0) for _, flags in storage.memory.properties)
+    assert all(flags == (0, 0, 0, 0, 0, 0, 0, 0) for _, flags in storage.memory.properties)
     assert "cuMemUnmap" not in storage.memory.calls
     storage.close()
     storage.close()

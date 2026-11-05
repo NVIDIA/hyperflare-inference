@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::runtime_core::address_space;
-use crate::runtime_core::driver::{self, Access, AllocationProperties, Driver, Location};
+use crate::runtime_core::driver::{Access, AllocationProperties, Driver, Location};
 use crate::runtime_core::host;
 use crate::{Error, ExecutionError, Result};
 
@@ -191,7 +191,6 @@ struct Arena {
     driver: Driver,
     device: i32,
     granularity: usize,
-    gpudirect: bool,
     host_vmm: bool,
     host_reserved: bool,
     host_error: Option<String>,
@@ -245,14 +244,16 @@ pub(crate) fn memory_inventory() -> Result<MemoryInventory> {
     })
 }
 
-fn properties(device: i32, gpudirect: bool) -> AllocationProperties {
+fn properties(device: i32) -> AllocationProperties {
     AllocationProperties {
         kind: 1,
         handles: i32::from(cfg!(target_os = "linux")),
         location: Location { kind: 1, device },
         windows: null_mut(),
-        // cuFile registration requires gpuDirectRDMACapable on VMM allocations.
-        flags: [0, u8::from(gpudirect), 0, 0, 0, 0, 0, 0],
+        // Preparation VMM allocations leave gpuDirectRDMACapable unset: RDMA paths
+        // register host memory, peer mappings use POSIX file descriptors, and
+        // RTX PRO 6000 keeps 2 MiB VMM granularity with zero flags.
+        flags: [0; 8],
     }
 }
 
@@ -474,28 +475,11 @@ extern "C" fn flare_core_initialize_window(
         }
         let extent_bytes = extent as usize;
         let driver = Driver::load()?;
-        let (mut address, mut granularity, mut gpudirect, mut integrated) = (0, 0, 0, 0);
+        let (mut address, mut granularity) = (0, 0);
         let (host_vmm, host_reserved, host_error, host_base, host_extent) = unsafe {
             driver.check(
-                "cuDeviceGetAttribute(INTEGRATED)",
-                (driver.device_attribute)(
-                    &mut integrated,
-                    driver::CU_DEVICE_ATTRIBUTE_INTEGRATED,
-                    device,
-                ),
-            )?;
-            driver.check(
-                "cuDeviceGetAttribute(GPU_DIRECT_RDMA_SUPPORTED)",
-                (driver.device_attribute)(
-                    &mut gpudirect,
-                    driver::CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED,
-                    device,
-                ),
-            )?;
-            let gpudirect_rdma = gpudirect != 0 && integrated == 0;
-            driver.check(
                 "cuMemGetAllocationGranularity",
-                (driver.granularity)(&mut granularity, &properties(device, gpudirect_rdma), 0),
+                (driver.granularity)(&mut granularity, &properties(device), 0),
             )?;
             let granule = granularity as u64;
             let two_granules = granule
@@ -601,7 +585,6 @@ extern "C" fn flare_core_initialize_window(
             driver,
             device,
             granularity,
-            gpudirect: gpudirect != 0 && integrated == 0,
             host_vmm,
             host_reserved,
             host_error,
@@ -677,7 +660,7 @@ fn core_allocate(size: usize, device: i32, transient: bool) -> *mut c_void {
                 (a.driver.physical_create)(
                     &mut physical,
                     size,
-                    &properties(device, a.gpudirect),
+                    &properties(device),
                     0,
                 ),
             )?;
@@ -1382,7 +1365,6 @@ mod tests {
                 driver,
                 device: 0,
                 granularity: 4096,
-                gpudirect: false,
                 host_vmm: false,
                 host_reserved: false,
                 host_error: None,
@@ -1464,7 +1446,6 @@ mod tests {
                 driver,
                 device: 0,
                 granularity: 4096,
-                gpudirect: false,
                 host_vmm: false,
                 host_reserved: false,
                 host_error: None,
@@ -1511,7 +1492,6 @@ mod tests {
                 driver,
                 device: 0,
                 granularity: 4096,
-                gpudirect: false,
                 host_vmm: false,
                 host_reserved: false,
                 host_error: None,

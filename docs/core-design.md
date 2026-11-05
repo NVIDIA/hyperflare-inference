@@ -152,8 +152,8 @@ The [tiered prefix-cache design](prefix-cache-offload.md) extends the checkpoint
 object Helios already owns. Stores retain published immutable page chains and
 their complete endpoint rows. The runtime core declares every rank's byte
 layout, so storage needs no model-specific interpretation. Memory and disk
-stores use the same lookup and completion interface; staged I/O and direct
-storage transfers preserve the same checkpoint semantics.
+stores use the same lookup and completion interface and preserve the same
+checkpoint semantics.
 
 Restore resources belong to a scheduler-owned ticket. Requests sharing a
 prefix can join one transfer, and cancelling a request detaches its waiter

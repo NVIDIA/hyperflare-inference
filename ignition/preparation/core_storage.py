@@ -102,9 +102,6 @@ class CoreStorage:
             raise self.error or RuntimeError("cannot initialize native core allocator")
         layout = self._snapshot()
         self.granularity = layout["granularity"]
-        gpudirect = C.c_int()
-        self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
-        self.gpudirect = bool(gpudirect.value) and not self.integrated
         self._host_vmm = bool(layout["host_vmm"])
         self._host_reserved = bool(layout["host_reserved"])
         self._host_error = layout["host_error"]
@@ -400,7 +397,7 @@ class CoreStorage:
             address = self._device_cursor
             if address + capacity > self.DEVICE_BASE + self.RESERVATION_BYTES:
                 raise MemoryError("persistent storage address range exhausted")
-            region = DeviceRegion(self.cuda, address, 0, self.device, gpudirect=self.gpudirect)
+            region = DeviceRegion(self.cuda, address, 0, self.device)
             self._persistent_arena = PersistentTensorArena(region, capacity, self.granularity)
             self.persistent_regions.append(region)
             self._device_cursor += capacity
@@ -709,9 +706,8 @@ class ScratchPool:
 
 
 class DeviceRegion:
-    def __init__(self, cuda, address, nbytes, device, *, gpudirect=False):
+    def __init__(self, cuda, address, nbytes, device):
         self.cuda, self.device, self.address, self.nbytes = cuda, device, address, 0
-        self.gpudirect = gpudirect
         self.closed = False
         self.mappings = []
         self.grow(nbytes)
@@ -729,8 +725,10 @@ class DeviceRegion:
 
         stream = torch.cuda.current_stream(device).cuda_stream
         handle = C.c_uint64()
+        # Preparation VMM allocations leave gpuDirectRDMACapable unset: RDMA paths register
+        # host memory, peer mappings use POSIX fds, and RTX PRO 6000 keeps 2 MiB granularity.
         properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None,
-                                 (C.c_ubyte * 8)(0, int(self.gpudirect), 0, 0, 0, 0, 0, 0))
+                                 (C.c_ubyte * 8)(0, 0, 0, 0, 0, 0, 0, 0))
         cuda.call("cuMemCreate", C.byref(handle), C.c_size_t(size), C.byref(properties), C.c_uint64(0))
         mapped = False
         try:

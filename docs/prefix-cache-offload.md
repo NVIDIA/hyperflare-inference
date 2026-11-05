@@ -3,9 +3,8 @@
 Helios keeps immutable prefix checkpoints in GPU memory and evicts them under
 pressure. Host retention stores complete model checkpoints and reusable CPU
 input records in memory, on disk, or in both tiers. Checkpoint disk transfers
-use bounded registered host staging; CPU input records use a separate bounded
-ordinary-memory window. A GPUDirect Storage transport is designed, not
-implemented (section 2.6).
+always pass through bounded registered host staging; CPU input records use a
+separate bounded ordinary-memory window.
 
 Every checkpoint tier stores immutable page chains and a complete
 endpoint row across all ranks. Recipes define the bytes needed to resume;
@@ -35,7 +34,7 @@ starts the pool at load time (`pool.rs`).
 Host offload requires explicit configuration: `flare run` retains no host
 records unless a memory size, disk directory, or pool is configured. Derived
 default sizes and a default record directory are designed, not implemented
-(section 2.11). Preparation can include an optional codec layout for qualified
+(section 2.10). Preparation can include an optional codec layout for qualified
 recipes. Captured graphs continue to use the raw checkpoint layout. The
 [core design](core-design.md#4-prefix-checkpoints-and-complete-model-state)
 defines checkpoint contents and ownership; the [CLI design](cli-design.md)
@@ -154,7 +153,7 @@ retains source windows through the last rank's copy fence.
   thread except for the bounded Copy Engine drain before launching a graph that
   contains in-graph peer-to-peer Copy Engine nodes (`Node::Copy` with a
   `Memory::Peer` endpoint). Single-GPU and non-peer-copy models stay ungated.
-  Section 2.10 states the isolation mechanisms and section 4 the measurements
+  Section 2.9 states the isolation mechanisms and section 4 the measurements
   that gate derived defaults.
 
 The local tiers form a `MemoryStore`, a `DiskStore`, or a `CompositeStore` of
@@ -218,8 +217,6 @@ memory that `capacities` leaves after weights and live state. A retained
 memory store there would duplicate bytes within the same pool, so disk-only
 retention avoids that duplication. Its intake exists because direct I/O needs a
 CPU-mapped destination and the page planes are mapped only on the GPU side.
-As designed, the GPUDirect Storage transport of section 2.6 removes payload
-staging; its indexes and I/O control structures occupy host memory.
 
 Host checkpoint memory uses equal page-record-sized slots. Rows occupy several
 slots (for example, 23 for DeepSeek and 135 for Qwen TP1), with each rank's row
@@ -342,12 +339,12 @@ its complete page chain, and the state slot of its row. It lists up to 256
 offered ancestors, nearest first with strictly decreasing consumed tokens,
 and gives the tail page count since the nearest offered ancestor. `MemoryStore`, `DiskStore`, and `CompositeStore`
 implement the trait for serving, `PooledStore` wraps them when a pool is
-attached (section 2.15), and a test double implements it for worker tests. The
+attached (section 2.14), and a test double implements it for worker tests. The
 worker holds `Option<Box<dyn HostStore>>`. The trait's remaining methods have
 default bodies that do nothing. Local stores implement `reused` to refresh an
 indexed record when its GPU checkpoint is reused at admission or refreshed on
 request completion. Pooled stores implement the export, eviction-notice, and
-pool-lookup hooks of section 2.15.
+pool-lookup hooks of section 2.14.
 
 Three components are shared by the implementations:
 
@@ -465,7 +462,7 @@ evicted. `fetch` copies resident slabs in. Lookup hits are always resident.
 `DiskStore` owns an index rebuilt from its directory at startup, a file
 backend, and a transport. The transport is the `DiskTransport` trait in
 `selene/src/disk_store.rs`, implemented by `Staged` and, for ranks on separate
-hosts, by `shard::Sharded` (section 2.14):
+hosts, by `shard::Sharded` (section 2.13):
 
 - `Staged` shares the host slot pool with the memory store and owns an
   independent transfer handle and the disk thread. `store` streams checkpoints
@@ -503,7 +500,6 @@ hosts, by `shard::Sharded` (section 2.14):
     error on a private child segment or a follower's transient GPU upload fails
     only that restore. See section 4 for `StoreStats.bytes_in` and
     `StoreStats.inbound_rate` accounting under coalesced restores.
-Section 2.6 specifies a second transport, `Direct`, which is not implemented.
 
 `CompositeStore` owns a `MemoryStore` and a `DiskStore` and implements the
 trait by orchestrating them:
@@ -680,11 +676,10 @@ one 64-bit xxh3 over each stored page record, padded to
 4 KiB, so a restore that reads only a suffix of the pages verifies each page
 it read. The page segment follows, page-major: page `i`, then rank `r`, then
 planes in geometry order, with every plane padded to 4 KiB. The row segment
-follows, rank-major, with every row padded to 4 KiB. Per-plane padding is
-what lets the `Direct` transport of section 2.6 address each plane at an
-aligned file offset,
-so one file format serves both transports; the cost is small because the
-large planes are multiples of 4 KiB and only small index planes pad.
+follows, rank-major, with every row padded to 4 KiB. Per-plane padding lets
+direct I/O address each plane at an aligned file offset; the cost is small
+because the large planes are already multiples of 4 KiB and only small index
+planes pad.
 The row exists when the file length covers the row segment; compaction
 truncates the file at the row segment offset and changes nothing else. Writes
 go to a temporary name in the same directory (preallocated to its final length
@@ -814,67 +809,7 @@ which the loader's driver binding also provides; and `cuMemAddressReserve`,
 `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`, `cuMemUnmap`, `cuMemRelease`,
 `cuMemAddressFree`, and `cuMemGetAllocationGranularity` for split pools.
 
-### 2.6 GPUDirect Storage transport
-
-Designed, not implemented. The repository contains no cuFile bindings, no
-`Direct` implementation of `DiskTransport`, and no flag or configuration key
-that selects a transport; every disk record moves through `Staged`. This
-section specifies the design.
-
-`Direct` implements `DiskTransport` over `libcufile.so`, bound through
-`libloading` the way `helios/src/cuda.rs` binds the driver, in
-`helios/src/offload/cufile.rs`. The library loads lazily, so a host without it
-is unaffected. FlashInfer's b12x weight loader
-(`flashinfer/experimental/b12x/loader/_gds_reader.c`) uses the same API and is
-the reference for call patterns. The record file format of section 2.5 serves
-both transports.
-
-- Startup probe: `cuFileDriverOpen`, then `cuFileDriverGetProperties` to confirm
-  the direct path. The probe reports whether the direct path is available and,
-  if not, why. Compat mode, in which cuFile bounces through its own host
-  pool, is refused for serving because it is an uncontrolled host copy; the
-  store reports the reason and uses the staged transport instead. The direct
-  path requires the `nvidia-fs` kernel module, a filesystem cuFile supports with
-  `O_DIRECT`, and a PCIe path on which peer DMA between the NVMe devices and
-  the GPUs is permitted: ACS control cleared on the bridges and an IOMMU that
-  is off or in passthrough. `gdscheck -p` reporting the NVMe path as `nvfs`,
-  and `gdsio` completing transfers with compat mode forbidden, confirm a host
-  outside Flare. Where the probe accepts the direct path, `Direct` is the
-  default transport once the section 4 thresholds hold for it.
-- Registration: every page plane allocation and the row allocation on each
-  rank is registered once at startup with `cuFileBufRegister`, so transfers
-  address the planes and rows in place with no copy. These are VMM allocations
-  mapped with `cuMemMap`. If the cuFile release does not support registering
-  them, the transport stages through `cuMemAlloc`-backed buffers.
-- Files: each record file is opened with `O_DIRECT` and registered with
-  `cuFileHandleRegister` for the duration of a transfer. Plane offsets and
-  sizes are 4 KiB aligned by the file format, so every I/O takes the direct
-  path.
-- Transfers: each rank's transfer thread submits one cuFile batch per window
-  through `cuFileBatchIOSetUp`, `cuFileBatchIOSubmit`, and
-  `cuFileBatchIOGetStatus`, with one entry per plane, and reports completion
-  the way it reports a memcpy batch. Writes read the GPU pages directly, so
-  the pinned GPU checkpoint is the only lifetime requirement. Reads land in
-  the ticket's page ids and state slot directly, so the inbound completes when
-  the batch completes on every rank. The batch API is used instead of the
-  stream-ordered `cuFileReadAsync` and `cuFileWriteAsync` because it reports
-  per-entry failures.
-- Composite store: `store` fans out to the memory copy and the direct write
-  concurrently, and `fetch` warms the memory store through the publication
-  path.
-- Checksums: a prepared GPU reduction over record planes preserves the payload
-  verification that the staged transport performs on the disk thread.
-- Isolation: the same bounds apply, at most 16 MiB per batch and the lowest
-  stream priority, and cuFile's own worker threads are confined with the same
-  scheduling priority as the disk thread.
-- cuFile configuration: Flare supplies its own `cufile.json` through
-  `CUFILE_ENV_PATH_JSON` before opening the driver, as fixed policy like the
-  JIT and preload variables: compat mode disallowed, `max_direct_io_size_kb`
-  raised so a 16 MiB entry is one I/O, and `max_batch_io_size` raised from
-  its default of 128 entries within cuFile's limit, since one 64-page window
-  of Qwen's 36 planes is 2,304 entries.
-
-### 2.7 Scheduler integration
+### 2.6 Scheduler integration
 
 `helios/src/scheduler.rs` and `helios/src/scheduler/sharing.rs` provide:
 
@@ -919,7 +854,7 @@ Ticket resources are owned by the scheduler rather than by any request, so
 cancellation during inbound needs no special retirement rule, and several
 requests sharing a prefix share one transfer.
 
-### 2.8 Worker integration
+### 2.7 Worker integration
 
 `Worker` in `helios/src/server/runtime.rs` holds the optional store.
 `ModelRuntime::start` constructs the configured store on the model thread
@@ -927,7 +862,7 @@ after the executor exists, from the per-rank contexts, devices, and cache
 geometry in the local and peer manifests and from the pools and indexes the
 loader created. Process-peer tensor parallelism accepts the option only for a
 disk-only store whose ranks each keep their own records; see
-[section 2.14](#214-ranks-on-separate-hosts).
+[section 2.13](#213-ranks-on-separate-hosts).
 
 The worker loop admits requests, completes executor frames, and publishes
 finished requests. `service_store` polls host completions, applies inbound and
@@ -977,7 +912,7 @@ its threads, and finishes pending disk writes within a bound, before
 owners remain alive together with the model resources; host registrations
 and device allocations are never released beneath outstanding transfers.
 
-### 2.9 Loader integration
+### 2.8 Loader integration
 
 `NativeModel::load` in `helios/src/runtime_core/model.rs` skips host-store
 preparation entirely when no memory, disk, or pool tier is configured. Otherwise,
@@ -990,7 +925,7 @@ context current, and scans the directory. `manifests` attaches a `Binding` to ea
 rank's geometry and context, which the model worker takes once to construct
 the store and its transfer threads.
 
-### 2.10 Policy and isolation
+### 2.9 Policy and isolation
 
 Policy:
 
@@ -1075,18 +1010,15 @@ Offload limits interference through bounded work and explicit ownership:
   v4 `ReadPacked` and metadata reads, and filesystems that refuse `O_DIRECT`
   use buffered I/O.
 - Memory: every slab pool is fixed at startup and sized by the defaults in
-  section 2.11. Descriptor arrays, rings, and events are preallocated.
+  section 2.10. Descriptor arrays, rings, and events are preallocated.
 - Backpressure: every queue is bounded. When the disk thread falls behind,
   records awaiting their write stay pinned; when a pool is exhausted by pinned
   records, copy-out is skipped and counted, never waited for. Inbound waits
   are per request and visible as the `Inbound` phase.
 - A noted publication submits no copy job. A queued copy carries page ids;
   address expansion runs on the transfer threads.
-- The `Direct` transport design applies the same per-batch byte limit to
-  NVMe DMA. Its section 4 measurements cover
-  contention for GPU memory bandwidth and its effect on serving latency.
 
-### 2.11 Configuration and defaults
+### 2.10 Configuration and defaults
 
 - Memory size: `flare run --prefix-cache-memory SIZE` or `[prefix_cache] memory`
   sets the warm budget, shared by checkpoints and prepared CPU inputs as described
@@ -1110,7 +1042,7 @@ Offload limits interference through bounded work and explicit ownership:
   warning described in section 1.
 - Pool: `--prefix-cache-pool ADDRESS` and `--prefix-cache-pool-ca FILE`,
   the CA only with the pool; see
-  [section 2.15](#215-sharing-through-a-pool). Unset, the instance uses its
+  [section 2.14](#214-sharing-through-a-pool). Unset, the instance uses its
   local tiers only. Neither option has a configuration-file key.
 - Shutdown drain and record expiry: `--prefix-cache-drain-on-shutdown` and
   `--prefix-cache-max-age`, or `[prefix_cache] drain_on_shutdown` and
@@ -1145,9 +1077,9 @@ Offload limits interference through bounded work and explicit ownership:
   integrated-memory check of section 1 selecting disk-only retention; and
   policy rates seeded from measured values. Enabling them requires every isolation
   threshold in section 4 to hold. A threshold that fails is attributed to its
-  channel in section 2.10 and corrected before any default changes.
+  channel in section 2.9 and corrected before any default changes.
 
-### 2.12 Invariants
+### 2.11 Invariants
 
 - Only published, GPU-ready checkpoints are copied out; their pages and rows
   are immutable, so device-to-host copies need no model-stream ordering.
@@ -1181,10 +1113,9 @@ Offload limits interference through bounded work and explicit ownership:
 - Steady-state serving allocates no device memory or pinned memory, and keeps
   persistent transfer and disk threads fixed from startup (apart from the
   short-lived scoped page-hashing helpers of section 2.5); slabs, descriptor
-  arrays, rings, and events are created at startup, as are the cuFile
-  registrations of the `Direct` transport design.
+  arrays, rings, and events are created at startup.
 
-### 2.13 Reusable CPU inputs
+### 2.12 Reusable CPU inputs
 
 Source-description records map an encoded input key to its semantic identity
 and geometry. Prepared-input records map that semantic identity to serialized
@@ -1250,7 +1181,7 @@ semantic identity. Cores use these paths without re-export.
 Per-image graph capacities and live feature storage stay fixed; total image
 tokens across a conversation are bounded by context rather than one window.
 
-### 2.14 Ranks on separate hosts
+### 2.13 Ranks on separate hosts
 
 When a multi-host core's ranks run as separate processes, no process can
 copy another host's GPU memory, so each host keeps the records of its own rank
@@ -1326,7 +1257,7 @@ unreadable record stops being offered.
 Event result codes and the optional trailing `excluded_wait` nanosecond field on
 successful `Fetched` event frames require every rank to run the same build.
 
-### 2.15 Sharing through a pool
+### 2.14 Sharing through a pool
 
 `--prefix-cache-pool ADDRESS` attaches the instance to a pool manager. See
 [address forms, trust and startup warnings](../selene-manager/docs/network-operations.md#addresses-and-startup-warnings).
@@ -1338,7 +1269,7 @@ recovers the existing records under its own name, and an instance's local
 record directory does not depend on the pool name. Without the
 pool flag none of the sharing code below runs: the worker builds no pool lookup history and
 sees no export requests. Local and pooled instances use the same copy-at-publish
-and GPU eviction policy from section 2.10. A pooled instance reads
+and GPU eviction policy from section 2.9. A pooled instance reads
 its own memory and disk tiers first; the pool supplies what they lack.
 
 The loader checks the connection and `Hello` in `Reach prefix cache pool` before
@@ -1593,7 +1524,7 @@ single-process TP of the same width. Every
 rank approves and registers its pool memory before cache sizing; a refusal on
 any rank disables the pool for the whole instance.
 Multi-host local retention is disk-only: peer agents read their shards
-under rank zero's holds, while the record links of section 2.14 mirror writes and
+under rank zero's holds, while the record links of section 2.13 mirror writes and
 restores. The pool link shares the record listener's launch token and address
 checks; deployments must secure the cluster fabric, since these links carry
 session secrets and transfer tokens in plaintext.
@@ -1703,13 +1634,6 @@ listed with it; section 4 gives the commands.
   `helios/src/offload/pool.rs`. The manager and its test targets are described
   in [selene-manager](../selene-manager/README.md).
 - **CPU input records.** `selene/src/input.rs`.
-- **`Direct` transport.** Designed, not implemented (section 2.6). Its
-  required coverage: an ignored GPU test registers a `cuMemMap` allocation,
-  writes it to a file with one batch, reads it back into a second allocation,
-  and compares byte-exact; a CPU test covers the probe's decision table over
-  recorded property values; the store and composite GPU tests are repeated
-  with the direct transport, and cuFile statistics confirm that every byte
-  took the direct path.
 
 ## 4. Validation
 
@@ -1816,8 +1740,8 @@ and a restore after restarting every rank. After each phase it checks that
 every rank holds the same record files, because a record that one rank lacks is
 unusable everywhere.
 
-Isolation measurements gate the derived defaults of section 2.11 and any
-change of default transport. `qualify/host_cache_isolation.py` runs each
+Isolation measurements gate the derived defaults of section 2.10.
+`qualify/host_cache_isolation.py` runs each
 workload against a server without a host store, the baseline, and then against
 a server with the configured host store under the same core, flags, and GPU,
 and writes raw observations beside its summary. Pass `--disk DIR` to measure
@@ -1836,8 +1760,8 @@ python3 -m qualify.host_cache_isolation --core /path/to/core.safetensors \
 | Decode latency under inbound | three requests decoding at 64K context while a fourth restores a 100K-token prefix from disk | the same | within 2% of baseline |
 | Prefill throughput under copy-out | 32K-token prompts admitted back to back | prefill tokens per second | within 2% of baseline |
 | Speculative round time | the first workload | round GPU time from `/metrics` | within noise |
-| Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
-| Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
+| Inbound latency | 8K, 32K, and 100K token prefixes, through each store | admission to `Restore` submission | reported beside the prefill time of the same prefix |
+| Copy-out bandwidth | per rank | bytes per second from store counters | reported |
 
 On `DiskStore`, `StoreStats.bytes_in` counts per-fetch payload bytes restored
 across completed fetches (raw bytes for v1–v3 records and compressed payload
@@ -1890,10 +1814,6 @@ transfer capability from transient execution-gate and copier queue delays:
   decode, or network slowdowns remain inside active time and continue to skip
   unprofitable spills.
 
-The `Direct` transport design adds two measurements when it is implemented:
-inbound latency against the staged transport on the same prefixes, and fabric
-bandwidth from each NVMe root complex to each GPU root complex.
-
 ## 5. Known limitations
 
 - Disk compaction of a record is not propagated to its memory copy, whose row
@@ -1909,8 +1829,7 @@ bandwidth from each NVMe root complex to each GPU root complex.
 
 ## 6. Designed, not implemented
 
-- The GPUDirect Storage transport of section 2.6.
-- Derived default sizes and the default record directory of section 2.11.
+- Derived default sizes and the default record directory of section 2.10.
 - A split operation in the GPU cache, the inverse of ancestor compaction, so a
   compacted ancestor's row can be restored onto pages its child holds
   without copying pages.

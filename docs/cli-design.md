@@ -1543,7 +1543,7 @@ a different encryption setting at startup fails attachment for TCP clients.
 Unix-socket clients trust filesystem permissions and can use the same TLS manager.
 The CA requires the pool flag. These command-line options are forwarded to
 every rank and have no configuration-file key. See
-[the pool section](prefix-cache-offload.md#215-sharing-through-a-pool).
+[the pool section](prefix-cache-offload.md#214-sharing-through-a-pool).
 
 ## 4. Derived settings
 

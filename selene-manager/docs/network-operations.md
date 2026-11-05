@@ -32,7 +32,7 @@ For TCP clients, `Hello.encryption` must match the selected mode; a mismatch
 or a certificate failure fails instance startup with a diagnostic. A missing
 manager fails startup after the bounded wait; start the manager first or remove
 `--prefix-cache-pool` to run local-only. See
-[pool attachment](../../docs/prefix-cache-offload.md#215-sharing-through-a-pool).
+[pool attachment](../../docs/prefix-cache-offload.md#214-sharing-through-a-pool).
 
 ## Turning it on
 
