@@ -377,3 +377,13 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+
+[ ] Qualify remaining Gemma 4 vision configurations (`vision.patch_features = 768`
+    alongside `ImageLayoutKind::Bracketed` + `ImagePreparationKind::Gemma4`):
+    31B NVFP4 (FP8 KV) and 31B BF16 (BF16 KV) multimodal export and serving are
+    verified on the combined Gemma 4 recipe stack; 26B-A4B multimodal serving,
+    E2B/E4B (requiring recipe vision-tower parameterization for their 16-layer
+    768-dim `standardize=False` / `use_clipped_linears=True` tower; Gemma 4 12B
+    uses `gemma4_unified` and is outside this profile), and partial-span
+    prefix-cache audit (when a cached prefix ends inside an atomic image
+    envelope) remain open.
