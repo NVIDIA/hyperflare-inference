@@ -5513,6 +5513,7 @@ mod omni_tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![32, 64],
+            patch_features: 0,
         };
         let capabilities = SchedulerCapabilities {
             page_tokens: 16,
@@ -6198,6 +6199,7 @@ mod omni_tests {
                 max_images: 2,
                 patches_per_feature: 4,
                 patch_capacities: vec![64],
+                patch_features: 0,
             },
             cache: CacheContract {
                 codec_layout: None,

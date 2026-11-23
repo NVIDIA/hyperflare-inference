@@ -340,6 +340,7 @@ mod tests {
                 max_images: 2,
                 patches_per_feature: 4,
                 patch_capacities: vec![64],
+                patch_features: 0,
             }
         } else {
             VisionCapabilities::disabled()

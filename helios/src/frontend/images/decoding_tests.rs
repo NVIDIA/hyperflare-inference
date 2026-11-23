@@ -160,8 +160,22 @@ fn exif(value: u16, little: bool) -> Vec<u8> {
 
 #[test]
 fn webp_preserves_rgb_alpha_and_profile_orientation() {
-    use super::{ImageProcessor, ImageSettings};
+    use super::{AreaBudgetImageSettings, ImageProcessor, ImageSettings};
     let pixels = [10, 20, 30, 127, 90, 80, 70, 255];
+    let area_budget = ImageProcessor::load(
+        ImageSettings::AreaBudget(AreaBudgetImageSettings {
+            patch_size: 16,
+            pooling_kernel_size: 3,
+            max_soft_tokens: 280,
+        }),
+        ImageLimits {
+            patches_per_feature: 9,
+            max_patches_per_image: 2520,
+            max_total_patches: 2520,
+            ..ImageLimits::default()
+        },
+    )
+    .unwrap();
     for value in 1..=8 {
         for prefix in [false, true] {
             let mut metadata = if prefix { b"Exif\0\0".to_vec() } else { vec![] };
@@ -174,6 +188,10 @@ fn webp_preserves_rgb_alpha_and_profile_orientation() {
             let expected = orientation::orient(RgbImage::new(2, 1, vec![10, 20, 30, 90, 80, 70]).unwrap(), value);
             assert_eq!((decoded.width(), decoded.height()), (expected.width(), expected.height()));
             assert_eq!(decoded.pixels(), expected.pixels());
+            let decoded_area_budget = area_budget.decode_webp(&bytes).unwrap();
+            assert_eq!((decoded_area_budget.width(), decoded_area_budget.height()), (expected.width(), expected.height()));
+            assert_eq!(decoded_area_budget.pixels(), expected.pixels());
+            assert!(decoded_area_budget.alpha.is_some());
             let moonvit = ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap();
             let decoded = moonvit.decode_webp(&bytes).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (2, 1));
@@ -219,12 +237,29 @@ fn gif_fixtures() -> (PathBuf, Value) {
 
 #[test]
 fn gif_first_frame_matches_pillow_rgb_and_rgba() {
-    use super::{ImageProcessor, ImageSettings};
+    use super::{AreaBudgetImageSettings, ImageProcessor, ImageSettings};
     let (root, manifest) = gif_fixtures();
-    // Moonvit and the padded grid keep alpha; the Qwen profile does not.
+    // Moonvit, padded-grid, and area-budget keep alpha; the Qwen profile does not.
     let profiles = [
         (ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(), true),
         (ImageProcessor::load(ImageSettings::PaddedGrid {}, ImageLimits::default()).unwrap(), true),
+        (
+            ImageProcessor::load(
+                ImageSettings::AreaBudget(AreaBudgetImageSettings {
+                    patch_size: 16,
+                    pooling_kernel_size: 3,
+                    max_soft_tokens: 280,
+                }),
+                ImageLimits {
+                    patches_per_feature: 9,
+                    max_patches_per_image: 2520,
+                    max_total_patches: 2520,
+                    ..ImageLimits::default()
+                },
+            )
+            .unwrap(),
+            true,
+        ),
         (processor(ImageLimits::default()), false),
     ];
     for case in manifest["cases"].as_array().unwrap().iter().filter(|case| case["animated"] == false) {

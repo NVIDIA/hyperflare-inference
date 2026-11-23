@@ -505,12 +505,19 @@ impl Server {
         manifest: ExecutionManifest,
         model: ModelConfig,
         frontend: Frontend,
-        images: Option<ImageProcessor>,
+        mut images: Option<ImageProcessor>,
         config: ServerConfig,
         peers: Option<crate::execution::RankPeers>,
     ) -> std::result::Result<Self, StartFailure> {
         if model.contract.vision.enabled() != images.is_some() {
             return Err("image processor must match prepared vision capabilities".into());
+        }
+        if let Some(processor) = images.as_mut() {
+            crate::server::config::validate_loaded_image_processor(
+                &model,
+                processor,
+                Some(&frontend),
+            )?;
         }
         if !(1..=64).contains(&config.frontend_workers)
             || config.max_body_bytes == 0
