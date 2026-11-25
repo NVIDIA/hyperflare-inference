@@ -151,7 +151,11 @@ conversions, inline assembly, or opaque calls retain conservative argument
 scanning. Untyped structs, tensor maps, globals, and integer/byte storage without
 a numeric role are scanned for address candidates. This can retain false
 positives and retains complete backing segments, including unused bytes within
-a reachable segment. The preparation metadata does not enter the serving index.
+a reachable segment. Argument-relative 8-byte-aligned kernel-argument values
+inside the recorded address envelope that resolve to no active recorded
+allocation (a gap between allocations or an inactive range) are reported on
+stderr per rank as a non-blocking diagnostic without retaining inactive storage.
+The preparation metadata does not enter the serving index.
 Omitted arena allocations keep their virtual ranges reserved and physically unmapped,
 so an unexpected access faults instead of reaching another allocation.
 
@@ -344,7 +348,9 @@ compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
-weight materialization, and frontend assets. Coordinators report export peer waits,
+weight materialization, and frontend assets. Each rank also writes a bounded
+stderr summary when kernel-argument reachability scanning finds aligned
+unresolved address candidates. Coordinators report export peer waits,
 rank transfers, and preparation-resource release before publication.
 Publication reports payload assembly, validation, frontend verification, each rank's
 executable compression and installation, each rank's data verification and
