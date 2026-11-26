@@ -80,6 +80,10 @@ pub struct Checkpoint {
     only_child: Option<CheckpointId>,
     direct_pins: u64,
     pins: u64,
+    /// Direct pins held by active requests, a subset of `direct_pins`.
+    direct_request_pins: u64,
+    /// Request pins held on this checkpoint or a descendant, a subset of `pins`.
+    request_pins: u64,
     accessed: u64,
     role: RetentionRole,
     reused: bool,
@@ -191,6 +195,8 @@ pub struct CacheStats {
     pub published_checkpoints: usize,
     pub pending_checkpoints: usize,
     pub cached_pages: usize,
+    /// Distinct tail pages of checkpoints pinned by active requests.
+    pub request_pinned_pages: usize,
     pub retired_pages: usize,
     pub retired_snapshots: usize,
     pub owned_pages: usize,
@@ -230,6 +236,9 @@ pub struct PrefixCheckpointCache {
     /// without configuration knobs.
     evicted_pages: u64,
     evicted_checkpoints: u64,
+    /// Tail pages of checkpoints with `request_pins > 0`, kept as pins change so
+    /// `stats` does not scan `nodes`.
+    request_pinned_pages: usize,
 }
 
 impl PrefixCheckpointCache {
@@ -262,6 +271,7 @@ impl PrefixCheckpointCache {
             direct_pinned_checkpoints: 0,
             evicted_pages: 0,
             evicted_checkpoints: 0,
+            request_pinned_pages: 0,
         })
     }
 
@@ -542,6 +552,8 @@ impl PrefixCheckpointCache {
             only_child: None,
             direct_pins: 0,
             pins: 0,
+            direct_request_pins: 0,
+            request_pins: 0,
             accessed: use_epoch,
             role,
             reused: inherited_reuse,
@@ -639,6 +651,40 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Pins a checkpoint on behalf of an active request. Request pins also track the
+    /// pages the request keeps referenced: its private pages plus the pinned
+    /// ancestors' pages, each page counted once.
+    pub fn pin_request(&mut self, id: CheckpointId) -> Result<()> {
+        self.pin(id)?;
+        self.nodes.get_mut(&id).unwrap().direct_request_pins += 1;
+        let chain = self.chain(id)?;
+        for ancestor in chain {
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.request_pins += 1;
+            if node.request_pins == 1 {
+                self.request_pinned_pages += node.tail_pages.len();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unpin_request(&mut self, id: CheckpointId) -> Result<()> {
+        if self.checkpoint(id)?.direct_request_pins == 0 {
+            return Err("checkpoint has no request pin to release".into());
+        }
+        self.unpin(id)?;
+        self.nodes.get_mut(&id).unwrap().direct_request_pins -= 1;
+        let chain = self.chain(id)?;
+        for ancestor in chain {
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.request_pins -= 1;
+            if node.request_pins == 0 {
+                self.request_pinned_pages -= node.tail_pages.len();
+            }
+        }
+        Ok(())
+    }
+
     /// Record GPU reads before submission; pinning alone does not track GPU use.
     pub fn mark_used(&mut self, id: CheckpointId, through: Fence) -> Result<()> {
         if !self.checkpoint(id)?.ready {
@@ -709,6 +755,8 @@ impl PrefixCheckpointCache {
             debug_assert_eq!(node.direct_pins, 0);
             debug_assert_eq!(node.child_count, 1);
             debug_assert_eq!(node.pins, child.pins);
+            // Both nodes are counted or neither is, and the pages move into the counted heir.
+            debug_assert_eq!(node.request_pins, child.request_pins);
             let mut pages = node.tail_pages;
             pages.append(&mut child.tail_pages);
             child.tail_pages = pages;
@@ -1030,6 +1078,7 @@ impl PrefixCheckpointCache {
                 self.tail_pages,
                 self.ready_tail_pages,
                 self.direct_pinned_checkpoints,
+                self.request_pinned_pages,
             ),
             (
                 self.nodes.values().filter(|node| node.ready).count(),
@@ -1041,6 +1090,11 @@ impl PrefixCheckpointCache {
                     .map(|node| node.tail_pages.len())
                     .sum::<usize>(),
                 self.nodes.values().filter(|node| node.direct_pins != 0).count(),
+                self.nodes
+                    .values()
+                    .filter(|node| node.request_pins > 0)
+                    .map(|node| node.tail_pages.len())
+                    .sum::<usize>(),
             ),
             "cache counts drifted from the checkpoints they count"
         );
@@ -1063,6 +1117,7 @@ impl PrefixCheckpointCache {
             published_checkpoints: self.ready_checkpoints,
             pending_checkpoints: self.unready_checkpoints,
             cached_pages: self.tail_pages,
+            request_pinned_pages: self.request_pinned_pages,
             retired_pages: self
                 .retirement
                 .iter()

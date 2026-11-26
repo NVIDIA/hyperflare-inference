@@ -156,6 +156,16 @@ See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
 
+- **Active-request KV pages.** `flare_request_kv_pages` counts the distinct KV
+  pages that active requests reference: their private pages plus the tail pages
+  of the prefix checkpoints they pin, each page counted once even when several
+  requests reference it. `flare_reserved_kv_pages` counts pages reserved for
+  active requests' future growth that are neither free, cached, nor written yet.
+  Both are gauges read from scheduler state on each scrape. Dividing
+  `flare_request_kv_pages` by `flare_total_kv_pages` gives the KV share held by
+  live requests; idle cached prefixes and snapshot backing pages are outside
+  that share.
+
 - **Histograms.** Four host prefix-cache histograms:
   `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
   `flare_host_cache_estimated_transfer_ns`, and
