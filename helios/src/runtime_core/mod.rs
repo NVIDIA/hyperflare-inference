@@ -72,7 +72,6 @@ pub use protection::{
     PayloadVerifiedCore, Publisher, VerifiedCore, VerifiedLegacyMetadata, verify_core_metadata,
     verify_legacy_metadata,
 };
-pub(crate) use protection::open_descriptors;
 use std::path::Path;
 mod selection;
 mod stack_limit;
