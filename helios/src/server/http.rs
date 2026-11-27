@@ -529,45 +529,6 @@ pub(super) async fn start_generation(
         state.run,
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
-    let submitted = if prompts.is_empty() {
-        Ok(vec![])
-    } else {
-        let observation = (continuous_usage || (observation.token_ids && size == 1))
-            .then_some(observation.timestamps);
-        state.model.generate_for_output(prompts, observation)
-    };
-    let mut generation = match submitted {
-        Ok(g) => g,
-        Err(e) => {
-            if state.log_to_stderr {
-                log_failure(&id, "admission", &e);
-            }
-            let (status, body) = failure_body(&state, protocol, e);
-            return StartGenerationResult::Error {
-                status,
-                body,
-                request_id: Some(id),
-            };
-        }
-    };
-    if !decoded.stream
-        && let Err(e) = runtime::await_admission(&mut generation).await
-    {
-        if state.log_to_stderr {
-            log_failure(&id, "admission", &e);
-        }
-        let (status, body) = failure_body(&state, protocol, e);
-        return StartGenerationResult::Error {
-            status,
-            body,
-            request_id: Some(id),
-        };
-    }
-    let enqueue_ns = generation.first().and_then(|g| g.enqueue_ns);
-    let mut iter = generation.into_iter();
-    let mut generations: Vec<Option<Generation>> = (0..size)
-        .map(|i| if zero.contains(&i) { None } else { iter.next() })
-        .collect();
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -603,6 +564,50 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    // The encoder decides where per-request metrics appear, and so whether the
+    // generation must report its model steps' completion instants.
+    let commits = state.per_request_metrics && encoder.enable_request_metrics(decoded.stream);
+    let submitted = if prompts.is_empty() {
+        Ok(vec![])
+    } else {
+        let observation = (continuous_usage || (observation.token_ids && size == 1))
+            .then_some(observation.timestamps);
+        state
+            .model
+            .generate_for_output_observed(prompts, observation, commits)
+    };
+    let mut generation = match submitted {
+        Ok(g) => g,
+        Err(e) => {
+            if state.log_to_stderr {
+                log_failure(&id, "admission", &e);
+            }
+            let (status, body) = failure_body(&state, protocol, e);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: Some(id),
+            };
+        }
+    };
+    if !decoded.stream
+        && let Err(e) = runtime::await_admission(&mut generation).await
+    {
+        if state.log_to_stderr {
+            log_failure(&id, "admission", &e);
+        }
+        let (status, body) = failure_body(&state, protocol, e);
+        return StartGenerationResult::Error {
+            status,
+            body,
+            request_id: Some(id),
+        };
+    }
+    let enqueue_ns = generation.first().and_then(|g| g.enqueue_ns);
+    let mut iter = generation.into_iter();
+    let mut generations: Vec<Option<Generation>> = (0..size)
+        .map(|i| if zero.contains(&i) { None } else { iter.next() })
+        .collect();
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
@@ -794,16 +799,22 @@ pub(super) async fn start_generation(
                     }
                     Ok(vec![])
                 }
+                GenerationEvent::Committed { at_ns } => {
+                    encoder.record_commit(at_ns);
+                    Ok(vec![])
+                }
                 GenerationEvent::Finished {
                     generated_tokens,
                     reused_prompt_tokens,
                     termination,
                     stop_sequence,
+                    arrival_ns,
                     times,
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
                     first_scheduled_ns = times.first_scheduled_ns;
+                    encoder.record_times(arrival_ns, times, generated_tokens);
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
@@ -897,6 +908,9 @@ pub(super) async fn start_generation(
                 (ingress_ns, enqueue_ns, first_scheduled_ns),
                 false,
             );
+        }
+        if !streaming && let Some(metrics) = encoder.metrics_value() {
+            response["metrics"] = metrics;
         }
         // Choices the runtime cancelled after another choice reached the
         // parallel-tool-call limit are counted as cancelled there, so they enter no
