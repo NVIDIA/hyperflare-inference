@@ -152,9 +152,25 @@ state only:
   deserializes JSON (including `first_response`, input/image metrics, and
   optional `persistent_worker`); `flare_helios::server::view` keeps rate history.
 
+<<<<<<< HEAD
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
+=======
+`flare_request_kv_pages` counts the distinct KV pages that requests owning a
+model slot reference: their private pages plus the tail pages of the prefix
+checkpoints they pin, each page counted once even when several requests
+reference it. It is not disjoint from `flare_cached_kv_pages`: a pinned
+checkpoint stays published, so its tail pages count in both gauges. Neither
+gauge counts pages draining after a request retires, or a restore ticket's
+in-flight pages. `flare_reserved_kv_pages` counts pages reserved for those
+requests' growth that are neither free, cached, nor written yet. The worker
+publishes both when a scheduler pass makes progress, and again at startup and
+after the shutdown drain; a scrape reads the last published values.
+`(flare_request_kv_pages + flare_reserved_kv_pages)` over
+`flare_total_kv_pages` is the share comparable to vLLM's `kv_cache_usage_perc`;
+idle cached prefixes and snapshot backing pages are outside it.
+>>>>>>> f02b8bf7 (Fix KV-page docs ratio and fold duplicated page tests)
 
 - **Active-request KV pages.** `flare_request_kv_pages` counts the distinct KV
   pages that active requests reference: their private pages plus the tail pages
