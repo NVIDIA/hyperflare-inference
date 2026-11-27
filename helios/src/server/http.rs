@@ -634,6 +634,8 @@ pub(super) async fn start_generation(
         } else {
             Vec::new()
         };
+        // `performance` is Chat-only, and Chat has one choice.
+        let mut first_scheduled_ns = None;
         if streaming && protocol == Protocol::Chat {
             // Chat has one choice and rejects streamed prompt logprobs, so no
             // output queue needs draining before the first raw token is ready.
@@ -797,9 +799,11 @@ pub(super) async fn start_generation(
                     reused_prompt_tokens,
                     termination,
                     stop_sequence,
+                    times,
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
+                    first_scheduled_ns = times.first_scheduled_ns;
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
@@ -824,7 +828,7 @@ pub(super) async fn start_generation(
                                             &mut frame.data,
                                             &encoder.usage_value(),
                                             reused_prompt_tokens,
-                                            (ingress_ns, enqueue_ns),
+                                            (ingress_ns, enqueue_ns, times.first_scheduled_ns),
                                             true,
                                         );
                                     }
@@ -890,7 +894,7 @@ pub(super) async fn start_generation(
                 &mut response,
                 &encoder.usage_value(),
                 reused_total,
-                (ingress_ns, enqueue_ns),
+                (ingress_ns, enqueue_ns, first_scheduled_ns),
                 false,
             );
         }
