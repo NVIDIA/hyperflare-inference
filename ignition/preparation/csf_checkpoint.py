@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from types import MappingProxyType
 
 from .checkpoint import CheckpointError, IndexedCheckpoint, _parse_json, _read_header
@@ -40,12 +40,17 @@ def inspect_mxfp4_csf(snapshot: Path, description: dict) -> Mxfp4CsfCheckpoint:
     mapping = index.get("weight_map")
     if not isinstance(mapping, dict) or not mapping:
         raise CheckpointError("MXFP4-CSF requires a nonempty source weight map")
+    from ignition.declaration import validate_relative_path
+
     files = set()
     for name, file in mapping.items():
         if not isinstance(name, str) or not name or not isinstance(file, str):
             raise CheckpointError("invalid MXFP4-CSF source index entry")
-        path = PurePosixPath(file)
-        if path.is_absolute() or ".." in path.parts or "\\" in file or not file.endswith(".safetensors"):
+        try:
+            validate_relative_path(file, "MXFP4-CSF shard path")
+        except ValueError as error:
+            raise CheckpointError("MXFP4-CSF shard path must stay inside the tensor directory") from error
+        if not file.endswith(".safetensors"):
             raise CheckpointError("MXFP4-CSF shard path must stay inside the tensor directory")
         files.add(file)
     inventory = description.get("shards")

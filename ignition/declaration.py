@@ -11,7 +11,7 @@ PyTorch.
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from ignition.components.capacity import request_capacity
@@ -87,6 +87,53 @@ def _restore_checkpoint(cls, values: dict[str, object]) -> "Checkpoint":
     return cls(**values)
 
 
+def validate_relative_path(value: object, label: str = "path") -> str:
+    """Validate that `value` is a canonical relative POSIX path and return it."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a nonempty relative POSIX path")
+    path = PurePosixPath(value)
+    if not path.parts or "\\" in value or path.is_absolute() or ".." in path.parts or path.as_posix() != value:
+        raise ValueError(f"{label} must be a canonical relative POSIX path: {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class CheckpointOverlay:
+    """Declarative layout of a checkpoint packaged as an overlay on a carrier directory.
+
+    `manifest` names the JSON file at the checkpoint root whose `schema` field
+    identifies this overlay format. `assets_subdir` names the relative
+    subdirectory holding the carrier safetensors index and frontend assets, or
+    empty string when those files stay at the checkpoint root. `required_files`
+    lists relative paths, resolved from the checkpoint root, that must exist as
+    regular files for a snapshot to be complete.
+
+    Preparation receives the checkpoint root so recipes can load overlay sidecars
+    beside the carrier, and resolves carrier and frontend assets through
+    `ResolvedModel.assets(hub_cache)`, `checkpoint_assets_root(...)`, or
+    `prepare_frontend(..., overlay=...)`. Format-specific manifest validation
+    stays in the recipe.
+    """
+
+    manifest: str
+    schema: str
+    assets_subdir: str = ""
+    required_files: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        validate_relative_path(self.manifest, "overlay manifest")
+        if not isinstance(self.schema, str) or not self.schema:
+            raise ValueError("overlay schema must be a nonempty string")
+        if not isinstance(self.assets_subdir, str):
+            raise ValueError("overlay assets_subdir must be a string")
+        if self.assets_subdir:
+            validate_relative_path(self.assets_subdir, "overlay assets_subdir")
+        if not isinstance(self.required_files, tuple):
+            raise ValueError("overlay required_files must be a tuple of relative paths")
+        for path in self.required_files:
+            validate_relative_path(path, "overlay required file")
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     """One qualified checkpoint revision and where its stored tensors reside."""
@@ -120,12 +167,17 @@ class Checkpoint:
     # `context`; None uses the recipe's `context`. Recipes may declare it statically or derive
     # it from checkpoint metadata in `Recipe.inspect_replacement`.
     context: int | None = None
+    # Overlay packaging specification when this checkpoint's root holds an overlay manifest
+    # and references carrier assets in a subdirectory.
+    overlay: CheckpointOverlay | None = None
 
     def __post_init__(self):
         if self.context is not None and (
             type(self.context) is not int or not 64 <= self.context < 2**31 or self.context % 64
         ):
             raise ValueError("checkpoint context must be a 64-aligned positive int32")
+        if self.overlay is not None and not isinstance(self.overlay, CheckpointOverlay):
+            raise ValueError("checkpoint overlay must be a CheckpointOverlay or None")
 
     def __reduce__(self):
         return (
