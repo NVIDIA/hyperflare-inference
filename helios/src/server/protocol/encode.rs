@@ -337,7 +337,7 @@ impl Encoder {
         self.continuous_usage = self.include_usage && enabled;
     }
 
-    /// Report vLLM's per-request `metrics`, placed as `docs/api.md` describes.
+    /// The `metrics` object or its omission, per `docs/api.md#per-request-metrics`.
     pub fn enable_request_metrics(&mut self, streaming: bool) {
         let placed = !streaming || self.include_usage || self.protocol == Protocol::Responses;
         self.metrics = match self.protocol {
@@ -347,15 +347,12 @@ impl Encoder {
             _ => Some(RequestMetrics::Single(Timing::default())),
         };
     }
-    /// Record the terminal instants and generated-token count of the generation.
     pub fn record_times(&mut self, arrival_ns: u64, times: RequestTimes, generated: u32) {
         if let Some(RequestMetrics::Single(timing)) = &mut self.metrics {
             (timing.arrival_ns, timing.times, timing.generated) = (arrival_ns, times, generated);
         }
     }
-    /// The `metrics` object, `null` when suppressed, or `None` when omitted. Each
-    /// interval is null when the generation did not reach its instants; Flare does
-    /// not report the content instant.
+    /// The `metrics` value, or `None` when omitted, per `docs/api.md#per-request-metrics`.
     pub fn metrics_value(&self) -> Option<Value> {
         let timing = match self.metrics.as_ref()? {
             RequestMetrics::Suppressed => return Some(Value::Null),

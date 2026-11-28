@@ -5911,6 +5911,8 @@ mod tests {
             reason: "stop",
             stop_sequence: None,
             termination: crate::output::Termination::Eos,
+            arrival_ns: 0,
+            times: Default::default(),
         };
 
         // Event-budget overflow during token emission or terminal `Finished`

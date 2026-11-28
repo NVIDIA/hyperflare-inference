@@ -373,6 +373,16 @@ fn planned(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64) -> Scheduled
     step
 }
 
+/// Whether the step samples a token for its first lane: decode and resume steps
+/// do, and so does the prefill step that consumes the last prompt token.
+fn generates(worker: &Worker<'_>, step: &ScheduledStep) -> bool {
+    let lane = &step.lanes[0];
+    let live = worker.scheduler.request(lane.request).unwrap();
+    matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+        || (step.kind == GraphKind::Prefill
+            && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64)
+}
+
 fn completion(
     worker: &Worker<'_>,
     step: &ScheduledStep,
@@ -452,10 +462,7 @@ fn budget_pass(worker: &mut Worker<'_>, sequence: &mut u64, samples: &[u32]) {
         *sequence += 1;
         worker.reserve_and_pack(&step, Fence(*sequence)).unwrap();
         let lane = &step.lanes[0];
-        let live = worker.scheduler.request(lane.request).unwrap();
-        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
-            || (step.kind == GraphKind::Prefill
-                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let generates = generates(worker, &step);
         let token = generates.then(|| samples.next().expect("unexpected generation"));
         let mut frame = completion(worker, &step, *sequence, token);
         if token.is_some_and(|token| worker.config.eos_token_ids.contains(&token))
@@ -5342,10 +5349,7 @@ fn timed_pass(worker: &mut Worker<'_>, samples: &[u32]) -> Vec<StepBounds> {
         let step = worker.plan().unwrap().0.expect("timed pass must progress");
         worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
         let lane = &step.lanes[0];
-        let live = worker.scheduler.request(lane.request).unwrap();
-        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
-            || (step.kind == GraphKind::Prefill
-                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let generates = generates(worker, &step);
         let token = generates.then(|| samples.next().expect("unexpected generation"));
         let mut frame = completion(worker, &step, sequence, token);
         if token.is_some_and(|token| worker.config.eos_token_ids.contains(&token)) {
@@ -5622,7 +5626,7 @@ async fn per_request_metrics_are_absent_without_the_option_and_null_for_several_
         .unwrap();
         for incoming in &group {
             incoming.notify_admission(Ok(()));
-            incoming.observe_token(1);
+            incoming.observe_token(1, 0);
             incoming.emit_token(1);
             incoming.emit(GenerationEvent::Finished {
                 prompt_tokens: incoming.prompt.tokens.len(),
@@ -5830,11 +5834,7 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 if generated == samples.len() { break; }
                 let step = worker.plan().unwrap().0.unwrap();
                 worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
-                let lane = &step.lanes[0];
-                let live = worker.scheduler.request(lane.request).unwrap();
-                let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
-                    || (step.kind == GraphKind::Prefill
-                        && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+                let generates = generates(&worker, &step);
                 let token = generates.then(|| { let token = samples[generated]; generated += 1; token });
                 let frame = completion(&worker, &step, sequence, token);
                 worker.complete(step.kind, frame).unwrap();
@@ -6083,6 +6083,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reason: "length",
                     stop_sequence: None,
                     termination,
+                    arrival_ns: 0,
+                    times: Default::default(),
                 });
             } else {
                 for tok in full_tokens {
@@ -6095,6 +6097,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                     reason: "stop",
                     stop_sequence: None,
                     termination,
+                    arrival_ns: 0,
+                    times: Default::default(),
                 });
             }
             drop(incoming);
@@ -12496,6 +12500,8 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
         reason: "stop",
         stop_sequence: None,
         termination: crate::output::Termination::Eos,
+        arrival_ns: 0,
+        times: Default::default(),
     });
     drop(choice1);
     // Fail choice 0 on its first event (cursor starts at 0) while choice 1's
@@ -12949,6 +12955,8 @@ async fn completions_continuous_usage_tracks_staggered_first_choice_readiness() 
             reason: "stop",
             termination: crate::output::Termination::Eos,
             stop_sequence: None,
+            arrival_ns: 0,
+            times: Default::default(),
         });
     }
     let mut final_usage = None;
