@@ -1405,9 +1405,11 @@ accepts `compile_workers`, `autotune_effort`, and `checkpoint_token_file`.
 Recipe preparation options—including image concurrency, speculation method,
 token capacity, graph budget, quantization, and layout flags—are controlled by
 the recipe's `RecipeParameters` defaults and explicit command-line flags rather
-than configuration-file keys. Native Flare ignores keys it does not use, except
-in `[prefix_cache]`, where it accepts only `memory`, `disk_limit`,
-`drain_on_shutdown`, `max_age`, and `compression`.
+than configuration-file keys. `ignition debug-serve` applies
+`[server] thinking_token_budget`, `scheduler_checkpoint_extra_work_fraction`,
+and `per_request_metrics` as native `flare run` does. Native Flare ignores keys
+it does not use, except in `[prefix_cache]`, where it accepts only `memory`,
+`disk_limit`, `drain_on_shutdown`, `max_age`, and `compression`.
 
 `[models.<alias>]` overrides `[defaults]`; flags override both.
 
