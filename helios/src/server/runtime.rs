@@ -66,17 +66,15 @@ pub struct ReasoningCut {
 }
 
 impl Prompt {
-    fn output_event_capacity(&self, minimum: usize, observed: bool, commits: bool) -> Result<usize> {
-        // Each generated token produces at most one presentation event, one
-        // optional observation, and one optional commit instant, because every
-        // step that reports a commit instant generated at least one token.
-        // A reasoning cut's forced tokens are part of `after`.
+    fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
+        // Each generated token produces at most one presentation event and one
+        // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
         let events = usize::try_from(tokens)
             .ok()
-            .and_then(|tokens| tokens.checked_mul(1 + usize::from(observed) + usize::from(commits)))
+            .and_then(|tokens| tokens.checked_mul(if observed { 2 } else { 1 }))
             .and_then(|events| {
                 events.checked_add(if self.prompt_logprobs { self.tokens.len() } else { 0 })
             })
@@ -112,12 +110,6 @@ pub enum GenerationEvent {
         arrival_ns: u64,
         /// The request's lifecycle instants, as its completion histograms record them.
         times: super::metrics::RequestTimes,
-    },
-    /// The completion instant of the model step whose output events follow, on the
-    /// `observation::monotonic_ns` clock. Sent only to requests submitted with
-    /// `commits`, once per step that generated a token for the request.
-    Committed {
-        at_ns: u64,
     },
     AdmissionRejected(Error),
     Error(Error),
@@ -411,8 +403,6 @@ struct Incoming {
     outcome: RequestOutcome,
     metrics: Arc<super::metrics::Metrics>,
     observation: Option<bool>,
-    /// Send `GenerationEvent::Committed` before each model step's output.
-    commits: bool,
     /// Values for the completion histograms; preserved when a preempted request is parked.
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
@@ -1509,21 +1499,21 @@ impl ModelRuntime {
         self.healthy()
     }
     pub fn generate(&self, prompt: Prompt) -> Result<Generation> {
-        self.enqueue(prompt, None, false)
+        self.enqueue(prompt, None)
     }
 
     #[cfg(test)]
-    pub(super) fn generate_observed(&self, prompt: Prompt, timestamps: bool, commits: bool) -> Result<Generation> {
-        self.enqueue(prompt, Some(timestamps), commits)
+    pub(super) fn generate_observed(&self, prompt: Prompt, timestamps: bool) -> Result<Generation> {
+        self.enqueue(prompt, Some(timestamps))
     }
 
-    fn enqueue(&self, prompt: Prompt, observation: Option<bool>, commits: bool) -> Result<Generation> {
-        self.enqueue_many(vec![prompt], observation, false, commits)
+    fn enqueue(&self, prompt: Prompt, observation: Option<bool>) -> Result<Generation> {
+        self.enqueue_many(vec![prompt], observation, false)
             .map(|mut group| group.remove(0))
     }
 
     pub fn generate_many(&self, prompts: Vec<Prompt>) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, None, false, false)
+        self.enqueue_many(prompts, None, false)
     }
 
     pub(super) fn generate_for_output(
@@ -1531,18 +1521,7 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
     ) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, observation, true, false)
-    }
-
-    /// `observation` adds an `ObservedToken` per committed token, timestamped when
-    /// `Some(true)`; `commits` adds a `Committed` event before each model step's output.
-    pub(super) fn generate_for_output_observed(
-        &self,
-        prompts: Vec<Prompt>,
-        observation: Option<bool>,
-        commits: bool,
-    ) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, observation, true, commits)
+        self.enqueue_many(prompts, observation, true)
     }
 
     fn enqueue_many(
@@ -1550,7 +1529,6 @@ impl ModelRuntime {
         prompts: Vec<Prompt>,
         observation: Option<bool>,
         defer_completion: bool,
-        commits: bool,
     ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
@@ -1594,7 +1572,7 @@ impl ModelRuntime {
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             // Tokio allocates queue blocks as events arrive, not at this capacity.
             let event_capacity =
-                prompt.output_event_capacity(self.event_capacity, observation.is_some(), commits)?;
+                prompt.output_event_capacity(self.event_capacity, observation.is_some())?;
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
@@ -1616,7 +1594,6 @@ impl ModelRuntime {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation,
-                commits,
                 record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
@@ -2994,9 +2971,6 @@ impl<'a> Worker<'a> {
                 // speculative round, adds one inter-token interval.
                 if position == 0 {
                     request.incoming.record.tokens_committed(completed_at_ns);
-                    if request.incoming.commits {
-                        request.incoming.emit(GenerationEvent::Committed { at_ns: completed_at_ns });
-                    }
                 }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
@@ -5227,7 +5201,6 @@ mod tests {
             outcome: outcome.clone(),
             metrics,
             observation: None,
-            commits: false,
             record: Default::default(),
             host_lookup: true,
             readmitted: false,
@@ -5263,21 +5236,19 @@ mod tests {
         let (mut incoming, _generation) = stream(2);
         let prompt = &mut incoming.prompt;
         prompt.max_new_tokens = 1_000_000;
-        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 1_000_003);
-        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_003);
-        assert_eq!(prompt.output_event_capacity(128, false, true).unwrap(), 2_000_003);
-        assert_eq!(prompt.output_event_capacity(128, true, true).unwrap(), 3_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
+        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
         prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![8],
             after: 20,
             output: None,
         });
         prompt.prompt_logprobs = true;
-        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_044);
+        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
         prompt.reasoning_cut = None;
-        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 128);
-        assert!(prompt.output_event_capacity(usize::MAX, true, false).is_err());
+        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 128);
+        assert!(prompt.output_event_capacity(usize::MAX, true).is_err());
     }
 
     #[test]
