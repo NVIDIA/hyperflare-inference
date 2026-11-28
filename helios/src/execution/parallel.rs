@@ -303,8 +303,16 @@ impl TensorParallelExecutor {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if self.pending.iter().any(|frame| frame.dispatched.elapsed() > TIMEOUT) {
-            return Err(invalid("tensor-parallel graph completion deadline expired"));
+        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
+            let elapsed = frame.dispatched.elapsed();
+            (elapsed > TIMEOUT).then_some((frame, elapsed))
+        }) {
+            return Err(invalid(protocol::format_completion_deadline_error(
+                frame,
+                self.local.manifest(),
+                elapsed,
+                self.pending.len(),
+            )));
         }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
