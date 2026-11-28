@@ -34,6 +34,7 @@ pub struct Prompt {
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
+    pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -1235,7 +1236,12 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+            begin_pool_lookup(
+                &mut self.scheduler,
+                store.as_mut(),
+                &self.config.contract.core_parameters,
+                incoming,
+            );
         }
     }
 
@@ -1371,7 +1377,12 @@ impl<'a> Worker<'a> {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                    begin_pool_lookup(
+                        &mut self.scheduler,
+                        store.as_mut(),
+                        &self.config.contract.core_parameters,
+                        incoming,
+                    );
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
@@ -1415,7 +1426,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(store) = self.store.as_mut().filter(|store| store.pooled()) {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming);
+                begin_pool_lookup(
+                    &mut self.scheduler,
+                    store.as_mut(),
+                    &self.config.contract.core_parameters,
+                    &mut incoming,
+                );
             }
             if incoming.awaits_pool(std::time::Instant::now()) {
                 match parked {
@@ -1439,6 +1455,8 @@ impl<'a> Worker<'a> {
                     store.as_mut(),
                     incoming.pool_lookup.as_ref(),
                     spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
                     incoming.pool_plan.as_ref(),
                     checkpoint_accounting,
                     self.prefill_rate,
@@ -1452,7 +1470,13 @@ impl<'a> Worker<'a> {
                     handle
                 })
             } else {
-                admit_with_checkpoint_accounting(&mut self.scheduler, spec, checkpoint_accounting)
+                admit_with_checkpoint_accounting(
+                    &mut self.scheduler,
+                    spec,
+                    &self.config.contract.core_parameters,
+                    &incoming.prompt.core_parameters,
+                    checkpoint_accounting,
+                )
             };
             let handle = match admission {
                 Ok(handle) => handle,
@@ -2714,6 +2738,7 @@ fn serve_export(
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
 ) {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
@@ -2727,7 +2752,11 @@ fn begin_pool_lookup(
     }
     let plan = match incoming.pool_plan.as_ref() {
         Some(plan) => scheduler.refresh_admission_plan(plan),
-        None => scheduler.plan_admission(&incoming.spec()),
+        None => scheduler.plan_admission_with_core_parameters(
+            &incoming.spec(),
+            core_parameter_defs,
+            &incoming.prompt.core_parameters,
+        ),
     };
     let Ok(plan) = plan else {
         return;
@@ -2745,9 +2774,15 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission(&spec)?;
+    let plan = scheduler.plan_admission_with_core_parameters(
+        &spec,
+        core_parameter_defs,
+        core_parameters,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -2758,6 +2793,8 @@ fn admit_with_host_store(
     store: &mut dyn flare_selene::HostStore,
     pool_lookup: Option<&flare_selene::pool::LookupTicket>,
     spec: RequestSpec,
+    core_parameter_defs: &[crate::model::contract::CoreParameter],
+    core_parameters: &crate::model::CoreParameters,
     queued_plan: Option<&crate::scheduler::AdmissionPlan>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     prefill_rate: f64,
@@ -2766,7 +2803,11 @@ fn admit_with_host_store(
 ) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
     let plan = match queued_plan {
         Some(plan) => scheduler.refresh_admission_plan(plan)?,
-        None => scheduler.plan_admission(&spec)?,
+        None => scheduler.plan_admission_with_core_parameters(
+            &spec,
+            core_parameter_defs,
+            core_parameters,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -2814,7 +2855,13 @@ fn admit_with_host_store(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(scheduler, spec, accounting.clone())?;
+                let handle = admit_with_checkpoint_accounting(
+                    scheduler,
+                    spec,
+                    core_parameter_defs,
+                    core_parameters,
+                    accounting.clone(),
+                )?;
                 scheduler.record_host_lookup();
                 return Ok((handle, Some(LookupOutcome::CapacityRejected)));
             }
@@ -2830,8 +2877,14 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(scheduler, spec, Some(admitted_accounting))
-                .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
+            return admit_with_checkpoint_accounting(
+                scheduler,
+                spec,
+                core_parameter_defs,
+                core_parameters,
+                Some(admitted_accounting),
+            )
+            .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
         }
         Ok((admitted.handle, Some(LookupOutcome::Admitted)))
     })();
@@ -2974,6 +3027,7 @@ mod tests {
                     top_k: 1,
                     ..Default::default()
                 },
+                core_parameters: Default::default(),
                 max_new_tokens: 16,
                 prompt: vec![7],
                 data: PromptData {
@@ -3229,6 +3283,7 @@ mod tests {
                 conditioned_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
@@ -3563,6 +3618,7 @@ mod tests {
             admissions[handle.slot as usize] = Some(Admission {
                 handle,
                 sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
                 max_new_tokens: 10,
                 prompt: vec![0],
                 data: PromptData {
