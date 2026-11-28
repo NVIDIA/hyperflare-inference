@@ -787,7 +787,7 @@ pub struct OrbitRun {
     pub api_key_file: Option<PathBuf>,
 
     /// Add vLLM's per-request `metrics` timing object to OpenAI Chat, Completions,
-    /// and Responses output.
+    /// and Responses output; rank zero's [server].per_request_metrics also enables it.
     #[arg(long, help_heading = "Serving options")]
     pub enable_per_request_metrics: bool,
 
@@ -1052,7 +1052,7 @@ pub struct Run {
     pub bypass_performance_check: bool,
 
     /// Add vLLM's per-request `metrics` timing object to OpenAI Chat, Completions,
-    /// and Responses output.
+    /// and Responses output; [server].per_request_metrics also enables it.
     #[arg(long, help_heading = "Serving options")]
     pub enable_per_request_metrics: bool,
 
