@@ -691,8 +691,12 @@ selects required mode. Named selection uses
 `{"type":"custom","name":"lookup"}`; namespaced tools use `namespace__name`.
 The selected tool must be declared and its type must match.
 
-Named selection presents only the selected tool definition to the model, retaining
-conversation history and adding no instructions or decoding constraints.
+Named selection presents only the selected tool definition to the model,
+retaining conversation history and adding no call instructions. Selection by
+itself adds no decoding constraint; when the selected function sets
+`strict: true`, the request attaches the strict request grammar described
+below, while every declared `strict: true` schema must still be admissible
+even when its tool is not selected.
 Buffered and streaming responses omit ordinary assistant answer text while
 preserving reasoning and tool arguments. Usage includes all generated tokens,
 including omitted answer text. Every returned call must target the selected tool,
@@ -716,13 +720,18 @@ starts in `<think>`, and in non-thinking mode their template opens the DSML
 tool-call block at the end of the prompt so generation starts inside the
 tool-call envelope. In all modes, including DeepSeek thinking mode, completion
 validates that generation produced at least one completed call to a declared
-tool. Sampling is unchanged; no calls are fabricated
-and no retries are attempted. Missing calls, including output truncated before a
-complete call, produce HTTP 500 for buffered requests or a terminal error event
-for streams. A required-mode stream may deliver partial text before that error, but does not
-emit a success terminator. Responses also supports text custom tools by presenting a
-JSON `{ "input": string }` function to the model and restoring the custom call on
-output. Anthropic's `type: "custom"` uses its ordinary `input_schema` contract.
+tool. No calls are fabricated and no retries are attempted. Required mode by
+itself adds no decoding constraint; any active `strict: true` function (a
+declared `strict: true` function that `tool_choice` permits calling: any such
+function under `"auto"` or `"required"`, the named function under named
+selection, and none under `"none"`) attaches the strict request grammar
+described below. Missing calls, including output truncated before a complete
+call, produce HTTP 500 for buffered requests or a terminal error event for
+streams. A required-mode stream may deliver partial text before that error, but
+does not emit a success terminator. Responses also supports text custom tools
+by presenting a JSON `{ "input": string }` function to the model and restoring
+the custom call on output. Anthropic's `type: "custom"` uses its ordinary
+`input_schema` contract.
 Responses namespaces become unique `namespace__name` names in the model template
 and regain their namespace on output; ambiguous names and duplicate namespace
 declarations are rejected with HTTP 400, and empty namespace wrappers emit no
@@ -761,24 +770,49 @@ Missing, duplicate, or unknown IDs leave that group in its supplied order.
 Results never move across another
 assistant message.
 
-Chat Completions and Responses accept `strict: true` for function tools when the
-core declares a DeepSeek DSML, Qwen/ChatML function-tag, GLM argument-tag or
-TMLv0 tool parser. Strict schemas must declare `"type": "object"` with
-`"additionalProperties": false` at the root and on every nested object, list
-every declared property in `"required"`, and use supported bounded JSON-schema
-keywords (`properties`, `required`, `additionalProperties`, `items`,
-`prefixItems`, `minItems`, `maxItems`, `enum`, `const`, `anyOf`, local `$ref`
-to `#`, `#/$defs/<name>`, or `#/definitions/<name>`, numeric bounds,
-`multipleOf`, `minLength`, `maxLength`, and `pattern`). Function-tag and GLM
-argument-tag syntaxes reject top-level properties that mix `"string"` with
-any non-string type, including `"null"`. `enum` and `const` may specify a
-compatible `type` but cannot be combined with other assertions; numeric `enum`
-and `const` literals are parsed at IEEE 754 binary64 precision and must have
-magnitude strictly below `2^53` (`9,007,199,254,740,992`, so integer literals
-lie in `[-9,007,199,254,740,991, 9,007,199,254,740,991]`; pass larger exact
-identifiers or higher-precision decimals as strings). With an active strict
-tool, TMLv0 recognizes only declared tool names, including under
-`tool_choice: "auto"`.
+Chat Completions and Responses accept `strict: true` for function tools when
+the core declares a DeepSeek DSML, Qwen/ChatML function-tag, GLM argument-tag,
+or TMLv0 tool parser. Every declared `strict: true` schema is validated at
+admission even when `tool_choice` is `"none"` or selects another tool. Strict
+schemas must declare `"type": "object"` with `"additionalProperties": false`
+at the root and on every nested object, list every declared property in
+`"required"`, and use supported bounded JSON-schema keywords (`properties`,
+`required`, `additionalProperties`, `items`, `prefixItems`, `minItems`,
+`maxItems`, `enum`, `const`, `anyOf`, local `$ref` to `#`, `#/$defs/<name>`,
+or `#/definitions/<name>`, numeric bounds, `multipleOf`, `minLength`,
+`maxLength`, and `pattern`). Function-tag and GLM argument-tag syntaxes reject
+top-level properties that mix `"string"` with any non-string type, including
+`"null"`. `enum` and `const` may specify a compatible `type` but cannot be
+combined with other assertions. Numeric `enum` and `const` literals are parsed
+at IEEE 754 binary64 precision and must have magnitude strictly below `2^53`
+(`9,007,199,254,740,992`, so integer literals lie in
+`[-9,007,199,254,740,991, 9,007,199,254,740,991]`). Use strings for
+identifiers or decimal values that must be represented exactly.
+
+Range bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`)
+are converted to IEEE 754 binary64 by the grammar compiler. For bounds with
+magnitude at or above `2^53`, binary64 representation and exclusive-bound
+adjustment can round endpoints in either direction, admitting an out-of-range
+neighbor or excluding an in-range value: on an `integer` property,
+`minimum: 9007199254740993` admits `9007199254740992`,
+`exclusiveMinimum: 9007199254740992` admits `9007199254740992`, and
+`maximum: 9007199254740993` rejects `9007199254740993`, whereas inclusive
+`maximum: 9007199254740992` (`2^53`), `maximum: 1000000000000000000` (`10^18`),
+and `maximum: 9223372036854775807` (`2^63 - 1`) accept the endpoint and reject
+the next integer. Below `2^53`, integer-valued bounds are exact, while
+fractional `number` bounds beyond binary64 precision likewise round to the
+nearest binary64 value (for example, `minimum: 0.30000000000000001` admits
+`0.3`). Some large bounds fail grammar compilation and are rejected at
+admission with HTTP 400, such as `minimum: -9223372036854775808` (`-2^63`) on
+`integer` or `minimum: 1152921504606846976` (`2^60`) on `number`. Where an
+admitted schema uses bounds with magnitude at or above `2^53`, or fractional
+bounds with more than 15 significant digits, validate tool arguments with exact
+integer or decimal arithmetic from the raw JSON argument text (rather than
+after binary64 JSON parsing) before tool execution. Post-validation catches
+over-admission, but cannot recover valid values the grammar excludes.
+
+With an active strict tool, TMLv0 recognizes only declared tool names,
+including under `tool_choice: "auto"`.
 
 Object property names cannot contain `<`, `>`, or whitespace. Top-level property
 names also exclude control characters, `"`, `'`, `&`, `\`, and `｜`.
