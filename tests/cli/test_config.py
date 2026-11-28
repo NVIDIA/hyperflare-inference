@@ -159,6 +159,8 @@ def test_compiler_worker_flag_overrides_configured_host_budget(tmp_path):
     ("[server]\nthinking_token_budget = 1.5\n", "must be int"),
     ("[server]\nthinking_token_budget = true\n", "must be int"),
     ("[server]\nthinking_token_budget = \"1536\"\n", "must be int"),
+    ("[server]\nper_request_metrics = 1\n", "per_request_metrics in .* must be bool"),
+    ("[server]\nper_request_metrics = \"true\"\n", "per_request_metrics in .* must be bool"),
     ("[defaults]\nmax_concurrency = true\n", "must be int"),
     ("[defaults]\nmax_concurrency = 0\n", "at least 1"),
     ("[defaults]\nspeculative_token_capacity = 0\n", "at least 1"),
@@ -175,6 +177,15 @@ def test_compiler_worker_flag_overrides_configured_host_budget(tmp_path):
 def test_invalid_files_are_usage_errors(tmp_path, text, message):
     with pytest.raises(UsageError, match=message):
         load(tmp_path, text)
+
+
+@pytest.mark.parametrize("text, expected, source", [
+    ("", False, "default"),
+    ("[server]\nper_request_metrics = true\n", True, "[server]"),
+    ("[server]\nper_request_metrics = false\n", False, "[server]"),
+])
+def test_per_request_metrics_configuration(tmp_path, text, expected, source):
+    assert load(tmp_path, text).get("server.per_request_metrics") == Setting(expected, source)
 
 
 @pytest.mark.parametrize("text, expected", [

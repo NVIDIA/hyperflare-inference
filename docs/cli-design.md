@@ -1382,7 +1382,9 @@ export_staging = ""               # Rank files an export assembles from; empty: 
 cuda = "/opt/cuda"                # Explicit CUDA toolkit directory for native builds.
 ```
 
-Ignition rejects any section or key outside its schema. Native Flare ignores
+Ignition rejects any section or key outside its schema. `ignition debug-serve`
+applies `[server] thinking_token_budget`, `scheduler_checkpoint_extra_work_fraction`,
+and `per_request_metrics` as native `flare run` does. Native Flare ignores
 keys it does not use, except in `[prefix_cache]`, where it accepts only `memory`,
 `disk_limit`, `drain_on_shutdown`, `max_age`, and `compression`.
 
