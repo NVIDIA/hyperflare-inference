@@ -1006,7 +1006,7 @@ string, which the worker matches, does not change how they are measured:
 | --- | --- |
 | `queue_time_ms` | Model-queue arrival to the first model step that includes the request |
 | `time_to_first_token_ms` | That first scheduled step to the completion of the step that committed the first generated token |
-| `time_to_first_content_token_ms` | Always null: Flare does not report when answer text first appeared, as vLLM permits for a value it cannot provide |
+| `time_to_first_content_token_ms` | Streams only: the first scheduled step to the completion of the step whose output first produced non-empty answer text |
 | `generation_time_ms` | First to last committed generated token |
 | `mean_itl_ms` | `generation_time_ms` divided by the generated tokens after the first; tokens one speculative step commits share a completion instant, so each extra token counts as a zero-length interval |
 | `tokens_per_second` | Generated tokens, as `usage` counts them, over the first scheduled step to the last committed generated token |
@@ -1014,10 +1014,15 @@ string, which the worker matches, does not change how they are measured:
 A step's completion instant is read once when the worker processes that step's
 results, so tokens committed by one speculative step share it. The worker reads
 the first scheduled step's instant after packing that step's inputs, including
-an image's vision inputs, and before submitting the step. The runtime reads
-model-queue arrival when it builds the request group, before publishing the group
-to the worker channel, so `queue_time_ms` includes the channel send and worker
-pickup and starts later than vLLM's engine-core scheduler queue.
+an image's vision inputs, and before submitting the step. Reasoning text,
+tool-call output, and answer text that a named tool choice discards do not count
+as content; text that stop-string matching holds back counts from the step whose
+output releases it. `time_to_first_content_token_ms` equals
+`time_to_first_token_ms` when the first generated step produces answer text. The
+runtime reads model-queue arrival when it builds the request group, before
+publishing the group to the worker channel, so `queue_time_ms` includes the
+channel send and worker pickup and starts later than vLLM's engine-core
+scheduler queue.
 
 A JSON body carries `metrics` at the top level, and a Responses stream carries it
 in the `response` object of `response.completed` or `response.incomplete`. A Chat
@@ -1028,12 +1033,12 @@ for those streams. Flare has no equivalent of vLLM's
 `--enable-force-include-usage` server option, which forces the usage chunk and
 would close this gap.
 
-`time_to_first_content_token_ms` is always null; the key is present so the object
-has vLLM's six keys. Another field is null when the request did not reach the
-instants it spans: `mean_itl_ms` for a single generated token, and, for a response
-with no generated token, every field except `queue_time_ms`, which is also null
-when no model step included the request. In Completions, `n` greater than one
-makes `metrics` null, and several prompts omit it.
+All six fields are always present. A field is null when the request did not
+reach the instants it spans: `mean_itl_ms` for a single generated token,
+`time_to_first_content_token_ms` in a JSON body or a stream without answer text,
+and, for a response with no generated token, every field except `queue_time_ms`,
+which is also null when no model step included the request. In Completions, `n`
+greater than one makes `metrics` null, and several prompts omit it.
 
 A Chat request that sets `return_token_timestamps: true`, which requires
 `return_token_ids: true`, receives the host instant of each generated token in
