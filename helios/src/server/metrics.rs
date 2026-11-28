@@ -936,7 +936,7 @@ impl Metrics {
             ("executions_total", "Completed physical executions by scheduler selection reason; each generation round counts once.", &self.scheduler_trace.executions),
         ] {
             let _ = writeln!(text, "# HELP flare_scheduler_{name} {help}\n# TYPE flare_scheduler_{name} counter");
-            for (reason, count) in ["ordinary", "discovery", "timing_refresh", "acceptance_learning"].into_iter().zip(counts) {
+            for (reason, count) in ["ordinary", "discovery", "timing_refresh", "acceptance_learning", "width_one_probe"].into_iter().zip(counts) {
                 let _ = writeln!(text, "flare_scheduler_{name}{{reason=\"{reason}\"}} {}", count.load(Ordering::Relaxed));
             }
         }

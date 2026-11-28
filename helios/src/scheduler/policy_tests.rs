@@ -60,6 +60,7 @@ fn two_ordinary_width_one_plans_force_a_wide_round() {
 
     set_cost(&mut s, GraphKind::Decode, 1, 1, 100 * MS);
     set_cost(&mut s, GraphKind::Speculative, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 10 * MS);
     set_cost(&mut s, GraphKind::Speculative, 1, 8, 100 * MS);
 
     let first = step(&mut s, 0);
@@ -77,8 +78,40 @@ fn two_ordinary_width_one_plans_force_a_wide_round() {
     let forced = s.plan().expect("the fallback must plan");
     assert_eq!(
         (forced.kind, forced.draft_tokens, forced.token_capacity),
-        (GraphKind::Speculative, 7, 8)
+        (GraphKind::Speculative, 1, 2)
     );
+}
+
+#[test]
+fn width_one_probe_backs_off_after_each_attempt() {
+    let width1 = ScheduledStep {
+        draft_tokens: 0,
+        packed_token_capacity: 1,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 1,
+        mixed: None,
+        lanes: Vec::new(),
+        requires_feedback: false,
+    };
+    let probe = ScheduledStep {
+        draft_tokens: 1,
+        packed_token_capacity: 2,
+        token_capacity: 2,
+        ..width1.clone()
+    };
+    let mut state = refresh::RefreshState::default();
+    let mut streak = 0;
+    let mut force_at = vec![];
+    for _ in 0..12 {
+        if state.force_wide_due() {
+            force_at.push(streak);
+            state.commit(PlanOrigin::WidthOneProbe, Fence(1), &probe);
+        }
+        state.commit(PlanOrigin::Ordinary, Fence(1), &width1);
+        streak += 1;
+    }
+    assert_eq!(force_at, [2, 4, 8]);
 }
 
 #[test]

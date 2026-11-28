@@ -1279,29 +1279,31 @@ impl RequestScheduler {
             }
         }
         if self.refresh.force_wide_due() {
-            let forced = candidates
+            let target = self.refresh.width1_target_width();
+            let mut choices: Vec<_> = candidates[..ordinary_count]
                 .iter()
                 .copied()
                 .filter(|candidate| {
                     candidate.kind == GraphKind::Speculative
                         && candidate.draft_tokens > 0
+                        && self.costs.duration_key(candidate.cost_key()).is_some_and(|duration| duration > 0)
                         && candidate.batch == ordinary.batch
                         && candidate.mask == ordinary.mask
                 })
-                .max_by(|a, b| {
-                    a.draft_tokens.cmp(&b.draft_tokens)
-                        .then(a.capacity.cmp(&b.capacity))
-                        .then(a.packed_token_capacity.cmp(&b.packed_token_capacity))
-                        .then_with(|| compare(a, b))
-                });
-            if let Some(mut candidate) = forced {
-                candidate.host_lengths = None;
+                .collect();
+            choices.sort_by_key(|candidate| (candidate.capacity, candidate.packed_token_capacity));
+            let forced = choices
+                .iter()
+                .copied()
+                .find(|candidate| candidate.capacity >= target)
+                .or_else(|| choices.last().copied());
+            if let Some(candidate) = forced {
                 if let Some(plan) = self.available_plan(
                     candidate,
                     &values,
                     age_price,
                     log_scale,
-                    PlanOrigin::Ordinary,
+                    PlanOrigin::WidthOneProbe,
                 ) {
                     return Some(plan);
                 }

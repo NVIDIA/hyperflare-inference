@@ -497,6 +497,7 @@ pub enum TimingOrigin {
     Ordinary,
     Refresh,
     Acceptance,
+    WidthOneProbe,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2391,6 +2392,7 @@ impl RequestScheduler {
                 PlanOrigin::Ordinary => TimingOrigin::Ordinary,
                 PlanOrigin::Discovery => TimingOrigin::Discovery,
                 PlanOrigin::AcceptanceStart => TimingOrigin::Acceptance,
+                PlanOrigin::WidthOneProbe => TimingOrigin::WidthOneProbe,
                 _ => TimingOrigin::Refresh,
             },
             credit_ns: if origin.is_acceptance() { self.refresh.acceptance_credit_ns } else { self.refresh.credit_ns }, commit_ns: self.now_ns,

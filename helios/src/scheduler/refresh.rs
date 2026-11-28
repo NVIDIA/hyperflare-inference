@@ -18,11 +18,12 @@ pub(super) enum PlanOrigin {
     Discovery,
     RefreshStart(cost::Key),
     AcceptanceStart,
+    WidthOneProbe,
 }
 
 impl PlanOrigin {
     pub fn is_probe(self) -> bool {
-        !matches!(self, Self::Ordinary | Self::Discovery)
+        !matches!(self, Self::Ordinary | Self::Discovery | Self::WidthOneProbe)
     }
 
     pub fn is_acceptance(self) -> bool {
@@ -35,6 +36,9 @@ pub(super) struct RefreshState {
     pub credit_ns: f64,
     pub acceptance_credit_ns: f64,
     width1_streak: AtomicU64,
+    width1_next: AtomicU64,
+    width1_interval: AtomicU64,
+    width1_width: AtomicU64,
     active: bool,
 }
 
@@ -51,7 +55,21 @@ impl RefreshState {
     }
 
     pub(super) fn force_wide_due(&self) -> bool {
-        self.width1_streak.load(Ordering::Relaxed) >= 2
+        let next = self.width1_next.load(Ordering::Relaxed);
+        self.width1_streak.load(Ordering::Relaxed) >= next.max(2)
+    }
+
+    pub(super) fn width1_target_width(&self) -> usize {
+        self.width1_width.load(Ordering::Relaxed).max(2) as usize
+    }
+
+    fn note_width1_probe(&self) {
+        let streak = self.width1_streak.load(Ordering::Relaxed);
+        let interval = self.width1_interval.load(Ordering::Relaxed).max(2);
+        self.width1_next.store(streak + interval, Ordering::Relaxed);
+        self.width1_interval.store((interval * 2).min(64), Ordering::Relaxed);
+        self.width1_width
+            .store((self.width1_target_width() * 2).min(8) as u64, Ordering::Relaxed);
     }
 
     pub fn validate(&self, origin: PlanOrigin) -> Result<()> {
@@ -64,12 +82,18 @@ impl RefreshState {
 
     pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, step: &ScheduledStep) {
         if origin.is_probe() { self.active = true; }
-        if origin == PlanOrigin::Ordinary {
-            if step.kind == GraphKind::Speculative && step.draft_tokens == 0 {
+        match origin {
+            PlanOrigin::WidthOneProbe => self.note_width1_probe(),
+            PlanOrigin::Ordinary if step.kind == GraphKind::Speculative && step.draft_tokens == 0 => {
                 self.width1_streak.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.width1_streak.store(0, Ordering::Relaxed);
             }
+            PlanOrigin::Ordinary => {
+                self.width1_streak.store(0, Ordering::Relaxed);
+                self.width1_next.store(2, Ordering::Relaxed);
+                self.width1_interval.store(2, Ordering::Relaxed);
+                self.width1_width.store(2, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 
@@ -89,7 +113,7 @@ impl RefreshState {
                     self.acceptance_credit_ns = CREDIT_CAP_NS.min(self.acceptance_credit_ns + ACCEPTANCE_INCOME_RATE * duration as f64);
                 }
             }
-            PlanOrigin::Discovery => {}
+            PlanOrigin::Discovery | PlanOrigin::WidthOneProbe => {}
             _ => {
                 let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
                 if origin.is_acceptance() { self.acceptance_credit_ns -= duration as f64; }
