@@ -4,7 +4,8 @@
  */
 
 use super::{Fence, ScheduledStep, cost};
-use crate::{Result, execution::ExecutionTiming};
+use crate::{Result, execution::ExecutionTiming, execution::GraphKind};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const CREDIT_CAP_NS: f64 = 5_000_000.0;
 const INCOME_RATE: f64 = 0.002 / 0.998;
@@ -33,6 +34,7 @@ impl PlanOrigin {
 pub(super) struct RefreshState {
     pub credit_ns: f64,
     pub acceptance_credit_ns: f64,
+    width1_streak: AtomicU64,
     active: bool,
 }
 
@@ -48,6 +50,10 @@ impl RefreshState {
         !self.active && self.acceptance_credit_ns >= CREDIT_CAP_NS
     }
 
+    pub(super) fn force_wide_due(&self) -> bool {
+        self.width1_streak.load(Ordering::Relaxed) >= 2
+    }
+
     pub fn validate(&self, origin: PlanOrigin) -> Result<()> {
         match origin {
             PlanOrigin::RefreshStart(_) if !self.ready() => Err("refresh requires full credit and no active episode".into()),
@@ -56,8 +62,15 @@ impl RefreshState {
         }
     }
 
-    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, _step: &ScheduledStep) {
+    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, step: &ScheduledStep) {
         if origin.is_probe() { self.active = true; }
+        if origin == PlanOrigin::Ordinary {
+            if step.kind == GraphKind::Speculative && step.draft_tokens == 0 {
+                self.width1_streak.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.width1_streak.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn validate_completion(&self, origin: PlanOrigin, timing: ExecutionTiming) -> Result<()> {
