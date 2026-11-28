@@ -5596,7 +5596,10 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
             (10, 3)
         );
     }
-    state.first_response.observe(std::time::Instant::now()).output();
+    state
+        .first_response
+        .observe(std::time::Instant::now(), state.model.metrics_handle())
+        .output();
     let (_, _, body) = get("/metrics?format=json", None).await.unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["first_response"]["samples"], 1);

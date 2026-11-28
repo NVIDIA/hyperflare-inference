@@ -33,7 +33,6 @@ struct Samples {
 #[derive(Default)]
 pub(super) struct FirstResponseSamples {
     window: Mutex<Samples>,
-    histogram: super::metrics::Histogram<21>,
 }
 impl Samples {
     fn expire(&mut self, now: Instant) {
@@ -61,9 +60,16 @@ impl Samples {
     }
 }
 impl FirstResponseSamples {
-    pub(super) fn observe(self: &Arc<Self>, started: Instant) -> FirstResponse {
+    /// Starts one response's observation, which records into this window and the
+    /// all-time `flare_time_to_first_response_seconds` histogram of `metrics`.
+    pub(super) fn observe(
+        self: &Arc<Self>,
+        started: Instant,
+        metrics: Arc<super::metrics::Metrics>,
+    ) -> FirstResponse {
         FirstResponse {
             samples: self.clone(),
+            metrics,
             started,
             recorded: false,
         }
@@ -98,17 +104,10 @@ impl FirstResponseSamples {
             truncated,
         }
     }
-    pub(super) fn render_histogram(&self, text: &mut String) {
-        self.histogram.render(
-            text,
-            "time_to_first_response_seconds",
-            "Server-side HTTP admission to the first offered answer or reasoning text.",
-            &super::metrics::REQUEST_SECONDS,
-        );
-    }
 }
 pub(super) struct FirstResponse {
     samples: Arc<FirstResponseSamples>,
+    metrics: Arc<super::metrics::Metrics>,
     started: Instant,
     recorded: bool,
 }
@@ -118,10 +117,8 @@ impl FirstResponse {
             let now = Instant::now();
             let mut samples = self.samples.window.lock().unwrap_or_else(|e| e.into_inner());
             samples.record(self.started, now);
-            self.samples.histogram.observe(
-                &super::metrics::REQUEST_SECONDS,
-                now.saturating_duration_since(self.started).as_nanos() as u64,
-            );
+            self.metrics
+                .first_response(now.saturating_duration_since(self.started).as_nanos() as u64);
             self.recorded = true;
         }
     }
@@ -225,13 +222,17 @@ mod tests {
     #[test]
     fn first_response_records_once_and_excludes_unoffered_output() {
         let samples = Arc::new(FirstResponseSamples::default());
-        drop(samples.observe(Instant::now()));
+        let metrics = Arc::new(super::super::metrics::Metrics::default());
+        drop(samples.observe(Instant::now(), metrics.clone()));
         assert_eq!(samples.snapshot().samples, 0);
-        let mut response = samples.observe(Instant::now());
+        let mut response = samples.observe(Instant::now(), metrics.clone());
         response.output();
         response.output();
         assert_eq!(samples.snapshot().samples, 1);
         assert!(samples.snapshot().median_seconds.is_some());
+        assert!(metrics
+            .render()
+            .contains("\nflare_time_to_first_response_seconds_count 1\n"));
     }
 
     #[test]

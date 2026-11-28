@@ -125,7 +125,7 @@ pub(super) async fn generate(
     request: Request,
 ) -> Response {
     let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at);
+    let mut first_response = state.first_response.observe(admitted_at, state.model.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
