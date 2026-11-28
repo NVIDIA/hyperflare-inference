@@ -450,7 +450,9 @@ DeepSeek reasoning and both DSML tool syntaxes use the pinned official
 `deepseek-recipe` state machine. Helios adapts its actions into the same neutral
 events, validates nonempty tool names and JSON objects with nonempty, unique
 argument names, and publishes each call when its arguments complete. A parameter
-marked `string="false"` keeps its JSON type if its text decodes as one value
+tag that closes before its string attribute is discarded, so the following
+well-formed parameter is parsed normally. A parameter marked `string="false"`
+keeps its JSON type if its text decodes as one value
 inside the argument object. If decoding fails, Helios retains the original
 text as a JSON string. This includes valid JSON exceeding 126 levels of array
 or object nesting within the parameter. The combined size of the UTF-8 tool
