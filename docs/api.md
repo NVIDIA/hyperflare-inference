@@ -1008,11 +1008,13 @@ string, which the worker matches, does not change how they are measured:
 | `time_to_first_token_ms` | That first scheduled step to the completion of the step that committed the first generated token |
 | `time_to_first_content_token_ms` | Always null: Flare does not report when answer text first appeared, as vLLM permits for a value it cannot provide |
 | `generation_time_ms` | First to last committed generated token |
-| `mean_itl_ms` | `generation_time_ms` divided by the generated tokens after the first |
+| `mean_itl_ms` | `generation_time_ms` divided by the generated tokens after the first; tokens one speculative step commits share a completion instant, so each extra token counts as a zero-length interval |
 | `tokens_per_second` | Generated tokens, as `usage` counts them, over the first scheduled step to the last committed generated token |
 
 A step's completion instant is read once when the worker processes that step's
-results, so tokens committed by one speculative step share it. The runtime reads
+results, so tokens committed by one speculative step share it. The worker reads
+the first scheduled step's instant after packing that step's inputs, including
+an image's vision inputs, and before submitting the step. The runtime reads
 model-queue arrival when it builds the request group, before publishing the group
 to the worker channel, so `queue_time_ms` includes the channel send and worker
 pickup and starts later than vLLM's engine-core scheduler queue.
@@ -1026,17 +1028,19 @@ for those streams. Flare has no equivalent of vLLM's
 `--enable-force-include-usage` server option, which forces the usage chunk and
 would close this gap.
 
-All six fields are always present, and a field is null when the request did not
-reach the instants it spans, such as `mean_itl_ms` for a single generated token.
-With `n` greater than one `metrics` is null, and Completions with several prompts
-omit it.
+`time_to_first_content_token_ms` is always null; the key is present so the object
+has vLLM's six keys. Another field is null when the request did not reach the
+instants it spans: `mean_itl_ms` for a single generated token, and, for a response
+with no generated token, every field except `queue_time_ms`, which is also null
+when no model step included the request. In Completions, `n` greater than one
+makes `metrics` null, and several prompts omit it.
 
-A Chat request with `return_token_timestamps: true` also receives a top-level
-`performance` object holding `ingress_ns`, `enqueue_ns`, `first_scheduled_ns` and
-`reused_prompt_tokens`; the three instants are absolute nanoseconds on the same
-process-local origin as `choices[0].token_timestamps_ns`. The
-[prepared model contract](../helios/model-contract.md#token-and-timing-observation)
-defines those fields.
+A Chat request that sets `return_token_timestamps: true`, which requires
+`return_token_ids: true`, receives the host instant of each generated token in
+`choices[0].token_timestamps_ns`, aligned with `choices[0].token_ids`, and a
+top-level `performance` object of request instants on the same process-local
+origin; the [prepared model contract](../helios/model-contract.md#token-and-timing-observation)
+defines both.
 
 ## Raw completions
 
