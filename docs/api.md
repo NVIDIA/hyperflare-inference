@@ -302,8 +302,9 @@ selects text regardless of `Accept`, and any other `format` value returns HTTP
 as zero, and `flare_helios::server::view` holds the rate history and plots of
 the serving terminal dashboard.
 
-Histograms appear in the Prometheus format only and accumulate since server
-start. Host prefix-store histograms report lookup cost and retirement:
+Histograms appear in the Prometheus format only, accumulate since server start,
+and define each interval or count in their `# HELP` text. Host prefix-store
+histograms report lookup cost and retirement:
 `flare_host_cache_missing_tokens`, `flare_host_cache_estimated_transfer_ns`,
 `flare_host_cache_estimated_prefill_ns`, and
 `flare_host_cache_retirement_seconds`.
@@ -325,43 +326,27 @@ it as cancelled, and it enters neither choice histogram.
 or reasoning text once the client reads that text, including a stream that fails
 after offering it.
 
-The runtime histograms observe requests whose model generation completes
-successfully. `flare_request_queue_seconds` spans model-scheduler arrival to the
-first model step that includes the request, which can be a vision step; it is
-recorded only if the request reached such a step.
-`flare_request_prefill_seconds` spans that step to the request's first committed
-generated token, and `flare_request_inference_seconds` spans it to the last
-committed generated token. A completion that committed no generated token still
-increments `flare_requests_completed_total` and enters the token histograms
-below, but records no time-to-first-token, prefill, or inference observation.
-`flare_time_to_first_token_seconds` spans model-scheduler arrival to the first
-committed generated token; unlike `flare_time_to_first_response_seconds`, it
-excludes HTTP preparation and counts tokens that produce no visible text.
-`flare_request_decode_seconds` and `flare_time_per_output_token_seconds` are
-recorded only for requests with at least two generated tokens.
-`flare_inter_token_latency_seconds` observes, for every model step after the
-first that commits generated tokens for a request, the time since the previous
-such step: a speculative round committing several tokens is one observation, and
-the interval that spans a preemption includes the wait for readmission. A
-request's intervals enter the histogram when it completes.
-
-The runtime token histograms count per completed request.
-`flare_request_prompt_tokens` counts prompt tokens including tokens reused from
-the prefix cache, and `flare_request_prefill_computed_tokens` subtracts the
-tokens that GPU or host prefix reuse supplied at the request's first admission;
-recomputation after a preemption is not included.
-`flare_request_generated_tokens` counts committed generated tokens, including
-EOS, tokens withheld by text stops, and a forced reasoning close.
-`flare_request_max_tokens` records the output limit at first admission: the
-client's `max_tokens` or `max_completion_tokens`, else the server default capped
-by the remaining context, including tokens a reasoning budget defers.
-Prompt-scoring requests with a zero limit are not observed.
-`flare_request_preemptions` counts how many times each request was preempted and
-readmitted; its buckets are vLLM's preemption bounds with an added zero bound.
-Cancelled and failed requests contribute no observation to the runtime histograms
-here. Apart from counters, the only series that can observe them is
-`flare_time_to_first_response_seconds`, and only when text was offered before the
-failure.
+The runtime histograms observe only requests whose model generation completes
+successfully. Cancelled and failed requests enter none of them; apart from
+counters, the only series that can observe such a request is
+`flare_time_to_first_response_seconds`, and only when text was offered before
+the failure. The first model step that includes a request, which ends the queue
+interval and starts the prefill and inference intervals, can be an
+initialization or vision step, so `flare_request_prefill_seconds` includes
+initialization time; a request that reached no such step records no queue
+observation. A completion that committed no generated token increments
+`flare_requests_completed_total` and enters only the token-count and preemption
+histograms. `flare_request_decode_seconds` and
+`flare_time_per_output_token_seconds` require at least two generated tokens.
+The decode time and time per output token of a preempted request, and its
+inter-token interval that spans the preemption, include the wait for readmission.
+A speculative round committing several tokens is one inter-token observation,
+and a request's intervals enter the histogram when it completes.
+`flare_request_prefill_computed_tokens` excludes recomputation after a
+preemption, and `flare_request_generated_tokens` includes a forced reasoning
+close. `flare_request_max_tokens` includes tokens a reasoning budget defers and
+omits prompt-scoring requests with a zero limit. `flare_request_preemptions` uses
+vLLM's preemption bounds with an added zero bound.
 
 `flare_requests_output_limited_total` counts completed requests that stopped at
 their output token limit; the rest of `flare_requests_completed_total` stopped at
@@ -382,8 +367,10 @@ capacity or the channel into the model worker is full. Paused admission and an
 unavailable runtime return HTTP 503 and are not counted.
 `flare_model_step_tokens` observes, for every completed prefill, resume, decode,
 speculative, or mixed graph, the prompt tokens it computed plus the generated
-tokens it committed; rejected draft positions and padding are excluded, and
-initialization, restore, vision, and snapshot graphs are not observed.
+tokens it committed; rejected draft positions and padding are excluded,
+initialization, restore, vision, and snapshot graphs are not observed, and a step
+in which no lane made progress, such as one whose every lane failed, is not
+observed.
 
 The fields in the table are integers except `learned_drafter`. Totals count from
 server start; `active`, `pending`, the page fields, and the host record fields are
@@ -479,10 +466,12 @@ failed lanes, and terminal rounds without progress do not enter this average.
 
 Flare exports no `vllm:` names. The table gives the Flare series that measure
 each metric in vLLM's production metric list, named here without the `vllm:`
-prefix, and the metrics Flare does not provide. Flare's request histograms cover
-successful completions, where vLLM's also observe failed and cancelled requests;
-only `flare_time_to_first_response_seconds` can observe a response that later
-fails.
+prefix, and the metrics Flare does not provide. The list is the
+[vLLM metrics documentation](https://docs.vllm.ai/en/latest/usage/metrics/) as
+checked on 2026-11-27; later vLLM releases can add or rename metrics. Flare's
+request histograms cover successful completions, where vLLM's also observe failed
+and cancelled requests; only `flare_time_to_first_response_seconds` can observe a
+response that later fails.
 
 | vLLM metric | Flare series |
 | --- | --- |
