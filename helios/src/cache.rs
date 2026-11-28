@@ -629,9 +629,7 @@ impl PrefixCheckpointCache {
             self.direct_pinned_checkpoints += 1;
         }
         node.direct_pins += 1;
-        if request {
-            node.direct_request_pins += 1;
-        }
+        node.direct_request_pins += request as u64;
         for ancestor in chain {
             let node = self.nodes.get_mut(&ancestor).unwrap();
             node.pins += 1;
@@ -646,10 +644,11 @@ impl PrefixCheckpointCache {
     }
 
     fn unpin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
-        if request && self.checkpoint(id)?.direct_request_pins == 0 {
+        let checkpoint = self.checkpoint(id)?;
+        if request && checkpoint.direct_request_pins == 0 {
             return Err("checkpoint has no request pin to release".into());
         }
-        if self.checkpoint(id)?.direct_pins == 0 {
+        if checkpoint.direct_pins == 0 {
             return Err("checkpoint has no direct pin to release".into());
         }
         let chain = self.chain(id)?;
@@ -658,14 +657,11 @@ impl PrefixCheckpointCache {
         if node.direct_pins == 0 {
             self.direct_pinned_checkpoints -= 1;
         }
-        if request {
-            node.direct_request_pins -= 1;
-        }
+        node.direct_request_pins -= request as u64;
         for ancestor in chain {
             let node = self.nodes.get_mut(&ancestor).unwrap();
             node.pins -= 1;
             if request {
-                debug_assert!(node.request_pins > 0);
                 node.request_pins -= 1;
                 if node.request_pins == 0 {
                     self.request_pinned_pages -= node.tail_pages.len();

@@ -365,6 +365,7 @@ fn branching_pins_ancestors_and_prevents_direct_ancestor_unpin() {
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 2);
     assert!(cache.unpin(parent).is_err());
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 2);
+    assert!(cache.unpin_request(parent).is_err());
     cache.unpin_request(left_id).unwrap();
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 1);
     assert_eq!(cache.stats().request_pinned_pages, 2);
