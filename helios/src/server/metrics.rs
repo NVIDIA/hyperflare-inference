@@ -401,6 +401,18 @@ pub(super) enum AdmissionLimit {
     RequestQueue,
 }
 
+impl AdmissionLimit {
+    const ALL: [Self; 3] = [Self::HttpSlots, Self::GenerationCapacity, Self::RequestQueue];
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::HttpSlots => "http_slots",
+            Self::GenerationCapacity => "generation_capacity",
+            Self::RequestQueue => "request_queue",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
@@ -438,7 +450,7 @@ pub(super) struct Metrics {
     request_preemptions: Histogram<9>,
     model_step_tokens: Histogram<21>,
     output_limited: AtomicU64,
-    admission_rejections: [AtomicU64; 3],
+    admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
@@ -708,9 +720,12 @@ impl Metrics {
     }
 
     /// Records one completed text-model step that computed `tokens` prompt tokens
-    /// and committed generated tokens in total.
+    /// and committed generated tokens in total. A step in which no lane made
+    /// progress, such as one whose every lane failed, is not observed.
     pub(super) fn model_step(&self, tokens: u64) {
-        self.model_step_tokens.observe(&TOKEN_COUNTS, tokens);
+        if tokens != 0 {
+            self.model_step_tokens.observe(&TOKEN_COUNTS, tokens);
+        }
     }
 
     pub(super) fn admission_rejected(&self, limit: AdmissionLimit) {
@@ -1655,10 +1670,9 @@ impl Metrics {
             text,
             "# HELP flare_admission_rejections_total Generation requests rejected because a queue limit was full.\n# TYPE flare_admission_rejections_total counter"
         );
-        for (reason, count) in ["http_slots", "generation_capacity", "request_queue"]
-            .into_iter()
-            .zip(&self.admission_rejections)
-        {
+        for limit in AdmissionLimit::ALL {
+            let reason = limit.reason();
+            let count = &self.admission_rejections[limit as usize];
             let _ = writeln!(
                 text,
                 "flare_admission_rejections_total{{reason=\"{reason}\"}} {}",
@@ -1954,8 +1968,12 @@ mod tests {
                 "missing {expected}"
             );
         }
-        // A zero-token completion reaches no model step and commits no token, so it
-        // adds only token-count and preemption observations.
+    }
+
+    #[test]
+    fn zero_token_completion_enters_only_token_count_and_preemption_histograms() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        // A zero-token completion reaches no model step and commits no token.
         metrics.request_completed(
             1_000_000_000,
             &RequestRecord::default(),
@@ -1968,19 +1986,21 @@ mod tests {
         );
         let text = metrics.render();
         for expected in [
-            "flare_request_queue_seconds_count 1",
-            "flare_request_prefill_seconds_count 1",
-            "flare_request_inference_seconds_count 1",
-            "flare_time_to_first_token_seconds_count 1",
-            "flare_request_decode_seconds_count 1",
-            "flare_inter_token_latency_seconds_count 2",
-            "flare_request_max_tokens_count 1",
-            "flare_request_prompt_tokens_count 2",
-            "flare_request_prefill_computed_tokens_sum 5000",
+            "flare_request_queue_seconds_count 0",
+            "flare_request_prefill_seconds_count 0",
+            "flare_request_inference_seconds_count 0",
+            "flare_time_to_first_token_seconds_count 0",
+            "flare_request_decode_seconds_count 0",
+            "flare_time_per_output_token_seconds_count 0",
+            "flare_inter_token_latency_seconds_count 0",
+            "flare_request_max_tokens_count 0",
+            "flare_request_prompt_tokens_count 1",
+            "flare_request_prefill_computed_tokens_sum 3000",
             "flare_request_generated_tokens_bucket{le=\"1\"} 1",
+            "flare_request_generated_tokens_sum 0",
             "flare_request_preemptions_bucket{le=\"0\"} 1",
-            "flare_requests_completed_total 2",
-            "flare_requests_output_limited_total 1",
+            "flare_requests_completed_total 1",
+            "flare_requests_output_limited_total 0",
         ] {
             assert!(
                 text.contains(&format!("\n{expected}\n")),
@@ -2402,6 +2422,8 @@ mod tests {
         metrics.parked.store(2, Ordering::Relaxed);
         metrics.model_step(3);
         metrics.model_step(20);
+        // A step in which no lane made progress is not observed.
+        metrics.model_step(0);
         for limit in [
             AdmissionLimit::HttpSlots,
             AdmissionLimit::HttpSlots,
@@ -2532,6 +2554,7 @@ mod tests {
         for line in [
             "flare_model_step_tokens_bucket{le=\"8\"} 1",
             "flare_model_step_tokens_bucket{le=\"32\"} 2",
+            "flare_model_step_tokens_count 2",
             "flare_model_step_tokens_sum 23",
             "flare_admission_rejections_total{reason=\"http_slots\"} 2",
             "flare_admission_rejections_total{reason=\"generation_capacity\"} 0",
