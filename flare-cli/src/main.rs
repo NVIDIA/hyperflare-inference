@@ -184,12 +184,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
-    #[cfg(windows)]
-    unsafe {
-        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
     let bind = args.bind_address();
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
@@ -706,6 +700,13 @@ fn serve_local(
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    unsafe {
+        // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
     }
     progress.finish_animation();
     if let Err(error) = server.start_dashboard() {

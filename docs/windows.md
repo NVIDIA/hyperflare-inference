@@ -138,8 +138,8 @@ configured by `scripts/dev_windows.ps1` builds
 Publisher acceptance, request sampling, graph-capacity selection, and HTTP APIs
 follow the [CLI specification](cli-design.md). The default trust store is
 `Flare\trust.toml` under the Windows Local App Data known folder. `--trust-store`
-selects another path. Ctrl-C and Ctrl-Break drain native work before releasing
-CUDA resources.
+selects another path. Ctrl-C and Ctrl-Break end loading immediately and drain
+native work before releasing CUDA resources once serving has started.
 
 Disk embedding tables use Windows I/O rings with registered files and buffers.
 All core shards share each worker's ring and staging allocation; file indices
