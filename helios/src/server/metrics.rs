@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+//! Serving metrics and their Prometheus text exposition. Every histogram observed
+//! in this process is a [`Histogram`] over a [`Buckets`] preset, which renders
+//! `# HELP`, cumulative buckets, `_sum`, then `_count`.
+
 use std::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
@@ -196,64 +200,80 @@ impl Format {
     }
 }
 
-const HOST_TIME_BUCKETS: [u64; 8] = [
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-    10_000_000_000,
-    100_000_000_000,
-    u64::MAX,
-];
-const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
+const US: u64 = 1_000;
+const MS: u64 = 1_000_000;
+const S: u64 = 1_000_000_000;
 
-/// Upper bucket bounds of a Prometheus histogram in its exposed unit, ending at
-/// `f64::INFINITY`. Observations are integers of `1 / scale` exposed units.
+/// Upper bucket bounds of a Prometheus histogram on the integer grid of its
+/// observations, ending at `u64::MAX`, which renders as `+Inf`. `per_unit`
+/// observations make one exposed unit: nanoseconds per second, or 1 when the
+/// exposed unit is the observed one.
 pub(super) struct Buckets<const N: usize> {
-    bounds: [f64; N],
-    scale: f64,
+    bounds: [u64; N],
+    per_unit: u64,
+}
+
+impl<const N: usize> Buckets<N> {
+    fn exposed(&self, value: u64) -> String {
+        if self.per_unit == 1 {
+            value.to_string()
+        } else {
+            (value as f64 / self.per_unit as f64).to_string()
+        }
+    }
 }
 
 pub(super) const REQUEST_SECONDS: Buckets<21> = Buckets {
     bounds: [
-        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0,
-        160.0, 320.0, 640.0, 1280.0, 2560.0, f64::INFINITY,
+        MS, 5 * MS, 10 * MS, 25 * MS, 50 * MS, 100 * MS, 250 * MS, 500 * MS, S, 2500 * MS,
+        5 * S, 10 * S, 20 * S, 40 * S, 80 * S, 160 * S, 320 * S, 640 * S, 1280 * S, 2560 * S,
+        u64::MAX,
     ],
-    scale: 1e9,
+    per_unit: S,
 };
 
 pub(super) const TOKEN_SECONDS: Buckets<19> = Buckets {
     bounds: [
-        0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05, 0.075, 0.1, 0.15, 0.2,
-        0.3, 0.5, 1.0, 2.5, f64::INFINITY,
+        MS, 2500 * US, 5 * MS, 7500 * US, 10 * MS, 15 * MS, 20 * MS, 30 * MS, 40 * MS, 50 * MS,
+        75 * MS, 100 * MS, 150 * MS, 200 * MS, 300 * MS, 500 * MS, S, 2500 * MS, u64::MAX,
     ],
-    scale: 1e9,
+    per_unit: S,
 };
 
 pub(super) const TOKEN_COUNTS: Buckets<21> = Buckets {
     bounds: [
-        1.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0,
-        32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, f64::INFINITY,
+        1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+        262144, 524288, 1048576, 2097152, u64::MAX,
     ],
-    scale: 1.0,
+    per_unit: 1,
 };
 
 /// vLLM's preemption-count bounds with a leading zero bound, so never-preempted
 /// requests stay separate from requests preempted once.
 pub(super) const PREEMPTION_COUNTS: Buckets<9> = Buckets {
-    bounds: [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, f64::INFINITY],
-    scale: 1.0,
+    bounds: [0, 1, 2, 3, 4, 5, 10, 20, u64::MAX],
+    per_unit: 1,
 };
 
 /// vLLM's bounds for the `n` request parameter.
 pub(super) const CHOICE_COUNTS: Buckets<6> = Buckets {
-    bounds: [1.0, 2.0, 5.0, 10.0, 20.0, f64::INFINITY],
-    scale: 1.0,
+    bounds: [1, 2, 5, 10, 20, u64::MAX],
+    per_unit: 1,
+};
+
+/// Host prefix-store cost estimates, exposed in nanoseconds.
+const HOST_NANOSECONDS: Buckets<8> = Buckets {
+    bounds: [100 * US, MS, 10 * MS, 100 * MS, S, 10 * S, 100 * S, u64::MAX],
+    per_unit: 1,
+};
+
+const HOST_TOKEN_COUNTS: Buckets<8> = Buckets {
+    bounds: [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX],
+    per_unit: 1,
 };
 
 /// Fixed-bucket Prometheus histogram: per-bucket observations and the sum of the
-/// observed values, both on the exposed unit's integer grid.
+/// observed values, both in observation units.
 pub(super) struct Histogram<const N: usize> {
     counts: [AtomicU64; N],
     sum: AtomicU64,
@@ -270,13 +290,10 @@ impl<const N: usize> Default for Histogram<N> {
 
 impl<const N: usize> Histogram<N> {
     pub(super) fn observe(&self, buckets: &Buckets<N>, value: u64) {
-        // Division is correctly rounded, so an integer grid point lands exactly on
-        // a bound written as the same decimal.
-        let exposed = value as f64 / buckets.scale;
         let index = buckets
             .bounds
             .iter()
-            .position(|bound| exposed <= *bound)
+            .position(|bound| value <= *bound)
             .unwrap_or(N - 1);
         self.counts[index].fetch_add(1, Ordering::Relaxed);
         self.sum.fetch_add(value, Ordering::Relaxed);
@@ -300,12 +317,12 @@ impl<const N: usize> Histogram<N> {
             "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
         );
         let mut cumulative = 0;
-        for (index, bound) in buckets.bounds.iter().enumerate() {
-            cumulative += self.counts[index].load(Ordering::Relaxed);
-            let bound = if bound.is_infinite() {
+        for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
+            cumulative += count.load(Ordering::Relaxed);
+            let bound = if bound == u64::MAX {
                 "+Inf".to_string()
             } else {
-                format!("{bound}")
+                buckets.exposed(bound)
             };
             let _ = writeln!(
                 text,
@@ -315,7 +332,7 @@ impl<const N: usize> Histogram<N> {
         let _ = writeln!(
             text,
             "flare_{name}_sum {}",
-            self.sum.load(Ordering::Relaxed) as f64 / buckets.scale
+            buckets.exposed(self.sum.load(Ordering::Relaxed))
         );
         let _ = writeln!(text, "flare_{name}_count {cumulative}");
     }
@@ -411,6 +428,7 @@ pub(super) struct Metrics {
     request_decode: Histogram<21>,
     request_inference: Histogram<21>,
     time_to_first_token: Histogram<21>,
+    time_to_first_response: Histogram<21>,
     time_per_output_token: Histogram<19>,
     inter_token_latency: Histogram<19>,
     request_prompt_tokens: Histogram<21>,
@@ -472,10 +490,9 @@ pub(super) struct Metrics {
     host_store_reasons: [AtomicU64; 6],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
-    host_cost_sums: [AtomicU64; 3],
-    host_missing_tokens: [AtomicU64; 8],
-    host_transfer_ns: [AtomicU64; 8],
-    host_prefill_ns: [AtomicU64; 8],
+    host_missing_tokens: Histogram<8>,
+    host_transfer_ns: Histogram<8>,
+    host_prefill_ns: Histogram<8>,
     host_store_skipped: AtomicU64,
     host_store_failed: AtomicU64,
     host_held: [AtomicU64; 2],
@@ -615,6 +632,13 @@ impl Metrics {
                 u64::from(prompt.iter().copied().max().unwrap_or(0)),
             );
         }
+    }
+
+    /// Records the server-side interval from HTTP admission to the first answer
+    /// or reasoning text a response offers.
+    pub(super) fn first_response(&self, elapsed_ns: u64) {
+        self.time_to_first_response
+            .observe(&REQUEST_SECONDS, elapsed_ns);
     }
 
     pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
@@ -818,26 +842,14 @@ impl Metrics {
 
     pub(super) fn host_lookup_cost(&self, hit: &flare_selene::HostHit, rate: f64) {
         let missing = hit.consumed_tokens - hit.resident_tokens;
-        for (index, (buckets, value, limits)) in [
-            (&self.host_missing_tokens, missing, HOST_TOKEN_BUCKETS),
-            (
-                &self.host_transfer_ns,
-                (hit.estimated_seconds * 1e9) as u64,
-                HOST_TIME_BUCKETS,
-            ),
-            (
-                &self.host_prefill_ns,
-                (missing as f64 / rate.max(1.0) * 1e9) as u64,
-                HOST_TIME_BUCKETS,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.host_cost_sums[index].fetch_add(value, Ordering::Relaxed);
-            let bucket = limits.iter().position(|limit| value <= *limit).unwrap();
-            buckets[bucket].fetch_add(1, Ordering::Relaxed);
-        }
+        self.host_missing_tokens
+            .observe(&HOST_TOKEN_COUNTS, missing);
+        self.host_transfer_ns
+            .observe(&HOST_NANOSECONDS, (hit.estimated_seconds * 1e9) as u64);
+        self.host_prefill_ns.observe(
+            &HOST_NANOSECONDS,
+            (missing as f64 / rate.max(1.0) * 1e9) as u64,
+        );
     }
 
     pub(super) fn codec_placement(&self, placement: crate::offload::KvCompression) {
@@ -851,6 +863,8 @@ impl Metrics {
         if self.codec_state.get().is_some_and(|placement| *placement != crate::offload::KvCompression::Off) {
             *self.decode.lock().unwrap() = stats.decode;
         }
+        // The selene store owns the cumulative retirement-latency counts, so this
+        // histogram copies them instead of observing through `Histogram::observe`.
         for (gauge, value) in self
             .host_retirement_buckets
             .iter()
@@ -997,6 +1011,7 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        // Counts copied from the selene store in `store`; see the comment there.
         let _ = writeln!(text, "# TYPE flare_host_cache_retirement_seconds histogram");
         for (ms, count) in flare_selene::RETIREMENT_LATENCY_MS
             .iter()
@@ -1175,42 +1190,25 @@ impl Metrics {
                 ));
             }
         }
-        for (index, (name, counters, limits)) in [
+        self.host_missing_tokens.render(
+            &mut text,
+            "host_cache_missing_tokens",
+            "Tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
+            &HOST_TOKEN_COUNTS,
+        );
+        for (histogram, name, help) in [
             (
-                "host_cache_missing_tokens",
-                &self.host_missing_tokens,
-                HOST_TOKEN_BUCKETS,
-            ),
-            (
-                "host_cache_estimated_transfer_ns",
                 &self.host_transfer_ns,
-                HOST_TIME_BUCKETS,
+                "host_cache_estimated_transfer_ns",
+                "Estimated nanoseconds to restore each host prefix-store match evaluated at admission.",
             ),
             (
-                "host_cache_estimated_prefill_ns",
                 &self.host_prefill_ns,
-                HOST_TIME_BUCKETS,
+                "host_cache_estimated_prefill_ns",
+                "Estimated prefill nanoseconds for the tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            text.push_str(&format!("# TYPE flare_{name} histogram\n"));
-            let mut count = 0;
-            for (counter, limit) in counters.iter().zip(limits) {
-                count += counter.load(Ordering::Relaxed);
-                let bound = if limit == u64::MAX {
-                    "+Inf".to_owned()
-                } else {
-                    limit.to_string()
-                };
-                text.push_str(&format!("flare_{name}_bucket{{le=\"{bound}\"}} {count}\n"));
-            }
-            text.push_str(&format!("flare_{name}_count {count}\n"));
-            text.push_str(&format!(
-                "flare_{name}_sum {}\n",
-                self.host_cost_sums[index].load(Ordering::Relaxed)
-            ));
+        ] {
+            histogram.render(&mut text, name, help, &HOST_NANOSECONDS);
         }
 
         for (name, help, counts) in [
@@ -1575,6 +1573,11 @@ impl Metrics {
                 &self.time_to_first_token,
                 "time_to_first_token_seconds",
                 "Model-scheduler arrival to the first committed generated token, for completed requests.",
+            ),
+            (
+                &self.time_to_first_response,
+                "time_to_first_response_seconds",
+                "Server-side HTTP admission to the first offered answer or reasoning text.",
             ),
         ] {
             histogram.render(&mut text, name, help, &REQUEST_SECONDS);
@@ -2086,9 +2089,28 @@ mod tests {
         });
         let text = metrics.render();
         assert!(text.contains("flare_snapshot_capacity 256\n"));
-        assert!(text.contains("flare_host_cache_missing_tokens_sum 1024\n"));
-        assert!(text.contains("flare_host_cache_estimated_transfer_ns_sum 1000000\n"));
-        assert!(text.contains("flare_host_cache_estimated_prefill_ns_sum 1000000000\n"));
+        for line in [
+            "# HELP flare_host_cache_missing_tokens Tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
+            "flare_host_cache_missing_tokens_bucket{le=\"256\"} 0",
+            "flare_host_cache_missing_tokens_bucket{le=\"1024\"} 1",
+            "flare_host_cache_missing_tokens_bucket{le=\"+Inf\"} 1",
+            "flare_host_cache_missing_tokens_sum 1024",
+            "flare_host_cache_missing_tokens_count 1",
+            "flare_host_cache_estimated_transfer_ns_bucket{le=\"100000\"} 0",
+            "flare_host_cache_estimated_transfer_ns_bucket{le=\"1000000\"} 1",
+            "flare_host_cache_estimated_transfer_ns_sum 1000000",
+            "flare_host_cache_estimated_transfer_ns_count 1",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"100000000\"} 0",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"1000000000\"} 1",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"100000000000\"} 1",
+            "flare_host_cache_estimated_prefill_ns_sum 1000000000",
+            "flare_host_cache_estimated_prefill_ns_count 1",
+        ] {
+            assert!(text.lines().any(|value| value == line), "{line}");
+        }
+        // Prometheus orders the sum before the count.
+        let sum = text.find("flare_host_cache_missing_tokens_sum").unwrap();
+        assert!(sum < text.find("flare_host_cache_missing_tokens_count").unwrap());
         assert_eq!(
             metrics
                 .host_lookup_outcomes
