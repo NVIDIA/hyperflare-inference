@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 
-type Projection = [u64; 14];
+type Projection = [u64; 16];
 type Action = [u64; 3];
 
 const MAX_SUBMISSIONS: u64 = 4;
@@ -17,12 +17,36 @@ struct Fixture {
     scheduler: RequestScheduler,
     fence_origin: u64,
     last_plan: Option<ScheduledPlan>,
+    /// Per-slot sticky Engram store failure, mirroring the runtime worker's
+    /// `engram_failures` list: a request whose frame's gather failed stays failed until
+    /// its slot is freed, so frames already submitted for it are withheld as device errors.
+    failed: [bool; 2],
 }
 
 fn request_spec(slot: usize, generation: u64) -> RequestSpec {
     let mut spec = tests::spec(63, 32);
     spec.prompt[0] = 100 + slot as u32 + generation as u32 * 10;
     spec
+}
+
+/// The records the runtime worker delivers for the frame at `fence`: each lane whose slot
+/// is set in `withheld` carries the device error that `CompletionRecord::withhold` writes
+/// at the request's committed progress, and every other lane completes normally.
+fn withheld_completion_records(
+    scheduler: &RequestScheduler,
+    fence: Fence,
+    withheld: [bool; 2],
+) -> Vec<CompletionRecord> {
+    let mut records = completion_records(scheduler, fence);
+    for lane in &scheduler.submissions[&fence].lanes {
+        let slot = lane.request.slot as usize;
+        if withheld[slot]
+            && let Ok(request) = scheduler.request(lane.request)
+        {
+            records[slot].withhold(request.consumed_tokens, request.generated_tokens);
+        }
+    }
+    records
 }
 
 fn completion_records(scheduler: &RequestScheduler, fence: Fence) -> Vec<CompletionRecord> {
@@ -81,6 +105,7 @@ impl Fixture {
                     scheduler,
                     fence_origin,
                     last_plan: None,
+                    failed: [false; 2],
                 };
             }
             let plan = scheduler
@@ -102,7 +127,7 @@ impl Fixture {
 
     fn projection(&self) -> Projection {
         let s = &self.scheduler;
-        let mut result = [0; 14];
+        let mut result = [0; 16];
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
@@ -135,6 +160,8 @@ impl Fixture {
                 .fold(0, |mask, lane| mask | (1 << lane.request.slot));
             result[12 + index] = u64::from(submission.requires_feedback);
         }
+        result[14] = u64::from(self.failed[0]);
+        result[15] = u64::from(self.failed[1]);
         result
     }
 
@@ -187,8 +214,9 @@ impl Fixture {
             })
             .collect::<Vec<_>>();
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.projection(),
+            self.failed,
             live,
             submitted,
             retired,
@@ -306,6 +334,7 @@ impl Fixture {
         }
         if !s.submissions.is_empty() {
             actions.push([3, 0, 0]);
+            actions.push([7, 0, 0]);
         }
         for (index, slot) in s.slots.iter().enumerate() {
             if slot.request.is_some() {
@@ -324,9 +353,9 @@ impl Fixture {
 
     fn apply(&mut self, action: Action) {
         let before = self.state_key();
-        let s = &mut self.scheduler;
         match action[0] {
             1 => {
+                let s = &mut self.scheduler;
                 let slot = action[1] as usize;
                 let handle = s
                     .admit(request_spec(slot, s.slots[slot].generation + 1))
@@ -334,6 +363,7 @@ impl Fixture {
                 assert_eq!(handle.slot as usize, slot);
             }
             2 => {
+                let s = &mut self.scheduler;
                 let plan = s.plan().unwrap();
                 assert_eq!(
                     action[1],
@@ -345,9 +375,25 @@ impl Fixture {
                 s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
                 self.last_plan = Some(plan);
             }
-            3 => {
+            // Action 3 completes the oldest frame; action 7 completes it as a frame whose
+            // Engram gather failed, so every lane is withheld.
+            3 | 7 => {
+                let frame_failed = action[0] == 7;
+                let s = &mut self.scheduler;
                 let fence = *s.submissions.first_key_value().unwrap().0;
-                let records = completion_records(s, fence);
+                let members: Vec<usize> = s
+                    .submissions[&fence]
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.request.slot as usize)
+                    .collect();
+                let was_free: Vec<bool> = s
+                    .slots
+                    .iter()
+                    .map(|slot| slot.request.is_none() && !slot.retiring)
+                    .collect();
+                let withheld = if frame_failed { [true; 2] } else { self.failed };
+                let records = withheld_completion_records(s, fence, withheld);
                 let protected = s
                     .retired
                     .iter()
@@ -362,6 +408,13 @@ impl Fixture {
                     })
                     .collect::<Vec<_>>();
                 s.complete(fence, &records, Default::default()).unwrap();
+                update_failed_after_complete(
+                    s,
+                    &mut self.failed,
+                    frame_failed,
+                    &members,
+                    &was_free,
+                );
                 for (slot, through, pages, snapshots) in protected {
                     let retired = s
                         .retired
@@ -388,6 +441,7 @@ impl Fixture {
                 }
             }
             4 => {
+                let s = &mut self.scheduler;
                 let slot = action[1] as usize;
                 let request = s.slots[slot].request.as_ref().unwrap();
                 let handle = request.handle;
@@ -406,6 +460,10 @@ impl Fixture {
                     request.checkpoint_capture.map(|capture| capture.snapshot),
                 ];
                 s.cancel(handle).unwrap();
+                if through <= s.completed && s.slots[slot].request.is_none() && !s.slots[slot].retiring
+                {
+                    self.failed[slot] = false;
+                }
                 if through > s.completed {
                     let retired = s
                         .retired
@@ -435,6 +493,7 @@ impl Fixture {
                 }
             }
             5 => {
+                let s = &mut self.scheduler;
                 assert!(
                     s.release_after_shutdown(&Shutdown {
                         drained: false,
@@ -450,6 +509,7 @@ impl Fixture {
                 );
             }
             6 => {
+                let s = &mut self.scheduler;
                 let mut pages = Vec::new();
                 let mut snapshots = Vec::new();
                 for request in s.slots.iter().filter_map(|slot| slot.request.as_ref()) {
@@ -482,6 +542,7 @@ impl Fixture {
                     error: Some("executor failure after drain".into()),
                 })
                 .unwrap();
+                self.failed = [false; 2];
                 assert!(
                     pages.iter().all(|page| s.free_pages.contains(page)),
                     "confirmed drain lost private pages"
@@ -499,11 +560,34 @@ impl Fixture {
     }
 }
 
+fn update_failed_after_complete(
+    scheduler: &RequestScheduler,
+    failed: &mut [bool; 2],
+    frame_failed: bool,
+    members: &[usize],
+    was_free: &[bool],
+) {
+    // The model clears a slot's sticky failure when this completion releases it, and
+    // sets it for every withheld lane: the frame's own lanes when it failed, and lanes
+    // whose request already failed (frames already submitted for a failed request).
+    for slot in 0..2 {
+        let now_free =
+            scheduler.slots[slot].request.is_none() && !scheduler.slots[slot].retiring;
+        if now_free && !was_free[slot] {
+            failed[slot] = false;
+        } else if members.contains(&slot) && (frame_failed || failed[slot]) {
+            failed[slot] = true;
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct Coverage {
     two_pending: bool,
     cancel_two_pending: bool,
     first_completion_retains_slot: bool,
+    failed_completion: bool,
+    withheld_completion: bool,
     stale_handle: bool,
     stale_plan: bool,
     reused_generation_plan: bool,
@@ -679,6 +763,17 @@ fn scheduler_matches_lifecycle_model() {
             if action[0] == 3 && before[2..4].contains(&2) && after[2..4].contains(&2) {
                 coverage.first_completion_retains_slot = true;
             }
+            if action[0] == 7 {
+                coverage.failed_completion = true;
+            }
+            // An ordinary completion withholds a live participant whose slot is flagged.
+            if action[0] == 3
+                && (0..2).any(|slot| {
+                    before[10] & (1 << slot) != 0 && before[2 + slot] == 1 && before[14 + slot] == 1
+                })
+            {
+                coverage.withheld_completion = true;
+            }
             coverage.uncertain_drain |= action[0] == 5 && before[8] != 0;
             coverage.feedback_barrier |= action[0] == 2 && action[2] == 1;
             edges.insert((before, action, after));
@@ -709,6 +804,14 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.full_window_rejection
             && coverage.feedback_rejection,
         "missing drain or barrier coverage: {coverage:?}"
+    );
+    assert!(
+        coverage.failed_completion,
+        "failed-frame completion was never exercised: {coverage:?}"
+    );
+    assert!(
+        coverage.withheld_completion,
+        "a frame already submitted for a failed request was never withheld: {coverage:?}"
     );
     for (before, action, after) in &edges {
         println!("LIFECYCLE_EDGE [{before:?}, {action:?}, {after:?}]");

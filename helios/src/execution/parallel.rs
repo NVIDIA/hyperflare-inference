@@ -326,8 +326,11 @@ impl TensorParallelExecutor {
                         if reader.0.len() != self.local.manifest().completion_bytes() {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
+                        // A peer process escalates its own transient Engram failure to a rank
+                        // failure, which this completion format does not carry.
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            engram_failure: None,
                             fence, graph_index: graph, timing,
                             records: super::transport::decode_records(reader.0, fence,
                                 self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
@@ -368,14 +371,11 @@ impl TensorParallelExecutor {
             return Ok(None);
         };
         let mut root = frame.completions[0].take().unwrap();
-        for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
-            let completion = completion.unwrap();
-            let agreement = if self.local.manifest().graphs[root.graph_index].kind == super::GraphKind::Speculative {
-                agree_speculative
-            } else { agree };
-            agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            root.timing.merge_rank(index + 1, completion.timing)?;
-        }
+        merge_peer_completions(
+            &mut root,
+            self.local.manifest(),
+            frame.completions.into_iter().skip(1).map(Option::unwrap),
+        )?;
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
@@ -429,13 +429,64 @@ impl Drop for TensorParallelExecutor {
     }
 }
 
-pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
+/// Merge each peer rank's completion of a frame into rank zero's completion, `root`: the
+/// agreement check, the timing merge, and the Engram failure merge. A failed Engram gather
+/// on any rank fails the frame for every rank and the runtime withholds every lane of it,
+/// so when any rank reports a failure the ranks need agree only on [`same_frame`]: the
+/// lanes read zeroed rows, and their outputs may differ between ranks.
+pub(super) fn merge_peer_completions(
+    root: &mut FrameCompletion,
+    manifest: &ExecutionManifest,
+    completions: impl IntoIterator<Item = FrameCompletion>,
+) -> Result<()> {
+    let agreement = if manifest.graphs[root.graph_index].kind == super::GraphKind::Speculative {
+        agree_speculative
+    } else {
+        agree
+    };
+    let mut disagreement = None;
+    for (index, completion) in completions.into_iter().enumerate() {
+        let rank = index + 1;
+        same_frame(root, &completion).map_err(|error| invalid(format!("rank {rank}: {error}")))?;
+        if disagreement.is_none() && root.engram_failure.is_none() {
+            disagreement = agreement(root, &completion)
+                .err()
+                .map(|error| invalid(format!("rank {rank}: {error}")));
+        }
+        root.timing.merge_rank(rank, completion.timing)?;
+        if root.engram_failure.is_none() {
+            root.engram_failure = completion.engram_failure;
+        }
+    }
+    match disagreement {
+        Some(error) if root.engram_failure.is_none() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The identity every rank's completion of a frame shares whatever its lanes computed: the
+/// fence, the graph, the lane count, and each lane's request generation and submission
+/// sequence, which the runtime keeps when it withholds a lane.
+pub(super) fn same_frame(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
     if root.fence != peer.fence || root.graph_index != peer.graph_index {
         return Err(invalid("rank completion identity differs"));
     }
     if root.records.len() != peer.records.len() {
         return Err(invalid("rank completion record counts differ"));
     }
+    for (lane, (a, b)) in root.records.iter().zip(peer.records.iter()).enumerate() {
+        if a.generation != b.generation || a.submission_sequence != b.submission_sequence {
+            return Err(invalid(format!(
+                "tensor-parallel request epochs differ at graph {}, fence {}, lane {lane}: root {a:?}, peer {b:?}",
+                root.graph_index, root.fence.0,
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()> {
+    same_frame(root, peer)?;
     match (&root.proposal_confidence, &peer.proposal_confidence) {
         (None, None) => {}
         (Some(root_values), Some(peer_values)) => {
@@ -476,14 +527,12 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
         _ => return Err(invalid("tensor-parallel speculative survival presence differs")),
     }
     for (lane, (a, b)) in root.records.iter().zip(peer.records.iter()).enumerate() {
-        if a.generation != b.generation
-            || a.submission_sequence != b.submission_sequence
-            || a.consumed_tokens != b.consumed_tokens
+        if a.consumed_tokens != b.consumed_tokens
             || a.error_code != b.error_code
             || !(a.status == b.status || a.status == 2 && b.status == 1)
         {
             return Err(invalid(format!(
-                "tensor-parallel request epochs, consumption, or status differ at graph {}, fence {}, lane {lane}: root {a:?}, peer {b:?}",
+                "tensor-parallel request consumption or status differs at graph {}, fence {}, lane {lane}: root {a:?}, peer {b:?}",
                 root.graph_index, root.fence.0,
             )));
         }
@@ -642,6 +691,11 @@ pub unsafe fn serve_rank(
                 }
                 if let Some(completed) = executor.poll()? {
                     started.pop_front();
+                    // Rank zero would decode tokens from this rank's zeroed rows, so a store
+                    // outage in a rank process fails the rank as any reader error does.
+                    if let Some(error) = &completed.engram_failure {
+                        return Err(error.clone());
+                    }
                     channel.send(COMPLETE, &completion(&completed))?;
                 }
                 if prepared_at.is_some_and(|time| time.elapsed() > TIMEOUT) {

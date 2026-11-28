@@ -294,6 +294,25 @@ impl CompletionRecord {
         Ok(())
     }
 
+    /// Rewrite this record as a device error at the request's committed progress. It emits
+    /// no token, and its token vector reports no emitted, offered, or accepted drafts, so the
+    /// scheduler retires the request without a snapshot.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn withhold(&mut self, consumed_tokens: u64, generated_tokens: u32) {
+        self.consumed_tokens = consumed_tokens as i64;
+        self.generated_tokens = i64::from(generated_tokens);
+        self.token_id = -1;
+        self.status = 3;
+        self.error_code = 0;
+        if let Some(vector) = self.vector.as_mut() {
+            vector.emitted_count = 0;
+            vector.offered_drafts = 0;
+            vector.accepted_drafts = 0;
+            vector.copy_offered_mask = 0;
+            vector.tokens.fill(-1);
+        }
+    }
+
     pub fn fields(&self) -> Vec<i64> {
         let mut values = vec![
             self.generation,
@@ -376,6 +395,9 @@ pub struct FrameCompletion {
     pub proposal_confidence: Option<Vec<Vec<f32>>>,
     /// Verification prefix survival by physical slot; -1 marks an unobserved prefix.
     pub speculative_survival: Option<Vec<Vec<f32>>>,
+    /// A transient Engram store failure observed by this frame. The graph consumed zeroed
+    /// rows only to drain, so every request in the frame fails and its records are discarded.
+    pub engram_failure: Option<Error>,
 }
 
 pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[CompletionRecord]) -> Result<()> {
@@ -1195,11 +1217,17 @@ impl GraphExecutor {
             }
         }
         let pending = frame.pending.take().unwrap();
+        let mut engram_failure = None;
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             if let Some(engram) = &resources.engram {
                 if let Err(error) = engram.finish(pending.fence.0) {
-                    self.poison = Some(error.clone());
-                    return Err(error);
+                    // A store outage fails this frame's requests; any other reader error
+                    // leaves the layer poisoned and ends the executor.
+                    if !crate::engram::transient(&error) {
+                        self.poison = Some(error.clone());
+                        return Err(error);
+                    }
+                    engram_failure = Some(error);
                 }
             }
         }
@@ -1216,7 +1244,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let logprobs = if pending.logprobs != 0 {
+        let logprobs = if pending.logprobs != 0 && engram_failure.is_none() {
             // SAFETY: This frame's transfer event covers its sidecar; the source
             // and pinned destination remain owned until decoding completes.
             let readback = frame.logprobs.as_ref().unwrap();
@@ -1243,7 +1271,10 @@ impl GraphExecutor {
         } else {
             None
         };
-        let prompt_logprobs = if pending.prompt_rows != 0 && !records.iter().any(|r| r.status == 3) {
+        let prompt_logprobs = if pending.prompt_rows != 0
+            && engram_failure.is_none()
+            && !records.iter().any(|r| r.status == 3)
+        {
             // SAFETY: The transfer event covers this frame; decoding precedes its release.
             let bytes = unsafe { frame.prompt_logprobs.as_ref().unwrap().bytes() };
             match decode_prompt_logprobs(bytes, pending.prompt_rows) {
@@ -1290,7 +1321,9 @@ impl GraphExecutor {
                 rows
             })
         } else { None };
-        if let Some(rows) = &speculative_survival {
+        // A failed Engram gather zero-filled this frame's rows and the runtime withholds every
+        // lane of it, resetting its survival rows, so only a delivered frame's rows must be valid.
+        if let Some(rows) = speculative_survival.as_ref().filter(|_| engram_failure.is_none()) {
             if let Err(error) = validate_speculative_survival(rows, &records) {
                 self.poison = Some(error.clone());
                 return Err(error);
@@ -1350,6 +1383,7 @@ impl GraphExecutor {
             } else {
                 None
             },
+            engram_failure,
         }))
     }
 

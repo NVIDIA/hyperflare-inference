@@ -50,20 +50,29 @@ requests ready for ordinary decode. A slot is free, live, or retiring. Each
 submission retains its fence, participating slots and generations, and whether it
 requires exclusive execution. Completion consumes the oldest submission.
 
+A completion either delivers its frame or retires it as failed. A frame fails
+when its Engram row gather failed; its lanes read zeroed rows, so each lane
+completes as a device error that emits no token and publishes no snapshot. Each
+slot carries a failure flag. A failed frame sets it on every participating slot,
+and a later completion of a frame that references a flagged slot withholds that
+lane the same way, because the slot's request has already failed. Releasing a
+slot at completion, cancellation, or confirmed drain clears its flag.
+
 | Model operation | Rust implementation |
 |---|---|
 | `Admit` | `RequestScheduler::admit` and `admit_planned` in `helios/src/scheduler.rs` |
 | `Commit` | `RequestScheduler::commit` |
-| `Complete` | `RequestScheduler::complete_inner` and `advance_retirement` |
+| `Complete` | `RequestScheduler::complete_inner` and `advance_retirement`; a failed or withheld lane carries the device-error record that `CompletionRecord::withhold` in `helios/src/execution/transport.rs` writes |
 | `Cancel` | `RequestScheduler::cancel` and `retire` |
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence, and
-exclusive feedback-dependent submissions. Submission and generation bounds stop
-further allocation; identities never wrap. Failed drain is a permitted stutter.
-Confirmed drain clears ownership but does not prohibit later admission through
-the scheduler API.
+exclusive feedback-dependent submissions. A flagged slot stays owned through
+every queued frame that references it, and a free slot carries no failure flag.
+Submission and generation bounds stop further allocation; identities never wrap.
+Failed drain is a permitted stutter. Confirmed drain clears ownership but does
+not prohibit later admission through the scheduler API.
 
 The Rust test `scheduler::lifecycle_tests::scheduler_matches_lifecycle_model`
 warms two real requests through initialization, prefill, and prompt snapshots.
@@ -71,6 +80,12 @@ It normalizes the completed warmup fences to zero, then explores operation
 sequences through depth 12 and four further submissions. Re-admitted requests
 use the ordinary preparation stages. Equivalent test states are pruned using
 selected request, submission, retirement, resource, and statistics fields.
+The test keeps each slot's failure flag as the runtime worker keeps its list of
+requests whose Engram gather failed. Its failed-completion action submits, for
+every lane, the device-error record `CompletionRecord::withhold` writes (status
+3, no token, the request's committed progress); ordinary completions withhold
+the same way each lane whose slot is flagged. The test requires both a failed
+completion and an ordinary completion that withholds a flagged participant.
 This is bounded conformance testing, not exhaustive Rust-state exploration.
 
 Each operation emits its before state, action, and after state. The runner writes
@@ -80,9 +95,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through a 14-integer
+are connected through a 16-integer
 projection containing submitted/completed fences, slot phases, generations,
-last-use fences, queue fences, participant masks, and feedback barriers.
+last-use fences, queue fences, participant masks, feedback barriers, and slot
+failure flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 

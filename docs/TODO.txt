@@ -355,3 +355,63 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+
+[ ] Run the Engram store tests on a soft-RoCE device. The rdma job of
+    .github/workflows/native-serving.yml adds an rdma_rxe device and runs
+    cargo test --manifest-path helios/Cargo.toml --features
+    runtime-core,server,engram-rdma fabric. The tests skip on a host without a
+    RoCE v2 GID, and return early, counted as passed, where registering the
+    store's read-only planes fails with EFAULT, as it does before Linux 6.2.
+    Close when that job, on Linux 6.2 or later, passes the gather comparison
+    with the disk reader, the store death and restart test and the identity and
+    layout refusals. See engram-store.md.
+
+[ ] Between the serving and store hosts' NICs, run the Engram store tests and
+    measure single-row RDMA READ latency and coalesced 256 KiB READ bandwidth.
+    Close when the tests pass and both measurements are recorded in
+    engram-store.md; above about 30 us per row, revisit the READ design.
+
+[ ] Read one Engram table over several queue pairs if one queue pair's READ
+    depth bounds its gather. A session opens one lane per table, so a table's
+    READs in flight never exceed one queue pair's depth. Close when the served
+    gb202 measurement below meets its closing condition with one lane per table,
+    or when a table's READs are spread over several lanes.
+
+[ ] Load and register the gb202 DeepSeek V4.1 Flash Engram tables (188.8 GiB)
+    in flare engram-store with the store host's memlock unlimited and its
+    shared-memory huge page setting recorded. Close when the startup report's
+    load and registration times are recorded.
+
+[ ] Serve gb202 DeepSeek V4.1 Flash on 4x RTX PRO 6000 with fabric storage and
+    record TTFT, tokens per second and
+    flare_replay_readiness_wait_nanoseconds_total against disk (4 GiB cache,
+    with its advisory lookahead warming) and ram: cold prefill at 8k, 32k, 128k
+    and 245k, decode at concurrency 1, 8 and 32 with 512 output tokens, a
+    30-minute coding session, a store restart during that session, and all four
+    ranks missing at once. Close when fabric is not slower than disk at any
+    prefill length and is within 10% of ram TTFT at 8k and 128k, with the
+    commands and package revision recorded.
+
+[ ] Fault-inject fabric storage on a served core: kill the store mid-gather
+    (503, the process stays healthy), restart it (the next request succeeds), and
+    drop the RoCE link (state down, then ready). Check that no streamed token
+    follows the failure. Close when the three cases pass.
+
+[ ] Allow fabric Engram storage on multi-host cores. The loader rejects it for
+    a multi-host core, with or without --rank, because a rank process's frame
+    completion carries no Engram failure to rank zero. Close when the rank wire
+    reports the failed frame and rank zero retires its requests.
+
+[ ] Add a test that a transient fabric gather error leaves a Shared Engram layer
+    usable for the next sequence of the same frame. It needs CUDA staging frames
+    (FLARE_RUN_CUDA_TESTS=1). Close when the test passes on a GPU host.
+
+[ ] Allow fabric storage without the local Engram companion files. Signature
+    verification covers every companion and loading reads them, so the serving
+    host still downloads the 188.8 GiB of tables; see
+    helios/src/runtime_core/payload.rs (trait Files). Close when a serving host
+    can verify and load a core whose Engram planes it does not store.
+
+[ ] Choose the GRH traffic class of Engram store queue pairs from the RoCE
+    configuration instead of class 0. Close when hosts whose lossless class is
+    not 0 can serve with PFC.

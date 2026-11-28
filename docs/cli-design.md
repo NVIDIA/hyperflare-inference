@@ -141,6 +141,7 @@ flare orbit ls | dashboard [--cluster NAME]  groups on the cluster's nodes; thei
 flare trust revoke FINGERPRINT [--trust-store PATH]
 flare models list | inspect | download | downloads | select | remove | gc   manage the prepared-model cache
 flare parallax [--url URL] [--interval-ms MS] [--json | --plain]  monitor live Parallax / persistent worker telemetry
+flare engram-store CORE --listen IP:PORT [--tensor-parallel N]  serve a core's Engram tables over RDMA
 ```
 
 [Local model management](#local-model-management) specifies the `flare models`
@@ -747,7 +748,8 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
 | `--mtp-verification-token-budget N` | Select one exact captured packed verification capacity per batch | All captured capacities |
 | `--mtp-max-verification-token-budget N` | Retain all captured packed verification capacities at or below a total-row ceiling | All captured capacities |
-| `--embedding-table-storage disk\|ram` | PLE and Engram table storage; both modes deliver compact GPU rows | `disk` |
+| `--embedding-table-storage disk\|ram\|fabric` | PLE and Engram table storage; all modes deliver compact GPU rows. `fabric` reads row-cache misses from an [Engram store](engram-store.md) over RDMA and needs a build with the `engram-rdma` feature | `disk` |
+| `--embedding-table-store HOST:PORT` | Engram store control address; required with `fabric` and rejected otherwise | None |
 | `--embedding-table-cache-size SIZE` | Per-host RAM budget for cached disk-backed PLE/Engram rows, including the index, usage counters and miss workspace; accepts sizes such as `1G` or `2GiB`; `0` disables | `4GiB` on discrete GPUs; `1GiB` on unified-memory GPUs such as DGX Spark |
 | `--embedding-table-resident-scales` / `--no-embedding-table-resident-scales` | Keep original embedding scale bytes in host RAM while weights remain on disk; adds to the row-cache budget | Enabled on discrete GPUs; disabled on unified-memory GPUs |
 | `--no-embedding-table-prefetch` | Disable advisory host row-cache warming from graph-published lookahead mailboxes on disk tables | Enabled for disk tables with a row cache when the core declares `prefetch_buffer` |
@@ -800,8 +802,8 @@ weight and scale row sizes; it does not select behavior by model identity.
 Weight rows remain on disk, and a row-cache miss reads
 only the weight plane. The resident scale allocation is additional to
 `--embedding-table-cache-size` and is included in the integrated GPU memory
-budget. This option needs no re-export and requires disk table storage;
-RAM table storage holds both planes in host memory. The metric
+budget. This option needs no re-export and requires disk or fabric table
+storage; RAM table storage holds both planes in host memory. The metric
 `flare_engram_resident_scale_bytes` reports the scale allocation separately from
 the row cache.
 
@@ -814,6 +816,19 @@ to any ready or cancelled synchronous gather. Cores without `prefetch_buffer`
 load and serve unchanged without warming. Pass `--no-embedding-table-prefetch`
 to disable advisory warming explicitly. `/metrics` reports
 `flare_engram_prefetch_rows_loaded_total` and `flare_engram_prefetch_errors_total`.
+
+`--embedding-table-storage fabric` keeps the row cache, the resident-scale
+default, and the host memory plan of disk storage without the advisory warming
+queue, and reads row-cache misses over RDMA READ from an
+[Engram store](engram-store.md) that holds the same signed core. Advisory
+warming applies only to disk storage. Before CUDA initialization, the loader
+rejects fabric storage without `--embedding-table-store`, the endpoint with
+other storage modes, fabric storage with a zero row cache, with
+`--embedding-table-workers`, with `--rank` or for a multi-host core served
+without it, and fabric storage in a build without the `engram-rdma` feature.
+The Engram store document specifies its outage behavior and host
+requirements. The host configuration file and the desktop client's settings
+have no fabric storage choice.
 
 Ignition exports each recipe's canonical model name as its default serving
 alias, such as `DeepSeek-V4.1-Flash`. Checkpoint selectors such as
@@ -1449,6 +1464,7 @@ Configuration assigns each decision to one owner:
 | Context limit | Checkpoint maximum; admission still requires sufficient shared cache capacity |
 | KV pages and GPU prefix-cache rows | Derived from available memory, graph cost, and concurrency |
 | KV history ceiling | Runtime `--kv-cache-limit` |
+| Embedding-table storage and Engram store | Runtime `--embedding-table-storage` and the `--embedding-table-store` flags |
 | Serving memory budget | Runtime `--memory-limit`, then configured `[memory] reserve`, then the core reserve |
 | Preparation headroom | 1 GiB for compiled warmup and capture, plus 128 KiB per effective prefill token above 4096, including mixed prompt/decode rows |
 | Serving driver margin | 64 MiB after graph upload |
