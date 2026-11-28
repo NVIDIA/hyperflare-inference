@@ -13,6 +13,7 @@ use crate::execution::ExecutionTiming;
 pub(super) struct ServiceAccounting {
     pub tokens: Option<ServicePrice>,
     pub deliveries: Option<ServicePrice>,
+    pub prefill_rate: Option<f64>,
     pending_delivery: Option<DeliveryObservation>,
 }
 
@@ -91,17 +92,9 @@ impl RequestScheduler {
                     per_delivery_ms[slot] = per_delivery_ms[slot].min(cost);
                 }
             };
-            for batch in crate::execution::BATCH_CAPACITIES
-                .into_iter()
-                .take_while(|b| *b <= self.limits.max_active.next_power_of_two())
-            {
-                let widths: &[usize] = if matches!(kind, GraphKind::Speculative) {
-                    &self.speculative_catalog[batch.ilog2() as usize]
-                } else {
-                    &[1]
-                };
-                for &width in widths {
-                    if matches!(kind, GraphKind::Speculative) {
+            if matches!(kind, GraphKind::Speculative) {
+                for &(batch, ref widths) in &self.speculative_catalog {
+                    for &width in widths {
                         let mut eligible = 0;
                         let mut nanos = None;
                         for slot in policy::bits(mask) {
@@ -112,7 +105,11 @@ impl RequestScheduler {
                             }
                         }
                         if let Some(ns) = nanos { consider(ns, batch, eligible); }
-                    } else if let Some(ns) = self.costs.duration(kind, batch, width) {
+                    }
+                }
+            } else {
+                for &batch in self.costs.batches(kind) {
+                    if let Some(ns) = self.costs.duration(kind, batch, 1) {
                         consider(ns, batch, mask);
                     }
                 }
@@ -164,10 +161,7 @@ impl RequestScheduler {
             }
         };
         if policy::terminal_cleanup(request) {
-            for batch in crate::execution::BATCH_CAPACITIES
-                .into_iter()
-                .take_while(|b| *b <= self.limits.max_active.next_power_of_two())
-            {
+            for &batch in self.costs.batches(GraphKind::Snapshot) {
                 consider(GraphKind::Snapshot, batch, 1, 0.0, true);
             }
         } else if prefill {
@@ -198,17 +192,18 @@ impl RequestScheduler {
             }
         } else {
             let mut curve = None;
-            for batch in crate::execution::BATCH_CAPACITIES {
-                if batch > self.limits.max_active.next_power_of_two() {
-                    break;
-                }
-                if request.generated_tokens == 0 {
+            if request.generated_tokens == 0 {
+                for &batch in self.costs.batches(GraphKind::Resume) {
                     consider(GraphKind::Resume, batch, 1, 1.0, true);
-                } else if request.generated_tokens < request.max_new_tokens {
-                    if self.speculative_widths.is_empty() {
+                }
+            } else if request.generated_tokens < request.max_new_tokens {
+                if self.speculative_widths.is_empty() {
+                    for &batch in self.costs.batches(GraphKind::Decode) {
                         consider(GraphKind::Decode, batch, 1, 1.0, true);
-                    } else {
-                        for &width in &self.speculative_catalog[batch.ilog2() as usize] {
+                    }
+                } else {
+                    for &(batch, ref widths) in &self.speculative_catalog {
+                        for &width in widths {
                             let tokens = self.speculative_tokens(request, width);
                             if tokens > 0 {
                                 let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
@@ -235,7 +230,7 @@ impl RequestScheduler {
                     continue;
                 };
                 let per_ms = 1e6 / ns as f64;
-                if prefill {
+                if prefill && !request.prompt_logprobs && !request.deferred_prefill {
                     let work = self.prefill_work_through(request, capacity, cut);
                     if work > 0 {
                         let first =
@@ -323,16 +318,26 @@ impl RequestScheduler {
             .enumerate()
             .filter_map(|(s, p)| p.map(|p| (s, p)))
         {
-            let service = &mut self.slots[participant.handle.slot as usize]
+            let request = self.slots[participant.handle.slot as usize]
                 .request
                 .as_mut()
-                .unwrap()
-                .accounting
-                .service;
+                .unwrap();
+            let prefill = request.consumed_tokens < request.prompt_tokens as u64;
+            let service = &mut request.accounting.service;
             if let Some(rate) = participant.token_rate {
-                service
+                let price = service
                     .tokens
                     .get_or_insert_with(|| ServicePrice::initial(rate / count as f64));
+                if prefill {
+                    if let Some(previous) = service.prefill_rate {
+                        price.rebase(previous, rate);
+                    }
+                    service.prefill_rate = Some(rate);
+                } else if let Some(previous) = service.prefill_rate.take() {
+                    price.rebase_upward(previous, rate);
+                }
+            } else if !prefill {
+                service.prefill_rate = None;
             }
             if let Some(reference) = references[slot] {
                 service

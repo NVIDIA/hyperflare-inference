@@ -189,11 +189,14 @@ packed targets may use fewer than `B*W` rows. Selecting a lower positive draft
 depth requires a captured producer at that depth; loading never relabels its `D`.
 A confidence-producing speculative operation captures proposal generation,
 fresh-confidence prefix allocation, target verification, and commit in one CUDA graph. The proposal
-backbone executes the full configured block. Before submission, cohort and target
-capacity selection use historical joint prefix survival and measured complete-round
-cost. Inside the graph, fresh confidence selects causal prefixes under the frozen
-host ceilings and physical capacity `P`. Verification outcomes update historical
-survival separately from these confidence forecasts.
+backbone executes the full configured block. Before submission, cohort and target capacity selection use historical joint
+prefix survival—calibrated per depth against observed verification outcomes and
+adjusted on crowded GPU-allocated packed rounds for the GPU allocator's
+empirical cross-lane order-statistic surplus—together with measured
+complete-round cost. Inside the graph, fresh confidence selects causal prefixes
+under the frozen host ceilings and physical capacity `P`. Verification outcomes
+update historical survival and per-depth calibration without mutating the
+stored per-request confidence forecasts.
 
 ## A speculative round is a state transaction
 
@@ -291,10 +294,10 @@ compact recurrence requires complete-round measurements.
 
 ## Graph catalog, control and scheduling
 
-The chain catalog has request capacities `B` at each power of two from one
-through the padded concurrency limit (`batch_capacities` in
-`ignition/components/capacity.py`) and integer verification
-widths `1 <= W <= K_max + 1`, where `K=W-1`.
+The chain catalog has request capacities `B` from Ignition's preparation catalog
+(`batch_capacities` in `ignition/components/capacity.py`, currently
+`1, 2, 4, 6, 8, 12, 16, 24, 32, 64` through the padded concurrency limit;
+Helios enumerates whatever valid batch capacities a loaded core declares) and integer verification widths `1 <= W <= K_max + 1`, where `K=W-1`.
 Each recipe's `PreparationConfig.speculative_widths` lists the prepared widths; its largest entry is
 `K_max + 1`, and its default gives five drafts for Qwen and GLM.
 `speculative_shapes` in the same module selects the captured shapes: width one

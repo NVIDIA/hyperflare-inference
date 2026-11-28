@@ -948,9 +948,12 @@ Preparation proceeds in this order:
 6. After compiler workers exit, materialize final KV storage through
    `capture_forwards`' materialization callback. Bind live tensors and native
    handles, validate guards, and refresh cache-maintenance pointers.
-7. Warm every variant in rank order and capture each rank's graphs. Preserve
-   mutations, aliases, forks, and joins. Freeze storage and retain compiled
-   kernel owners through native drain.
+7. Warm compiled variants and capture each rank's graphs in descending order of
+   largest compiler-planned CUDA allocation (breaking ties by total planned bytes,
+   then catalog order, agreed across ranks by cross-rank maximum request size),
+   with uncompiled variants following in catalog order. Preserve mutations,
+   aliases, forks, and joins. Freeze storage and retain compiled kernel owners
+   through native drain.
 8. Validate the catalog and frontend assets, export the runtime core, and
    close the prepared model. `flare run CORE` loads the exported core.
 
@@ -991,9 +994,9 @@ enum values, invalid storage views, and incompatible input geometry reject loadi
 
 Each selected program's pending-token inputs determine its completion dependency.
 Host-fed pending tokens wait for the preceding completion. Device-fed generation
-declares a persistent read, and initialization, restoration, prefill, scored
-prefill, resume, decode, speculative, and mixed producers declare their state
-writes.
+declares a persistent read, and initialization, restoration, prefill, terminal
+prefill, scored prefill, resume, decode, speculative, and mixed producers declare
+their state writes.
 Each selected graph declares its continuation-row requirement and embedding-table
 resource IDs. A speculative completion cursor references the graph's updated
 history storage and a token lag, or is absent when the graph maintains no draft
@@ -1225,8 +1228,8 @@ submitted lane limits. Confidence producers declare `confidence_width` and write
 FP32 `[2, request_slots, draft_capacity]` completion frames.
 
 Host pending-token, grammar, history, stop, cost-discovery, and phase-transition
-dependencies serialize the affected program. Prefill, scored prefill, mixed,
-resume, vision, and state operations drain the queue. A copy stream transfers
+dependencies serialize the affected program. Prefill, terminal prefill, scored
+prefill, mixed, resume, vision, and state operations drain the queue. A copy stream transfers
 records behind production events; input staging and completion frames remain
 owned until their fences complete. Tensor-parallel retirement waits for all
 ranks, protecting frame reuse and cancellation cleanup.
@@ -1553,8 +1556,23 @@ The global allocator compares victims for both snapshot rows and physical page
 backing. A removable checkpoint is an unpinned leaf or an ancestor with exactly
 one child and no direct request pin. Fenced retirement and alias ownership still
 control when its resources can be reused. Optional capture cannot displace an
-equal or higher retention rank. Mandatory execution resources can reclaim any
-eligible rank and revoke unused anchor guards. Host, disk, and remote-store
+equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim lower-rank victims strictly by
+demand-recency order. Optional `Endpoint` captures (prompt-end and ordinary
+terminal endpoints) use the same demand-recency order while bounding cumulative
+protected victim destruction by their marginal token gain beyond their
+already-resident parent checkpoint (or full consumed length when no parent is
+resident): role-preserving single-child interior compactions (`child.role >=
+ancestor.role`, or any `Endpoint` interior compaction) and older non-root
+`Endpoint` leaves remain eligible at zero protected cost, while evicting
+higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
+ancestor into a strictly lower-role child—charges the age-discounted span
+`leaf_tokens / (1 + age)` (where `age` is the demand-epoch distance
+`rank.use_epoch - victim.accessed`). Recent large prefixes are therefore
+preserved against small terminal deltas while older anchors decay and remain
+freely reclaimable by newer requests. Early finish and preemption under
+page pressure still use mandatory reclamation rather than the optional terminal
+capture budget. Mandatory execution resources can reclaim any eligible rank and
+revoke unused anchor guards. Host, disk, and remote-store
 retention keep their independent eviction policies. Local copy-out checks GPU
 headroom before pinning a checkpoint chain for transfer.
 

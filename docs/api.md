@@ -349,7 +349,10 @@ GPU checkpoint retention exports `flare_checkpoint_captures_total{role}` with
 `anchor`, `message`, and `endpoint` roles, and
 `flare_checkpoint_skips_total{reason}` with `unknown_cost`, `work_budget`, and
 `storage` reasons. Skip counters count selection or capture rejections, not failed
-requests. `flare_checkpoint_extra_work_nanoseconds_total` sums charged predicted
+requests. The `storage` reason includes optional `Endpoint` captures declined
+when available storage cannot preserve running decode headroom or would evict
+more age-discounted protected leaf tokens than the capture's marginal token gain.
+`flare_checkpoint_extra_work_nanoseconds_total` sums charged predicted
 extra prefill and copy work; it is not a GPU timing measurement.
 `flare_checkpoint_anchor_reservations` reports unused anchor guards, excluding
 armed destinations and in-flight copies.
@@ -441,7 +444,11 @@ the same accumulated output for buffered responses and SSE. Tool arguments are
 JSON objects, bounded to 8 MiB. The model parsers buffer tool envelopes until
 they are complete, so argument events do not imply incremental generation of an
 unfinished call. Truncated tool envelopes are omitted and the response reports
-its output limit; recognized but incomplete calls at natural completion are errors.
+its output limit. At natural completion, tagged tool parsers accept a non-strict
+call whose inner arguments are structurally complete and self-delimited when
+only its closing wrapper tag is omitted; undecided openers, bare headers
+without a closing argument delimiter, unclosed arguments, trailing text, and
+unclosed strict calls remain errors.
 
 DeepSeek reasoning and both DSML tool syntaxes use the pinned official
 `deepseek-recipe` state machine. Helios adapts its actions into the same neutral
@@ -504,6 +511,18 @@ Gemma 4's `<|tool_call>` opener and MiniMax's namespace-prefixed opener always
 start a call; they do not take part in this check. DeepSeek
 DSML and XTML are parsed by their own parsers rather than this path.
 A missing `</parameter>` is closed by the next parameter or function boundary.
+When a non-strict tagged call omits its closing wrapper tag at natural
+completion, each dialect accepts it only when its argument body is
+self-delimited with no trailing non-whitespace: GLM requires at least one closed
+`<arg_key>...</arg_key><arg_value>...</arg_value>` pair without `</tool_call>`,
+function-tag parsers require at least one closed `<parameter=...>...</parameter>`
+without `</function>` (also accepted when closed by `</tool_call>`), Gemma 4
+requires a balanced `{...}` argument object without `<tool_call|>`, and MiniMax
+XML requires at least one closed parameter element without `</invoke>` (also
+accepted when closed by `</tool_call>`). Bare headers without a closing argument
+delimiter, undecided openers, unclosed arguments, strict calls missing their
+wire closer, and calls cut off by output limits or stop sequences are never
+recovered.
 Parameter schemas guide
 best-effort type conversion; non-strict schemas do not reject invalid values.
 Qwen removes one leading and one trailing wrapping newline from parameter values;

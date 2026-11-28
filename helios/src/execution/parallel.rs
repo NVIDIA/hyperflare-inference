@@ -347,12 +347,21 @@ impl TensorParallelExecutor {
             if self.local.validate_submission(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
-            for peer in &mut self.peers {
-                peer.channel.send(COMMIT, &identity(frame.fence, frame.graph))?;
-            }
-            if self.local.submit(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
-                return Err(invalid("rank-zero submission changed after coordinated validation"));
-            }
+            let payload = identity(frame.fence, frame.graph);
+            protocol::commit_and_launch(
+                &mut self.peers,
+                |peer| peer.channel.send(COMMIT, &payload),
+                || {
+                    if self.local.submit(frame.graph, &uploads, frame.grammar)?
+                        != Some(frame.fence)
+                    {
+                        return Err(invalid(
+                            "rank-zero submission changed after coordinated validation",
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
             frame.committed = true;
         }
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {

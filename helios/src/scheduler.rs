@@ -251,6 +251,9 @@ pub struct LiveRequest {
     reserved_pages: Vec<PageId>,
     max_new_tokens: u32,
     scheduled_consumed: u64,
+    /// True after a non-terminal prefill chunk skips trailing continuation layers
+    /// on a core with `GraphKind::TerminalPrefill`, until `TerminalPrefill` completes.
+    deferred_prefill: bool,
     last_use: Fence,
     pending: usize,
     terminal_snapshot_ready: bool,
@@ -423,7 +426,7 @@ impl ScheduledStep {
             if self.draft_tokens == usize::MAX || self.token_capacity == 0
                 || (self.token_capacity == 1 && self.draft_tokens != 0)
                 || self.packed_token_capacity < self.batch_capacity
-                || !crate::execution::BATCH_CAPACITIES.contains(&self.batch_capacity)
+                || !(1..=REQUEST_LANES).contains(&self.batch_capacity)
                 || self.lanes.is_empty() || self.lanes.len() > self.batch_capacity
                 || self.lanes.iter().any(|lane| !(1..=self.token_capacity.min(self.draft_tokens + 1)).contains(&lane.tokens))
                 || self.lanes.iter().enumerate().any(|(i, lane)| self.lanes[..i].iter().any(|other| other.request.slot == lane.request.slot)) {
@@ -441,8 +444,7 @@ impl ScheduledStep {
             None if self.kind != GraphKind::Mixed => Ok(()),
             Some(m)
                 if self.kind == GraphKind::Mixed
-                    && self.batch_capacity >= 2
-                    && crate::execution::BATCH_CAPACITIES.contains(&self.batch_capacity)
+                    && (2..=REQUEST_LANES).contains(&self.batch_capacity)
                     && !self.lanes.is_empty()
                     && self.lanes.len() <= self.batch_capacity
                     && m.prefill_capacity >= 64
@@ -659,7 +661,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
-    speculative_catalog: [Vec<usize>; 7],
+    speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
     scored_prefill_catalog: Vec<usize>,
@@ -709,7 +711,7 @@ impl RequestScheduler {
             return Err("invalid model scheduling capabilities".into());
         }
 
-        if !crate::execution::BATCH_CAPACITIES.contains(&limits.request_slots)
+        if !(1..=REQUEST_LANES).contains(&limits.request_slots)
             || limits.max_active > limits.request_slots
             || !(1..=REQUEST_LANES).contains(&limits.max_active)
             || limits.max_sequence_tokens == 0
@@ -781,7 +783,7 @@ impl RequestScheduler {
     pub fn execution_width(&self) -> usize {
         self.speculative_catalog
             .iter()
-            .flatten()
+            .flat_map(|(_, widths)| widths)
             .copied()
             .chain(self.mixed_catalog.iter().map(|(_, width, _)| *width))
             .max()
@@ -845,6 +847,10 @@ impl RequestScheduler {
         }
         self.terminal_prefill_catalog = catalog;
         Ok(())
+    }
+
+    pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
+        kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
     }
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
@@ -928,9 +934,7 @@ impl RequestScheduler {
         catalog.sort_unstable();
         if catalog.windows(2).any(|s| s[0] == s[1])
             || catalog.iter().any(|&(batch, width, prefill)| {
-                batch < 2
-                    || !crate::execution::BATCH_CAPACITIES.contains(&batch)
-                    || batch > self.limits.max_active.next_power_of_two()
+                !(2..=self.limits.request_slots).contains(&batch)
                     || prefill == 0
                     || !prefill.is_multiple_of(64)
                     || prefill > self.limits.prefill_chunk_size
@@ -985,11 +989,17 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
+    pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
+        self.speculative_catalog
+            .binary_search_by_key(&batch, |&(b, _)| b)
+            .map_or(&[], |index| self.speculative_catalog[index].1.as_slice())
+    }
     fn refresh_speculative_catalog(&mut self) {
         self.speculative_catalog = speculation::graph_catalog(
+            self.costs.batches(GraphKind::Speculative),
             &self.speculative_widths,
             self.speculative_fixed_width,
-            self.limits.max_active.next_power_of_two(),
+            self.limits.request_slots,
         );
     }
     /// Restricts scheduling to graph shapes present in the loaded execution manifest.
@@ -997,10 +1007,9 @@ impl RequestScheduler {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("speculative graphs must be selected before admission".into());
         }
-        let mut catalog: [Vec<usize>; 7] = Default::default();
+        let mut catalog: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
         for &(batch, width) in shapes {
-            if !crate::execution::BATCH_CAPACITIES.contains(&batch)
-                || batch > self.limits.max_active.next_power_of_two()
+            if !(1..=self.limits.request_slots).contains(&batch)
                 || !self.speculative_widths.contains(&width)
                 || self
                     .speculative_fixed_width
@@ -1008,24 +1017,22 @@ impl RequestScheduler {
             {
                 return Err("loaded speculative shape is outside runtime limits".into());
             }
-            let widths = &mut catalog[batch.trailing_zeros() as usize];
+            let widths = catalog.entry(batch).or_default();
             if widths.contains(&width) {
                 return Err("duplicate speculative graph shape".into());
             }
             widths.push(width);
         }
-        for widths in
-            &mut catalog[..self.limits.max_active.next_power_of_two().ilog2() as usize + 1]
-        {
+        for widths in catalog.values_mut() {
             widths.sort_unstable();
             if let Some(fixed) = self.speculative_fixed_width.filter(|fixed| widths.contains(fixed)) {
                 widths.retain(|w| *w == fixed);
             }
-            if !self.speculative_widths.is_empty() && widths.is_empty() {
-                return Err("missing speculative graph for a runtime batch capacity".into());
-            }
         }
-        self.speculative_catalog = catalog;
+        if !self.speculative_widths.is_empty() && catalog.is_empty() {
+            return Err("missing speculative graph for a runtime batch capacity".into());
+        }
+        self.speculative_catalog = catalog.into_iter().collect();
         Ok(())
     }
     pub fn proposal_source(&mut self, source: speculation::ProposalSource) -> Result<()> {
@@ -1117,6 +1124,9 @@ impl RequestScheduler {
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         // Each graph contributes at most one candidate per request slot.
         self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+        if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
+            self.refresh_speculative_catalog();
+        }
         Ok(())
     }
 
@@ -1454,7 +1464,10 @@ impl RequestScheduler {
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
         request.phase = RequestPhase::Finishing;
-        if request.consumed_tokens <= request.prefix_tokens || request.error_code.is_some() {
+        if request.consumed_tokens <= request.prefix_tokens
+            || request.error_code.is_some()
+            || request.deferred_prefill
+        {
             return Ok(());
         }
         let unused = std::mem::take(&mut request.reserved_pages);
@@ -1765,6 +1778,7 @@ impl RequestScheduler {
             reserved_pages,
             max_new_tokens: spec.max_new_tokens,
             scheduled_consumed: consumed,
+            deferred_prefill: false,
             last_use: Fence(0),
             pending: 0,
             terminal_snapshot_ready: false,
@@ -2389,6 +2403,7 @@ impl RequestScheduler {
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
+        let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
@@ -2396,6 +2411,9 @@ impl RequestScheduler {
                 .collect();
             request.private_pages.extend(allocated);
             request.scheduled_consumed = next_consumed_ceiling;
+            if non_terminal_prefill {
+                request.deferred_prefill = true;
+            }
             request.last_use = fence;
             request.pending += 1;
             if let Some(prefix) = request.prefix {
@@ -2447,7 +2465,7 @@ impl RequestScheduler {
             && self.gpu_prefix_allocation(s.batch_capacity, s.draft_tokens, s.token_capacity, s.packed_token_capacity)) {
             return Err("speculative round completion requires its terminal confidence sidecar".into());
         }
-        self.complete_inner(fence, records, timing, survival)
+        self.complete_inner(fence, records, timing, survival, None)
     }
 
     pub fn complete_packed_round(
@@ -2476,9 +2494,7 @@ impl RequestScheduler {
                 .iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))) {
             return Err("invalid speculative round confidence sidecar".into());
         }
-        let generated = self.complete_inner(fence, records, timing, survival)?;
-        self.observe_packed_forecasts(&step, records, confidence);
-        Ok(generated)
+        self.complete_inner(fence, records, timing, survival, Some(confidence))
     }
 
     fn complete_inner(
@@ -2487,6 +2503,7 @@ impl RequestScheduler {
         records: &[CompletionRecord],
         timing: crate::execution::ExecutionTiming,
         survival: Option<&[Vec<f32>]>,
+        confidence: Option<&[Vec<f32>]>,
     ) -> Result<Vec<GeneratedToken>> {
         if records.len() < self.limits.request_capacity() || records.len() > REQUEST_LANES {
             return Err("completion does not cover the prepared request capacity".into());
@@ -2639,8 +2656,11 @@ impl RequestScheduler {
         let now_ns = self.now_ns;
         let proposal_source = self.proposal_source;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
-        let host_population = proposal_source == speculation::ProposalSource::Mtp && !self.gpu_confidence();
+        let gpu_confidence = self.gpu_confidence();
+        let host_population = proposal_source == speculation::ProposalSource::Mtp && !gpu_confidence;
+        let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
+        let mut calibration = Vec::new();
         let mut useful_tokens = [0u64; REQUEST_LANES];
         let mut generated = Vec::new();
         let mut boundaries = Vec::new();
@@ -2705,10 +2725,22 @@ impl RequestScheduler {
                     vector.emitted_count > vector.accepted_drafts,
                     survival,
                 );
-                // The population learns from the rounds the request's own profile learns from.
-                if host_population {
-                    population.extend(speculation::observed_prefixes(offered, vector.accepted_drafts as usize,
-                        vector.emitted_count > vector.accepted_drafts, survival));
+                // The population and GPU confidence calibration learn from the exact
+                // offered, determined prefix outcomes that update the request's profile.
+                if host_population || collect_calibration {
+                    for (depth, realized) in speculation::observed_prefixes(
+                        offered,
+                        vector.accepted_drafts as usize,
+                        vector.emitted_count > vector.accepted_drafts,
+                        survival,
+                    ) {
+                        if host_population {
+                            population.push((depth, realized));
+                        }
+                        if collect_calibration {
+                            calibration.push((row, depth, realized));
+                        }
+                    }
                 }
             }
             if record.status == 3 {
@@ -2723,6 +2755,9 @@ impl RequestScheduler {
             if record.status != 3 {
                 request.accounting.credit(prefill, output, now_ns);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
+            }
+            if kind == GraphKind::TerminalPrefill && record.status != 3 {
+                request.deferred_prefill = false;
             }
             request.consumed_tokens = record.consumed_tokens as u64;
             if record.generated_tokens > request.generated_tokens as i64 {
@@ -2741,7 +2776,10 @@ impl RequestScheduler {
                 }
             }
             request.phase = if finished {
-                if request.consumed_tokens > request.prefix_tokens && request.error_code.is_none() {
+                if request.consumed_tokens > request.prefix_tokens
+                    && request.error_code.is_none()
+                    && !request.deferred_prefill
+                {
                     RequestPhase::Snapshot
                 } else {
                     RequestPhase::Finishing
@@ -2794,6 +2832,9 @@ impl RequestScheduler {
         }
         for (depth, value) in population {
             self.forecasts.observe_population(depth, value as f32);
+        }
+        if let Some(confidence) = confidence {
+            self.observe_packed_forecasts(&step, records, confidence, &calibration);
         }
         for lane in &step.lanes {
             let pending = self.pending_token_ceiling(lane.request) as u64;
@@ -2859,6 +2900,11 @@ impl RequestScheduler {
                     request.terminal_snapshot = Some(snapshot);
                 }
                 request.phase = RequestPhase::Snapshot;
+                // A capture whose resume retires the request starts terminal retirement; mid-request
+                // boundary captures resume generation and must leave the start time at EOS.
+                if matches!(resume, RequestPhase::Snapshot | RequestPhase::Finishing) {
+                    request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                }
             } else if request.phase == RequestPhase::Snapshot {
                 request.phase = RequestPhase::Finishing;
             }

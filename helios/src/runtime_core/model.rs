@@ -24,6 +24,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
+    gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
 }
@@ -621,12 +622,44 @@ impl NativeModel {
         // Keep every shard's write/delete exclusion through unbuffered guards;
         // the buffered startup readers close when loading returns.
         let core_files = files.retained_files()?;
+        let codec_gpu_module = super::selection::codec_gpu_module(&server_config).map(str::to_owned);
+        let gpu_codec_cubins = if options.prefix_cache.compression == crate::offload::KvCompression::Gpu
+        {
+            let name = codec_gpu_module.as_deref().ok_or_else(|| {
+                invalid(
+                    "GPU checkpoint compression requested, but this core was exported without embedded GPU codec kernels; use --lossless-kv-compression cpu or re-export the core",
+                )
+            })?;
+            let mut cubins = Vec::with_capacity(cores.len());
+            for (rank_idx, core) in cores.iter().enumerate() {
+                let module = core
+                    .modules
+                    .iter()
+                    .find(|m| m.name == name)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "rank {rank_idx} core is missing embedded GPU codec module {name:?}"
+                        ))
+                    })?;
+                let image = files.read(core, &module.file)?;
+                if !image.starts_with(b"\x7fELF") {
+                    return Err(invalid(format!(
+                        "rank {rank_idx} GPU codec module {name:?} is not a compiled cubin"
+                    )));
+                }
+                cubins.push(std::sync::Arc::new(image));
+            }
+            cubins
+        } else {
+            Vec::new()
+        };
         let mut model = Self {
             _core_files: core_files,
             ranks: Vec::new(),
             server_config,
             engram: Vec::new(),
             offload: Default::default(),
+            gpu_codec_cubins,
             cluster,
             roce,
         };
@@ -709,9 +742,22 @@ impl NativeModel {
                 !engram.is_empty(),
                 model.ranks.iter().any(|rank| rank.integrated),
             );
+            let embedding_table_prefetch = options.embedding_prefetch(embedding_table_cache_bytes);
+            let prefetch_queue_bytes = if embedding_table_prefetch {
+                engram.iter().try_fold(0u64, |total, (index, _)| {
+                    total
+                        .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                        .ok_or_else(|| {
+                            invalid("embedding prefetch queue exceeds the memory budget")
+                        })
+                })?
+            } else {
+                0
+            };
             let embedding_host_bytes = resident_bytes
                 .checked_add(staging_bytes)
                 .and_then(|bytes| bytes.checked_add(embedding_table_cache_bytes))
+                .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
                 .ok_or_else(|| {
                     invalid("embedding tables, staging, and row cache exceed the memory budget")
                 })?;
@@ -765,7 +811,7 @@ impl NativeModel {
             let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
             let phase = progress.phase("Prepare kernels", Some(kernels + modules));
             model.parallel(&cores, &files, |rank, core, path| {
-                rank.prepare_kernels(path, core, &phase)
+                rank.prepare_kernels(path, core, &phase, codec_gpu_module.as_deref())
             })?;
             phase.finish(format!("{kernels} kernels"));
             let nodes = cores
@@ -803,6 +849,10 @@ impl NativeModel {
                         }
                     }
                 }
+                let has_prefetch_mailbox = engram
+                    .iter()
+                    .flat_map(|(index, _)| &index.tables)
+                    .any(|table| table.prefetch.is_some());
                 let mut bindings = Vec::new();
                 for ((index, ranks), tokens) in engram.into_iter().zip(engram_tokens) {
                     let first = ranks[0];
@@ -817,6 +867,7 @@ impl NativeModel {
                         group_budget,
                         options.embedding_workers(),
                         embedding_table_resident_scales,
+                        embedding_table_prefetch,
                     )?;
                     for (delivery_rank, local) in ranks.into_iter().enumerate() {
                         bindings.push((local, shared.clone(), delivery_rank));
@@ -840,11 +891,16 @@ impl NativeModel {
                     .filter(|(_, rank)| *rank == 0)
                     .map(|(shared, _)| shared.cache_bytes())
                     .sum();
+                let prefetch_note = if embedding_table_prefetch && has_prefetch_mailbox {
+                    " · lookahead prefetch"
+                } else {
+                    ""
+                };
                 phase.finish(if cache_bytes == 0 {
                     label.to_owned()
                 } else {
                     format!(
-                        "{label} · {:.0} MiB row cache",
+                        "{label} · {:.0} MiB row cache{prefetch_note}",
                         cache_bytes as f64 / (1u64 << 20) as f64
                     )
                 });
@@ -917,9 +973,13 @@ impl NativeModel {
             staging,
             shard,
         )?;
-        let summary = self.offload.attach(prepared, &crate::offload::transfer::Copiers)?;
-        phase.finish(summary);
+        phase.finish(self.attach_offload(prepared)?);
         Ok(())
+    }
+
+    fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
+        let copiers = crate::offload::transfer::Copiers::new(self.gpu_codec_cubins.clone());
+        Ok(self.offload.attach(prepared, &copiers)?)
     }
 
     fn parallel<F: super::payload::Files>(
@@ -961,7 +1021,10 @@ impl NativeModel {
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
-                manifest.offload = self.offload.binding(index);
+                manifest.offload = self
+                    .offload
+                    .binding(index)
+                    .map(|b| crate::offload::Binding::new(b, self.gpu_codec_cubins.clone()));
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
                     let events = shared
                         .index
@@ -997,6 +1060,11 @@ impl NativeModel {
     /// The host prefix store this process prepared, before the model worker opens it.
     pub fn offload(&self) -> Option<&crate::offload::Shared> {
         self.offload.shared()
+    }
+
+    /// Embedded per-rank GPU KV codec cubins loaded when `--lossless-kv-compression gpu` is active.
+    pub fn gpu_codec_cubins(&self) -> &[std::sync::Arc<Vec<u8>>] {
+        &self.gpu_codec_cubins
     }
 
     /// The RoCE transport local rank `rank` launches, if any.
@@ -1229,10 +1297,12 @@ mod tests {
             offload: Default::default(),
             cluster: None,
             roce: Vec::new(),
+            gpu_codec_cubins: Vec::new(),
         };
         for prefix_cache in [
             crate::offload::PrefixCacheOffload::default(),
             crate::offload::PrefixCacheOffload {
+                compression: Default::default(),
                 memory_bytes: Some(0),
                 disk: Some("unopened-prefix-cache".into()),
                 disk_limit: Some(0),
@@ -1663,6 +1733,8 @@ mod identity_tests {
                         allocation: "worker_ctrl".into(),
                         offset: 0,
                     }),
+                    metrics: None,
+                    metrics_count: 0,
                 }],
                 ..Default::default()
             }),

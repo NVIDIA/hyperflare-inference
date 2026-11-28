@@ -11,9 +11,17 @@ PyTorch.
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.components.capacity import request_capacity
+from ignition.parameters import (
+    ParameterContext,
+    RecipeParameters,
+    SpeculationParameters,
+    valid_speculative_method_name,
+)
+
 
 @dataclass(frozen=True)
 class SamplingRange:
@@ -66,6 +74,19 @@ class SamplingDefaults:
         return result
 
 
+def _plain_mappings(value: object) -> object:
+    """Replace read-only mapping proxies with plain dicts so checkpoints pickle cleanly."""
+    if isinstance(value, Mapping):
+        return {key: _plain_mappings(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_plain_mappings(item) for item in value)
+    return value
+
+
+def _restore_checkpoint(cls, values: dict[str, object]) -> "Checkpoint":
+    return cls(**values)
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     """One qualified checkpoint revision and where its stored tensors reside."""
@@ -95,72 +116,22 @@ class Checkpoint:
     plain_ranks: Mapping[int, "RankCosts"] | None = None
     # API model name advertised for this checkpoint; empty uses the recipe's `served_model_name`.
     served_model_name: str = ""
-
-
-@dataclass(frozen=True)
-class Speculation:
-    """Multi-token speculation: how many draft tokens a round verifies and where drafts come from.
-
-    A round verifies the pending input and up to `draft_tokens` drafts.
-    Preparation captures width one at every request bucket and complete rounds
-    within the target-token capacity. `adaptive` sets the serving default: choose
-    prepared layouts from measured costs and conditional acceptance estimates
-    when true, or use the fixed maximum verification width when false. Core
-    loading accepts capacity reductions represented by captured graphs. Drafts
-    come from the checkpoint's learned draft model.
-    """
-
-    draft_tokens: int
-    adaptive: bool = True
-    token_capacity: int | None = None
-    packed_verification: bool = False
-    draft_prefix_selection: str = "cpu"
-    graph_budget: int | None = None
-    draft_head_quantization: str | None = None
-    markov_head_quantization: str | None = None
-    vocabulary_parallel_sampling: bool = False
-    method: str | None = None
-    mtp_only: bool = False
-    draft_body_quantization: str | None = None
+    # Longest sequence this checkpoint's configuration serves when it differs from the recipe's
+    # `context`; None uses the recipe's `context`. Recipes may declare it statically or derive
+    # it from checkpoint metadata in `Recipe.inspect_replacement`.
+    context: int | None = None
 
     def __post_init__(self):
-        if self.mtp_only and self.draft_tokens < 1:
-            raise ValueError("--mtp-only requires positive learned draft depth")
-        if self.method not in (None, "mtp", "dspark", "dflash2"):
-            raise ValueError("speculative method must be omitted, mtp, dspark or dflash2")
-        if self.vocabulary_parallel_sampling and self.draft_tokens < 1:
-            raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
-        if self.vocabulary_parallel_sampling and self.markov_head_quantization == "nvfp4":
-            raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
-        for head, choices in (("draft", ("nvfp4", "mxfp8")), ("markov", ("nvfp4", "fp8"))):
-            value = getattr(self, f"{head}_head_quantization")
-            if value is not None and value not in choices:
-                raise ValueError(f"{head} head quantization must be omitted or one of: {', '.join(choices)}")
-            if value is not None and self.draft_tokens < 1:
-                raise ValueError("draft head quantization requires positive learned draft depth")
-        if self.draft_body_quantization not in (None, "mxfp8"):
-            raise ValueError("draft body quantization must be omitted or mxfp8")
-        if self.draft_body_quantization is not None and self.draft_tokens < 1:
-            raise ValueError("draft body quantization requires positive learned draft depth")
-        if self.graph_budget is not None:
-            if type(self.graph_budget) is not int or self.graph_budget < 1:
-                raise ValueError("speculative graph budget must be a positive integer")
-            if self.draft_tokens < 1:
-                raise ValueError("speculative graph budget requires positive learned draft depth")
-        if self.draft_prefix_selection not in ("cpu", "gpu"):
-            raise ValueError("draft prefix selection must be cpu or gpu")
-        if self.draft_prefix_selection == "gpu" and (
-                not self.packed_verification or not self.adaptive or self.draft_tokens < 1):
-            raise ValueError("GPU draft prefix selection requires packed adaptive learned speculation")
+        if self.context is not None and (
+            type(self.context) is not int or not 64 <= self.context < 2**31 or self.context % 64
+        ):
+            raise ValueError("checkpoint context must be a 64-aligned positive int32")
 
-    @property
-    def widths(self) -> tuple[int, ...]:
-        """Verification widths: each draft count from zero through `draft_tokens`, plus the pending input."""
-        return tuple(range(1, self.draft_tokens + 2))
-
-    @property
-    def fixed_width(self) -> int | None:
-        return None if self.adaptive else self.draft_tokens + 1
+    def __reduce__(self):
+        return (
+            _restore_checkpoint,
+            (type(self), {item.name: _plain_mappings(getattr(self, item.name)) for item in fields(self)}),
+        )
 
 
 @dataclass(frozen=True)
@@ -203,11 +174,13 @@ class SpeculativeMethod:
 
     ranks: Mapping[int, RankCosts]
     draft_bytes: int | None = None
+    label: str | None = None
+    mixed_prefill: bool = True
 
 
 @dataclass(frozen=True)
 class Recipe:
-    """One model family's qualified checkpoints, serving range, costs, and bootstrap.
+    """One model family's qualified checkpoints, serving range, parameters, costs, and bootstrap.
 
     `prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress)` loads,
     tunes, and captures the plan's serving catalog and returns the prepared model.
@@ -215,28 +188,28 @@ class Recipe:
     `served_model_name` is the canonical model name advertised by the API,
     independent of checkpoint selection aliases and storage formats.
 
+    `parameters` holds the recipe's default `RecipeParameters` instance, which
+    defines its supported CLI options, defaults, bounds, validation, planning
+    hooks, and `PreparationManifest` serialization.
+
     `ranks` holds each tensor-parallel size's costs as the recipe serves by
-    default. A recipe that declares `speculation` drafts with those settings
-    unless a plan overrides them, and `plain_ranks` holds its costs with
-    speculation disabled. Each active request has one execution state row per
-    selected verification position unless `verification_rows` gives another count
-    of extra rows.
-    `stream_overlap` states that captured graphs run independent branches on an
-    auxiliary stream, which a plan can serialize onto the main stream.
-    `online_mxfp8` states that the recipe names BF16 projections a plan may store as
-    MXFP8 while loading, trading checkpoint precision for decode bandwidth.
-    `online_mxfp8_scope` selects the conversion group for preparation; `all` selects
-    the complete eligible set. `online_mxfp8_scopes` also accepts groups recorded in
-    prepared metadata so an explicit precision choice retains its meaning.
-    `language_model_only` states that a plan may prepare the recipe without its vision
-    encoder, rejecting images and leaving the encoder's memory to KV pages.
-    `mla_compute_modes` declares the attention arithmetic constraints a plan may select,
-    independently of KV storage encoding and kernel tuning. `mla_compute_mode` and
-    `expert_scale_compression` supply defaults when their preparation flags are omitted.
-    `export_repository` names the Hugging Face destination and the default local snapshot
-    namespace. Export writes locally; it does not upload or select a signing identity.
-    `b12x_environment` holds the b12x settings the recipe prepares with. b12x reads them
-    only from its environment, so Ignition sets them for the preparing process.
+    default. A recipe whose `parameters.speculation` is set drafts with those
+    settings unless a plan overrides them, and `plain_ranks` holds its costs
+    with speculation disabled. Each active request has one execution state row
+    per selected verification position unless `verification_rows` gives another
+    count of extra rows.
+
+    `export_repository` names the Hugging Face destination and the default local
+    snapshot namespace. Export writes locally; it does not upload or select a
+    signing identity.
+    `b12x_environment` holds the b12x settings the recipe prepares with. b12x
+    reads them only from its environment, so Ignition sets them for the
+    preparing process.
+    `inspect_replacement`, when provided, is called as
+    `inspect_replacement(metadata_dir, replacement)` during resolution of an
+    unregistered checkpoint directory or Hugging Face repository so the recipe
+    can inspect alternate weight container metadata and return an adjusted
+    `Checkpoint` (or `None` to keep the default scaled estimate).
     """
 
     name: str
@@ -244,84 +217,53 @@ class Recipe:
     checkpoints: tuple[Checkpoint, ...]
     context: int
     page_tokens: int
-    concurrency: int
-    max_concurrency: int
-    max_draft_tokens: int
-    prefill_chunk: int
     ranks: Mapping[int, RankCosts]
     prepare: Callable
     usage: Callable
     sampling_defaults: SamplingDefaults
-    collective_tuning: str = "static"
+    parameters: RecipeParameters = field(default_factory=RecipeParameters)
     mapped_host_name: str = ""
     max_images: int = 0
     image_bytes: int = 0
-    speculation: Speculation | None = None
     speculative_methods: Mapping[str, SpeculativeMethod] = field(default_factory=lambda: MappingProxyType({}))
     plain_ranks: Mapping[int, RankCosts] = field(default_factory=lambda: MappingProxyType({}))
     verification_rows: int | None = None
-    stream_overlap: bool = False
-    mixed_prefill: bool = False
-    online_mxfp8: bool = False
-    online_mxfp8_scope: str = "all"
-    online_mxfp8_scopes: tuple[str, ...] = ("all",)
-    language_model_only: bool = False
     b12x_environment: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    mla_compute_modes: tuple[str, ...] = ("auto",)
-    mla_compute_mode: str = "auto"
-    expert_scale_compression: str | None = None
     export_repository: str = ""
-    # Preparation overrides for vocabulary and transition projections used only by proposals.
-    draft_head_quantizations: tuple[str, ...] = ()
-    draft_body_quantizations: tuple[str, ...] = ()
-    markov_head_quantizations: tuple[str, ...] = ()
-    # Supported (world_size, context_parallel_size) hybrid context-parallel topologies.
-    hybrid_context_parallel: tuple[tuple[int, int], ...] = ()
-    # Optional (max_bytes, max_pages) graph-memory credit for hybrid context-parallel topologies.
-    hybrid_context_parallel_graph_credits: Mapping[tuple[int, int], tuple[int, int]] = field(
-        default_factory=lambda: MappingProxyType({}))
     # Tensor-parallel world sizes that prepare standalone benchmark graph subsets.
     benchmark_world_sizes: tuple[int, ...] = ()
     # Whether standalone benchmark preparation can run the multi-width speculation study.
     speculation_study: bool = False
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
-    # Total expert intermediate width when W4A16 SM120/121 expert decode override is supported.
-    moe_decode_a16_intermediate_width: int | None = None
-    # Whether tensor-parallel preparation can shard hyperconnection residuals across ranks.
-    shard_hyperconnections: bool = False
-    # Whether preparation supports joint decode/prefill kernel tuning.
-    joint_tuning: bool = False
-    # Tensor-parallel world sizes that support vocabulary-parallel speculative sampling.
-    vocabulary_parallel_world_sizes: tuple[int, ...] = ()
-
-    def mixed_shapes(self, concurrency, chunk, speculation):
-        from ignition.components.capacity import mixed_shapes, serving_modes
-
-        if not self.mixed_prefill:
-            return ()
-        modes = serving_modes(speculation is not None, speculation is not None and speculation.mtp_only)
-        return tuple((enabled, b, w, p) for enabled in modes
-            for b, w, p in mixed_shapes(concurrency, chunk, speculation.widths if enabled else (1,),
-                                        speculation.token_capacity if enabled else None))
+    inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
 
     def __post_init__(self):
-        if self.online_mxfp8_scope not in self.online_mxfp8_scopes:
-            raise ValueError("recipe online MXFP8 scope must belong to its supported conversion groups")
+        if not isinstance(self.parameters, RecipeParameters):
+            raise TypeError("recipe parameters must be a RecipeParameters instance")
+        if self.inspect_replacement is not None and not callable(self.inspect_replacement):
+            raise TypeError("recipe inspect_replacement must be callable")
         if self.export_repository:
             import re
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository) or '..' in self.export_repository:
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
+                    or '..' in self.export_repository):
                 raise ValueError('export_repository must be a Hugging Face namespace/repository')
         if any(not name.startswith("B12X_") or not isinstance(value, str)
                for name, value in self.b12x_environment.items()):
             raise ValueError("b12x settings name B12X_ variables with string values")
-        if self.speculation is not None and set(self.plain_ranks) != set(self.ranks):
+        if self.parameters.speculation is not None and set(self.plain_ranks) != set(self.ranks):
             raise ValueError("a recipe that speculates declares its costs without speculation for every rank count")
         for name, method in self.speculative_methods.items():
-            if name not in ("mtp", "dspark", "dflash2") or set(method.ranks) != set(self.ranks):
-                raise ValueError("speculative methods require known names and every declared tensor-parallel size")
+            if not valid_speculative_method_name(name) or set(method.ranks) != set(self.ranks):
+                raise ValueError(
+                    "speculative methods require lowercase identifier names and every declared tensor-parallel size"
+                )
             if method.draft_bytes is not None and method.draft_bytes <= 0:
                 raise ValueError("speculative draft bytes must be positive")
+            if method.label is not None and (not isinstance(method.label, str) or not method.label.strip()):
+                raise ValueError("speculative method label must be a nonempty string")
+            if type(method.mixed_prefill) is not bool:
+                raise ValueError("speculative method mixed_prefill must be a bool")
         for checkpoint in self.checkpoints:
             if any(costs is not None and (not costs or not set(costs) <= set(self.ranks))
                    for costs in (checkpoint.ranks, checkpoint.plain_ranks)):
@@ -329,6 +271,31 @@ class Recipe:
             if (checkpoint.ranks is None) != (checkpoint.plain_ranks is None) or (
                     checkpoint.ranks is not None and set(checkpoint.ranks) != set(checkpoint.plain_ranks)):
                 raise ValueError(f"{checkpoint.alias} declares costs with and without speculation for different sizes")
+            if checkpoint.context is not None and checkpoint.context % self.page_tokens:
+                raise ValueError(f"{checkpoint.alias} context must be a multiple of the recipe page size ({self.page_tokens})")
+
+    @property
+    def concurrency(self) -> int:
+        return self.parameters.max_concurrency
+
+    @property
+    def max_concurrency(self) -> int:
+        return self.parameters.max_concurrency_limit
+
+    @property
+    def prefill_chunk(self) -> int:
+        return self.parameters.prefill_chunk
+
+    @property
+    def speculation(self) -> SpeculationParameters | None:
+        return self.parameters.speculation
+
+    @property
+    def max_draft_tokens(self) -> int:
+        if self.parameters.speculation is None:
+            return 0
+        limit = self.parameters.speculation.max_draft_tokens
+        return self.parameters.speculation.draft_tokens if limit is None else limit
 
     @property
     def tensor_parallel(self) -> tuple[int, ...]:
@@ -341,7 +308,22 @@ class Recipe:
     def served_name(self, checkpoint: Checkpoint) -> str:
         return checkpoint.served_model_name or self.served_model_name
 
-    def costs(self, world_size: int, speculation: Speculation | None, checkpoint: Checkpoint | None = None) -> RankCosts:
+    def base_context(self, checkpoint: Checkpoint | None = None) -> int:
+        """Serving context ceiling declared by `checkpoint`, else the recipe's native context."""
+        return self.context if checkpoint is None or checkpoint.context is None else checkpoint.context
+
+    def declared_context(self, checkpoint: Checkpoint | None = None,
+                         parameters: RecipeParameters | None = None) -> int:
+        """Serving context ceiling for `checkpoint` after applying parameter-specific adjustments."""
+        params = self.parameters if parameters is None else parameters
+        base = self.base_context(checkpoint)
+        context = ParameterContext(
+            recipe=self, checkpoint=checkpoint, root=params, defaults=self.parameters,
+        )
+        return params.adjust_context(base, context)
+
+    def costs(self, world_size: int, speculation: SpeculationParameters | None,
+              checkpoint: Checkpoint | None = None) -> RankCosts:
         """Return one rank's costs under the given speculation settings, for `checkpoint` when it declares its own."""
         ranks = self.ranks if checkpoint is None or checkpoint.ranks is None else checkpoint.ranks
         plain = self.plain_ranks if checkpoint is None or checkpoint.plain_ranks is None else checkpoint.plain_ranks
@@ -350,20 +332,30 @@ class Recipe:
         method = self.speculative_methods.get(speculation.method)
         return ranks[world_size] if method is None else method.ranks[world_size]
 
-    def weights_bytes(self, checkpoint: Checkpoint, world_size: int, speculation: Speculation | None,
-                      expert_scale_compression: str | None = None) -> int:
-        """Estimate one rank's device weights from the checkpoint's stored tensors and their expansion."""
+    def base_weights_bytes(self, checkpoint: Checkpoint, world_size: int,
+                           speculation: SpeculationParameters | None, *,
+                           device_bytes: int | None = None) -> int:
+        """Estimate one rank's base device weights from stored target and draft bytes."""
         learned = speculation is not None
-        device_bytes = (checkpoint.device_bytes if expert_scale_compression is None else
-                        checkpoint.scale_compressed_device_bytes[expert_scale_compression])
+        total_device = checkpoint.device_bytes if device_bytes is None else device_bytes
         draft_bytes = checkpoint.draft_bytes
         method = None if speculation is None else self.speculative_methods.get(speculation.method)
         if method is not None and method.draft_bytes is not None:
             draft_bytes = method.draft_bytes
-        return -(-(device_bytes + checkpoint.expansion_bytes - checkpoint.draft_bytes
+        return -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
                    + (draft_bytes if learned else 0)) // world_size)
 
-    def live_rows(self, concurrency: int, speculation: Speculation | None) -> int:
+    def weights_bytes(self, checkpoint: Checkpoint, world_size: int,
+                      parameters: RecipeParameters | None = None) -> int:
+        """Estimate one rank's device weights after applying parameter-specific adjustments."""
+        params = self.parameters if parameters is None else parameters
+        base = self.base_weights_bytes(checkpoint, world_size, params.speculation)
+        context = ParameterContext(
+            recipe=self, checkpoint=checkpoint, root=params, defaults=self.parameters, world_size=world_size,
+        )
+        return params.adjust_weights_bytes(base, context)
+
+    def live_rows(self, concurrency: int, speculation: SpeculationParameters | None) -> int:
         """Permanently backed null, live, and speculative execution rows."""
         slots = request_capacity(concurrency)
         speculative = (0 if speculation is None else speculation.draft_tokens if self.verification_rows is None

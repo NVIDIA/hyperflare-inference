@@ -216,6 +216,7 @@ pub fn metadata() -> PreparedContract {
         input_vocabulary: 248320,
         vision: VisionCapabilities::disabled(),
         cache: CacheContract {
+            codec_layout: None,
             page_tokens: 64,
             regions: vec![],
             page_tables: vec![PageTableView {
@@ -278,7 +279,8 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
                     Dtype::Int32
                 }
-                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength | LiveRows
+                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
+                | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
                 | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
                 Constant

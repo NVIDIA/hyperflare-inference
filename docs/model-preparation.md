@@ -115,9 +115,14 @@ Windows native builds also require Perl for the bundled static OpenSSL build,
 alongside the C/C++ toolchain. The resulting binaries do not require OpenSSL DLLs.
 
 The JPEG decoder builds its bundled libjpeg-turbo source. Preparation requires
-the CUDA toolkit, including `nvcc` and CUPTI. Native build libraries discover
-the system toolkit; `[paths] cuda` overrides that discovery with an explicit
-toolkit directory.
+the CUDA toolkit, including `nvcc` and CUPTI; core export also invokes `nvcc`
+to compile the embedded GPU KV-cache codec module (`kv_codec_gpu.cu`) for cores
+that declare a codec layout. Compiled cubins are cached under
+`[paths] kernel_cache/kv_codec` when configured, falling back to a private
+mode-`0700` user directory under `$TMPDIR` (or a fresh temporary directory) when
+`kernel_cache` is unset or unwritable. Native build libraries discover the
+system toolkit; `[paths] cuda` overrides that discovery with an explicit toolkit
+directory.
 
 The `prepare` extra installs `cuda-tile[tileiras]`, including the `tileiras`
 compiler toolchain required by cuTile kernels during model preparation.
@@ -183,30 +188,6 @@ configuration constraints; it exists to check that the default search prunes
 no winners and is meant for occasional sampled runs, not routine tuning. The
 audit search includes every default candidate. Kernel families retain their
 declared tuning axes.
-
-`--collective-tuning static|runtime` selects when collective choices become fixed.
-`static` uses ordinary preparation-time autotuning and emits no collective startup
-tuners. Every recipe defaults to `static`. `[preparation] collective_tuning`
-overrides the recipe default; the command-line option overrides configuration.
-`runtime` requires `--collective-ladder PATH` and uses the file's final joint
-kernel geometry for eligible plain BF16 direct PCIe reductions. Preparation
-compiles that geometry without racing alternatives. A captured tuner selects
-among the supplied submode and active-CTA profiles when the core loads,
-including with autotune effort `off`; geometry stays fixed and no search runs
-during requests. Other collective paths retain their preparation policy. The
-[GB202 PCIe TP4 ladder](../ignition/preparation/ladders/README.md) covers four
-SM120 GPUs with out-of-place BF16 reductions from 16 bytes through 8 MiB:
-
-```sh
---collective-tuning runtime \
---collective-ladder ignition/preparation/ladders/gb202_pcie_tp4.json
-```
-
-Startup races in one preparation share fixture and timing storage. Cold races
-read an existing checkpoint allocation on the same GPU when it is at least
-twice the L2 cache size or 64 MiB, whichever is larger. If no allocation is large
-enough, the races use one shared eviction buffer. A core's resident startup
-storage is fixed at export.
 
 `--lock-gpu-clocks` locks each participating GPU to its maximum supported
 graphics frequency for the b12x tuning batch and actual Inductor autotuning
@@ -362,14 +343,15 @@ selected GPUs.
 
 | Recipe | Draft tokens | Verification layout | Speculative graphs at default concurrency | Maximum drafts at batch 32 |
 |---|---:|---|---:|---:|
-| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 34 | 3 |
-| Step-5 | 3 | Rectangular | 24 | 3 |
-| DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
-| DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 6 width-one | Up to 7, sharing 128 rows across requests |
+| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 51 | 3 |
+| Step-5 | 3 | Rectangular | 36 | 3 |
+| DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 9 width-one | Up to 5, sharing 128 rows across requests |
+| DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 9 width-one | Up to 7, sharing 128 rows across requests |
 | Gemma 4 | 5 | Rectangular | 10 at concurrency 4 | Not prepared at default concurrency |
 | Muse Spark | 7 | Packed | 49 packed + 3 width-one at concurrency 4 | Not prepared above concurrency 4 |
 
-The 128-row rectangular catalogs cover full draft depth through batch 16.
+The 128-row rectangular catalogs cover full draft depth through batch 16 (and
+four drafts at batch 24 for five-draft recipes).
 Gemma 4's six-row default covers five drafts at batch 1 and two at batch 2,
 with width-one execution at batch 4. The counts include
 width-one speculative graphs and exclude ordinary decode, prefill, maintenance,
@@ -426,9 +408,10 @@ affect preparation's memory policy.
 Before compilation and capture, preparation prints a persistent graph catalog
 with counts, batch and prefill capacities, logical widths, physical target rows,
 and draft depths, including when `--verbose` is omitted.
-Ignition captures power-of-two
-batch capacities through the concurrency limit
-and width one at every bucket. Rectangular speculative and verification shapes
+Ignition captures batch capacities from its preparation catalog
+(`1, 2, 4, 6, 8, 12, 16, 24, 32, 64`) through the padded concurrency limit
+and width one at every bucket; Helios enumerates whatever valid batch
+capacities a loaded core declares rather than requiring a fixed bucket list. Rectangular speculative and verification shapes
 require `batch * width <= speculative_token_capacity`; the preparation flag
 `--speculative-token-capacity` defaults to 128 physical target rows except for
 Gemma 4's derived capacity and Muse Spark's 32 rows. Packed recipes use the

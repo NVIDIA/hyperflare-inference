@@ -103,6 +103,13 @@ execution. Each `PersistentWorker` carries:
 - `stop_flag`: a `Reference` (`allocation` and `offset`) naming a
   4-byte-aligned, in-bounds 32-bit word inside a fixed `Memory::MappedHost`
   allocation.
+- `metrics` and `metrics_count` (optional): when `metrics_count` is positive,
+  `metrics` must be a `Reference` (`allocation` and `offset`) naming an
+  8-byte-aligned, in-bounds range of `metrics_count * 8` bytes inside a fixed
+  `Memory::MappedHost` allocation. When `metrics_count` is zero, `metrics` must
+  be absent. Helios reads these 64-bit counters atomically from host memory
+  without GPU synchronization and drains active telemetry readers before
+  unmapping allocations during teardown.
 
 `NativeResources` retains the device's primary CUDA context, partitions SMs
 through `cuDevSmResourceSplit` into explicit structured worker and compute
@@ -133,6 +140,16 @@ reservations and the primary context. A failed worker drain follows the
 standard failed-drain invariant: the driver and GPU resources remain retained
 until process exit.
 
+Ignition declares persistent workers through `PersistentWorker` entries on
+`PreparedExecution` (and `PreparedModel`), exporting each `stop_flag` as an
+allocation-relative `Reference` inside a fixed `Memory::MappedHost` allocation
+and retaining both the `stop_flag` allocation and any non-numeric
+descriptor-referenced `Memory::MappedHost` allocations during reachability
+pruning. In-process Python execution (`GraphExecutor`,
+`serve_tensor_parallel_rank`, and `Server`) rejects persistent-worker manifests
+explicitly; persistent workers run only through exported cores served by
+`flare run`.
+
 Execution ABI numbers are descriptive metadata and do not gate loading or rank
 agreement. Every engine version loads the core layouts that earlier versions
 supported. The
@@ -160,7 +177,9 @@ manifest but must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 `scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, and `vision`. Decode and speculative
-batch capacities are powers of two through 64. Decode has one token per lane.
+batch capacities are positive integers through `request_slots` (at most 64);
+Helios enumerates available batch capacities directly from the manifest rather
+than hardcoding a fixed bucket list. Decode has one token per lane.
 A speculative graph performs complete proposal, optional confidence/allocation,
 verification, and commit work. It declares B/D/W/P explicitly: request capacity,
 captured proposal depth, per-request target capacity, and aggregate target rows.
@@ -171,7 +190,7 @@ to B × W for speculative graphs, so a core without that field loads as a
 rectangular catalog. `ExecutionManifest::validate` requires the resolved value.
 Width-one speculative graphs have D = 0 and maintain draft context. No standalone
 proposal, verification, or packed-speculative graph kind exists.
-A mixed graph has a power-of-two batch capacity from 2 through the request
+A mixed graph has a batch capacity from 2 through the request
 storage capacity, W from 1 through T, and a `prefill_capacity` that is a positive
 multiple of 64. It binds the `int32[1]` `prefill_row` input. Every other kind
 sets `prefill_capacity` to zero.
@@ -180,7 +199,8 @@ Prefill, terminal prefill, and scored prefill have batch capacity 1. Their token
 catalog for its `prefill_chunk_size`; transport validation does not infer a
 scheduling policy or substitute a missing graph.
 State operations
-and resume use power-of-two batch capacities through 64. Vision batch capacity is 1, and its
+and resume use batch capacities from 1 through `request_slots` (at most 64),
+enumerated directly from the manifest. Vision batch capacity is 1, and its
 token capacity is a positive patch count. The model contract's
 `vision.patch_capacities` lists the captured vision capacities in increasing
 order, each a multiple of `patches_per_feature`. Batch capacity can
@@ -441,6 +461,20 @@ only after every participating rank completes its consumer. Shutdown drains row
 copy, model, and completion streams; their owners survive an unconfirmed drain.
 The core memory budget includes both host staging frames once per shared
 rank group.
+
+An `EngramTable` using GPU request delivery (`request_buffer`) may optionally
+declare `prefetch_buffer` (field `16`, buffer name up to 64 bytes, distinct from
+all other table bindings). When present, every rank must back `prefetch_buffer`
+with a 1-D `int64` `MappedHost` allocation of contiguous stride `[1]`, 8-byte
+aligned offset, rank-uniform length `shape[0]`, and `3 <= shape[0] <= max_staged_rows + 2`
+where `max_staged_rows = max_tokens * staged_heads`. Its layout is `[cap]` opaque
+row IDs (`cap = shape[0] - 2`) starting at the buffer base, followed by the active
+row count at `nbytes - 16` (`int64`) and the release-published submission sequence
+at `nbytes - 8` (`int64`). The reader snapshots the mailbox only after observing
+the step's synchronous `request_buffer` sequence and before signaling the staging
+ready flag, and accounts for the `cap * 8`-byte per-table host warm queue inside
+the core's host memory budget. Existing cores without `prefetch_buffer` load and
+serve unchanged without advisory warming.
 
 Graph declarations specify operation, sampling mode, B/D/W/P, confidence output
 extent, and mixed prefill extent. D describes actual captured proposal work,

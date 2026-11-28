@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::Value;
 
 use super::format::{Core, invalid};
-use crate::{Result, execution::BATCH_CAPACITIES};
+use crate::{Result, execution::REQUEST_LANES};
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
@@ -24,6 +24,8 @@ pub struct LoadOptions {
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
     /// When absent, enabled for disk tables on discrete GPUs.
     pub embedding_table_resident_scales: Option<bool>,
+    /// Disable advisory host row-cache warming from graph-published lookahead mailboxes.
+    pub no_embedding_table_prefetch: bool,
     /// Disk workers per table: four on Windows, one elsewhere. Share 128 slots and 8 MiB staging.
     pub embedding_table_workers: Option<usize>,
     pub max_concurrency: Option<usize>,
@@ -54,6 +56,12 @@ impl LoadOptions {
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
+    pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
+        cache_bytes != 0
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && !self.no_embedding_table_prefetch
+    }
+
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
             if has_tables
@@ -67,6 +75,10 @@ impl LoadOptions {
     }
 
     pub(super) fn select(&self, cores: &mut [Core], config: &mut Value) -> Result<usize> {
+        self.prefix_cache
+            .validate_compression()
+            .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
+            .map_err(|error| invalid(error.to_string()))?;
         if self.mtp_verification_token_budget.is_some()
             && self.mtp_max_verification_token_budget.is_some()
         {
@@ -83,10 +95,6 @@ impl LoadOptions {
             }
             if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
                 return Err(invalid("embedding table workers require disk storage"));
-            }
-            #[cfg(unix)]
-            if workers != 1 {
-                return Err(invalid("parallel embedding disk workers require Windows"));
             }
         }
         if self
@@ -209,15 +217,14 @@ impl LoadOptions {
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
                 let valid = match kind {
-                    GraphKind::Mixed => graph.batch_capacity >= 2
-                        && BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize))
+                    GraphKind::Mixed => (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
                         && graph.prefill_capacity >= 64 && graph.prefill_capacity.is_multiple_of(64)
                         && graph.prefill_capacity <= config["prefill_chunk_size"].as_u64().unwrap_or(0)
                         && graph.speculation_enabled.is_some()
                         && if speculative { (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity) } else { graph.token_capacity == 1 },
                     GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
-                    GraphKind::Speculative => BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize)) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
-                    _ => BATCH_CAPACITIES.contains(&(graph.batch_capacity as usize)) && graph.token_capacity == 1,
+                    GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
+                    _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
                 if !valid || graph.batch_capacity > prepared.next_power_of_two() as u64
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
@@ -265,8 +272,17 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
+            let generation_kind = if enabled { "speculative" } else { "decode" };
+            let max_batch = execution
+                .graphs
+                .iter()
+                .filter(|g| g.kind == generation_kind && g.batch_capacity >= active as u64)
+                .map(|g| g.batch_capacity)
+                .min()
+                .unwrap_or(active as u64);
             execution.graphs.retain(|graph| {
-                graph.batch_capacity <= active.next_power_of_two() as u64
+                let limit = if graph.kind == "mixed" && active < 2 { 0 } else { max_batch };
+                graph.batch_capacity <= limit
                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
@@ -291,16 +307,43 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
                     graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
-            for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+            for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                if !execution.graphs.iter().any(|g| g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
+                    return Err(invalid(format!("rank {rank} lacks {kind} graph within selected generation geometry")));
+                }
+            }
+            let lifecycle_batches: BTreeSet<u64> = execution
+                .graphs
+                .iter()
+                .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
+                .map(|g| g.batch_capacity)
+                .collect();
+            for batch in &lifecycle_batches {
                 for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
-                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == batch as u64
+                    if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
                         && (kind != "speculative" || g.token_capacity == 1)) {
                         return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
                     }
                 }
-                if enabled && batch as u64 * 2 <= selected_token_capacity
-                    && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch as u64 && g.token_capacity > 1) {
-                    return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+            }
+            if enabled {
+                let speculative_batches: BTreeSet<u64> = lifecycle_batches
+                    .iter()
+                    .copied()
+                    .chain(
+                        execution
+                            .graphs
+                            .iter()
+                            .filter(|g| g.kind == "speculative" && g.token_capacity == 1)
+                            .map(|g| g.batch_capacity),
+                    )
+                    .collect();
+                for batch in speculative_batches {
+                    if batch * 2 <= selected_token_capacity
+                        && !execution.graphs.iter().any(|g| g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
+                    {
+                        return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
+                    }
                 }
             }
             let mut tuning_names = HashSet::new();
@@ -356,7 +399,11 @@ impl LoadOptions {
                 .chain(execution.persistent_workers.iter().map(|w| w.graph.as_str()))
                 .collect();
             core.graphs.retain(|g| selected.contains(g.name.as_str()));
-            prune_kernels(core)?;
+            let keep_codec_module = (self.prefix_cache.compression
+                == crate::offload::KvCompression::Gpu)
+                .then(|| codec_gpu_module(config))
+                .flatten();
+            prune_kernels(core, keep_codec_module)?;
         }
         let object = config
             .as_object_mut()
@@ -379,7 +426,13 @@ impl LoadOptions {
     }
 }
 
-fn prune_kernels(core: &mut Core) -> Result<()> {
+pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
+    config
+        .pointer("/model_contract/cache/codec_layout/gpu_module")
+        .and_then(|v| v.as_str())
+}
+
+fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     let used: HashSet<_> = core
         .graphs
         .iter()
@@ -391,10 +444,13 @@ fn prune_kernels(core: &mut Core) -> Result<()> {
         .iter()
         .map(|f| f.module.as_str())
         .collect();
-    // Module globals can own persistent data referenced through opaque kernel arguments.
-    core
-        .modules
-        .retain(|module| modules.contains(module.name.as_str()) || !module.globals.is_empty());
+    // Module globals can own persistent data referenced through opaque kernel arguments;
+    // keep_module preserves a standalone GPU codec cubin when GPU compression is active.
+    core.modules.retain(|module| {
+        modules.contains(module.name.as_str())
+            || !module.globals.is_empty()
+            || keep_module == Some(module.name.as_str())
+    });
     Ok(())
 }
 
@@ -585,6 +641,8 @@ mod tests {
                     allocation: "worker_ctrl".into(),
                     offset: 0,
                 }),
+                metrics: None,
+                metrics_count: 0,
             }];
             core
         };
@@ -646,6 +704,8 @@ mod tests {
                     allocation: "worker_ctrl".into(),
                     offset: 4,
                 }),
+                metrics: None,
+                metrics_count: 0,
             });
         let multi_worker_err = LoadOptions {
             max_concurrency: Some(1),
@@ -696,6 +756,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn rebuild_speculation_preserves_mtp_only_and_defaults_its_absence_to_false() {
         for mtp_only in [false, true] {
             let metadata = wire::RebuildSpeculation { mtp_only, ..Default::default() };
@@ -788,6 +849,14 @@ mod tests {
         };
         assert_eq!(single.embedding_workers(), 1);
         single.select(&mut [core()], &mut config()).unwrap();
+        for workers in [2, 4, 8] {
+            let options = LoadOptions {
+                embedding_table_workers: Some(workers),
+                ..Default::default()
+            };
+            options.select(&mut [core()], &mut config()).unwrap();
+            assert_eq!(options.embedding_workers(), workers);
+        }
         for workers in [0, 3, 5] {
             let options = LoadOptions {
                 embedding_table_workers: Some(workers),
@@ -1509,7 +1578,7 @@ mod tests {
                 execution.graphs.push(graph);
             }
         }
-        for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
             execution.graphs.push(wire::ExecutionGraph {
                 name: format!("round-b{batch}-d0-w1-p{batch}"), kind: "speculative".into(),
                 sampling_mode: "general".into(), batch_capacity: batch as u64,
@@ -1573,7 +1642,7 @@ mod tests {
                     assert_eq!(config["speculative_token_capacity"], budget);
                     for core in ranks {
                         let graphs = &core.execution.unwrap().graphs;
-                        for batch in BATCH_CAPACITIES.into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+                        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
                             assert!(graphs.iter().any(|graph| graph.kind == "speculative" && graph.batch_capacity == batch as u64 && graph.token_capacity == 1 && graph.draft_tokens == Some(0)));
                             let rows: BTreeSet<_> = graphs.iter().filter(|graph| graph.kind == "speculative" && graph.batch_capacity == batch as u64 && graph.token_capacity == 6).map(|graph| graph.packed_token_capacity as usize).collect();
                             let upper = budget.min(batch * 6);
@@ -1820,4 +1889,24 @@ mod tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod codec_configuration_tests {
+    use super::*;
+    use crate::offload::KvCompression;
+
+    #[test]
+    fn decode_requires_an_offload_tier() {
+        for mode in [KvCompression::Cpu, KvCompression::Gpu] {
+            let mut options = LoadOptions::default();
+            options.prefix_cache.compression = mode;
+            let error = options.select(&mut [], &mut Value::Null).unwrap_err();
+            assert!(
+                error.to_string().contains("requires an offload tier"),
+                "{mode}: {error}"
+            );
+        }
+    }
 }

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platforms a core may be named for. These are the NVIDIA device
 /// identifiers Flare already uses for revisions, not SM architecture names.
-pub const PLATFORMS: [&str; 5] = ["ga102", "gb10", "gb202", "gb206", "gb300"];
+pub const PLATFORMS: [&str; 6] = ["ga102", "ga10b", "gb10", "gb202", "gb206", "gb300"];
 
 /// Platform for one NVIDIA PCI id in NVML's `device<<16 | vendor` layout.
 ///
@@ -36,7 +36,7 @@ pub const GB10_DEVICES: [u32; 5] = [0x2e02, 0x2e03, 0x2e06, 0x2e12, 0x2e2a];
 pub const GA102_DEVICES: [u32; 6] = [0x2203, 0x2204, 0x2206, 0x2208, 0x220a, 0x2216];
 
 /// GB300 device identifiers. `0x31c3` is the SM103 GPU of DGX Station GB300.
-pub const GB300_DEVICES: [u32; 1] = [0x31c3];
+pub const GB300_DEVICES: [u32; 2] = [0x31c2, 0x31c3];
 
 pub fn platform_from_pci(pci_id: u32) -> Option<&'static str> {
     if pci_id & 0xffff != 0x10de {
@@ -56,6 +56,16 @@ pub fn platform_from_pci(pci_id: u32) -> Option<&'static str> {
         return Some("gb206")
     }
     GB202_DEVICES.contains(&device).then_some("gb202")
+}
+
+/// Platform for integrated Tegra GPUs that have no PCI device ID in NVML.
+///
+/// Compute capability 8.7 uniquely identifies the NVIDIA Orin (GA10B) GPU.
+pub fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
+    match (major, minor) {
+        (8, 7) => Some("ga10b"),
+        _ => None,
+    }
 }
 
 /// UTC `YYYYMMDDHHMM` for one instant, without external crates.
@@ -194,6 +204,7 @@ mod tests {
                 "{device:#06x}"
             );
         }
+        assert_eq!(platform_from_pci(0x31c2_10de), Some("gb300"));
         assert_eq!(platform_from_pci(0x31c3_10de), Some("gb300"));
         for device in GB202_DEVICES {
             assert_eq!(
@@ -221,10 +232,14 @@ mod tests {
         assert_eq!(platform_from_pci(0x2204_1af4), None);
         assert_eq!(platform_from_pci(0x2484_10de), None);
         assert_eq!(platform_from_pci(0x2bbc_1af4), None);
+        assert_eq!(platform_from_pci(0x31c2_1af4), None);
         assert_eq!(platform_from_pci(0x31c3_1af4), None);
         assert_eq!(platform_from_pci(0x2e06_1af4), None);
         assert_eq!(platform_from_pci(0x2e07_10de), None);
         assert_eq!(platform_from_pci(0x1e02_10de), None);
+        assert_eq!(platform_from_capability(8, 7), Some("ga10b"));
+        assert_eq!(platform_from_capability(12, 1), None);
+        assert_eq!(platform_from_capability(8, 6), None);
     }
 
     #[test]

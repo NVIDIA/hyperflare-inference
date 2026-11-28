@@ -32,9 +32,14 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
+pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
+pub use preparation::{
+    PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
+    from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
+};
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
 }
@@ -319,7 +324,7 @@ impl NativeResources {
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
             owner.load_payload(files, &core, &phase, 1)?;
-            owner.prepare_kernels(files, &core, &phase)?;
+            owner.prepare_kernels(files, &core, &phase, None)?;
             owner.prepare_graphs(files, &core, &phase)?;
         }
         phase.finish("");
@@ -744,6 +749,7 @@ impl NativeResources {
         files: &F,
         core: &Core,
         phase: &Phase,
+        skip_module: Option<&str>,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
@@ -771,6 +777,10 @@ impl NativeResources {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             let mut modules = HashMap::new();
             for module in &core.modules {
+                if skip_module == Some(module.name.as_str()) {
+                    phase.advance(1);
+                    continue;
+                }
                 let image = files.read(core, &module.file)?;
                 if !image.starts_with(b"\x7fELF") {
                     return Err(invalid("module image is not a compiled cubin"));
@@ -1018,17 +1028,92 @@ impl NativeResources {
                                 width: *width,
                                 height: *height,
                             };
-                            driver.check(
-                                "cuGraphAddMemsetNode",
-                                (driver.graph_memset)(
-                                    &mut result,
-                                    handle,
-                                    null(),
-                                    0,
-                                    &params,
-                                    graph_context,
-                                ),
-                            )?;
+                            let status = (driver.graph_memset)(
+                                &mut result,
+                                handle,
+                                null(),
+                                0,
+                                &params,
+                                graph_context,
+                            );
+                            if status == 1 {
+                                // Tegra CUDA 12.6 rejects VMM addresses in cuGraphAddMemsetNode
+                                // directly, but accepts the same memset captured as a child graph.
+                                let mut stream = null_mut();
+                                driver.check("cuStreamCreate", (driver.stream_create)(&mut stream, 1))?;
+                                let mut child = null_mut();
+                                let captured = (|| -> Result<()> {
+                                    driver.check(
+                                        "cuStreamBeginCapture_v2",
+                                        (driver.stream_begin_capture)(stream, 2),
+                                    )?;
+                                    let memset_status = if params.height <= 1 {
+                                        match params.element_size {
+                                            1 => (driver.memset_d8_async)(
+                                                params.destination,
+                                                params.value as u8,
+                                                params.width,
+                                                stream,
+                                            ),
+                                            2 => (driver.memset_d16_async)(
+                                                params.destination,
+                                                params.value as u16,
+                                                params.width,
+                                                stream,
+                                            ),
+                                            4 => (driver.memset_d32_async)(
+                                                params.destination,
+                                                params.value,
+                                                params.width,
+                                                stream,
+                                            ),
+                                            _ => 1,
+                                        }
+                                    } else {
+                                        match params.element_size {
+                                            1 => (driver.memset_d2d8_async)(
+                                                params.destination,
+                                                params.pitch,
+                                                params.value as u8,
+                                                params.width,
+                                                params.height,
+                                                stream,
+                                            ),
+                                            2 => (driver.memset_d2d16_async)(
+                                                params.destination,
+                                                params.pitch,
+                                                params.value as u16,
+                                                params.width,
+                                                params.height,
+                                                stream,
+                                            ),
+                                            4 => (driver.memset_d2d32_async)(
+                                                params.destination,
+                                                params.pitch,
+                                                params.value,
+                                                params.width,
+                                                params.height,
+                                                stream,
+                                            ),
+                                            _ => 1,
+                                        }
+                                    };
+                                    let end_status = (driver.stream_end_capture)(stream, &mut child);
+                                    driver.check("cuMemsetAsync(graph capture)", memset_status)?;
+                                    driver.check("cuStreamEndCapture", end_status)?;
+                                    driver.check(
+                                        "cuGraphAddChildGraphNode",
+                                        (driver.graph_child)(&mut result, handle, null(), 0, child),
+                                    )
+                                })();
+                                if !child.is_null() {
+                                    let _ = (driver.graph_destroy)(child);
+                                }
+                                let _ = (driver.stream_destroy)(stream);
+                                captured?;
+                            } else {
+                                driver.check("cuGraphAddMemsetNode", status)?;
+                            }
                         }
                         Node::Empty => {
                             driver.check(
@@ -1179,12 +1264,63 @@ impl NativeResources {
                     ));
                 }
                 let stop_flag_address = stop_alloc.address + stop_offset;
+                let (metrics_address, metrics_count) = match (
+                    worker.metrics.as_ref(),
+                    worker.metrics_count,
+                ) {
+                    (None, 0) => (0usize, 0usize),
+                    (Some(_), 0) => {
+                        return Err(invalid(
+                            "persistent worker metrics reference requires a positive metrics_count",
+                        ));
+                    }
+                    (None, _) => {
+                        return Err(invalid(
+                            "persistent worker metrics_count requires a metrics reference",
+                        ));
+                    }
+                    (Some(metrics), count) => {
+                        let metrics_alloc =
+                            self.allocations.get(&metrics.allocation).ok_or_else(|| {
+                                invalid(format!("unknown allocation {:?}", metrics.allocation))
+                            })?;
+                        if !matches!(metrics_alloc.memory, Memory::MappedHost) {
+                            return Err(invalid(
+                                "persistent worker metrics must reside in a mapped host allocation",
+                            ));
+                        }
+                        let metrics_offset = protobuf::size(metrics.offset)?;
+                        let count = count as usize;
+                        let metrics_bytes = count
+                            .checked_mul(std::mem::size_of::<u64>())
+                            .ok_or_else(|| invalid("persistent worker metrics size overflow"))?;
+                        if metrics_offset % std::mem::align_of::<u64>() != 0
+                            || metrics_offset
+                                .checked_add(metrics_bytes)
+                                .is_none_or(|end| end > metrics_alloc.nbytes)
+                        {
+                            return Err(invalid(
+                                "persistent worker metrics offset must be 8-byte aligned and in bounds",
+                            ));
+                        }
+                        let address = (metrics_alloc.address as usize)
+                            .checked_add(metrics_offset)
+                            .ok_or_else(|| {
+                                invalid("persistent worker metrics address overflow")
+                            })?;
+                        (address, count)
+                    }
+                };
                 self.persistent_worker = Some(persistent_worker::PersistentWorkerRuntime::new(
+                    worker.graph.clone(),
+                    partition.worker_sm_count,
                     self.driver.clone(),
                     partition.worker_context,
                     partition.worker_stream,
                     self.executables[index],
                     stop_flag_address,
+                    metrics_address,
+                    metrics_count,
                 ));
             }
         }
@@ -1274,6 +1410,14 @@ impl NativeResources {
         self.persistent_worker.as_ref().map(|worker| worker.state())
     }
 
+    /// Lock-free telemetry snapshot from the rank's persistent worker, if declared.
+    pub fn persistent_worker_snapshot(
+        &self,
+    ) -> Option<crate::execution::PersistentWorkerSnapshot> {
+        self.persistent_worker
+            .as_ref()
+            .map(|worker| worker.snapshot())
+    }
     pub(super) fn persistent_worker_control(
         &self,
     ) -> Option<crate::execution::PersistentWorkerControl> {
@@ -1312,7 +1456,10 @@ impl NativeResources {
 
     /// Copy an allocation after the caller has drained every replay that uses it.
     pub fn download(&self, name: &str) -> Result<Vec<u8>> {
-        if self.persistent_worker_state() == Some(WorkerState::Running) {
+        if matches!(
+            self.persistent_worker_state(),
+            Some(WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain)
+        ) {
             return Err(invalid(
                 "cannot synchronize primary context while persistent worker is running",
             ));
@@ -1335,7 +1482,10 @@ impl NativeResources {
 
     /// Replace allocation contents after draining replay on the owned context.
     pub fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        if self.persistent_worker_state() == Some(WorkerState::Running) {
+        if matches!(
+            self.persistent_worker_state(),
+            Some(WorkerState::Running | WorkerState::Draining | WorkerState::FailedDrain)
+        ) {
             return Err(invalid(
                 "cannot synchronize primary context while persistent worker is running",
             ));
@@ -1398,6 +1548,9 @@ impl NativeResources {
             }
             for module in self.modules.drain(..).rev() {
                 (self.driver.module_unload)(module);
+            }
+            if let Some(worker) = &self.persistent_worker {
+                worker.invalidate_metrics();
             }
             for (_, allocation) in std::mem::take(&mut self.allocations) {
                 if allocation.nbytes == 0 {

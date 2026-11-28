@@ -112,7 +112,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             owner.reserve(&core).unwrap();
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&archive, &core, &phase, 1).unwrap();
-            owner.prepare_kernels(&archive, &core, &phase).unwrap();
+            owner.prepare_kernels(&archive, &core, &phase, None).unwrap();
             owner.prepare_graphs(&archive, &core, &phase).unwrap();
         }
         let failed_source = std::env::temp_dir().join(format!(
@@ -153,6 +153,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             cache_bytes,
             1,
             resident_scales,
+            true,
         )
         .unwrap();
         assert!(shared.cache_bytes() <= cache_bytes);

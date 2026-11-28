@@ -129,9 +129,12 @@ the checkpoint identifier or any alias, including repository IDs with slashes.
 Unknown names return a JSON 404.
 See [the API reference](../docs/api.md) for discovery fields and generation routes.
 HTTP admission reserves at most `queue_capacity + max_active` requests before
-reading JSON bodies. Admitted requests await a bounded CPU preparation worker;
-each of the `frontend_workers` permits, two by default, prepares one request at
-a time.
+reading JSON bodies. Admitted requests await one of `frontend_workers` CPU
+preparation permits (two by default), so at most `frontend_workers` requests
+prepare concurrently. `frontend_workers` also caps the shared thread budget
+(`min(frontend_workers, available_parallelism(), 16)`) for parallel long-prompt
+tokenization, bounding the helper threads any preparing request can borrow
+alongside its own worker thread.
 `ignition` cores set the queue to four times the concurrency limit, one worker per
 concurrent request, and a body limit of the recipe's per-image byte allowance
 times its image limit plus 32 bytes per context token.
@@ -378,8 +381,9 @@ per-request share of snapshot rows. The global allocator accounts for snapshot
 aliases, guards a later anchor against earlier optional captures, and reclaims
 unused guards for mandatory execution. Only obtainable capture destinations
 introduce prefill cuts. See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
-context capacity. Batched graphs use power-of-two capacities up to the selected
-concurrency rounded up to a power of two.
+context capacity. Batched graphs declare batch capacities in `1..=request_slots`
+(at most 64); Helios enumerates and schedules whatever valid batch capacities
+the loaded core provides rather than requiring a hardcoded bucket list.
 Prefill, decode cohorts, speculative widths, mixed graphs, and prerequisite
 stages compete in that one selection. Full prompt cache hits restore state and
 resume sampling from saved hidden state without replaying prompt tokens. See
@@ -421,7 +425,9 @@ when available. Host delays and queue wait do not enter graph estimates. An
 unmeasured candidate ranks ahead of every measured candidate; unmeasured
 candidates compete among themselves by expected useful value. Both
 unmeasured and stale physical dispatches require an empty queue and completion
-before another submission.
+before another submission. When multiple packed speculative shapes cover a
+`(batch, width)` duration lookup, Helios uses the minimum positive measured
+duration and returns zero only when every matching shape is unmeasured.
 
 Ordinary valid execution earns refresh credit at `0.002 / 0.998` times its
 measured duration, capped at 5 ms. Full credit permits a stale alternative to
@@ -434,11 +440,21 @@ This bounds aggregate refresh expense, not individual stalls; see
 
 Speculative width selection combines this cost with expected prefix survival,
 estimated per request and, on a model without GPU confidence, started from the
-population mean of earlier requests. Complete programs learn from terminal verification and keep
-completed confidence forecasts separate from acceptance outcomes. Ordinary selection uses
-historical means, while a separate 1% raw-time budget funds optimistic
-acceptance probes. Observational weight ages without changing unobserved means;
-width-one rounds still measure cost. See
+population mean of earlier requests. Complete programs learn from terminal
+verification and keep stored confidence forecasts separate from acceptance
+outcomes. When pricing GPU-confidence shapes, stored per-depth forecasts are
+scaled by a request-local aged per-depth verification calibration ratio (seeded
+scale-invariantly with prior weight `2` from a once-per-round population prior
+capped at weight `64`, 128-token half-life, request EWMA cap `32`, clamped to
+`[0, 2]`), and crowded GPU-allocated packed shapes (`B >= 2`, `P < B * W`,
+`depth >= 1`) additionally apply a bounded empirical cross-lane order-statistic
+surplus (from dual 256-entry rolling windows—one for `depth >= 2` curves and a
+dedicated depth-1 ring for `W=2`—with conservative `eff_depth <= depth`
+fallback, excess scaled by `(1 - 1/b) * min(alpha, 1)` and capped at 100% draft
+survival) to capture the GPU allocator's per-step cherry-picking gain.
+Ordinary selection uses calibrated historical means, while a separate 1%
+raw-time budget funds optimistic acceptance probes. Observational weight ages
+without changing unobserved means; width-one rounds still measure cost. See
 [funded acceptance learning](../docs/scheduling-runtime-design.md#funded-acceptance-learning).
 
 Fairness enters selection through per-request service prices. Each resident
@@ -651,7 +667,14 @@ the cache does not alter that staging's consumer fences. Approximate usage count
 requested rows; recency breaks ties, and periodic count decay adapts to workload
 changes. Each server start creates an empty row cache; request gathers populate
 it without persistent cache files. `/metrics` exposes `flare_engram_` gather
-time, disk traffic, cache hits, misses, evictions, occupancy, capacity and bytes.
+time, disk traffic, cache hits, misses, evictions, occupancy, capacity, bytes,
+and advisory lookahead warming counters (`flare_engram_prefetch_rows_loaded_total`
+and `flare_engram_prefetch_errors_total`). When a disk-backed core declares
+per-table `prefetch_buffer` mailboxes and `--no-embedding-table-prefetch` is not
+set, each table reader snapshots next-chunk advisory row IDs before signaling
+`engram_ready` and warms the row cache between synchronous gathers, pinning
+warmed entries with a 1-bit flag until consumed or aged out after one cache
+turnover.
 
 ## Prefix checkpoint policy
 
