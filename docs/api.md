@@ -308,22 +308,22 @@ start. Host prefix-store histograms report lookup cost and retirement:
 `flare_host_cache_estimated_prefill_ns`, and
 `flare_host_cache_retirement_seconds`.
 
-The HTTP histograms observe delivery. `flare_request_e2e_seconds` observes each
-successful generation response once, from admission to the completed response;
-it excludes `/v1/messages/count_tokens` and responses the runtime records as
-cancelled, such as a parallel tool-limit stop. It is observed once per delivered
-response, while the runtime counts one completion per model request, so a
-multi-choice response adds fewer observations than completions, and a stream the
-client abandons before draining adds none. For a stream it is observed when
-delivery completes, which requires the client to drain the body.
-`flare_time_to_first_response_seconds` counts each response that offers answer or
-reasoning text, from admission to that text, once the client reads it; a stream
-that offers text before it fails still records this observation.
-With `flare_request_e2e_seconds`, each response also adds one observation per
-prompt to `flare_request_choices`, the requested choice count `n`, and to
-`flare_request_max_choice_generated_tokens`, the largest generated-token count
-among that prompt's choices. Only `/v1/completions` accepts `n` above one or a
-list of prompts; Flare runs each choice as its own model request.
+The HTTP histograms measure response delivery time and exclude
+`/v1/messages/count_tokens`. `flare_request_e2e_seconds` observes once each
+successful generation response that delivers at least one choice. A stream is
+observed when the client drains its body, so a stream the client abandons adds
+none; a non-streaming response is observed when its body is ready, before the
+client reads it. Flare runs each choice as its own model request and counts one
+completion per choice, so a multi-choice response adds fewer e2e observations
+than completions. Only `/v1/completions` accepts `n` above one or a list of
+prompts. Per prompt, `flare_request_choices` observes the number of delivered
+choices and `flare_request_max_choice_generated_tokens` the largest
+generated-token count among them. A choice the runtime cancels because another
+choice reached the parallel-tool-call limit is not delivered: the runtime counts
+it as cancelled, and it enters neither choice histogram.
+`flare_time_to_first_response_seconds` observes each response that offers answer
+or reasoning text once the client reads that text, including a stream that fails
+after offering it.
 
 The runtime histograms observe requests whose model generation completes
 successfully. `flare_request_queue_seconds` spans model-scheduler arrival to the
@@ -498,7 +498,7 @@ fails.
 | `request_success{finished_reason}` | `stop`: `flare_requests_completed_total` − `flare_requests_output_limited_total`; `length`: `flare_requests_output_limited_total`; `abort`: `flare_requests_cancelled_total`; `error`: `flare_requests_failed_total`; `repetition`: not provided |
 | `admission_rejections{reason}` | `flare_admission_rejections_total{reason}`, with Flare's queue limits as reasons |
 | `iteration_tokens_total` | `flare_model_step_tokens` |
-| `e2e_request_latency_seconds` | `flare_request_e2e_seconds`, from HTTP admission, for successful delivered responses and excluding token counting and tool-limit cancellations |
+| `e2e_request_latency_seconds` | `flare_request_e2e_seconds`, from HTTP admission, for successful responses that deliver at least one choice, excluding token counting |
 | `time_to_first_token_seconds` | `flare_time_to_first_token_seconds`, from model-scheduler arrival; `flare_time_to_first_response_seconds` from HTTP admission to visible text, also recorded when a stream that offered text later fails |
 | `inter_token_latency_seconds` | `flare_inter_token_latency_seconds` |
 | `request_queue_time_seconds`, `request_prefill_time_seconds`, `request_decode_time_seconds`, `request_inference_time_seconds` | `flare_request_queue_seconds`, `flare_request_prefill_seconds`, `flare_request_decode_seconds`, `flare_request_inference_seconds` |
