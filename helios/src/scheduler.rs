@@ -1419,37 +1419,34 @@ impl RequestScheduler {
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
         let mut active_requests = 0;
+        let mut retiring_slots = 0;
+        let mut checkpoint_anchor_guards = 0;
+        let mut inbound = 0;
         let mut request_pages = 0;
         let mut reserved_pages = 0;
-        for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
-            active_requests += 1;
-            request_pages += request.private_pages.len();
-            reserved_pages += request.reserved_pages.len();
+        for slot in &self.slots {
+            retiring_slots += slot.retiring as usize;
+            if let Some(request) = &slot.request {
+                active_requests += 1;
+                checkpoint_anchor_guards += request.anchor_guard.is_some() as usize;
+                inbound += (request.phase == RequestPhase::Inbound) as usize;
+                request_pages += request.private_pages.len();
+                reserved_pages += request.reserved_pages.len();
+            }
         }
         SchedulerStats {
             active_requests,
             free_slots: self.free_slot_count(),
-            retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
+            retiring_slots,
             free_pages: self.free_pages.len(),
             free_snapshots: self.free_snapshots.len(),
-            checkpoint_anchor_guards: self.slots.iter().filter_map(|slot| slot.request.as_ref()).filter(|request| request.anchor_guard.is_some()).count(),
+            checkpoint_anchor_guards,
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
             request_pages: request_pages + cache.request_pinned_pages,
             reserved_pages,
-            inbound_waiting: if self.tickets.is_empty() {
-                0
-            } else {
-                self.slots
-                    .iter()
-                    .filter(|slot| {
-                        slot.request
-                            .as_ref()
-                            .is_some_and(|request| request.phase == RequestPhase::Inbound)
-                    })
-                    .count()
-            },
+            inbound_waiting: if self.tickets.is_empty() { 0 } else { inbound },
             ..self.stats
         }
     }
@@ -1921,7 +1918,7 @@ impl RequestScheduler {
         };
         let request_pin = inbound.is_none();
         if let Some(id) = pinned {
-            self.pin_prefix(id, request_pin)?;
+            if request_pin { self.cache.pin_request(id)? } else { self.cache.pin(id)? }
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1932,7 +1929,7 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                self.unpin_prefix(id, request_pin)?;
+                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1954,7 +1951,7 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.unpin_prefix(id, request_pin)?;
+                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
@@ -2335,23 +2332,6 @@ impl RequestScheduler {
         self.free_pages.extend(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
-        }
-    }
-
-    /// Pins `id` for an active request, or for a host admission ticket's parent.
-    fn pin_prefix(&mut self, id: CheckpointId, request: bool) -> Result<()> {
-        if request {
-            self.cache.pin_request(id)
-        } else {
-            self.cache.pin(id)
-        }
-    }
-
-    fn unpin_prefix(&mut self, id: CheckpointId, request: bool) -> Result<()> {
-        if request {
-            self.cache.unpin_request(id)
-        } else {
-            self.cache.unpin(id)
         }
     }
 
@@ -3602,6 +3582,7 @@ impl RequestScheduler {
             && (publish || request.consumed_tokens > request.admission_reused_tokens
                 || request.generated_tokens > 0);
         let prefix = request.prefix;
+        let failed = request.error_code.is_some();
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
@@ -3632,8 +3613,8 @@ impl RequestScheduler {
         }
         // Release the request pin before the slot is emptied, so a failed release
         // leaves the request inspectable instead of dropping it silently.
-        if let Some(prefix) = self.request(handle)?.prefix {
-            if !publish || self.request(handle)?.error_code.is_some() {
+        if let Some(prefix) = prefix {
+            if !publish || failed {
                 self.record_publication(prefix);
             }
             self.cache.unpin_request(prefix)?;
