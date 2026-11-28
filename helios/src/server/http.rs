@@ -637,7 +637,7 @@ pub(super) async fn start_generation(
         } else {
             Vec::new()
         };
-        // `performance` is Chat-only, and Chat has one choice.
+        // The earliest model step that included any of the response's generations.
         let mut first_scheduled_ns = None;
         if streaming && protocol == Protocol::Chat {
             // Chat has one choice and rejects streamed prompt logprobs, so no
@@ -807,7 +807,7 @@ pub(super) async fn start_generation(
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
-                    first_scheduled_ns = times.first_scheduled_ns;
+                    first_scheduled_ns = first_scheduled_ns.into_iter().chain(times.first_scheduled_ns).min();
                     encoder.record_times(arrival_ns, times, generated_tokens);
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
