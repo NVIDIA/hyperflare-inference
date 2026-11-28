@@ -622,16 +622,24 @@ impl Metrics {
 
     /// Records one successful HTTP generation response delivered `elapsed_ns`
     /// after admission. `generated` holds each choice's generated-token count in
-    /// response order, `choices` consecutive choices per prompt.
-    pub(super) fn response_completed(&self, elapsed_ns: u64, choices: usize, generated: &[u32]) {
+    /// response order, `choices` consecutive choices per prompt, and `None` for a
+    /// choice the runtime cancelled, which happens when another choice reaches the
+    /// parallel-tool-call limit. Cancelled choices enter neither choice histogram,
+    /// and a response without a delivered choice is not observed.
+    pub(super) fn response_completed(&self, elapsed_ns: u64, choices: usize, generated: &[Option<u32>]) {
+        if generated.iter().all(Option::is_none) {
+            return;
+        }
         self.request_e2e.observe(&REQUEST_SECONDS, elapsed_ns);
         for prompt in generated.chunks(choices) {
+            let delivered = prompt.iter().flatten();
+            let Some(&max) = delivered.clone().max() else {
+                continue;
+            };
             self.request_choices
-                .observe(&CHOICE_COUNTS, choices as u64);
-            self.request_max_choice_generated_tokens.observe(
-                &TOKEN_COUNTS,
-                u64::from(prompt.iter().copied().max().unwrap_or(0)),
-            );
+                .observe(&CHOICE_COUNTS, delivered.count() as u64);
+            self.request_max_choice_generated_tokens
+                .observe(&TOKEN_COUNTS, u64::from(max));
         }
     }
 
@@ -1614,7 +1622,7 @@ impl Metrics {
             (
                 &self.request_max_choice_generated_tokens,
                 "request_max_choice_generated_tokens",
-                "Largest generated-token count among the choices of one prompt, for successful HTTP generation responses.",
+                "Largest generated-token count among the delivered choices of one prompt, for successful HTTP generation responses.",
             ),
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
@@ -1622,7 +1630,7 @@ impl Metrics {
         self.request_choices.render(
             &mut text,
             "request_choices",
-            "Requested choices (the n parameter) per prompt, for successful HTTP generation responses.",
+            "Choices (the n parameter) per prompt in successful HTTP generation responses, excluding choices cancelled by the parallel-tool-call limit.",
             &CHOICE_COUNTS,
         );
         self.request_preemptions.render(
@@ -1979,8 +1987,8 @@ mod tests {
     fn response_histograms_count_choices_and_largest_choice_per_prompt() {
         let metrics = Metrics::new(0, 0, 0, 16);
         // Two prompts with two choices each, as a completions batch orders them.
-        metrics.response_completed(300_000_000, 2, &[3, 9, 0, 4]);
-        metrics.response_completed(300_000_000, 1, &[7]);
+        metrics.response_completed(300_000_000, 2, &[Some(3), Some(9), Some(0), Some(4)]);
+        metrics.response_completed(300_000_000, 1, &[Some(7)]);
         let text = metrics.render();
         for expected in [
             "flare_request_e2e_seconds_count 2",
@@ -1989,6 +1997,71 @@ mod tests {
             "flare_request_choices_sum 5",
             "flare_request_max_choice_generated_tokens_count 3",
             "flare_request_max_choice_generated_tokens_sum 20",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_histograms_exclude_choices_cancelled_by_the_tool_call_limit() {
+        use crate::output::{Event, Termination};
+        use crate::server::inference::{Tool, ToolChoice};
+        use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+        let tool = Tool {
+            name: "lookup".into(),
+            namespace: None,
+            description: String::new(),
+            parameters: serde_json::json!({"type":"object"}),
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        };
+        // One prompt with two choices and parallel tool calls disabled.
+        let mut encoder = Encoder::new(
+            Protocol::Completions,
+            "test".into(),
+            "model".into(),
+            1,
+            2,
+            vec![PromptUsage { tokens: 17, image_tokens: 0 }],
+            vec![tool],
+            ToolChoice::Auto,
+            false,
+            true,
+            serde_json::json!({}),
+        );
+        let call = |id: &str| {
+            [
+                Event::ToolBegin { index: 0, name: "lookup".into(), id: Some(id.into()) },
+                Event::ToolArguments { index: 0, text: "{}".into() },
+                Event::ToolEnd { index: 0 },
+            ]
+        };
+        encoder
+            .apply(0, [call("call_1"), call("call_2")].concat())
+            .unwrap();
+        assert!(encoder.tool_limit_reached);
+        // The runtime completes choice 1 at EOS and cancels choice 0, whose second
+        // tool call reached the limit.
+        encoder.finish(1, Termination::Eos, 5, 0, None).unwrap();
+        encoder.finish(0, Termination::Cancelled, 9, 0, None).unwrap();
+        let generated = encoder.choice_generated_tokens();
+        assert_eq!(generated, [None, Some(5)]);
+        let metrics = Metrics::new(0, 0, 0, 16);
+        metrics.response_completed(300_000_000, 2, &generated);
+        // A response whose only choice was cancelled delivers nothing.
+        metrics.response_completed(300_000_000, 1, &[None]);
+        let text = metrics.render();
+        for expected in [
+            "flare_request_e2e_seconds_count 1",
+            "flare_request_choices_bucket{le=\"1\"} 1",
+            "flare_request_choices_count 1",
+            "flare_request_max_choice_generated_tokens_count 1",
+            "flare_request_max_choice_generated_tokens_sum 5",
         ] {
             assert!(
                 text.contains(&format!("\n{expected}\n")),
