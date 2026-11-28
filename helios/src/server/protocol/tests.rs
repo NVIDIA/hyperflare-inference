@@ -3133,13 +3133,10 @@ fn metered(protocol: Protocol, prompts: usize, choices: usize, include_usage: bo
     )
 }
 
-/// Feed one generation that reasons and then answers, then finish it, returning
-/// every frame.
+/// Feed one answer of four generated tokens, then finish it, returning every frame.
 fn metered_generation(encoder: &mut Encoder, times: crate::server::metrics::RequestTimes) -> Vec<crate::server::protocol::Frame> {
     let mut frames = encoder.start();
-    frames.extend(encoder.apply(0, vec![Event::Reasoning("think".into())]).unwrap());
-    frames.extend(encoder.apply(0, vec![Event::Content(String::new()), Event::Content("answer".into())]).unwrap());
-    frames.extend(encoder.apply(0, vec![Event::Content(" more".into())]).unwrap());
+    frames.extend(encoder.apply(0, vec![Event::Content("answer".into())]).unwrap());
     encoder.record_times(1_000_000, times, 4);
     frames.extend(encoder.finish(0, Termination::Eos, 4, 0, None).unwrap());
     frames
@@ -3165,15 +3162,15 @@ fn per_request_metrics_follow_vllm_placement_and_null_rules() {
         Value::Object(keys.into_iter().map(String::from).zip(values).collect())
     };
     let expected = object([json!(7.0), Value::Null, json!(30.0), json!(2.0), json!(10.0), json!(4e9 / 37e6)]);
-    let carriers = |frames: &[crate::server::protocol::Frame]| {
+    fn carriers(frames: &[crate::server::protocol::Frame]) -> Vec<(&Value, &Value)> {
         frames
             .iter()
             .filter_map(|frame| {
-                frame.data.get("metrics").or_else(|| frame.data.get("response")?.get("metrics"))
-                    .map(|metrics| (frame.data.clone(), metrics.clone()))
+                let metrics = frame.data.get("metrics").or_else(|| frame.data.get("response")?.get("metrics"))?;
+                Some((&frame.data, metrics))
             })
-            .collect::<Vec<_>>()
-    };
+            .collect()
+    }
     for protocol in [Protocol::Chat, Protocol::Completions, Protocol::Responses] {
         // A stream carries the object on its final usage chunk or terminal response.
         let mut encoder = metered(protocol, 1, 1, true);
@@ -3181,8 +3178,8 @@ fn per_request_metrics_follow_vllm_placement_and_null_rules() {
         let frames = metered_generation(&mut encoder, times);
         let carried = carriers(&frames);
         assert_eq!(carried.len(), 1, "{protocol:?}");
-        let (frame, metrics) = &carried[0];
-        assert_eq!(metrics, &expected, "{protocol:?}");
+        let (frame, metrics) = carried[0];
+        assert_eq!(*metrics, expected, "{protocol:?}");
         if protocol == Protocol::Responses {
             assert_eq!(frame["type"], "response.completed");
         } else {
