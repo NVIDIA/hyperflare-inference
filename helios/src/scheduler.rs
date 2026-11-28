@@ -128,9 +128,9 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
-    /// Distinct KV pages active requests reference: private pages plus their pinned prefix-checkpoint pages.
+    /// Distinct KV pages requests owning a model slot reference: private pages plus their pinned prefix-checkpoint pages.
     pub request_pages: usize,
-    /// KV pages reserved for active requests' growth and not yet written.
+    /// KV pages set aside for those requests' growth that no request holds a page for yet.
     pub reserved_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,

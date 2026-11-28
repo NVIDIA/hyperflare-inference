@@ -161,12 +161,10 @@ offload, and async-transfer series. Key invariants:
 model slot reference: their private pages plus the tail pages of the prefix
 checkpoints they pin, each page counted once even when several requests
 reference it. It is not disjoint from `flare_cached_kv_pages`: a pinned
-checkpoint stays published, so its tail pages count in both gauges. Neither
-gauge counts pages draining after a request retires, or a restore ticket's
-in-flight pages. `flare_reserved_kv_pages` counts pages reserved for those
-requests' growth that are neither free, cached, nor written yet. The worker
-publishes both when a scheduler pass makes progress, and again at startup and
-after the shutdown drain; a scrape reads the last published values.
+checkpoint stays published, so its tail pages count in both gauges.
+`flare_reserved_kv_pages` counts pages set aside for those requests' growth
+that no request holds a page for yet, and which are not counted in
+`flare_cached_kv_pages`.
 `(flare_request_kv_pages + flare_reserved_kv_pages)` over
 `flare_total_kv_pages` is the share comparable to vLLM's `kv_cache_usage_perc`;
 idle cached prefixes and snapshot backing pages are outside it.

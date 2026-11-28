@@ -1360,12 +1360,12 @@ impl Metrics {
             ),
             (
                 "request_kv_pages",
-                "Distinct KV pages referenced by active requests: private pages plus pinned prefix-checkpoint pages, each counted once.",
+                "Distinct KV pages referenced by requests owning a model slot: private pages plus pinned prefix-checkpoint pages, each counted once.",
                 &self.request_pages,
             ),
             (
                 "reserved_kv_pages",
-                "KV pages reserved for active requests' growth and not yet written.",
+                "KV pages set aside for the growth of requests owning a model slot that no request holds a page for yet, and which are not counted in flare_cached_kv_pages.",
                 &self.reserved_pages,
             ),
             (
