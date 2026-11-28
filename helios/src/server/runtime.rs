@@ -2776,9 +2776,7 @@ impl<'a> Worker<'a> {
         }
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
-            // Decode moves request and reserved page counts without moving cache
-            // resources; zeroing them keeps deferred host copy-outs keyed on the
-            // cache state they actually depend on.
+            // Decode moves the page counts without moving cache resources.
             scheduler: crate::scheduler::SchedulerStats {
                 request_pages: 0,
                 reserved_pages: 0,
