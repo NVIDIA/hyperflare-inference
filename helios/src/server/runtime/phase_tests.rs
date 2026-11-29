@@ -611,6 +611,35 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
 }
 
 #[test]
+fn a_forced_reasoning_close_without_a_later_step_records_no_decode() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0], 1);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 1));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let mut sequence = 0;
+    // One prefill step commits the only generated token; the budget then forces
+    // the reasoning close, which counts a second token without running a step.
+    budget_pass(&mut worker, &mut sequence, &[1]);
+    assert_eq!(
+        budget_events(&mut generation),
+        (vec![1, 4], vec![(1, 2, "length")], vec![])
+    );
+    assert_eq!(fixture.metrics.snapshot(false).reasoning_budget_cuts, 1);
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_decode_seconds_count 0\n",
+        "\nflare_time_per_output_token_seconds_count 0\n",
+        "\nflare_inter_token_latency_seconds_count 0\n",
+        "\nflare_request_generated_tokens_sum 2\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+}
+
+#[test]
 fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
     let mut fixture = Fixture::new();
     fixture.config.speculative_widths = vec![1, 4];
@@ -3724,6 +3753,96 @@ fn an_idle_worker_holds_a_pending_pool_lookup_until_answer_or_deadline() {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn requeued_request_reports_queue_time_through_its_readmission() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
+    worker.enqueue(vec![incoming]);
+    let hit = host_hit(worker.pending[0].pool_plan.as_ref().unwrap().history(), 70);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+
+    // The discarded Init step stamps the first scheduled instant for a request
+    // that generates no token; the late host answer then requeues it.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    let discarded = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .expect("a scheduled step stamps the first scheduled instant");
+    complete_pool_answer(&mut worker, 0, hit.key);
+    fake_store(&mut worker).hit = Some(hit);
+    let (step, progress) = worker.plan().unwrap();
+    assert!(step.is_none() && progress);
+    assert_eq!(
+        worker.parked.front().unwrap().0.record.times.first_scheduled_ns,
+        None,
+        "requeueing clears the discarded step's scheduled instant"
+    );
+
+    // Readmission waits for the host restore; the Restore step that consumes it
+    // stamps a new first scheduled instant, so the wait is queue time.
+    let _ = worker.admit().unwrap();
+    let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: ticket.key,
+            result: Ok(1 << 20),
+        });
+    worker.service_store().unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    advance(&mut worker, GraphKind::Restore, 2, None);
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let restamped = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .unwrap();
+    assert!(restamped >= discarded + 1_000_000);
+
+    advance(&mut worker, GraphKind::Resume, 3, Some(1));
+    advance(&mut worker, GraphKind::Decode, 4, Some(2));
+    let step = planned(&mut worker, GraphKind::Decode, 5);
+    let mut frame = completion(&worker, &step, 5, Some(fixture.config.eos_token_ids[0]));
+    frame.records[handle.slot as usize].status = 2;
+    worker.complete(GraphKind::Decode, frame).unwrap();
+    worker.publish().unwrap();
+    assert!(worker.scheduler.request(handle).is_err());
+
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_queue_seconds_count 1\n",
+        "\nflare_request_prefill_seconds_count 1\n",
+        "\nflare_request_inference_seconds_count 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    let queue: f64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("flare_request_queue_seconds_sum "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        queue >= 0.001,
+        "queue time {queue}s must cover the wait after the discarded step"
+    );
 }
 
 #[test]

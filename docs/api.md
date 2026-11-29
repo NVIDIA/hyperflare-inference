@@ -319,9 +319,10 @@ completion per choice, so a multi-choice response adds fewer e2e observations
 than completions. Only `/v1/completions` accepts `n` above one or a list of
 prompts. Per prompt, `flare_request_choices` observes the number of delivered
 choices and `flare_request_max_choice_generated_tokens` the largest
-generated-token count among them. A choice the runtime cancels because another
-choice reached the parallel-tool-call limit is not delivered: the runtime counts
-it as cancelled, and it enters neither choice histogram.
+generated-token count among them. A choice stopped at the
+`parallel_tool_calls: false` tool limit is not delivered, including a choice
+whose generation completed naturally before the limit stopped delivery: the
+encoder counts it as cancelled, and it enters neither choice histogram.
 `flare_time_to_first_response_seconds` observes each response that offers answer
 or reasoning text once the client reads that text, including a stream that fails
 after offering it.
@@ -330,14 +331,21 @@ The runtime histograms observe only requests whose model generation completes
 successfully. Cancelled and failed requests enter none of them; apart from
 counters, the only series that can observe such a request is
 `flare_time_to_first_response_seconds`, and only when text was offered before
-the failure. The first model step that includes a request, which ends the queue
-interval and starts the prefill and inference intervals, can be an
-initialization or vision step, so `flare_request_prefill_seconds` includes
-initialization time; a request that reached no such step records no queue
-observation. A completion that committed no generated token increments
+the failure. The first model step that includes a request ends the queue interval
+and starts the prefill and inference intervals; it can be an initialization,
+restore, or vision step, so `flare_request_prefill_seconds` includes
+cache-initialization and host-restore time. A request that reached no such step
+records no queue observation. A request requeued before it generated a token
+clears that instant: the wait through its park and readmission counts as queue
+time, and the next executing step stamps the intervals again. A late host-cache
+answer that requeues a request before its initialization or restore step
+therefore counts the wait for the restore as queue time rather than prefill
+time. A completion that committed no generated token increments
 `flare_requests_completed_total` and enters only the token-count and preemption
-histograms. `flare_request_decode_seconds` and
-`flare_time_per_output_token_seconds` require at least two generated tokens.
+histograms.
+`flare_request_decode_seconds` and `flare_time_per_output_token_seconds` require
+a committing step after the first token; a token that only a forced reasoning
+close added, without such a step, records neither.
 The decode time and time per output token of a preempted request, and its
 inter-token interval that spans the preemption, include the wait for readmission.
 A speculative round committing several tokens is one inter-token observation,
@@ -360,11 +368,15 @@ waiting there for readmission after a preemption, a reasoning budget cut, or a
 host-store restore that failed or was retried; neither includes admitted
 requests waiting for a host restore, which `flare_host_cache_inbound_waiting`
 counts among `flare_active_requests`. `flare_admission_rejections_total{reason}`
-counts generation requests refused because a queue limit was full: `http_slots`
-when the HTTP admission slots, one per generated choice, are all reserved (HTTP
-429), and `generation_capacity` or `request_queue` when the runtime's generation
-capacity or the channel into the model worker is full. Paused admission and an
-unavailable runtime return HTTP 503 and are not counted.
+counts HTTP requests refused because a queue limit was full. `http_slots`
+counts requests refused with HTTP 429 because the HTTP admission slots, one per
+generated choice, are all reserved; the admission middleware wraps
+`/v1/chat/completions`, `/v1/completions`, `/v1/messages`,
+`/v1/messages/count_tokens`, `/v1/responses`, `/v1/systemone`, and
+`/v1/decisions`, so a 429 from any of those routes counts.
+`generation_capacity` and `request_queue` count generation requests when the
+runtime's generation capacity or the channel into the model worker is full.
+Paused admission and an unavailable runtime return HTTP 503 and are not counted.
 `flare_model_step_tokens` observes, for every completed prefill, resume, decode,
 speculative, or mixed graph, the prompt tokens it computed plus the generated
 tokens it committed; rejected draft positions and padding are excluded,
@@ -461,50 +473,6 @@ draft-prefix length, including zero-draft rounds, rather than graph width or bat
 capacity. For packed speculation, completion records report the prefixes allocated
 on the GPU before target verification. Prefill, resume sampling, inactive padding,
 failed lanes, and terminal rounds without progress do not enter this average.
-
-### Correspondence with vLLM metrics
-
-Flare exports no `vllm:` names. The table gives the Flare series that measure
-each metric in vLLM's production metric list, named here without the `vllm:`
-prefix, and the metrics Flare does not provide. The list is the
-[vLLM metrics documentation](https://docs.vllm.ai/en/latest/usage/metrics/) as
-checked on 2026-11-27; later vLLM releases can add or rename metrics. Flare's
-request histograms cover successful completions, where vLLM's also observe failed
-and cancelled requests; only `flare_time_to_first_response_seconds` can observe a
-response that later fails.
-
-| vLLM metric | Flare series |
-| --- | --- |
-| `num_requests_running` | `flare_active_requests`, which includes admitted requests waiting for a host restore (`flare_host_cache_inbound_waiting`) |
-| `num_requests_waiting` | `flare_pending_requests` + `flare_parked_requests` |
-| `num_requests_waiting_by_reason` | No capacity or deferred split; `flare_pending_requests` (first admission) and `flare_parked_requests` (readmission) |
-| `num_requests_kv_fetch_by_stage` | `flare_host_cache_inbound_waiting` and `flare_host_cache_inbound_in_flight` |
-| `kv_cache_usage_perc` | Not provided as one ratio; `flare_free_kv_pages`, `flare_cached_kv_pages`, and `flare_total_kv_pages` bound it |
-| `prompt_tokens`, `prompt_tokens_by_source` | `flare_prefill_tokens_total` (computed, including recomputation after preemption), `flare_cache_reused_tokens_total` (GPU), `flare_host_cache_reused_tokens_total` (host) |
-| `prompt_tokens_cached`, `prompt_tokens_cached_by_source` | `flare_cache_reused_tokens_total` (device) + `flare_host_cache_reused_tokens_total` (host DRAM, disk, or shared pool) |
-| `prefix_cache_queries`, `prefix_cache_hits` | `flare_cache_lookup_tokens_total`, `flare_cache_reused_tokens_total`; both include readmissions |
-| `external_prefix_cache_queries`, `external_prefix_cache_hits` | `flare_host_cache_lookups_total` (lookups, not tokens), `flare_host_cache_reused_tokens_total` |
-| `mm_cache_queries`, `mm_cache_hits` | `flare_input_cache_payload_hits_total` + `flare_input_cache_payload_misses_total`, `flare_input_cache_payload_hits_total` |
-| `generation_tokens` | `flare_generated_tokens_total` |
-| `num_preemptions` | `flare_preemptions_total` |
-| `request_success{finished_reason}` | `stop`: `flare_requests_completed_total` − `flare_requests_output_limited_total`; `length`: `flare_requests_output_limited_total`; `abort`: `flare_requests_cancelled_total`; `error`: `flare_requests_failed_total`; `repetition`: not provided |
-| `admission_rejections{reason}` | `flare_admission_rejections_total{reason}`, with Flare's queue limits as reasons |
-| `iteration_tokens_total` | `flare_model_step_tokens` |
-| `e2e_request_latency_seconds` | `flare_request_e2e_seconds`, from HTTP admission, for successful responses that deliver at least one choice, excluding token counting |
-| `time_to_first_token_seconds` | `flare_time_to_first_token_seconds`, from model-scheduler arrival; `flare_time_to_first_response_seconds` from HTTP admission to visible text, also recorded when a stream that offered text later fails |
-| `inter_token_latency_seconds` | `flare_inter_token_latency_seconds` |
-| `request_queue_time_seconds`, `request_prefill_time_seconds`, `request_decode_time_seconds`, `request_inference_time_seconds` | `flare_request_queue_seconds`, `flare_request_prefill_seconds`, `flare_request_decode_seconds`, `flare_request_inference_seconds` |
-| `request_time_per_output_token_seconds` | `flare_time_per_output_token_seconds` |
-| `request_prompt_tokens`, `request_generation_tokens`, `request_prefill_kv_computed_tokens` | `flare_request_prompt_tokens`, `flare_request_generated_tokens`, `flare_request_prefill_computed_tokens` |
-| `request_params_max_tokens`, `request_params_n`, `request_max_num_generation_tokens` | `flare_request_max_tokens`, `flare_request_choices`, `flare_request_max_choice_generated_tokens` |
-| `request_num_preemptions` | `flare_request_preemptions` |
-| `spec_decode_num_drafts`, `spec_decode_num_draft_tokens`, `spec_decode_num_accepted_tokens` | `flare_draft_request_rounds_total`, `flare_verification_draft_tokens_total`, `flare_accepted_draft_tokens_total` |
-| `spec_decode_num_verified_tokens_per_pos`, `spec_decode_num_accepted_tokens_per_pos`, `spec_decode_num_verified_tokens` | `flare_speculative_drafts_total{depth,source,outcome}` with `outcome` `offered` or `accepted`, summed over `source` (and over `depth` for the total) |
-| `corrupted_requests` | Not provided: Flare does not inspect logits for NaN values |
-| `kv_block_lifetime_seconds`, `kv_block_idle_before_evict_seconds`, `kv_block_reuse_gap_seconds` | Not provided: Flare does not sample KV page residency |
-| `estimated_flops_per_gpu_total`, `estimated_read_bytes_per_gpu_total`, `estimated_write_bytes_per_gpu_total` | Not provided; `flare_decode_weight_bytes` gives the weight bytes one decode step reads per request |
-| `lora_requests_info`, `watermark_requests`, `engine_sleep_state` | Not provided: Flare has no LoRA adapters, output watermarking, or sleep mode |
-| KV connector metrics (`nixl_*`, `hisparse_*`, `simple_kv_offload_*`) | Not provided: Flare has no KV connectors; `flare_host_cache_*` series report its host prefix store |
 
 ## Conversation and tool semantics
 

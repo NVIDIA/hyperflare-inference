@@ -299,16 +299,15 @@ impl<const N: usize> Histogram<N> {
         self.sum.fetch_add(value, Ordering::Relaxed);
     }
 
-    /// Adds the observations of `other`, which shares this histogram's buckets.
-    fn absorb(&self, other: &Self) {
-        for (count, added) in self.counts.iter().zip(&other.counts) {
-            let added = added.load(Ordering::Relaxed);
-            if added != 0 {
-                count.fetch_add(added, Ordering::Relaxed);
+    /// Adds a plain store of bucket counts and their sum, which shares this
+    /// histogram's buckets.
+    fn absorb(&self, counts: &[u32; N], sum: u64) {
+        for (count, added) in self.counts.iter().zip(counts) {
+            if *added != 0 {
+                count.fetch_add(u64::from(*added), Ordering::Relaxed);
             }
         }
-        self.sum
-            .fetch_add(other.sum.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.sum.fetch_add(sum, Ordering::Relaxed);
     }
 
     pub(super) fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
@@ -346,6 +345,28 @@ pub(super) struct RequestTimes {
     pub last_token_ns: u64,
 }
 
+/// Inter-token intervals accumulated for one request, in bucket counts and the
+/// summed interval in nanoseconds. The worker thread owns the record until the
+/// request completes, so this store uses no atomics; [`Metrics::request_completed`]
+/// merges it into `inter_token_latency` through the same buckets.
+#[derive(Default)]
+struct InterTokenIntervals {
+    counts: [u32; 19],
+    sum: u64,
+}
+
+impl InterTokenIntervals {
+    fn observe(&mut self, value: u64) {
+        let index = TOKEN_SECONDS
+            .bounds
+            .iter()
+            .position(|bound| value <= *bound)
+            .unwrap_or(self.counts.len() - 1);
+        self.counts[index] += 1;
+        self.sum += value;
+    }
+}
+
 /// Values a request accumulates for the completion histograms. The record moves
 /// with the request through preemption and readmission and is observed once, by
 /// [`Metrics::request_completed`], only if the request completes successfully.
@@ -359,7 +380,7 @@ pub(super) struct RequestRecord {
     pub preemptions: u32,
     /// Intervals between successive model steps that committed generated tokens
     /// for the request, merged into the server histogram on completion.
-    inter_token: Histogram<19>,
+    inter_token: InterTokenIntervals,
 }
 
 impl RequestRecord {
@@ -368,10 +389,8 @@ impl RequestRecord {
     /// one inter-token interval, however many tokens the step committed.
     pub(super) fn tokens_committed(&mut self, now_ns: u64) {
         if self.times.first_token_ns.is_some() {
-            self.inter_token.observe(
-                &TOKEN_SECONDS,
-                now_ns.saturating_sub(self.times.last_token_ns),
-            );
+            self.inter_token
+                .observe(now_ns.saturating_sub(self.times.last_token_ns));
         } else {
             self.times.first_token_ns = Some(now_ns);
         }
@@ -603,7 +622,8 @@ impl Metrics {
         }
         self.request_preemptions
             .observe(&PREEMPTION_COUNTS, u64::from(record.preemptions));
-        self.inter_token_latency.absorb(&record.inter_token);
+        self.inter_token_latency
+            .absorb(&record.inter_token.counts, record.inter_token.sum);
         if let Some(first) = times.first_token_ns {
             self.time_to_first_token
                 .observe(&REQUEST_SECONDS, first.saturating_sub(arrival_ns));
@@ -620,10 +640,12 @@ impl Metrics {
                 );
             }
         }
+        // Decode time covers steps after the first committing one; a token that
+        // only a forced reasoning close added has no step and no decode interval.
         if let Some(first) = times.first_token_ns
-            && generated_tokens > 1
+            && times.last_token_ns > first
         {
-            let decode = times.last_token_ns.saturating_sub(first);
+            let decode = times.last_token_ns - first;
             self.request_decode.observe(&REQUEST_SECONDS, decode);
             self.time_per_output_token.observe(
                 &TOKEN_SECONDS,
@@ -1569,7 +1591,7 @@ impl Metrics {
             (
                 &self.request_queue,
                 "request_queue_seconds",
-                "Model-scheduler arrival to the first model step that includes the request, for completed requests.",
+                "Model-scheduler arrival to the first model step that includes the request after any requeue before token generation, for completed requests.",
             ),
             (
                 &self.request_prefill,
@@ -1579,7 +1601,7 @@ impl Metrics {
             (
                 &self.request_decode,
                 "request_decode_seconds",
-                "First to last committed generated token, for completed requests with at least two generated tokens.",
+                "First to last committed generated token, for completed requests whose first token was followed by another committing step.",
             ),
             (
                 &self.request_inference,
@@ -1603,7 +1625,7 @@ impl Metrics {
             (
                 &self.time_per_output_token,
                 "time_per_output_token_seconds",
-                "Decode time divided by generated tokens after the first, for completed requests with at least two generated tokens.",
+                "Decode time divided by generated tokens after the first, for completed requests whose first token was followed by another committing step.",
             ),
             (
                 &self.inter_token_latency,
@@ -2001,6 +2023,76 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn a_token_without_a_following_committing_step_records_no_decode() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        record.times.first_scheduled_ns = Some(1_000_000_000);
+        // One model step commits the first token; a host-forced reasoning close
+        // then counts a second token without running a step.
+        record.tokens_committed(1_500_000_000);
+        metrics.request_completed(
+            900_000_000,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 10,
+                reused_prompt_tokens: 0,
+                generated_tokens: 2,
+                output_limit: false,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_count 0",
+            "flare_time_per_output_token_seconds_count 0",
+            "flare_inter_token_latency_seconds_count 0",
+            "flare_time_to_first_token_seconds_count 1",
+            "flare_request_inference_seconds_count 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_request_inter_token_buckets_match_direct_observation() {
+        let intervals = [750_000u64, 3_000_000, 60_000_000, 900_000_000, 5_000_000_000];
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        let mut now = 1_000_000_000u64;
+        record.tokens_committed(now);
+        for interval in intervals {
+            now += interval;
+            record.tokens_committed(now);
+        }
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 1,
+                reused_prompt_tokens: 0,
+                generated_tokens: intervals.len() as u32 + 1,
+                output_limit: false,
+            },
+        );
+        let direct = Metrics::new(0, 0, 0, 16);
+        for interval in intervals {
+            direct.inter_token_latency.observe(&TOKEN_SECONDS, interval);
+        }
+        let section = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("flare_inter_token_latency_seconds"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let absorbed_text = metrics.render();
+        assert_eq!(section(&absorbed_text), section(&direct.render()));
+        assert!(absorbed_text.contains("flare_inter_token_latency_seconds_count 5"));
+        assert!(absorbed_text.contains("flare_inter_token_latency_seconds_sum 5.96375"));
     }
 
     #[test]
