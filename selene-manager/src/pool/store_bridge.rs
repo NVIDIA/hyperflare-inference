@@ -409,6 +409,15 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
+        if m.packed.is_some() && descriptor.ranks.len() >= 2 {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "packed storage is not supported for multi-process puts",
+            );
+            return Ok(());
+        }
         let next_child = match m
             .next_child
             .as_ref()

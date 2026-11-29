@@ -203,6 +203,40 @@ impl<L> Index<L> {
     }
 
     /// Drop a node's row, keeping its pages; reports the change.
+    /// Detach an existing node from its current parent and make it a root with `tail_pages`.
+    pub fn reparent_to_root(&mut self, key: &PrefixKey, tail_pages: usize) {
+        let (old_parent, was_ready) = self
+            .nodes
+            .get(key)
+            .map(|node| (node.parent, node.ready))
+            .unwrap_or((None, false));
+        if let Some(parent_key) = old_parent
+            && let Some(parent) = self.nodes.get_mut(&parent_key)
+        {
+            parent.children.retain(|child| child != key);
+            if was_ready {
+                parent.ready_children = parent.ready_children.saturating_sub(1);
+            }
+        }
+        let mut stack = Vec::new();
+        if let Some(node) = self.nodes.get_mut(key) {
+            node.parent = None;
+            node.tail_pages = tail_pages;
+            node.chain_depth = 1;
+            for &child in &node.children {
+                stack.push((child, 2usize));
+            }
+        }
+        while let Some((child_key, depth)) = stack.pop() {
+            if let Some(child) = self.nodes.get_mut(&child_key) {
+                child.chain_depth = depth;
+                for &grandchild in &child.children {
+                    stack.push((grandchild, depth + 1));
+                }
+            }
+        }
+    }
+
     pub fn drop_row(&mut self, key: &PrefixKey) {
         if let Some(node) = self.nodes.get_mut(key)
             && node.row
@@ -1409,5 +1443,21 @@ mod tests {
         tree.swept = None;
         let swept = tree.expired(|node| !node.pinned());
         assert_eq!(swept, [back]);
+    }
+
+    #[test]
+    fn reparent_to_root_detaches_old_parent_and_updates_tail_pages() {
+        let mut tree = Index::new(64);
+        let h = history(192);
+        insert(&mut tree, &h, 64, None);
+        insert(&mut tree, &h, 128, Some(64));
+        let p = h.key_at(64).unwrap();
+        let c = h.key_at(128).unwrap();
+        assert_eq!(tree.node(&p).unwrap().children(), 1);
+        tree.reparent_to_root(&c, 2);
+        assert_eq!(tree.node(&p).unwrap().children(), 0);
+        assert_eq!(tree.node(&c).unwrap().parent, None);
+        assert_eq!(tree.node(&c).unwrap().tail_pages, 2);
+        assert_eq!(tree.node(&c).unwrap().chain_depth, 1);
     }
 }

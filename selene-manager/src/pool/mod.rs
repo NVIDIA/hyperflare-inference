@@ -210,10 +210,14 @@ pub fn validate_scope(scope: Option<&v2::Scope>, pool_name: &str) -> Option<Vali
     let identity: [u8; 32] = scope.model_identity.as_slice().try_into().ok()?;
     let fingerprint: [u8; 16] = scope.layout_fingerprint.as_slice().try_into().ok()?;
     let geometry = scope.geometry.as_ref()?;
+    const MAX_RECORD_BYTES: u64 = 1 << 40;
     if geometry.page_tokens == 0
         || geometry.ranks.is_empty()
+        || geometry.ranks.len() > 64
         || geometry.page_record_bytes == 0
         || geometry.row_record_bytes == 0
+        || geometry.page_record_bytes > MAX_RECORD_BYTES
+        || geometry.row_record_bytes > MAX_RECORD_BYTES
         || geometry.page_record_bytes % 4096 != 0
         || geometry.row_record_bytes % 4096 != 0
     {
@@ -294,5 +298,40 @@ mod tests {
         assert!(entry_from(&wire_entry(128, 1, Some((0, 2)))).is_err());
         assert!(entry_from(&wire_entry(128, 1, Some((64, 2)))).is_ok());
         assert!(entry_from(&wire_entry(128, 1, None)).is_ok());
+    }
+
+    #[test]
+    fn validate_scope_rejects_more_than_64_ranks_and_oversize_records() {
+        let rank = v2::RankPlanes {
+            plane_bytes: vec![4096],
+            row_bytes: 4096,
+        };
+        let scope_65 = v2::Scope {
+            model_identity: vec![1; 32],
+            layout_fingerprint: vec![2; 16],
+            geometry: Some(v2::Geometry {
+                page_tokens: 64,
+                ranks: vec![rank.clone(); 65],
+                page_record_bytes: 65 * 4096,
+                row_record_bytes: 65 * 4096,
+            }),
+        };
+        assert!(validate_scope(Some(&scope_65), "pool").is_none());
+
+        let huge_rank = v2::RankPlanes {
+            plane_bytes: vec![1u64 << 62],
+            row_bytes: 4096,
+        };
+        let scope_huge = v2::Scope {
+            model_identity: vec![1; 32],
+            layout_fingerprint: vec![2; 16],
+            geometry: Some(v2::Geometry {
+                page_tokens: 64,
+                ranks: vec![huge_rank],
+                page_record_bytes: 1u64 << 62,
+                row_record_bytes: 4096,
+            }),
+        };
+        assert!(validate_scope(Some(&scope_huge), "pool").is_none());
     }
 }

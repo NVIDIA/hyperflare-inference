@@ -1158,7 +1158,34 @@ impl Core {
         {
             return bad(self, v2::ClaimReason::CopyError);
         }
+        // Bound untrusted PinAck pages before planning windows to prevent OOM allocation.
+        let descriptor = self
+            .sessions
+            .get(&claim.requester_sid)
+            .and_then(|s| self.scopes.get(&s.scope))
+            .map(|s| s.valid.descriptor.clone());
+        let Some(descriptor) = descriptor else {
+            return bad(self, v2::ClaimReason::RequesterLost);
+        };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
+        if any_packed && descriptor.ranks.len() >= 2 {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
+        if !any_packed && claim.retained {
+            let Some(raw_total) = pages
+                .checked_mul(claim.page_bytes)
+                .and_then(|b| b.checked_add(if claim.want_row { claim.row_bytes } else { 0 }))
+            else {
+                return bad(self, v2::ClaimReason::NoWindows);
+            };
+            if raw_total > claim.reserved_bytes {
+                return bad(self, v2::ClaimReason::NoWindows);
+            }
+        }
+        let max_pages = claim.endpoint.consumed_tokens / descriptor.page_tokens;
+        if pages > max_pages {
+            return bad(self, v2::ClaimReason::CopyError);
+        }
         let planned: Vec<(PlannedWindow, Option<v2::PackedWindow>)> = if any_packed {
             let Some(session) = self.sessions.get(&claim.requester_sid) else {
                 return bad(self, v2::ClaimReason::RequesterLost);
@@ -2101,25 +2128,32 @@ impl Core {
     // ------------------------------------------------------------------ rank agents
 
     /// An agent attested that it drained one transfer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn agent_fence(&mut self, agent: ProcKey, kind: i32, id: u64, party: Party) {
+        self.agent_fence_by_id(None, agent, kind, id, party);
+    }
+
+    pub(super) fn agent_fence_by_id(
+        &mut self,
+        aid: Option<u64>,
+        agent: ProcKey,
+        kind: i32,
+        id: u64,
+        party: Party,
+    ) {
         use v2::rank_fence::Kind;
-        let key = match Kind::try_from(kind) {
-            Ok(Kind::Claim) => {
-                // The claim is named by rank 0's id; the agent's instance is its rank 0's.
-                let rank0 = self
-                    .agents
+        let rank0 = aid
+            .and_then(|aid| self.agents.get(&aid).map(|a| a.rank0))
+            .or_else(|| {
+                self.agents
                     .values()
                     .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
-                rank0.map(|nonce| (agent.0, nonce, id))
-            }
+                    .map(|a| a.rank0)
+            });
+        let key = match Kind::try_from(kind) {
+            Ok(Kind::Claim) => rank0.map(|nonce| (agent.0, nonce, id)),
             Ok(Kind::Export) => self.exports.get(&id).copied(),
             Ok(Kind::Put) => {
-                let rank0 = self
-                    .agents
-                    .values()
-                    .find(|a| a.proc() == agent)
-                    .map(|a| a.rank0);
                 if let Some(nonce) = rank0 {
                     self.put_agent_fence((agent.0, nonce, id), agent, party);
                 }
@@ -2221,7 +2255,10 @@ impl Core {
             .iter()
             .filter(|(_, claim)| {
                 !claim.is_terminal()
-                    || (claim.source_sid == sid && claim.export == ExportState::Requested)
+                    || (claim.source_sid == sid
+                        && (claim.export == ExportState::Requested
+                            || (claim.export == ExportState::Pinned
+                                && claim.source_channel().is_some())))
             })
             .filter_map(|(key, claim)| {
                 if claim.requester_sid == sid {
