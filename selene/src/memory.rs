@@ -692,6 +692,9 @@ impl Core {
     }
 
     fn allocate_slots(&mut self, needed: usize, row: bool) -> Option<Vec<Slot>> {
+        if needed == 0 {
+            return Some(Vec::new());
+        }
         if !self.fits(needed) {
             return None;
         }
@@ -1866,12 +1869,21 @@ fn windows(
     queued
 }
 
+struct HashingState {
+    /// Active hash jobs that each hold one pin on this record.
+    in_flight: usize,
+    /// Pending notice for the active hash job; cleared if `Gone` invalidated it.
+    notice: Option<NodeNotice>,
+    /// Replacement notice received while an invalidated hash job was still draining.
+    rehash: Option<NodeNotice>,
+}
+
 /// What a memory store keeps to announce its records and serve them as exports.
 struct Announce {
     view: TierView,
     hasher: HostFiller<PrefixKey>,
-    /// Ready records being hashed, pinned until the result is collected.
-    hashing: HashMap<PrefixKey, NodeNotice>,
+    /// Ready records being hashed, pinned until every in-flight hash job completes.
+    hashing: HashMap<PrefixKey, HashingState>,
     /// The checksums committed with each announced record.
     sums: HashMap<PrefixKey, Arc<RecordSums>>,
     releases: Releases,
@@ -2735,12 +2747,23 @@ impl MemoryStore {
         }
         let mut done = Vec::new();
         a.hasher.collect(&mut done);
+        let mut rehash = Vec::new();
         for done in done {
-            let Some(mut notice) = a.hashing.remove(&done.owner) else {
+            let Some(state) = a.hashing.get_mut(&done.owner) else {
                 continue;
             };
+            state.in_flight = state.in_flight.saturating_sub(1);
+            let notice = state.notice.take();
+            let pending_rehash = if state.in_flight == 0 {
+                let removed = a.hashing.remove(&done.owner).expect("present");
+                removed.rehash
+            } else {
+                None
+            };
             self.core.stats.progress += 1;
-            if let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready) {
+            if let Some(mut notice) = notice
+                && let Some(node) = self.core.index.node(&done.owner).filter(|n| n.ready)
+            {
                 notice.row = node.row;
                 a.sums.insert(
                     done.owner,
@@ -2751,12 +2774,20 @@ impl MemoryStore {
                 self.core.announced.insert(done.owner);
             }
             let _ = self.core.unpin_record(&done.owner);
+            if let Some(next) = pending_rehash {
+                rehash.push(next);
+            }
         }
-        for notice in a.view.drain() {
+        let mut notices = rehash;
+        notices.extend(a.view.drain());
+        for notice in notices {
             let key = notice.key;
             match notice.event {
                 NodeEvent::Ready => {
-                    if a.hashing.contains_key(&key) {
+                    if let Some(state) = a.hashing.get_mut(&key) {
+                        if state.notice.is_none() {
+                            state.rehash = Some(notice);
+                        }
                         continue;
                     }
                     let Some(node) = self.core.index.node(&key).filter(|n| n.ready) else {
@@ -2809,14 +2840,24 @@ impl MemoryStore {
                     };
                     if self.core.pin_record(&key).is_ok() {
                         if a.hasher.submit_hash(job) {
-                            a.hashing.insert(key, notice);
+                            a.hashing.insert(
+                                key,
+                                HashingState {
+                                    in_flight: 1,
+                                    notice: Some(notice),
+                                    rehash: None,
+                                },
+                            );
                         } else {
                             let _ = self.core.unpin_record(&key);
                         }
                     }
                 }
                 NodeEvent::Gone => {
-                    a.hashing.remove(&key);
+                    if let Some(state) = a.hashing.get_mut(&key) {
+                        state.notice = None;
+                        state.rehash = None;
+                    }
                     a.sums.remove(&key);
                     if self.core.announced.remove(&key) && self.core.spill {
                         if let Some(node) = self.core.index.node(&key) {

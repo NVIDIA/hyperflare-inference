@@ -540,6 +540,12 @@ impl Header {
             if page_tokens == 0 {
                 return Err(invalid("zero page tokens"));
             }
+            if header.ranks.is_empty() {
+                return Err(invalid("record header rank count is zero"));
+            }
+            if header.replicated() {
+                return Err(invalid("v4 record header cannot set replication flags"));
+            }
             header.derive()?;
             let header =
                 header.with_packed(value.offer.ok_or_else(|| invalid("missing v4 units"))?)?;
@@ -2302,5 +2308,33 @@ mod tests {
         e.packed = Some(Arc::new(packed_layout));
         assert_eq!(d, e);
         assert_eq!(digest(&d), digest(&e));
+    }
+
+    #[test]
+    fn decode_rejects_v4_empty_ranks_and_replication_flags_without_panicking() {
+        use prost::Message;
+        let dir = packed::Directory {
+            ranks: Vec::new(),
+            offer: None,
+        }
+        .encode_to_vec();
+        let mut raw = vec![0u8; HEADER_BYTES + dir.len()];
+        raw[..8].copy_from_slice(&MAGIC);
+        raw[8..12].copy_from_slice(&packed::REVISION.to_le_bytes());
+        // Set REPLICATED flag (bit 0) with empty ranks: previously panicked on ranks[0].
+        raw[60..64].copy_from_slice(&REPLICATED.to_le_bytes());
+        // key.consumed_tokens = 64, page_tokens = 64, tail_pages = 1
+        raw[64..72].copy_from_slice(&64u64.to_le_bytes());
+        raw[136..144].copy_from_slice(&64u64.to_le_bytes());
+        raw[144..148].copy_from_slice(&1u32.to_le_bytes());
+        // v4 directory offset / len / crc / full length
+        let off = 172;
+        raw[off..off + 8].copy_from_slice(&(HEADER_BYTES as u64).to_le_bytes());
+        raw[off + 8..off + 12].copy_from_slice(&(dir.len() as u32).to_le_bytes());
+        raw[off + 12..off + 16].copy_from_slice(&packed::crc32(&dir).to_le_bytes());
+        let full_len = raw.len() as u64;
+        raw[off + 16..off + 24].copy_from_slice(&full_len.to_le_bytes());
+        raw[HEADER_BYTES..].copy_from_slice(&dir);
+        assert!(Header::decode(&raw).is_err());
     }
 }

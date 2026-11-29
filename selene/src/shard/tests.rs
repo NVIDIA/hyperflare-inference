@@ -298,8 +298,8 @@ use std::net::TcpListener;
                 _lock: lock,
             };
             let outcome = peer.run();
-            let shutdown = peer.shutdown();
-            if shutdown.is_err() {
+            let (drained, shutdown) = peer.shutdown();
+            if !drained {
                 std::mem::forget(peer);
             }
             outcome.and(shutdown)
@@ -428,7 +428,9 @@ use std::net::TcpListener;
         // caller must retain the transport rather than release its staging
         // under copies that may still run.
         peer.link.fail(invalid("rank zero closed the connection"));
-        assert!(peer.shutdown().is_err());
+        let (drained, result) = peer.shutdown();
+        assert!(drained, "staged transport drained cleanly despite broken link");
+        assert!(result.is_err(), "cannot report CLOSED over broken link");
         drop(zero);
     }
 
@@ -748,4 +750,56 @@ fn wait_readable_waits_out_timeout_when_idle() {
     assert_eq!(reader.receive().unwrap(), None);
     let _writer = sender.join().unwrap();
     assert_eq!(reader.receive().unwrap(), Some((CLOSE, Vec::new())));
+}
+
+#[test]
+fn agree_prunes_page_only_leaves_after_row_intersection() {
+    let dir = PathBuf::from("agree-test");
+    let k1 = key(64, 1);
+    let k2 = key(128, 2);
+    let h1 = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k1,
+        None,
+        [0; 16],
+        1,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let h2 = Header::new(
+        &[geometry(64, &[("kv", 4096)], 4096)],
+        [7; 32],
+        [2; 16],
+        k2,
+        Some(k1),
+        [0; 16],
+        1,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let scanned = vec![
+        Scanned {
+            path: dir.join("1.ckpt"),
+            header: h1.clone(),
+            row: true,
+            bytes: h1.length(true),
+            modified: SystemTime::now(),
+        },
+        Scanned {
+            path: dir.join("2.ckpt"),
+            header: h2.clone(),
+            row: true,
+            bytes: h2.length(true),
+            modified: SystemTime::now(),
+        },
+    ];
+    let mut peer = HashMap::new();
+    peer.insert(k1, (shape(&h1).unwrap(), true));
+    // Peer lacks k2's row: intersecting drops k2's row, leaving k2 as a page-only leaf.
+    peer.insert(k2, (shape(&h2).unwrap(), false));
+    let agreed = agree(&scanned, &[peer]).unwrap();
+    assert_eq!(agreed.get(&k1), Some(&true));
+    assert!(!agreed.contains_key(&k2), "page-only leaf must be pruned");
 }

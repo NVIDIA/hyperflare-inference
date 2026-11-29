@@ -17,7 +17,7 @@
 use crate::store::TierStore;
 
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -82,6 +82,7 @@ struct Inbound {
     /// Read jobs whose replies are awaited.
     reads: usize,
     disk_started: Option<Instant>,
+    used_disk: bool,
     disk_bytes: u64,
     error: Option<Error>,
     /// The upload from memory slots has been handed to the memory store.
@@ -804,22 +805,17 @@ impl CompositeStore {
     }
 
     fn waiting_spills(&self) -> Vec<PrefixKey> {
-        let mut waiting = BinaryHeap::with_capacity(MAX_SPILLS + 1);
-        for (key, parked) in &self.parked {
-            if !parked.writing
-                && let Some(node) = self.memory.index().node(key)
-            {
-                waiting.push((node.accessed(), *key));
-                if waiting.len() > MAX_SPILLS {
-                    waiting.pop();
-                }
-            }
-        }
-        waiting
-            .into_sorted_vec()
-            .into_iter()
-            .map(|(_, key)| key)
-            .collect()
+        let mut waiting: Vec<(u64, PrefixKey)> = self
+            .parked
+            .iter()
+            .filter_map(|(key, parked)| {
+                (!parked.writing)
+                    .then(|| self.memory.index().node(key).map(|node| (node.accessed(), *key)))
+                    .flatten()
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|&(accessed, _)| accessed);
+        waiting.into_iter().map(|(_, key)| key).collect()
     }
 
     /// Write cold parked records until their slots can cover the demand.
@@ -952,6 +948,7 @@ impl CompositeStore {
             match self.start_read(fetch, key, tail_pages, bucket, row) {
                 Ok(()) => {
                     inbound.disk_started.get_or_insert_with(Instant::now);
+                    inbound.used_disk = true;
                     inbound.nodes[index].state = NodeState::Reading;
                     inbound.reads += 1;
                     self.disk_inbound_rate.started();
@@ -1156,7 +1153,7 @@ impl CompositeStore {
                 }
                 self.disk.reused(key);
                 self.stats.fetched += 1;
-                let tier = if inbound.disk_started.is_some() {
+                let tier = if inbound.used_disk {
                     crate::Tier::Nvme
                 } else {
                     crate::Tier::Dram
@@ -1275,6 +1272,16 @@ impl HostStore for CompositeStore {
         }
         let short = self.memory.shortfall(needed);
         if short > 0 && short > self.spillable_slots() {
+            if let Some(parent) = &parent
+                && (self.outbound.contains_key(parent) || self.unwritten_ancestor(parent).is_some())
+            {
+                let root = self.unwritten_ancestor(parent).unwrap_or(*parent);
+                if self.parked.get(&root).is_some_and(|p| !p.writing) {
+                    let _ = self.spill(root);
+                }
+                self.stats.store_skipped += 1;
+                return Ok(StoreOutcome::Retry(StoreReason::Inflight));
+            }
             let result = self.disk.store(checkpoint);
             match &result {
                 Ok(outcome) if *outcome != StoreOutcome::Queued => self.stats.store_skipped += 1,
@@ -1393,6 +1400,7 @@ impl HostStore for CompositeStore {
             disk_pinned: Vec::new(),
             reads: 0,
             disk_started: None,
+            used_disk: false,
             disk_bytes: 0,
             error: None,
             uploading: false,

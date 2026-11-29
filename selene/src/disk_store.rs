@@ -2088,6 +2088,8 @@ struct Reclaim {
     /// The compacted record, for a truncate; `None` for an unlink.
     key: Option<PrefixKey>,
     bytes: u64,
+    /// Set if the compacted record was subsequently unlinked before truncate finished.
+    unlinked: bool,
 }
 
 pub struct DiskStore {
@@ -2153,10 +2155,13 @@ impl DiskStore {
         let receive_profiles = transport.codec_receive_profiles();
         let can_read = |record: &Scanned| match &record.header.packed {
             None => true,
-            Some(layout) => layout
-                .required_profiles(record.row)
-                .iter()
-                .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice())),
+            Some(layout) => {
+                !receive_profiles.is_empty()
+                    && layout
+                        .required_profiles(record.row)
+                        .iter()
+                        .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice()))
+            }
         };
         let scanned = if scanned.iter().any(|record| !can_read(record)) {
             let mut kept = Vec::with_capacity(scanned.len());
@@ -2403,7 +2408,7 @@ impl DiskStore {
     fn reclaim_inputs(&mut self) {
         let pressure = self.budget.as_ref().map_or(0, |b| b.checkpoint_pressure());
         if pressure != 0 {
-            let _ = self.make_room(pressure);
+            let _ = self.make_room_inner(pressure, false);
         }
     }
 
@@ -2894,6 +2899,10 @@ impl DiskStore {
     /// evictable remains, and false before evicting anything when `bytes`
     /// alone exceed the limit.
     fn make_room(&mut self, bytes: u64) -> Result<bool> {
+        self.make_room_inner(bytes, true)
+    }
+
+    fn make_room_inner(&mut self, bytes: u64, request_input_reclaim: bool) -> Result<bool> {
         if bytes > self.limit {
             return Ok(false);
         }
@@ -2928,7 +2937,9 @@ impl DiskStore {
                     self.compact(&key)?;
                 }
                 None => {
-                    if let Some(budget) = &self.budget {
+                    if request_input_reclaim
+                        && let Some(budget) = &self.budget
+                    {
                         budget.request_input_reclaim(bytes);
                     }
                     return Ok(false);
@@ -3064,12 +3075,18 @@ impl DiskStore {
         if node.location.bytes == 0 {
             return Ok(());
         }
+        for pending in self.maintenance.values_mut() {
+            if pending.key == Some(node.key) {
+                pending.unlinked = true;
+            }
+        }
         let id = self.next_job();
         self.maintenance.insert(
             id,
             Reclaim {
                 key: None,
                 bytes: node.location.bytes,
+                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3116,6 +3133,7 @@ impl DiskStore {
             Reclaim {
                 key: Some(*key),
                 bytes: freed,
+                unlinked: false,
             },
         );
         self.sync_budget();
@@ -3295,8 +3313,12 @@ impl DiskStore {
                 let Some(reclaim) = self.maintenance.remove(&id) else {
                     return;
                 };
-                let Reclaim { key, bytes } = reclaim;
-                if result.is_ok() {
+                let Reclaim {
+                    key,
+                    bytes,
+                    unlinked,
+                } = reclaim;
+                if result.is_ok() || unlinked {
                     self.sync_budget();
                     return;
                 }

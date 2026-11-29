@@ -1165,10 +1165,12 @@ impl Worker {
         self.faults.checkpoint("before_rename");
         fs::rename(temporary, path)
             .map_err(|e| io_failure(format!("rename record {}", path.display()), e))?;
+        #[cfg(not(windows))]
         if sync {
-            File::open(path.parent().unwrap())
-                .and_then(|f| f.sync_all())
-                .map_err(|e| io_failure("sync record directory", e))?;
+            if let Err(error) = File::open(path.parent().unwrap()).and_then(|f| f.sync_all()) {
+                let _ = fs::remove_file(path);
+                return Err(io_failure("sync record directory", error));
+            }
         }
         #[cfg(any(test, feature = "test-support"))]
         self.faults.checkpoint("after_rename");
@@ -1525,14 +1527,17 @@ fn direct_open_failure(action: &str, path: &Path, error: io::Error) -> Error {
 #[cfg(target_os = "linux")]
 fn preallocate(file: &File, length: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: The descriptor is open for the call.
-    if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length as libc::off_t) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(()),
-        _ => Err(error),
+    loop {
+        // SAFETY: The descriptor is open for the call.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, length as libc::off_t) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(()),
+            _ => return Err(error),
+        }
     }
 }
 
@@ -1684,13 +1689,22 @@ impl Ring {
             index: 0,
             done: 0,
         };
+        let mut retries = std::collections::VecDeque::new();
         let mut pending = chunks.next();
         let mut moved = 0u64;
         let mut failure: Option<Error> = None;
         loop {
             while failure.is_none() {
-                let Some(chunk) = pending else { break };
-                let Some(slot) = self.free.pop() else { break };
+                let Some(chunk) = retries.pop_front().or_else(|| pending.take()) else {
+                    break;
+                };
+                if pending.is_none() {
+                    pending = chunks.next();
+                }
+                let Some(slot) = self.free.pop() else {
+                    retries.push_front(chunk);
+                    break;
+                };
                 let entry = if write {
                     opcode::Write::new(fd, chunk.address as *const u8, chunk.length)
                         .offset(chunk.offset)
@@ -1721,9 +1735,10 @@ impl Ring {
                 {
                     self.submitted_chunks += 1;
                 }
-                pending = chunks.next();
             }
-            if self.free.len() == RING_DEPTH && (pending.is_none() || failure.is_some()) {
+            if self.free.len() == RING_DEPTH
+                && ((retries.is_empty() && pending.is_none()) || failure.is_some())
+            {
                 break;
             }
             match self.ring.submit_and_wait(1) {
@@ -1736,7 +1751,11 @@ impl Ring {
                 let chunk = self.slots[slot];
                 self.free.push(slot);
                 let result = completion.result();
-                if result < 0 {
+                if result == -libc::EINTR {
+                    if failure.is_none() {
+                        retries.push_back(chunk);
+                    }
+                } else if result < 0 {
                     failure.get_or_insert_with(|| {
                         io_failure(
                             format!(
@@ -1746,19 +1765,30 @@ impl Ring {
                             io::Error::from_raw_os_error(-result),
                         )
                     });
-                } else if (result as u64)
-                    < required_end.map_or(u64::from(chunk.length), |end| {
-                        end.saturating_sub(chunk.offset).min(chunk.length.into())
-                    })
-                {
-                    failure.get_or_insert_with(|| {
-                        invalid(format!(
-                            "short direct {verb} of {result} bytes at file offset {}; {} were requested",
-                            chunk.offset, chunk.length
-                        ))
-                    });
                 } else {
-                    moved += result as u64;
+                    let done = result as u64;
+                    let needed = required_end.map_or(u64::from(chunk.length), |end| {
+                        end.saturating_sub(chunk.offset).min(chunk.length.into())
+                    });
+                    if done >= needed {
+                        moved += done;
+                    } else if done > 0 && done.is_multiple_of(BLOCK_BYTES) {
+                        moved += done;
+                        if failure.is_none() {
+                            retries.push_back(Chunk {
+                                offset: chunk.offset + done,
+                                address: chunk.address + done as usize,
+                                length: chunk.length - result as u32,
+                            });
+                        }
+                    } else {
+                        failure.get_or_insert_with(|| {
+                            invalid(format!(
+                                "short direct {verb} of {result} bytes at file offset {}; {} were requested",
+                                chunk.offset, chunk.length
+                            ))
+                        });
+                    }
                 }
             }
         }
@@ -3702,7 +3732,8 @@ mod tests {
         assert_eq!(opened, committed_zero);
         writer.close(JobId(11)).unwrap();
 
-        // File truncated after a valid header retries the header block and fails reading checksums.
+        // File truncated after a valid header retries the block-aligned remainder to confirm
+        // EOF, then falls back to reading the header block and fails reading checksums (4 chunks).
         let truncated = directory.join("truncated.ckpt");
         fs::write(&truncated, committed_multi.encode().unwrap()).unwrap();
         writer.ring.submitted_chunks = 0;
@@ -3710,7 +3741,7 @@ mod tests {
             .open(JobId(12), truncated, multi_header)
             .unwrap_err();
         assert!(err.to_string().contains("short direct read"), "{err}");
-        assert_eq!(writer.ring.submitted_chunks, 3);
+        assert_eq!(writer.ring.submitted_chunks, 4);
 
         drop(writer);
         fs::remove_dir_all(directory).unwrap();
