@@ -543,12 +543,15 @@ impl PrefixCheckpointCache {
     }
 
     fn unpin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
-        let checkpoint = self.checkpoint(id)?;
-        if request && checkpoint.direct_request_pins == 0 {
-            return Err("checkpoint has no request pin to release".into());
-        }
-        if checkpoint.direct_pins == 0 {
-            return Err("checkpoint has no direct pin to release".into());
+        if request {
+            self.ensure_request_pin(id)?;
+        } else {
+            let checkpoint = self.checkpoint(id)?;
+            // Request pins are a subset of direct pins, so a plain release needs
+            // a direct pin that is not a request pin.
+            if checkpoint.direct_pins == checkpoint.direct_request_pins {
+                return Err("checkpoint has no direct pin to release".into());
+            }
         }
         let chain = self.chain(id)?;
         let node = self.nodes.get_mut(&id).unwrap();
@@ -586,6 +589,16 @@ impl PrefixCheckpointCache {
         self.unpin_with(id, true)
     }
 
+    /// Fails unless `id` holds a direct request pin, so a caller can settle a
+    /// release before committing state that a failed release would leave
+    /// half-applied.
+    pub(crate) fn ensure_request_pin(&self, id: CheckpointId) -> Result<()> {
+        if self.checkpoint(id)?.direct_request_pins == 0 {
+            return Err("checkpoint has no request pin to release".into());
+        }
+        Ok(())
+    }
+
     /// Record GPU reads before submission; pinning alone does not track GPU use.
     pub fn mark_used(&mut self, id: CheckpointId, through: Fence) -> Result<()> {
         if !self.checkpoint(id)?.ready {
@@ -600,6 +613,9 @@ impl PrefixCheckpointCache {
 
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
         let node = self.nodes.remove(&id).unwrap();
+        // Retirement requires an unreferenced leaf, and a request pin is a pin.
+        debug_assert_eq!(node.pins, 0);
+        debug_assert_eq!(node.request_pins, 0);
         self.uncount(&node);
         self.prefixes.remove(&node.prefix);
         if let Some(parent) = node.parent {

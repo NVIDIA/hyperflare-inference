@@ -404,6 +404,37 @@ fn branching_pins_ancestors_and_prevents_direct_ancestor_unpin() {
 }
 
 #[test]
+fn cross_kind_unpins_are_rejected_without_changing_counts() {
+    let mut cache = cache();
+    let root = history(1, 0);
+    let mut child = root.clone();
+    child.append(&[888; 64], &[]).unwrap();
+    let parent = created(&mut cache, &root, &proposal(None, 64, &[0], 0, 0));
+    let child_id = created(&mut cache, &child, &proposal(Some(parent), 128, &[1], 1, 0));
+    // Request pins are direct pins, so a plain unpin must not release one.
+    cache.pin_request(child_id).unwrap();
+    let pinned = cache.stats();
+    assert!(cache.unpin(child_id).is_err());
+    assert_eq!(cache.stats(), pinned);
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 1);
+    assert_eq!(cache.stats().request_pinned_pages, 2);
+    // A request unpin cannot reach an ancestor that holds no direct request pin.
+    assert!(cache.unpin_request(parent).is_err());
+    assert_eq!(cache.stats(), pinned);
+    assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 1);
+    cache.unpin_request(child_id).unwrap();
+    assert_eq!(cache.stats().request_pinned_pages, 0);
+    // A request unpin cannot release a plain pin either.
+    cache.pin(child_id).unwrap();
+    let plain = cache.stats();
+    assert!(cache.unpin_request(child_id).is_err());
+    assert_eq!(cache.stats(), plain);
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 1);
+    cache.unpin(child_id).unwrap();
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 0);
+}
+
+#[test]
 fn ancestor_compaction_preserves_pins_page_order_and_pending_gpu_reads() {
     let mut cache = cache();
     let history = history(3, 0);

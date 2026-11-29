@@ -3043,6 +3043,12 @@ impl RequestScheduler {
                 || request.generated_tokens > 0);
         let prefix = request.prefix;
         let failed = request.error_code.is_some();
+        // Publication moves the terminal snapshot and tail pages into the cache and
+        // updates recency. Settle the request-pin release first, while a failure
+        // still leaves the request owning everything.
+        if let Some(prefix) = prefix {
+            self.cache.ensure_request_pin(prefix)?;
+        }
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
@@ -3071,12 +3077,12 @@ impl RequestScheduler {
                 self.reused.push(self.cache.checkpoint(id)?.prefix());
             }
         }
-        // Release the request pin before the slot is emptied, so a failed release
-        // leaves the request inspectable instead of dropping it silently.
         if let Some(prefix) = prefix {
             if !publish || failed {
                 self.record_publication(prefix);
             }
+            // Publication does not touch the prefix's request pin, so the guard
+            // above still holds.
             self.cache.unpin_request(prefix)?;
         }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
