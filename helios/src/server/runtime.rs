@@ -4189,6 +4189,9 @@ impl<'a> Worker<'a> {
             incoming.clear_pool_lookup();
         }
         incoming.readmitted = true;
+        // A requeued request has generated no token, so its wait through the park
+        // and readmission is queue time; the next executed step stamps again.
+        incoming.record.times.first_scheduled_ns = None;
         self.parked.push_front((
             incoming,
             Parked {
