@@ -99,8 +99,6 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         speculative_fixed_width: None,
         speculative_token_capacity: 1,
         decode_weight_bytes: 0,
-        history_drafts: false,
-        speculative_proposal_source: Default::default(),
     };
     let vector = TokenVector {
         tokens,

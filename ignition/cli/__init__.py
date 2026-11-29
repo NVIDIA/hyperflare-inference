@@ -136,9 +136,6 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     serving.add_argument("--prefix-cache-states", type=int, metavar="N",
                          help="advanced: cached request states kept resident for prefix reuse; fewer leave more"
                               " memory for KV pages (default: sized from free memory)")
-    serving.add_argument("--history-drafts", action=argparse.BooleanOptionalAction, default=None,
-                         help="augment learned drafts with continuations from shared decoded history;"
-                              " requires prepared history inputs (default: off)")
     diagnostics = serving.add_argument_group(
         "diagnostics",
         "Ignition's direct execution reproduces model-level faults without Helios. It is a"

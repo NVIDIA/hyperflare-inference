@@ -41,9 +41,8 @@ def layout(**overrides):
             source, name = b["source"], b["buffer"]
             width = {p.SAMPLING_PARAMETERS: 6, p.EOS_TOKEN_IDS: 8, p.LIVE_STATE_ROWS: 8,
                      p.PROMPT_HISTOGRAM: values["vocabulary"], p.GRAMMAR_MASK: -(-values["vocabulary"] // 32),
-                     p.PAGE_TABLE: values["table_width"], p.COPY_TOKEN_IDS: 7,
-                     p.COPY_GRAMMAR_MASK: 8 * -(-values["vocabulary"] // 32), p.PROMPT_POSITION: 3}.get(source, 1)
-            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or name.startswith("copy_") and source in (p.COPY_TOKEN_IDS, p.COPY_CONSUMED_TOKENS, p.COPY_GENERATION) or source == p.PROMPT_POSITION else np.int32
+                     p.PAGE_TABLE: values["table_width"], p.PROMPT_POSITION: 3}.get(source, 1)
+            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or source == p.PROMPT_POSITION else np.int32
             rows = values["prefill_chunk"] if b["indexing"] == p.PACKED_TOKEN else values["capacity"]
             shape = (1,) if b["indexing"] == p.SCALAR else (rows, width) if width > 1 else (rows,)
             if name not in specs or np.prod(shape) > np.prod(specs[name][1]):

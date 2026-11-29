@@ -212,7 +212,6 @@ const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144,
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
-    pub history_drafts: bool,
     total_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
@@ -236,7 +235,7 @@ pub(super) struct Metrics {
     launches: [AtomicU64; 9],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
-    draft_sources: Vec<[[AtomicU64; 2]; 2]>,
+    draft_sources: Vec<[AtomicU64; 2]>,
     mixed_grammar_decode_steps: AtomicU64,
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
@@ -454,11 +453,9 @@ impl Metrics {
                 .accepted
                 .fetch_add(v.accepted_drafts as u64, Ordering::Relaxed);
             for depth in 0..v.offered_drafts as usize {
-                let source = usize::from(depth < crate::scheduler::speculation::COPY_DRAFT_CAPACITY
-                    && v.copy_offered_mask & (1i64 << depth) != 0);
-                self.draft_sources[depth][source][0].fetch_add(1, Ordering::Relaxed);
+                self.draft_sources[depth][0].fetch_add(1, Ordering::Relaxed);
                 if depth < v.accepted_drafts as usize {
-                    self.draft_sources[depth][source][1].fetch_add(1, Ordering::Relaxed);
+                    self.draft_sources[depth][1].fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -948,9 +945,6 @@ impl Metrics {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
                              count.load(Ordering::Relaxed));
         }
-        let _ = writeln!(text,
-            "# HELP flare_history_drafts_enabled Shared decoded history augments learned proposals.\n# TYPE flare_history_drafts_enabled gauge\nflare_history_drafts_enabled {}",
-            u8::from(self.history_drafts));
         text.push_str("# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.\n# TYPE flare_http_requests_total counter\n");
         for (api, count) in [
             "chat",
@@ -1032,17 +1026,15 @@ impl Metrics {
                 }
             }
         }
-        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and actual proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
-        for (index, sources) in self.draft_sources.iter().enumerate() {
+        text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
+        for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
-            for (source, outcomes) in ["mtp", "copy"].into_iter().zip(sources) {
-                for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
-                    let value = count.load(Ordering::Relaxed);
-                    let _ = writeln!(
-                        text,
-                        "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"{source}\",outcome=\"{outcome}\"}} {value}"
-                    );
-                }
+            for (outcome, count) in ["offered", "accepted"].into_iter().zip(outcomes) {
+                let value = count.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    text,
+                    "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
+                );
             }
         }
         for (name, help, value) in [
@@ -1587,14 +1579,6 @@ mod tests {
     }
 
     #[test]
-    fn history_metric_reports_the_serving_setting() {
-        for history_drafts in [false, true] {
-            let metrics = Metrics { history_drafts, ..Default::default() };
-            assert!(metrics.render().contains(&format!("flare_history_drafts_enabled {}\n", u8::from(history_drafts))));
-        }
-    }
-
-    #[test]
     fn readiness_metrics_retain_raw_gpu_time_and_count_only_measured_waits() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut timing = crate::execution::ExecutionTiming::default();
@@ -1635,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_metrics_preserve_depth_source_and_clipped_progress() {
+    fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut records = vec![CompletionRecord::default(); 4];
         records[2] = CompletionRecord {
@@ -1645,7 +1629,7 @@ mod tests {
                 emitted_count: 2,
                 offered_drafts: 7,
                 accepted_drafts: 2,
-                copy_offered_mask: 0b101,
+                copy_offered_mask: 0,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1661,13 +1645,14 @@ mod tests {
             "flare_speculative_gpu_nanoseconds_total{batch=\"1\",width=\"8\"} 1000",
             "flare_speculative_emitted_tokens_total{batch=\"1\",width=\"8\"} 2",
             "flare_speculative_offered_drafts_total{batch=\"1\",width=\"8\"} 7",
-            "flare_speculative_drafts_total{depth=\"1\",source=\"copy\",outcome=\"accepted\"} 1",
+            "flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"accepted\"} 1",
             "flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"offered\"} 1",
-            "flare_speculative_drafts_total{depth=\"3\",source=\"copy\",outcome=\"accepted\"} 0",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 1",
+            "flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0",
         ] {
             assert!(text.lines().any(|value| value == line), "{line}");
         }
+        assert!(!text.contains("source=\"copy\""));
     }
 
     #[test]
@@ -1969,17 +1954,17 @@ fn sixteen_width_metrics_include_fifteenth_draft() {
     let metrics = Metrics::new(0, 0, 0, 16);
     let record = CompletionRecord { status: 1,
         vector: Some(crate::execution::TokenVector { verification_width: 16, emitted_count: 16,
-            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 1 << 14,
+            offered_drafts: 15, accepted_drafts: 15, copy_offered_mask: 0,
             ..Default::default() }), ..Default::default() };
     metrics.speculative_completed(1, 16, 15, 1000, &[record]);
     let text = metrics.render();
     assert!(text.contains("flare_speculative_rounds_total{batch=\"1\",width=\"16\"} 1"));
-    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"copy\",outcome=\"accepted\"} 1"));
+    assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 1"));
 }
 
 #[cfg(test)]
 #[test]
-fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
+fn core_capacity_sizes_metrics_to_declared_draft_depth() {
     for capacity in [8, 13, 16, 32, 65] {
         let metrics = Metrics::new(0, 0, 0, capacity);
         let drafts = capacity - 1;
@@ -1992,7 +1977,6 @@ fn core_capacity_sizes_metrics_beyond_copy_mask_depth() {
         metrics.speculative_completed(1, capacity, drafts, 1000, &[record]);
         assert_eq!(metrics.speculative[0].len(), capacity);
         assert_eq!(metrics.draft_sources.len(), drafts);
-        assert_eq!(metrics.draft_sources[drafts - 1][0][1].load(Ordering::Relaxed), 1);
-        assert_eq!(metrics.draft_sources[drafts - 1][1][1].load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
 }

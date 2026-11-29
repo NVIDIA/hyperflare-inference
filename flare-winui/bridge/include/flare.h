@@ -98,7 +98,7 @@ typedef struct flare_runtime_settings {
     flare_string prefix_cache_max_age, prefix_cache_drain_on_shutdown;
     uint64_t max_concurrency, mtp_draft_tokens;
     uint32_t port, verify_weights, has_max_concurrency, has_mtp_draft_tokens;
-    uint32_t history_drafts, adaptive_verification, pending_reload, has_api_key;
+    uint32_t adaptive_verification, pending_reload, has_api_key;
     uint32_t prefix_cache_disk_enabled;
     uint64_t last_settings_operation;
     flare_string settings_error, active_bind;

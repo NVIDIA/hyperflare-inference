@@ -1300,7 +1300,7 @@ fn efficient_thirty_millisecond_speculation_beats_seventeen_millisecond_rounds()
     let h = add(&mut s, 1, 64, 2048);
     ready(&mut s, &[h]);
     for _ in 0..128 {
-        s.request_mut(h).unwrap().acceptance.observe(speculation::ProposalSource::Mtp, 0, 7, 7, true, None);
+        s.request_mut(h).unwrap().acceptance.observe(0, 7, 7, true, None);
     }
     let plan = s.plan().unwrap();
     assert_eq!(
@@ -1308,7 +1308,7 @@ fn efficient_thirty_millisecond_speculation_beats_seventeen_millisecond_rounds()
         (GraphKind::Speculative, 8, 30 * MS)
     );
     for _ in 0..256 {
-        s.request_mut(h).unwrap().acceptance.observe(speculation::ProposalSource::Mtp, 0, 7, 0, true, None);
+        s.request_mut(h).unwrap().acceptance.observe(0, 7, 0, true, None);
     }
     assert!(s.plan().unwrap().token_capacity < 8);
 }
@@ -1336,7 +1336,7 @@ fn speculative_cohorts_are_selected_by_expected_lane_value() {
         r.generated_tokens = 1;
         for _ in 0..128 {
             r.acceptance
-                .observe(speculation::ProposalSource::Mtp, 0, 7, if index >= 6 { 7 } else { 0 }, true, None);
+                .observe(0, 7, if index >= 6 { 7 } else { 0 }, true, None);
         }
     }
     for batch in [1, 2, 4, 6, 8] {
@@ -1390,7 +1390,7 @@ fn long_prefill_and_low_acceptance_decode_both_make_progress() {
         s.request_mut(decode)
             .unwrap()
             .acceptance
-            .observe(speculation::ProposalSource::Mtp, 0, 7, 0, true, None);
+            .observe(0, 7, 0, true, None);
     }
     let prefill = add(&mut s, 2, 32768, 128);
     let mut last = s.now_ns;
@@ -1461,7 +1461,7 @@ fn decode_waiting_selects_a_smaller_prefill_at_the_efficiency_knee() {
         r.generated_tokens = 1;
         r.accounting.last_output_ns = Some(now);
         for _ in 0..128 {
-            r.acceptance.observe(speculation::ProposalSource::Mtp, 0, 7, 7, true, None);
+            r.acceptance.observe(0, 7, 7, true, None);
         }
     }
     let smaller = s.plan().unwrap();
@@ -1515,7 +1515,7 @@ fn five_and_sixteen_streams_receive_repeated_output_service() {
                     s.request_mut(h)
                         .unwrap()
                         .acceptance
-                        .observe(speculation::ProposalSource::Mtp, 0, 7, accepted, true, None);
+                        .observe(0, 7, accepted, true, None);
                 }
             }
         }
@@ -1601,7 +1601,7 @@ fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cos
     let handles: Vec<_> = (1..=16).map(|id| add(&mut s, id, 64, 4096)).collect();
     for &h in &handles {
         for _ in 0..128 {
-            s.request_mut(h).unwrap().acceptance.observe(speculation::ProposalSource::Mtp, 0, 7, 7, true, None);
+            s.request_mut(h).unwrap().acceptance.observe(0, 7, 7, true, None);
         }
     }
     for _ in 0..200 {
@@ -1704,7 +1704,7 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             s.request_mut(handle)
                 .unwrap()
                 .acceptance
-                .observe(speculation::ProposalSource::Mtp, 0, 7, 7, true, None);
+                .observe(0, 7, 7, true, None);
         }
     }
     let decode = add(&mut s, 15, 64, 4096);
@@ -2604,7 +2604,7 @@ fn acceptance_learning_escapes_width_one_and_pays_for_complete_rounds() {
     for width in 1..=8 { set_cost(&mut s, GraphKind::Speculative, 1, width, (9 + width as u64) * MS); }
     let generated = s.request(handle).unwrap().generated_tokens;
     for _ in 0..256 {
-        s.request_mut(handle).unwrap().acceptance.observe(speculation::ProposalSource::Mtp,
+        s.request_mut(handle).unwrap().acceptance.observe(
             generated, 7, 0, true, None);
     }
     s.refresh.acceptance_credit_ns = 0.0;
@@ -2636,7 +2636,7 @@ fn host_rounds_move_the_population_and_seed_later_requests() {
     let geometric = s.forecasts.population.clone();
     let first = add(&mut s, 1, 64, 4096);
     let mtp = |s: &RequestScheduler, h: RequestHandle| (0..7).map(|depth|
-        s.request(h).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Mtp, depth).unwrap())
+        s.request(h).unwrap().acceptance.prefix_probability(depth).unwrap())
         .collect::<Vec<_>>();
     let prior: Vec<f64> = geometric[..7].iter().map(|&p| f64::from(p)).collect();
     assert_eq!(mtp(&s, first), prior);
@@ -2653,7 +2653,6 @@ fn host_rounds_move_the_population_and_seed_later_requests() {
     let second = add(&mut s, 2, 64, 4096);
     let seeded = mtp(&s, second);
     for depth in 0..7 { assert_eq!(seeded[depth], f64::from(population[depth])); }
-    assert_eq!(s.request(second).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Copy, 0), Some(0.5));
     assert_eq!(s.request(second).unwrap().acceptance.rounds(), 0);
 }
 
@@ -2801,8 +2800,8 @@ fn assert_new_request_keeps_the_geometric_prior(s: &mut RequestScheduler) {
     let handle = add(s, 9, 64, 4096);
     let fresh = speculation::AcceptanceProfile::new(16);
     for depth in 0..15 {
-        assert_eq!(s.request(handle).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Mtp, depth),
-            fresh.prefix_probability(speculation::ProposalSource::Mtp, depth), "depth {depth}");
+        assert_eq!(s.request(handle).unwrap().acceptance.prefix_probability(depth),
+            fresh.prefix_probability(depth), "depth {depth}");
     }
 }
 
@@ -2867,8 +2866,8 @@ fn gpu_confidence_models_keep_the_geometric_prior_and_one_population_update_per_
     let second = add(&mut s, 2, 64, 4096);
     let fresh = speculation::AcceptanceProfile::new(16);
     for depth in 0..15 {
-        assert_eq!(s.request(second).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Mtp, depth),
-            fresh.prefix_probability(speculation::ProposalSource::Mtp, depth), "depth {depth}");
+        assert_eq!(s.request(second).unwrap().acceptance.prefix_probability(depth),
+            fresh.prefix_probability(depth), "depth {depth}");
     }
 }
 
@@ -2896,7 +2895,7 @@ fn survival_feedback_is_transactional_and_replaces_binary_acceptance() {
     let request = s.request(handle).unwrap();
     assert_eq!(request.generated_tokens, before + 1);
     assert_eq!(request.acceptance.rounds(), 1);
-    assert!(request.acceptance.prefix_probability(speculation::ProposalSource::Mtp, 0).unwrap() > 0.5);
+    assert!(request.acceptance.prefix_probability(0).unwrap() > 0.5);
     assert!(s.complete_with_survival(fence, &records, gpu_time(MS), Some(&[row.to_vec()])).is_err());
     assert_eq!(s.request(handle).unwrap().acceptance.rounds(), 1);
 }
@@ -3881,8 +3880,8 @@ fn host_prefix_allocator_prices_the_configured_acceptance_transform() {
         let profile = &mut scheduler.request_mut(handle).unwrap().acceptance;
         *profile = Default::default();
         for _ in 0..8 {
-            if index == 0 { profile.observe(speculation::ProposalSource::Mtp, 0, 1, 1, false, None); }
-            else { profile.observe(speculation::ProposalSource::Mtp, 0, 1, 0, true, Some(&[0.3; 15])); }
+            if index == 0 { profile.observe(0, 1, 1, false, None); }
+            else { profile.observe(0, 1, 0, true, Some(&[0.3; 15])); }
         }
     }
     let mask = handles.iter().fold(0, |mask, handle| mask | 1 << handle.slot);
@@ -4252,7 +4251,7 @@ fn cached_host_prefix_ranks_match_greedy_allocation_for_every_small_cohort_order
                 let profile = &mut scheduler.request_mut(*handle).unwrap().acceptance;
                 let probability = [0.1, 0.9, 0.5, 0.5][index];
                 let survival: [f32; 15] = std::array::from_fn(|depth| (probability as f32).powi(depth as i32 + 1));
-                for _ in 0..8 { profile.observe(speculation::ProposalSource::Mtp, 1, 7, 0, true, Some(&survival)); }
+                for _ in 0..8 { profile.observe(1, 7, 0, true, Some(&survival)); }
             }
             let available: Vec<_> = handles.iter().map(|handle| handle.slot as usize).collect();
             for weights in [[1.0; 4], [1.0, 2.0, 0.0, 3.0]] {

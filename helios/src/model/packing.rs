@@ -52,17 +52,6 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub(crate) fn copy_proposal_capacity(&self, vocabulary: usize) -> usize {
-        let words = vocabulary.div_ceil(32);
-        self.contract.graphs.iter().flat_map(|graph| &graph.inputs)
-            .filter_map(|input| match input.binding.source {
-                ValueSource::CopyTokenIds => Some(input.width),
-                ValueSource::CopyGrammarMask => Some((input.width / words).saturating_sub(1)),
-                _ => None,
-            })
-            .min().unwrap_or(0)
-    }
-
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let graphs = manifest
@@ -430,21 +419,6 @@ impl Inputs {
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        let mut history_proposals: [Option<(Vec<i64>, usize)>; REQUEST_LANES] = std::array::from_fn(|_| None);
-        if frame.config.history_drafts
-            && frame.config.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
-        {
-            for (row, lane) in frame.step.lanes.iter().enumerate() {
-                let live = frame.scheduler.request(lane.request)?;
-                if frame.step.lane_kind(row) == GraphKind::Speculative && live.copy_allowed() {
-                    history_proposals[row] = Some(frame.scheduler.history_proposal(
-                        live.tokens(),
-                        lane.tokens.saturating_sub(1),
-                    ));
-                }
-            }
-        }
         let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
         if let Some(la_input) = graph
             .inputs
@@ -827,72 +801,11 @@ impl Inputs {
                         }
                     }
                     GrammarEnabled => values.push(i64::from(admission.grammar_mask.is_some())),
-                    CopyTokenIds | CopyTokenCount | CopyConsumedTokens | CopyGeneration
-                    | CopyGrammarMask | CopyGrammarCount => {
-                        let copy = if lane_kind != GraphKind::Speculative {
-                            None
-                        } else if frame.config.speculative_proposal_source
-                            == crate::scheduler::speculation::ProposalSource::Copy
-                        {
-                            Some(
-                                live.copy_proposal()
-                                    .ok_or("copy verification lacks a proposal")?,
-                            )
-                        } else {
-                            None
-                        };
-                        if copy.is_some_and(|proposal| proposal.count + 1 < lane.tokens) {
-                            return Err(
-                                "copy proposal is shorter than the verification input".into()
-                            );
-                        }
-                        let history = history_proposals[row].as_ref();
-                        let count = copy
-                            .map(|p| p.count)
-                            .or_else(|| history.as_ref().map(|(_, n)| *n))
-                            .unwrap_or(0);
-                        match binding.source {
-                            CopyTokenIds => {
-                                if count > input.width {
-                                    return Err("active copied-token proposal exceeds its input extent".into());
-                                }
-                                let tokens = copy.map(|p| p.tokens.as_slice())
-                                    .or_else(|| history.map(|(t, _)| t.as_slice()))
-                                    .unwrap_or(&[]);
-                                if count > tokens.len() {
-                                    return Err("copied-token proposal exceeds its host storage".into());
-                                }
-                                values.extend_from_slice(&tokens[..count]);
-                                values.resize(values.len() + input.width - count, -1);
-                            },
-                            CopyTokenCount => values.push(count as i64),
-                            CopyConsumedTokens => {
-                                values.push(if copy.is_some() || history.is_some() {
-                                    live.consumed_tokens as i64
-                                } else {
-                                    -1
-                                })
-                            }
-                            CopyGeneration => values.push(if copy.is_some() || history.is_some() {
-                                lane.request.generation as i64
-                            } else {
-                                0
-                            }),
-                            CopyGrammarMask => {
-                                if let Some(copy) = copy {
-                                    if copy.grammar_masks.len() > input.width {
-                                        return Err("active copied-token grammar exceeds its input extent".into());
-                                    }
-                                    values.extend(copy.grammar_masks.iter().map(|v| *v as i64));
-                                }
-                            }
-                            CopyGrammarCount => values.push(copy.map_or(0, |p| {
-                                p.grammar_masks.len()
-                                    / frame.config.contract.vocabulary.div_ceil(32)
-                            }) as i64),
-                            _ => unreachable!(),
-                        }
-                    }
+                    // Legacy copy-draft inputs in existing cores receive inactive sentinels.
+                    CopyTokenIds => values.resize(input.width, -1),
+                    CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
+                    CopyConsumedTokens => values.push(-1),
+                    CopyGrammarMask => {}
                     _ => return Err("input source has incompatible indexing".into()),
                 }
                 if values.is_empty() {

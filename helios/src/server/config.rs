@@ -180,18 +180,6 @@ impl Bootstrap {
                         .ok_or("speculative_fixed_width must be an integer or null")
                 })
                 .transpose()?,
-            history_drafts: match object.get("history_drafts") {
-                None => false,
-                Some(Value::Bool(value)) => *value,
-                _ => return Err("history_drafts must be a boolean".into()),
-            },
-            speculative_proposal_source: crate::scheduler::speculation::ProposalSource::parse(
-                match object.get("speculative_proposal_source") {
-                    None => "mtp",
-                    Some(Value::String(source)) => source,
-                    _ => return Err("speculative_proposal_source must be mtp or copy".into()),
-                },
-            )?,
             speculative_widths: object
                 .get("speculative_widths")
                 .map(|v| {

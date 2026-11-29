@@ -1955,51 +1955,6 @@ fn speculative_width_catalog_is_validated() {
 }
 
 #[test]
-fn shared_drafts_learn_committed_outputs_without_prompt_backfill_or_slot_joining() {
-    let mut s = scheduler(1, 64, 4);
-    s.enable_history_drafts().unwrap();
-    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let h = s.admit(spec(65, 32)).unwrap();
-    assert_eq!(s.history_proposal(&[0, 1, 2, 3], 7).1, 0);
-    init(&mut s, 1);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 65, 1, 10, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 3);
-    let step = s.plan().unwrap();
-    assert_eq!(step.kind, GraphKind::Speculative);
-    s.commit(&step, Fence(4)).unwrap();
-    let mut completion = vector_records(h, 4, 70, 6, &[11, 12, 13, 90, 91], 8, 1);
-    completion[0].vector.as_mut().unwrap().accepted_drafts = 4;
-    let mut invalid = completion.clone();
-    invalid[0].generation += 1;
-    assert!(s.complete(Fence(4), &invalid, Default::default()).is_err());
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7).1, 0);
-    s.complete(Fence(4), &completion, Default::default()).unwrap();
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7), (vec![90, 91, -1, -1, -1, -1, -1], 2));
-    assert_eq!(s.history_proposal(&[0, 1, 2, 3], 7).1, 0);
-    assert_eq!(s.history_proposal(&[12, 13, 90, 91], 7).1, 0);
-    s.cancel(h).unwrap();
-    let next = s.admit(spec(66, 16)).unwrap();
-    assert_eq!(next.slot, h.slot);
-    assert_ne!(next.generation, h.generation);
-    assert_eq!(s.history_proposal(&[10, 11, 12, 13], 7).0[0], 90);
-    init(&mut s, 5);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(6)).unwrap();
-    s.complete(Fence(6), &records(next, 6, 66, 1, 92, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 7);
-    assert_eq!(s.history_proposal(&[12, 13, 90, 91], 7).1, 0);
-    let step = s.plan().unwrap();
-    s.commit(&step, Fence(8)).unwrap();
-    let mut failed = vector_records(next, 8, 66, 1, &[], 8, 3);
-    failed[0].error_code = 1;
-    s.complete(Fence(8), &failed, Default::default()).unwrap();
-    assert_eq!(s.history_proposal(&[1, 2, 3, 4], 7).1, 0);
-}
-
-#[test]
 fn draft_boundary_page_remains_private_across_published_prefix_branches() {
     let mut scheduler = scheduler(2, 16, 4);
     scheduler.enable_speculation(&[1, 2, 4, 8]).unwrap();
@@ -2159,27 +2114,24 @@ fn loaded_catalog_cannot_change_under_a_plan() {
 }
 
 #[test]
-fn acceptance_keeps_request_program_and_censored_prefixes_separate() {
-    use speculation::{AcceptanceProfile, ProposalSource::{Copy, Mtp}};
+fn acceptance_keeps_request_and_censored_prefixes_separate() {
+    use speculation::AcceptanceProfile;
     let mut a = AcceptanceProfile::default();
     let b = AcceptanceProfile::default();
-    a.observe(Mtp, 2, 5, 2, false, None);
-    assert!(a.prefix_probability(Mtp, 0).unwrap() > 0.5);
-    assert!(a.prefix_probability(Mtp, 1).unwrap() > 0.25);
-    assert_eq!(a.prefix_probability(Copy, 0), Some(0.5));
-    assert_eq!(a.prefix_probability(Mtp, 2), Some(0.125));
-    a.observe(Copy, 2, 5, 2, true, None);
-    assert!(a.prefix_probability(Copy, 2).unwrap() < 0.125);
-    assert_eq!(a.prefix_probability(Mtp, 2), Some(0.125));
-    assert!(a.prefix_probability(Copy, 3).unwrap() < 0.0625);
-    assert_eq!(b.prefix_probability(Mtp, 0), Some(0.5));
-    assert_eq!(b.expected_tokens(Mtp, 0), 0.0);
-    assert_eq!(b.expected_tokens(Mtp, 3), 1.75);
+    a.observe(2, 5, 2, false, None);
+    assert!(a.prefix_probability(0).unwrap() > 0.5);
+    assert!(a.prefix_probability(1).unwrap() > 0.25);
+    assert_eq!(a.prefix_probability(2), Some(0.125));
+    a.observe(2, 5, 2, true, None);
+    assert!(a.prefix_probability(2).unwrap() < 0.125);
+    assert!(a.prefix_probability(3).unwrap() < 0.0625);
+    assert_eq!(b.prefix_probability(0), Some(0.5));
+    assert_eq!(b.expected_tokens(0), 0.0);
+    assert_eq!(b.expected_tokens(3), 1.75);
 }
 
 #[test]
 fn offered_prefix_cannot_exceed_the_reserved_logical_lane() {
-    use speculation::ProposalSource::Mtp;
     for remaining in [1, 2] {
         let (mut s, h) = speculative_scheduler(65, remaining + 1);
         let mut graphs = duration_graphs(1);
@@ -2210,17 +2162,16 @@ fn offered_prefix_cannot_exceed_the_reserved_logical_lane() {
         let profile = s.request(h).unwrap().acceptance();
         if remaining == 1 {
             assert_eq!(profile.rounds(), 0);
-            assert_eq!(profile.prefix_probability(Mtp, 0), Some(0.5));
+            assert_eq!(profile.prefix_probability(0), Some(0.5));
         } else {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(Mtp, 1), Some(0.25));
+            assert!(profile.prefix_probability(0).unwrap() > 0.5);
+            assert_eq!(profile.prefix_probability(1), Some(0.25));
         }
     }
 }
 
 #[test]
 fn completion_learns_only_proven_acceptance_and_is_transactional() {
-    use speculation::ProposalSource::Mtp;
     for (accepted, status) in [(1, 2), (0, 2), (0, 1)] {
         let (mut s, h) = speculative_scheduler(65, 8);
         let plan = s.plan().unwrap();
@@ -2236,11 +2187,11 @@ fn completion_learns_only_proven_acceptance_and_is_transactional() {
         let profile = s.request(h).unwrap().acceptance();
         assert_eq!(profile.rounds(), 1);
         if accepted == 1 {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() > 0.5);
-            assert_eq!(profile.prefix_probability(Mtp, 1), Some(0.25));
+            assert!(profile.prefix_probability(0).unwrap() > 0.5);
+            assert_eq!(profile.prefix_probability(1), Some(0.25));
         } else {
-            assert!(profile.prefix_probability(Mtp, 0).unwrap() < 0.5);
-            assert!(profile.prefix_probability(Mtp, 1).unwrap() < 0.25);
+            assert!(profile.prefix_probability(0).unwrap() < 0.5);
+            assert!(profile.prefix_probability(1).unwrap() < 0.25);
         }
     }
 }
@@ -2398,143 +2349,8 @@ fn fixed_and_adaptive_widths_are_independent_of_batch_capacity() {
     }
 }
 
-fn copied(consumed: u64, count: usize, grammar: bool) -> speculation::CopyProposal {
-    let mut tokens = vec![-1; 15];
-    for (index, token) in tokens[..count].iter_mut().enumerate() {
-        *token = index as i64 + 10;
-    }
-    speculation::CopyProposal {
-        consumed,
-        tokens,
-        count,
-        grammar_masks: if grammar {
-            vec![-1; (count + 1) * 248320usize.div_ceil(32)]
-        } else {
-            vec![]
-        },
-    }
-}
-
 #[test]
-fn fixed_copy_graph_masks_each_available_chain_independently() {
-    for (available, grammar, expected) in
-        [(0, false, 1), (2, false, 3), (7, false, 8), (2, true, 3)]
-    {
-        let mut s = scheduler(2, 32, 4);
-        s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-        s.proposal_source(speculation::ProposalSource::Copy)
-            .unwrap();
-        s.fixed_speculative_width(Some(8)).unwrap();
-        let mut request = spec(65, 32);
-        request.grammar_constrained = grammar;
-        let a = s.admit(request).unwrap();
-        let b = s.admit(spec(65, 32)).unwrap();
-        init(&mut s, 1);
-        for (i, h) in [a, b].into_iter().enumerate() {
-            let step = s.plan().unwrap();
-            s.commit(&step, Fence(2 + 2 * i as u64)).unwrap();
-            s.complete(
-                Fence(2 + 2 * i as u64),
-                &records(h, 2 + 2 * i as u64, 65, 1, 9, 1),
-                Default::default(),
-            )
-            .unwrap();
-            retain_prompt(&mut s, 3 + 2 * i as u64);
-        }
-        s.set_copy_proposal(a, copied(65, available, grammar))
-            .unwrap();
-        s.set_copy_proposal(b, copied(65, 7, false)).unwrap();
-        let step = s.plan().unwrap();
-        assert_eq!((step.batch_capacity, step.token_capacity), (2, 8));
-        assert_eq!(step.lanes[0].tokens, expected);
-        assert_eq!(step.lanes[1].tokens, 8);
-        assert!(step.requires_feedback);
-        s.commit(&step, Fence(6)).unwrap();
-        assert!(s.plan().is_none());
-        let mut complete = bounded_vector_records(a, 6, 66, 2, &[40], 8, 1, step.lanes[0].tokens);
-        let other = vector_records(b, 6, 66, 2, &[41], 8, 1);
-        complete[b.slot as usize] = other[b.slot as usize].clone();
-        for h in [a, b] {
-            complete[h.slot as usize]
-                .vector
-                .as_mut()
-                .unwrap()
-                .draft_cache_consumed = -1;
-        }
-        let events = s.complete(Fence(6), &complete, Default::default()).unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(s.request(a).unwrap().copy_proposal().is_none());
-        assert_eq!(s.plan().unwrap().token_capacity, 8);
-        assert_eq!(s.plan().unwrap().lanes[0].tokens, 1);
-        assert!(s.set_copy_proposal(a, copied(65, 7, grammar)).is_err());
-        s.cancel(a).unwrap();
-        s.cancel(b).unwrap();
-        assert_eq!((s.free_page_count(), s.free_snapshot_count()), (31, 3));
-    }
-}
-
-#[test]
-fn copy_source_rounds_leave_the_mtp_population_alone() {
-    let mut s = scheduler(1, 32, 4);
-    s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    s.proposal_source(speculation::ProposalSource::Copy).unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let geometric = s.forecasts.population.clone();
-    let h = s.admit(spec(65, 32)).unwrap();
-    init(&mut s, 1);
-    let prefill = s.plan().unwrap();
-    s.commit(&prefill, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 65, 1, 9, 1), Default::default()).unwrap();
-    retain_prompt(&mut s, 3);
-    s.set_copy_proposal(h, copied(65, 3, false)).unwrap();
-    let step = s.plan().unwrap();
-    assert_eq!(step.lanes[0].tokens, 4);
-    s.commit(&step, Fence(4)).unwrap();
-    let mut complete = bounded_vector_records(h, 4, 66, 2, &[40], 8, 1, 4);
-    complete[h.slot as usize].vector.as_mut().unwrap().draft_cache_consumed = -1;
-    s.complete(Fence(4), &complete, Default::default()).unwrap();
-    // The request's own copy estimates saw the round; the population did not move.
-    assert_eq!(s.request(h).unwrap().acceptance.rounds(), 1);
-    assert_eq!(s.forecasts.population, geometric);
-    s.cancel(h).unwrap();
-    let next = s.admit(spec(65, 32)).unwrap();
-    for depth in 0..15 {
-        assert_eq!(s.request(next).unwrap().acceptance.prefix_probability(speculation::ProposalSource::Mtp, depth),
-            Some(f64::from(geometric[depth])));
-    }
-}
-
-#[test]
-fn copy_source_uses_no_draft_page() {
-    let mut s = scheduler(1, 2, 2);
-    s.limits.max_sequence_tokens = 128;
-    s.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    s.proposal_source(speculation::ProposalSource::Copy)
-        .unwrap();
-    s.fixed_speculative_width(Some(8)).unwrap();
-    let h = s.admit(spec(64, 64)).unwrap();
-    init(&mut s, 1);
-    let prefill = s.plan().unwrap();
-    s.commit(&prefill, Fence(2)).unwrap();
-    s.complete(Fence(2), &records(h, 2, 64, 1, 9, 1), Default::default())
-        .unwrap();
-    retain_prompt(&mut s, 3);
-    assert_eq!(s.request(h).unwrap().pages().count(), 1);
-    s.set_copy_proposal(h, copied(64, 2, false)).unwrap();
-    let step = s.plan().unwrap();
-    assert_eq!(step.token_capacity, 8);
-    assert_eq!(step.lanes[0].tokens, 3);
-    s.cancel(h).unwrap();
-    assert_eq!(s.free_page_count(), 1);
-    // MTP requires a private draft page in addition to these two target pages.
-    let mut mtp = scheduler(1, 2, 2);
-    mtp.limits.max_sequence_tokens = 128;
-    mtp.enable_speculation(&(1..=16).collect::<Vec<_>>()).unwrap();
-    assert!(mtp.admit(spec(64, 64)).is_err());
-}
-
-#[test]
-fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validation() {
+fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
     let capabilities = SchedulerCapabilities {
             completion_token_capacity: 16,        vocabulary: 32,
         page_tokens: 64,
@@ -2595,15 +2411,6 @@ fn declared_model_capabilities_drive_state_slots_vision_buckets_and_copy_validat
     )
     .unwrap();
     retain_prompt(&mut s, 4);
-    let mut proposal = speculation::CopyProposal {
-        consumed: 4,
-        tokens: vec![32, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-        count: 1,
-        grammar_masks: vec![],
-    };
-    assert!(s.set_copy_proposal(handle, proposal.clone()).is_err());
-    proposal.tokens[0] = 31;
-    s.set_copy_proposal(handle, proposal).unwrap();
     for bad in [
         SchedulerCapabilities {
             completion_token_capacity: 16,
@@ -3997,7 +3804,7 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         assert_eq!(scheduler.forecasts.population.len(), capacity - 1);
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
-        assert_eq!(request.acceptance.curve(speculation::ProposalSource::Mtp, 0, false).len(), capacity - 1);
+        assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
         let powered = scheduler.powered_curve(request, false);
         assert_eq!(powered.len(), capacity - 1);
         assert_eq!(scheduler.expected_speculative_tokens(request, capacity),

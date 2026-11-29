@@ -838,11 +838,7 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         &if list(&speculation["widths"]).is_empty() {
             "disabled".into()
         } else {
-            format!(
-                "{} · widths {}",
-                text(&speculation["proposal_source"]),
-                list(&speculation["widths"])
-            )
+            format!("widths {}", list(&speculation["widths"]))
         },
     );
     sampling(&mut canvas, &value["sampling_defaults"]);
@@ -1121,14 +1117,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         if widths.is_empty() && u64_of(&speculation["token_capacity"]) == 0 {
             canvas.note("no speculative graphs prepared; every step decodes one token per request");
         } else {
-            canvas.row(
-                "proposal source",
-                match text(&speculation["proposal_source"]).as_str() {
-                    "mtp" => "multi-token prediction head",
-                    "copy" => "copy drafts from shared decoded history",
-                    other => other,
-                },
-            );
             canvas.number("verification widths", &widths);
             canvas.number(
                 "fixed width",
@@ -1144,12 +1132,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     thousands(u64_of(&speculation["token_capacity"]))
                 ),
             );
-            if speculation["history_drafts"].as_bool().unwrap_or(false) {
-                canvas.row(
-                    "recorded history default",
-                    "enabled; override with --no-history-drafts",
-                );
-            }
         }
         canvas.close();
     }
@@ -1571,8 +1553,7 @@ mod tests {
                                    "stride_bytes": 36864, "nbytes": 1},
                                   {"kind": "SLIDING_WINDOW", "tokens_per_record": 1, "window_tokens": 4096,
                                    "stride_bytes": 512, "nbytes": 1}]},
-            "speculation": {"proposal_source": "mtp", "widths": [5, 3], "fixed_width": null,
-                            "token_capacity": 192, "history_drafts": false},
+            "speculation": {"widths": [5, 3], "fixed_width": null, "token_capacity": 192},
             "sampling_defaults": {"seed": 0, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
                                   "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
                                   "frequency_penalty": 0.0},

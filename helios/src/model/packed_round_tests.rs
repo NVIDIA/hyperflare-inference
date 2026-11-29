@@ -5,7 +5,6 @@
 
 fn packed_round_manifest(config: &mut ModelConfig) -> crate::execution::ExecutionManifest {
     use crate::execution::{BufferDescriptor, Dtype, InputBinding};
-    config.history_drafts = false;
     config.speculative_widths = (1..=8).collect();
     let mut result = manifest(config);
     result.graphs.retain(|g| (g.kind != GraphKind::Prefill || g.batch_capacity == 1)

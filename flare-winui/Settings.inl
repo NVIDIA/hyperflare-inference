@@ -66,13 +66,12 @@
         else if(key==L"storage")choice(L"RuntimeEmbeddingStorage");
         else if(key==L"embedding"){choice(L"RuntimeEmbeddingCacheMode");slider(L"RuntimeEmbeddingCacheValue");}
         else if(key==L"drafts"){choice(L"RuntimeDraftMode");slider(L"RuntimeDraftTokens");}
-        else if(key==L"history")choice(L"RuntimeHistoryDrafts");
         else if(key==L"adaptive")choice(L"RuntimeAdaptiveVerification");
         return result;
     }
     std::wstring runtime_form_signature() {
         std::wstring result;
-        for(auto key:{L"memory",L"host",L"port",L"kv",L"concurrency",L"verify",L"disk_enabled",L"directory",L"ram",L"disk_limit",L"age",L"drain",L"storage",L"embedding",L"drafts",L"history",L"adaptive"}){
+        for(auto key:{L"memory",L"host",L"port",L"kv",L"concurrency",L"verify",L"disk_enabled",L"directory",L"ram",L"disk_limit",L"age",L"drain",L"storage",L"embedding",L"drafts",L"adaptive"}){
             auto value=runtime_field_signature(key);result+=std::to_wstring(value.size())+L":"+value;
         }
         return result;
@@ -92,7 +91,7 @@
         clicked(L"RuntimePrefixBrowse",[this]{choose_prefix_directory();});
         control<TextBox>(L"RuntimeHost").TextChanged([this](auto const&,auto const&){runtime_settings_changed();});
         control<ComboBox>(L"RuntimeMemoryMode").SelectionChanged([this](auto const&,auto const&){runtime_memory_mode_changed();});
-        for(auto name:{L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimePrefixMemoryMode",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixMaxAge",L"RuntimePrefixDrain",L"RuntimeDraftMode",L"RuntimeHistoryDrafts",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})
+        for(auto name:{L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimePrefixMemoryMode",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixMaxAge",L"RuntimePrefixDrain",L"RuntimeDraftMode",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})
             control<ComboBox>(name).SelectionChanged([this](auto const&,auto const&){runtime_settings_changed();});
         for(auto name:{L"RuntimeVerify",L"RuntimePrefixDiskEnabled",L"RuntimeConcurrencyAuto"})
             control<ToggleSwitch>(name).Toggled([this](auto const&,auto const&){runtime_settings_changed();});
@@ -111,7 +110,7 @@
         control<TextBox>(L"RuntimeHost").Visibility(host==2?Visibility::Visible:Visibility::Collapsed);
         text(L"RuntimeNetworkNote",host==1?L"Available to your network. Windows firewall rules apply.":host==2?L"Use an IPv4 or IPv6 address assigned to this PC.":L"Only applications on this PC can connect.");
         bool editing=runtime_settings_operation_==0;
-        for(auto name:{L"RuntimeMemoryMode",L"RuntimeMemoryValue",L"RuntimeHost",L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimeConcurrencyAuto",L"RuntimeVerify",L"RuntimePort",L"RuntimePrefixDiskEnabled",L"RuntimePrefixMemoryMode",L"RuntimePrefixMaxAge",L"RuntimeDraftMode",L"RuntimeHistoryDrafts",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})control<Control>(name).IsEnabled(editing);
+        for(auto name:{L"RuntimeMemoryMode",L"RuntimeMemoryValue",L"RuntimeHost",L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimeConcurrencyAuto",L"RuntimeVerify",L"RuntimePort",L"RuntimePrefixDiskEnabled",L"RuntimePrefixMemoryMode",L"RuntimePrefixMaxAge",L"RuntimeDraftMode",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})control<Control>(name).IsEnabled(editing);
         bool disk=control<ToggleSwitch>(L"RuntimePrefixDiskEnabled").IsOn();
         for(auto name:{L"RuntimePrefixBrowse",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixDrain"})control<Control>(name).IsEnabled(disk&&editing);
         int memory=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
@@ -186,7 +185,6 @@
             auto storage=runtime_original_[L"storage"];control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex(storage==L"disk"?1:storage==L"ram"?2:0);
             control<ComboBox>(L"RuntimeDraftMode").SelectedIndex(!value.has_mtp_draft_tokens?0:value.mtp_draft_tokens==0?1:2);
             runtime_slider(L"RuntimeDraftTokens",value.has_mtp_draft_tokens&&value.mtp_draft_tokens?static_cast<double>(value.mtp_draft_tokens):1,1,64,1);
-            control<ComboBox>(L"RuntimeHistoryDrafts").SelectedIndex(value.history_drafts);
             control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex(value.adaptive_verification);
             runtime_field_baseline_.clear();
             for(auto key:{L"memory",L"host",L"kv",L"concurrency",L"ram",L"directory",L"disk_limit",L"age",L"drain",L"storage",L"embedding",L"drafts"})runtime_field_baseline_[key]=runtime_field_signature(key);
@@ -234,7 +232,6 @@
             int storage=control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex();
             value.embedding_table_storage=store(runtime_preserve(L"storage",storage==1?L"disk":storage==2?L"ram":L"auto"));
             value.embedding_table_cache_size=store(runtime_preserve(L"embedding",runtime_budget_value(L"RuntimeEmbeddingCacheMode",L"RuntimeEmbeddingCacheValue")));
-            value.history_drafts=control<ComboBox>(L"RuntimeHistoryDrafts").SelectedIndex();
             value.adaptive_verification=control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex();
             runtime_settings_operation_=flare_app_set_runtime_settings(app_,&value);
             runtime_settings_error_=runtime_settings_operation_?L"":wide(flare_last_error());

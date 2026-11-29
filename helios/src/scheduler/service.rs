@@ -245,7 +245,7 @@ impl RequestScheduler {
                         token_rate = token_rate.max(
                             request
                                 .acceptance
-                                .expected_tokens(self.proposal_source, tokens)
+                                .expected_tokens(tokens)
                                 * per_ms,
                         );
                         delivery_rate = delivery_rate.max(per_ms);

@@ -1439,7 +1439,6 @@ pub struct FlareRuntimeSettings {
     verify_weights: u32,
     has_max_concurrency: u32,
     has_mtp_draft_tokens: u32,
-    history_drafts: u32,
     adaptive_verification: u32,
     pending_reload: u32,
     has_api_key: u32,
@@ -1500,7 +1499,6 @@ unsafe fn runtime_input(
         embedding_table_storage: copy(s.embedding_table_storage)?,
         embedding_table_cache_size: copy(s.embedding_table_cache_size)?,
         mtp_draft_tokens: optional(s.has_mtp_draft_tokens, s.mtp_draft_tokens)?,
-        history_drafts: optional_bool(s.history_drafts)?,
         adaptive_verification: optional_bool(s.adaptive_verification)?,
     })
 }
@@ -1545,7 +1543,6 @@ pub unsafe extern "C" fn flare_snapshot_runtime_settings(
                     verify_weights: u32::from(s.verify_weights),
                     has_max_concurrency: u32::from(s.max_concurrency.is_some()),
                     has_mtp_draft_tokens: u32::from(s.mtp_draft_tokens.is_some()),
-                    history_drafts: bool_code(s.history_drafts),
                     adaptive_verification: bool_code(s.adaptive_verification),
                     pending_reload: u32::from(view.runtime_settings_pending_reload),
                     has_api_key: u32::from(view.has_api_key),
@@ -1566,7 +1563,7 @@ mod runtime_settings_abi_tests {
     fn runtime_settings_abi_copies_options_and_borrows_only_snapshot_output() {
         let mut view=Snapshot::default();
         view.runtime_settings.max_concurrency=Some(3);view.runtime_settings.mtp_draft_tokens=Some(0);
-        view.runtime_settings.history_drafts=Some(false);view.runtime_settings.adaptive_verification=Some(true);
+        view.runtime_settings.adaptive_verification=Some(true);
         view.runtime_settings.prefix_cache_disk="C:/模型/prefix-cache".into();
         view.runtime_settings_pending_reload=true;view.has_api_key=true;view.last_settings_operation=42;
         view.settings_error="Save failed".into();view.bind_address="0.0.0.0:8000".into();
@@ -1576,12 +1573,12 @@ mod runtime_settings_abi_tests {
             assert_eq!(flare_snapshot_runtime_settings(held,out.as_mut_ptr()),1);
             let mut found=out.assume_init();
             assert_eq!((found.has_max_concurrency,found.max_concurrency,found.has_mtp_draft_tokens,found.mtp_draft_tokens),(1,3,1,0));
-            assert_eq!((found.history_drafts,found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(1,2,1,1,0));
+            assert_eq!((found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(2,1,1,0));
             assert_eq!(found.last_settings_operation,42);
             assert_eq!(utf8(found.settings_error.data,found.settings_error.length).unwrap(),"Save failed");
             let copied=runtime_input(&found).unwrap();assert_eq!(copied,expected);
-            found.history_drafts=9;assert!(runtime_input(&found).is_err());
-            found.history_drafts=0;found.port=65536;assert!(runtime_input(&found).is_err());
+            found.adaptive_verification=9;assert!(runtime_input(&found).is_err());
+            found.adaptive_verification=0;found.port=65536;assert!(runtime_input(&found).is_err());
             flare_snapshot_destroy(held);
             assert_eq!(copied.prefix_cache_disk,"C:/模型/prefix-cache");
             assert_eq!(flare_snapshot_runtime_settings(ptr::null(),ptr::null_mut()),0);

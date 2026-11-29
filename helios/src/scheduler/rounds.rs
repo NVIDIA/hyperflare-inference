@@ -400,7 +400,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+        if self.gpu_confidence() {
             let forecast = self.forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
                 .cloned().unwrap_or_else(|| Forecast::new(request.handle, &self.forecasts.population, request.generated_tokens));
@@ -418,7 +418,7 @@ impl RequestScheduler {
                 bound
             }).collect()
         } else {
-            request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
+            request.acceptance.curve(request.generated_tokens, optimistic)
         }
     }
 
@@ -473,7 +473,7 @@ impl RequestScheduler {
             if mask & (1 << slot) == 0 { return Vec::new(); }
             let request = self.slots[slot].request.as_ref().unwrap();
             if gpu { self.speculative_curve(request, optimistic) }
-            else { request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
+            else { request.acceptance.curve(request.generated_tokens, optimistic)
                 .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
         });
         let mut positions = Vec::new();
@@ -496,7 +496,7 @@ impl RequestScheduler {
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
             let limit = self.speculative_tokens(request, width.min(drafts + 1));
-            probabilities[slot] = request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
+            probabilities[slot] = request.acceptance.curve(request.generated_tokens, optimistic)
                 .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha)).collect();
             for position in 0..limit.saturating_sub(1) {
                 scores.push((probabilities[slot][position] * values[slot].output_token, position, slot));
@@ -514,10 +514,10 @@ impl RequestScheduler {
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
         self.forecasts.requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
-            .map_or_else(|| request.acceptance.information(self.proposal_source, depth, request.generated_tokens),
+            .map_or_else(|| request.acceptance.information(depth, request.generated_tokens),
                 |forecast| {
                     let info = forecast.prefixes[depth].weight_at(request.generated_tokens);
-                    if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+                    if self.gpu_confidence() {
                         info.min(forecast.calibration_information(depth, request.generated_tokens))
                     } else {
                         info
@@ -737,7 +737,7 @@ impl RequestScheduler {
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let length = self.speculative_tokens(request, shape.width.min(shape.drafts + 1));
                         let expected = f64::from(length != 0) + request.acceptance.curve(
-                            self.proposal_source, request.generated_tokens, false)[..length.saturating_sub(1)]
+                            request.generated_tokens, false)[..length.saturating_sub(1)]
                             .iter().map(|&probability| {
                                 if self.policy.adaptive_verification_alpha == 1.0 { probability }
                                 else { probability.powf(self.policy.adaptive_verification_alpha) }
@@ -775,7 +775,7 @@ impl RequestScheduler {
                     values[slot].output_token).collect();
                 let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
-                let surplus = if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+                let surplus = if self.gpu_confidence() {
                     self.forecasts.surplus_table(depth_cap)
                 } else {
                     None

@@ -144,8 +144,6 @@ impl Fixture {
                 speculative_fixed_width: None,
                 speculative_token_capacity: 512,
                 decode_weight_bytes: 0,
-                history_drafts: false,
-                speculative_proposal_source: Default::default(),
             },
             frontend,
             stop: AtomicBool::new(false),
@@ -169,12 +167,6 @@ impl Fixture {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
-        if self.config.history_drafts
-            || self.config.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Copy
-        {
-            scheduler.enable_history_drafts().unwrap();
-        }
         let mut worker = Worker::new(
             &self.config,
             &self.frontend,
@@ -358,7 +350,7 @@ fn image_admission_queues_excess_images_and_admits_text() {
 }
 
 fn planned(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64) -> ScheduledPlan {
-    let (step, _) = worker.plan(0).unwrap();
+    let (step, _) = worker.plan().unwrap();
     let step = step.unwrap();
     assert_eq!(step.kind, kind);
     worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
@@ -437,7 +429,7 @@ fn budget_pass(worker: &mut Worker<'_>, sequence: &mut u64, samples: &[u32]) {
             return;
         }
         let step = worker
-            .plan(0)
+            .plan()
             .unwrap()
             .0
             .expect("budget pass must progress");
@@ -525,8 +517,7 @@ fn budget_events(
 fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
     for close_at in [None, Some(1), Some(2)] {
         for after in [1, 4] {
-            let mut fixture = Fixture::new();
-            fixture.config.history_drafts = true;
+            let fixture = Fixture::new();
             let (sender, receiver) = mpsc::channel();
             let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
             incoming.prompt.reasoning_cut = Some(budget_cut(4, after));
@@ -579,12 +570,6 @@ fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
                 (3 + after) as u64
             );
             assert!(worker.parked.is_empty());
-            if forced && after == 4 {
-                assert_eq!(
-                    worker.scheduler.history_proposal(&[1, 1, 1, 4], 7),
-                    (vec![2, 2, 2, -1, -1, -1, -1], 3)
-                );
-            }
         }
     }
 }
@@ -1508,7 +1493,7 @@ fn packing_sees_reserved_pages_and_pack_failure_retains_submission_until_drain()
     worker
         .complete(GraphKind::Prefill, completion(&worker, &step, 2, None))
         .unwrap();
-    let step = worker.plan(0).unwrap().0.unwrap();
+    let step = worker.plan().unwrap().0.unwrap();
     assert_eq!(
         (step.kind, step.lanes[0].start_position),
         (GraphKind::Prefill, 64)
@@ -1755,106 +1740,76 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
 
 #[test]
 fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
-    for copy in [false, true] {
-        let mut fixture = Fixture::new();
-        fixture.config.speculative_widths = vec![1, 4];
-        fixture.config.speculative_fixed_width = Some(4);
-        fixture.config.history_drafts = copy;
-        if copy {
-            fixture.config.speculative_proposal_source =
-                crate::scheduler::speculation::ProposalSource::Copy;
-            for graph in &mut fixture.config.contract.graphs {
-                graph.draft_cursor = None;
-            }
-        }
-        let (sender, receiver) = mpsc::channel();
-        let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-        sender.send(vec![incoming]).unwrap();
-        let mut worker = fixture.worker(receiver);
-        worker.scheduler.enable_speculation(&[1, 4]).unwrap();
-        worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 4];
+    fixture.config.speculative_fixed_width = Some(4);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.enable_speculation(&[1, 4]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.token_capacity, 4);
+    let mut frame = completion(&worker, &step, 4, None);
+    frame.timing.gpu_ns[0] = Some(1000);
+    frame.timing.wall_ns = 1500;
+    let record = &mut frame.records[step.lanes[0].request.slot as usize];
+    record.consumed_tokens = 16;
+    record.generated_tokens = 4;
+    record.token_id = 2;
+    record.vector = Some(crate::execution::TokenVector {
+        emitted_count: 3,
+        offered_drafts: 3,
+        accepted_drafts: 2,
+        copy_offered_mask: 0,
+        verification_width: 4,
+        draft_cache_consumed: 15,
+        tokens: vec![1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+        ..Default::default()
+    });
+    let mut invalid = frame.records.clone();
+    invalid[step.lanes[0].request.slot as usize].generated_tokens = 20;
+    assert!(
         worker
-            .scheduler
-            .proposal_source(fixture.config.speculative_proposal_source)
-            .unwrap();
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        advance(&mut worker, GraphKind::Init, 1, None);
-        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-        advance(&mut worker, GraphKind::Snapshot, 3, None);
-        if copy {
-            let handle = worker.active[0].as_ref().unwrap().request;
-            worker
-                .scheduler
-                .set_copy_proposal(
-                    handle,
-                    crate::scheduler::speculation::CopyProposal {
-                        consumed: 13,
-                        tokens: vec![0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-                        count: 3,
-                        grammar_masks: vec![],
-                    },
-                )
-                .unwrap();
-        }
-        let step = planned(&mut worker, GraphKind::Speculative, 4);
-        assert_eq!(step.token_capacity, 4);
-        let mut frame = completion(&worker, &step, 4, None);
-        frame.timing.gpu_ns[0] = Some(1000);
-        frame.timing.wall_ns = 1500;
-        let record = &mut frame.records[step.lanes[0].request.slot as usize];
-        record.consumed_tokens = 16;
-        record.generated_tokens = 4;
-        record.token_id = 2;
-        record.vector = Some(crate::execution::TokenVector {
-            emitted_count: 3,
-            offered_drafts: 3,
-            accepted_drafts: 2,
-            copy_offered_mask: if copy { 7 } else { 0 },
-            verification_width: 4,
-            draft_cache_consumed: if copy { -1 } else { 15 },
-            tokens: vec![1, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-            ..Default::default()
-        });
-        let mut invalid = frame.records.clone();
-        invalid[step.lanes[0].request.slot as usize].generated_tokens = 20;
-        assert!(
-            worker
-                .complete(
-                    GraphKind::Speculative,
-                    FrameCompletion {
-                        logprobs: None,
-                        prompt_logprobs: None,
-                        proposal_confidence: None,
-                        speculative_survival: None,
-                        records: invalid,
-                        ..frame
-                    }
-                )
-                .is_err()
-        );
-        assert_eq!(fixture.metrics.snapshot(!copy).generated_tokens, 1);
-        assert_eq!(fixture.metrics.snapshot(!copy).verification_rounds, 0);
-        assert_eq!(fixture.metrics.snapshot(!copy).verification_drafts, 0);
-        worker.complete(GraphKind::Speculative, frame).unwrap();
-        let profile = worker
-            .scheduler
-            .request(step.lanes[0].request)
-            .unwrap()
-            .acceptance();
-        let source = fixture.config.speculative_proposal_source;
-        assert!(profile.prefix_probability(source, 0).unwrap() > 0.5);
-        assert!(profile.prefix_probability(source, 2).unwrap() < 0.125);
-        assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(1000));
-        let metrics = fixture.metrics.snapshot(!copy);
-        assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 4));
-        assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (2, 1));
-        assert_eq!(
-            (metrics.verification_drafts, metrics.verification_rounds),
-            (3, 1)
-        );
-        assert_eq!(metrics.verify_steps, 1);
-        assert_eq!(metrics.draft_steps, if copy { 0 } else { 3 });
-    }
+            .complete(
+                GraphKind::Speculative,
+                FrameCompletion {
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    records: invalid,
+                    ..frame
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(fixture.metrics.snapshot(true).generated_tokens, 1);
+    assert_eq!(fixture.metrics.snapshot(true).verification_rounds, 0);
+    assert_eq!(fixture.metrics.snapshot(true).verification_drafts, 0);
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    let profile = worker
+        .scheduler
+        .request(step.lanes[0].request)
+        .unwrap()
+        .acceptance();
+    assert!(profile.prefix_probability(0).unwrap() > 0.5);
+    assert!(profile.prefix_probability(2).unwrap() < 0.125);
+    assert_eq!(worker.scheduler.estimated_duration_ns(&step), Some(1000));
+    let metrics = fixture.metrics.snapshot(true);
+    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 4));
+    assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (2, 1));
+    assert_eq!(
+        (metrics.verification_drafts, metrics.verification_rounds),
+        (3, 1)
+    );
+    assert_eq!(metrics.verify_steps, 1);
+    assert_eq!(metrics.draft_steps, 3);
 }
 
 #[test]
@@ -1929,7 +1884,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     let step = loop {
         sequence += 1;
         assert!(sequence < 20);
-        let (plan, _) = worker.plan(0).unwrap();
+        let (plan, _) = worker.plan().unwrap();
         let step = plan.unwrap();
         worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
         if step.kind == GraphKind::Speculative {
@@ -1977,120 +1932,6 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     history.sample(start + std::time::Duration::from_secs(1), metrics);
     assert_eq!(history.rates().depth, Some(2.0));
     assert_eq!(history.rates().acceptance, Some(0.0));
-}
-
-#[test]
-fn shared_decoded_history_reaches_copy_and_mtp_uploads_after_response_completion() {
-    use crate::model::contract::{GraphOperation, InputIndexing, ValueSource};
-    use crate::scheduler::speculation::ProposalSource;
-    for (source, output_limit, expected_copies) in [
-        (ProposalSource::Copy, 16, 2),
-        (ProposalSource::Mtp, 16, 2),
-        (ProposalSource::Mtp, 3, 1),
-    ] {
-        let mut fixture = Fixture::new();
-        fixture.config.speculative_widths = vec![1, 8];
-        fixture.config.speculative_fixed_width = Some(8);
-        fixture.config.speculative_proposal_source = source;
-        fixture.config.history_drafts = source == ProposalSource::Mtp;
-        for graph in &mut fixture.config.contract.graphs {
-            if graph.kind != GraphOperation::Speculative {
-                continue;
-            }
-            if source == ProposalSource::Copy {
-                graph.draft_cursor = None;
-            }
-            for (name, value) in [
-                ("copy_ids", ValueSource::CopyTokenIds),
-                ("copy_count", ValueSource::CopyTokenCount),
-                ("copy_consumed", ValueSource::CopyConsumedTokens),
-                ("copy_generation", ValueSource::CopyGeneration),
-                ("copy_masks", ValueSource::CopyGrammarMask),
-                ("copy_mask_count", ValueSource::CopyGrammarCount),
-            ] {
-                graph.inputs.push(crate::model::testing::binding(
-                    name,
-                    value,
-                    InputIndexing::RequestRow,
-                    0,
-                    0,
-                ));
-            }
-        }
-        let (sender, receiver) = mpsc::channel();
-        let mut worker = fixture.worker(receiver);
-        worker.scheduler.enable_speculation(&[1, 8]).unwrap();
-        worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
-        worker.scheduler.proposal_source(source).unwrap();
-        let (incoming, _first_output) = fixture.incoming(vec![0, 1, 2, 3], 6);
-        sender.send(vec![incoming]).unwrap();
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        assert_eq!(worker.scheduler.history_proposal(&[0, 1, 2, 3], 7).1, 0);
-        advance(&mut worker, GraphKind::Init, 1, None);
-        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-        advance(&mut worker, GraphKind::Snapshot, 3, None);
-        for (index, token) in [1, 2, 3, 4, 2].into_iter().enumerate() {
-            let sequence = index as u64 + 4;
-            let step = planned(&mut worker, GraphKind::Speculative, sequence);
-            let live = worker.scheduler.request(step.lanes[0].request).unwrap();
-            let mut frame = completion(&worker, &step, sequence, Some(token));
-            let record = &mut frame.records[live.handle.slot as usize];
-            record.consumed_tokens = live.consumed_tokens as i64 + 1;
-            record.vector = Some(crate::execution::TokenVector {
-                verification_width: step.token_capacity as i64,
-                offered_drafts: step.lanes[0].tokens as i64 - 1,
-                emitted_count: 1,
-                accepted_drafts: 0,
-                draft_cache_consumed: if source == ProposalSource::Copy {
-                    -1
-                } else {
-                    record.consumed_tokens - 1
-                },
-                tokens: vec![i64::from(token), -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-                ..Default::default()
-            });
-            worker.complete(GraphKind::Speculative, frame).unwrap();
-        }
-        worker.publish().unwrap();
-        assert!(worker.active.iter().all(Option::is_none));
-        let (incoming, _second_output) = fixture.incoming(vec![4, 0, 1, 2], output_limit);
-        sender.send(vec![incoming]).unwrap();
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        advance(&mut worker, GraphKind::Init, 10, None);
-        advance(&mut worker, GraphKind::Prefill, 11, Some(3));
-        advance(&mut worker, GraphKind::Snapshot, 12, None);
-        let step = planned(&mut worker, GraphKind::Speculative, 13);
-        if output_limit == 3 {
-            assert_eq!(step.token_capacity, 8);
-            assert_eq!(step.lanes[0].tokens, 2);
-        }
-        let live = worker.scheduler.request(step.lanes[0].request).unwrap();
-        let uploads = worker.inputs.as_ref().unwrap().uploads();
-        let bytes = |name| uploads.iter().find(|u| u.buffer == name).unwrap().bytes;
-        assert_eq!(
-            i32::from_le_bytes(bytes("copy_count").try_into().unwrap()),
-            expected_copies
-        );
-        assert_eq!(
-            bytes("copy_ids")
-                .chunks_exact(8)
-                .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-                .collect::<Vec<_>>(),
-            if expected_copies == 1 {
-                [4, -1, -1, -1, -1, -1, -1]
-            } else {
-                [4, 2, -1, -1, -1, -1, -1]
-            }
-        );
-        assert_eq!(
-            i64::from_le_bytes(bytes("copy_consumed").try_into().unwrap()),
-            live.consumed_tokens as i64
-        );
-        assert_eq!(
-            i64::from_le_bytes(bytes("copy_generation").try_into().unwrap()),
-            live.handle.generation as i64
-        );
-    }
 }
 
 #[test]
@@ -2699,7 +2540,7 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
         ),
         (RequestPhase::Inbound, 70, 70)
     );
-    assert!(worker.plan(0).unwrap().0.is_none());
+    assert!(worker.plan().unwrap().0.is_none());
     assert_eq!(worker.scheduler.stats().inbound_waiting, 1);
     assert_eq!(
         (
@@ -3692,7 +3533,7 @@ fn a_late_pool_answer_retries_admission_only_before_prefill_and_after_drain() {
                 .unwrap();
         }
         if phase < 3 {
-            let (step, progress) = worker.plan(0).unwrap();
+            let (step, progress) = worker.plan().unwrap();
             assert!(step.is_none() && progress);
             assert!(worker.scheduler.request(handle).is_err());
             let _ = worker.admit().unwrap();
@@ -3801,7 +3642,7 @@ fn an_idle_worker_holds_a_pending_pool_lookup_until_answer_or_deadline() {
             assert!(worker.active[0].as_ref().unwrap().incoming.pool_lookup.is_some());
             advance(&mut worker, GraphKind::Init, 1, None);
             let step = planned(&mut worker, GraphKind::Prefill, 2);
-            let _ = worker.plan(1).unwrap();
+            let _ = worker.plan().unwrap();
             assert_eq!(withdrawn.load(Ordering::Relaxed), 1);
             assert!(worker.active[0].as_ref().unwrap().incoming.pool_lookup.is_none());
             worker
@@ -4017,7 +3858,6 @@ fn exercise_text_preemption(
     reasoning_cut: Option<ReasoningCut>,
 ) {
     let mut fixture = Fixture::new();
-    fixture.config.history_drafts = true;
     fixture.config.contract = metadata;
     fixture.config.prepared_sequence_tokens = 4096;
     fixture.config.limits.max_sequence_tokens = 4096;
@@ -4048,7 +3888,7 @@ fn exercise_text_preemption(
         sequence += 1;
         assert!(sequence < (page_tokens * 8) as u64, "no request was parked");
         let step = worker
-            .plan(0)
+            .plan()
             .unwrap()
             .0
             .expect("page pressure must make progress");
@@ -4096,12 +3936,10 @@ fn exercise_text_preemption(
         reasoning_cut.as_ref().is_some_and(|cut| cut.close != [1])
     );
     let index = usize::from(incoming.prompt.tokens[0] == 2);
-    let decoded_sequence = parked.carried.decoded_sequence;
     let checkpoint_accounting = parked.checkpoint_accounting.clone();
     assert!(checkpoint_accounting.initial_prefill_ns.is_some());
     assert!(checkpoint_accounting.productive_decode_ns > 0);
     assert!(checkpoint_accounting.extra_spent_ns > 0);
-    assert_ne!(decoded_sequence, Default::default());
     let history_len = incoming.prompt.tokens.len();
     assert_eq!(history_len, 60 + parked.carried.generated_tokens as usize);
     assert_eq!(
@@ -4143,7 +3981,6 @@ fn exercise_text_preemption(
     assert!(worker.parked.is_empty());
     let resumed = worker.active.iter().flatten().next().unwrap().request;
     let live = worker.scheduler.request(resumed).unwrap();
-    assert_eq!(live.decoded_sequence, decoded_sequence);
     let resumed_accounting = live.checkpoint_accounting();
     assert_eq!(resumed_accounting.demand_epoch, checkpoint_accounting.demand_epoch);
     assert_eq!(resumed_accounting.initial_prefill_ns, checkpoint_accounting.initial_prefill_ns);
@@ -4159,7 +3996,7 @@ fn exercise_text_preemption(
     let mut generated_once = false;
     for _ in 0..budget as usize + history_len / 64 + 40 {
         sequence += 1;
-        let step = worker.plan(0).unwrap().0.unwrap();
+        let step = worker.plan().unwrap().0.unwrap();
         recomputed |= step.kind == GraphKind::Prefill
             && step.lanes[0].start_position < history_len as u64 - 1;
         worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
@@ -4783,7 +4620,7 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             let mut generated = 0;
             for sequence in 1..64 {
                 if generated == samples.len() { break; }
-                let step = worker.plan(0).unwrap().0.unwrap();
+                let step = worker.plan().unwrap().0.unwrap();
                 worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
                 let lane = &step.lanes[0];
                 let live = worker.scheduler.request(lane.request).unwrap();
@@ -4801,7 +4638,7 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             }).await.unwrap();
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
             assert!(worker.active.iter().all(Option::is_none));
-            assert!(worker.plan(0).unwrap().0.is_none(), "request must not keep decoding");
+            assert!(worker.plan().unwrap().0.is_none(), "request must not keep decoding");
             let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader).await.unwrap().unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
             assert!(!text.contains(r#""d""#) && !text.contains(r#"\"d\""#), "{text}");
@@ -5721,7 +5558,6 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
     let _ = worker.admit().unwrap();
     assert_eq!(worker.active[0].as_ref().unwrap().selected_images.len(), 0);
     worker.active[0].as_mut().unwrap().carried = Carried {
-        decoded_sequence: Default::default(),
         prompt_tokens: Some(90),
         reused_prompt_tokens: Some(56),
         generated_tokens: 7,
@@ -6963,7 +6799,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     while worker.parked.is_empty() {
         sequence += 1;
         assert!(sequence < (page_tokens * 8) as u64);
-        let step = worker.plan(0).unwrap().0.unwrap();
+        let step = worker.plan().unwrap().0.unwrap();
         worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
         let sample = match step.kind {
             GraphKind::Decode | GraphKind::Resume => Some(1),
@@ -7032,7 +6868,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     let readmitted = active.request;
     assert!(worker.scheduler.request(readmitted).unwrap().reused_prompt_tokens() > 0);
     sequence += 1;
-    let restore = worker.plan(0).unwrap().0.unwrap();
+    let restore = worker.plan().unwrap().0.unwrap();
     assert_eq!(restore.kind, GraphKind::Restore);
     worker.reserve_and_pack(&restore, Fence(sequence)).unwrap();
     assert!(
@@ -7050,7 +6886,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     worker.publish().unwrap();
 
     sequence += 1;
-    let forward = worker.plan(0).unwrap().0.unwrap();
+    let forward = worker.plan().unwrap().0.unwrap();
     assert!(matches!(
         forward.kind,
         GraphKind::Resume | GraphKind::Prefill | GraphKind::Decode
@@ -7246,7 +7082,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
         );
         assert!(worker.active.iter().all(Option::is_none));
         assert_eq!(worker.scheduler.stats().active_requests, 0);
-        assert!(worker.plan(0).unwrap().0.is_none());
+        assert!(worker.plan().unwrap().0.is_none());
     }
 }
 
@@ -7369,7 +7205,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
         // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
         worker.complete(GraphKind::Speculative, frame2).unwrap();
         assert!(generation.events.try_recv().is_err());
-        assert!(worker.plan(0).unwrap().0.is_none());
+        assert!(worker.plan().unwrap().0.is_none());
         assert!(worker.scheduler.free_page_count() > free_while_active);
     }
 }

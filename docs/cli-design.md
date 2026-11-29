@@ -204,12 +204,10 @@ The core records prepared concurrency, the available prefill and speculation
 graphs, and maximum virtual extents for cache storage. `--max-concurrency N`
 and `--mtp-draft-tokens N` select supported reductions at load time;
 `--mtp-adaptive-verification` and `--no-mtp-adaptive-verification` select the
-verification policy. `--history-drafts` enables host history tracking and feeds
-continuations into the captured graphs' history inputs; it does not change the graphs.
-`--no-history-drafts` disables those proposals. Cores exported by Ignition
-record no history preference. Core defaults fill omitted settings; explicit
+verification policy. Core defaults fill omitted settings; explicit
 startup settings win. Execution ABI labels do not gate loading; engine upgrades
-preserve previously supported model cores. Omitted capacity flags use core
+preserve previously supported model cores, ignoring any `COPY_DRAFT` graphs
+present in a core. Omitted capacity flags use core
 defaults. Only selected graphs and required kernels load. Continuation rows and KV pages receive physical
 storage according to those selections and available GPU memory.
 
@@ -403,9 +401,7 @@ cores running through `flare run`.
 
 `export` and `debug-serve` accept the preparation flags below. `export` publishes a
 directory entry in the shared model cache. Listener flags apply only to
-`debug-serve`; native core serving uses `flare run` flags. Development `debug-serve` also
-accepts the runtime `--history-drafts` / `--no-history-drafts` options for native
-serving. `export` accepts neither option, and `--direct` rejects history drafting.
+`debug-serve`; native core serving uses `flare run` flags.
 
 | Flag | Meaning | Default |
 |---|---|---|
@@ -746,7 +742,6 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
-| `--history-drafts` / `--no-history-drafts` | Augment learned drafts with shared decoded-history continuations; requires enabled speculation and captured history inputs, as Qwen Flash provides | Off; core defaults apply unless overridden |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
 | `--mtp-verification-token-budget N` | Select one exact captured packed verification capacity per batch | All captured capacities |
 | `--mtp-max-verification-token-budget N` | Retain all captured packed verification capacities at or below a total-row ceiling | All captured capacities |
@@ -1825,7 +1820,7 @@ Every recipe declares:
   live state per active request, and a graph-and-scratch estimate for a cold
   host;
 - a prefill chunk and the decode capacities;
-- its speculation settings, whether drafts can be copied from shared decoded history,
+- its speculation settings,
   the draft model's share of weights and pages, and its costs with speculation
   disabled;
 - image limits;

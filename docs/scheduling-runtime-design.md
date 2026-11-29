@@ -37,8 +37,7 @@ programs declare P = B × W. W and P do not imply D. Width-one programs have D =
 and maintain the draft context needed to resume wider rounds. Their execution
 cost competes with wider programs at every captured request bucket.
 For learned proposals D counts produced candidate positions, including greedy
-proposals. For copy proposals it bounds the supplied prefix and contributes no
-learned-proposal draws to sampling metrics.
+proposals.
 
 Ignition captures request buckets from its preparation catalog
 (`1, 2, 4, 6, 8, 12, 16, 24, 32, 64`) through padded concurrency; Helios
@@ -74,7 +73,7 @@ For prefix-survival estimates `s_i`, expected output at width W is
 `1 + sum(s_1..s_(W-1))`, bounded by actual proposal work, output limits, and
 context capacity. Speculative selection scores raise each `s_i` to the exponent
 `adaptive_verification_alpha`, which defaults to one. Each request tracks
-acceptance by source. Accepted prefixes
+prefix acceptance. Accepted prefixes
 supply positive observations; a rejection supplies zero to longer offered
 prefixes. Termination censors the remaining suffix. Width-one rounds measure
 cost without supplying acceptance observations.
@@ -101,8 +100,8 @@ rejected one. On this path only lanes whose request is live and whose status
 is not an error count, which are the rounds the request's own acceptance
 profile learns from. Each round updates the population once, by one of the two
 sources. On a model without GPU confidence a new request's MTP acceptance
-estimates start at the population with weight two; with GPU confidence, and
-for copy proposals, they start at `0.5^d`. Forecast and acceptance prefix
+estimates start at the population with weight two; with GPU confidence, they
+start at `0.5^d`. Forecast and acceptance prefix
 estimates start with weight two, cap at 128, and age with a half-life of 128
 generated tokens.
 Unobserved suffixes retain their means.

@@ -83,38 +83,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             "speculative_fixed_width must belong to the prepared speculative_widths".into(),
         );
     }
-    if config.speculative_widths.is_empty() {
-        if config.speculative_proposal_source == speculation::ProposalSource::Copy {
-            return Err("copy proposal source requires speculative graphs".into());
-        }
-    }
     for graph in &manifest.graphs {
-        if matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
-            && graph.token_capacity > 1
-            && (config.history_drafts
-                || config.speculative_proposal_source == speculation::ProposalSource::Copy)
-        {
-            use super::contract::ValueSource::*;
-            let inputs = &config.contract.graph(&graph.name)?.inputs;
-            let mut required = vec![
-                CopyTokenIds,
-                CopyTokenCount,
-                CopyConsumedTokens,
-                CopyGeneration,
-            ];
-            if config.speculative_proposal_source == speculation::ProposalSource::Copy {
-                required.extend([CopyGrammarMask, CopyGrammarCount]);
-            }
-            if required
-                .iter()
-                .any(|source| !inputs.iter().any(|input| input.source == *source))
-            {
-                return Err(
-                    "copied proposals require prepared token, generation, cursor, and mask inputs"
-                        .into(),
-                );
-            }
-        }
         select_shape_with_drafts(
             config,
             manifest,

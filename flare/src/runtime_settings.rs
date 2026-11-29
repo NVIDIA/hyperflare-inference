@@ -28,7 +28,6 @@ pub struct RuntimeSettings {
     pub embedding_table_storage: String,
     pub embedding_table_cache_size: String,
     pub mtp_draft_tokens: Option<usize>,
-    pub history_drafts: Option<bool>,
     pub adaptive_verification: Option<bool>,
 }
 impl Default for RuntimeSettings {
@@ -49,7 +48,6 @@ impl Default for RuntimeSettings {
             embedding_table_storage: "auto".into(),
             embedding_table_cache_size: String::new(),
             mtp_draft_tokens: None,
-            history_drafts: None,
             adaptive_verification: None,
         }
     }
@@ -107,7 +105,6 @@ impl RuntimeSettings {
             base.max_concurrency = Some(n);
         }
         base.mtp_draft_tokens = self.mtp_draft_tokens;
-        base.history_drafts = self.history_drafts;
         base.adaptive_verification = self.adaptive_verification;
         base.embedding_table_storage = match self.embedding_table_storage.trim() {
             "" | "auto" => None,
@@ -165,7 +162,6 @@ pub(crate) struct RuntimeIdentity {
     memory_limit: Option<MemoryLimit>,
     max_concurrency: Option<usize>,
     mtp_draft_tokens: Option<usize>,
-    history_drafts: Option<bool>,
     adaptive_verification: Option<bool>,
     embedding_table_storage: Option<Storage>,
     embedding_table_cache_bytes: Option<u64>,
@@ -180,7 +176,6 @@ impl RuntimeIdentity {
             memory_limit: options.memory_limit,
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
-            history_drafts: options.history_drafts,
             adaptive_verification: options.adaptive_verification,
             embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,

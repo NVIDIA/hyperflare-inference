@@ -111,8 +111,6 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
-    pub history_drafts: bool,
-    pub speculative_proposal_source: crate::scheduler::speculation::ProposalSource,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -276,8 +274,6 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
-            && self.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
     }
 }
 

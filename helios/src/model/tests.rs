@@ -51,8 +51,6 @@ pub(super) fn config() -> ModelConfig {
         speculative_fixed_width: None,
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
-        history_drafts: true,
-        speculative_proposal_source: Default::default(),
     }
 }
 
@@ -1070,9 +1068,11 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
 }
 
 #[test]
-fn copied_proposals_require_concrete_graph_inputs() {
+fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
     let mut config = config();
     config.speculative_widths = (1..=8).collect();
+    config.speculative_fixed_width = Some(8);
+    add_copy_inputs(&mut config);
     let mut manifest = manifest(&config);
     manifest
         .graphs
@@ -1080,78 +1080,44 @@ fn copied_proposals_require_concrete_graph_inputs() {
     for (index, graph) in manifest.graphs.iter_mut().enumerate() {
         graph.handle = index + 1;
     }
-    let error = catalog::validate(&config, &manifest)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("copied proposals require"), "{error}");
-    config.history_drafts = false;
-    config.speculative_proposal_source = crate::scheduler::speculation::ProposalSource::Copy;
-    let error = catalog::validate(&config, &manifest)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("copied proposals require"), "{error}");
-}
-
-#[test]
-fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
-    use crate::scheduler::speculation::{CopyProposal, ProposalSource};
-    let mut config = config();
-    config.speculative_widths = (1..=8).collect();
-    config.speculative_fixed_width = Some(8);
-    config.speculative_proposal_source = ProposalSource::Copy;
-    add_copy_inputs(&mut config);
+    catalog::validate(&config, &manifest).unwrap();
     let mut scheduler = RequestScheduler::new(
         config.identity,
         config.limits,
         scheduler_capabilities(&config),
     )
     .unwrap();
-    scheduler
-        .measured_graph_durations(&self::manifest(&config).graphs)
-        .unwrap();
+    scheduler.measured_graph_durations(&manifest.graphs).unwrap();
     scheduler
         .enable_speculation(&config.speculative_widths)
         .unwrap();
-    scheduler.proposal_source(ProposalSource::Copy).unwrap();
     scheduler.fixed_speculative_width(Some(8)).unwrap();
-    let handles = (0..3)
-        .map(|slot| {
-            scheduler
-                .admit(RequestSpec {
-                    message_boundaries: vec![],
-                    prompt: vec![7; 65],
-                    conditioning: vec![],
-                    max_new_tokens: 16,
-                    grammar_constrained: slot == 2,
-                    prompt_logprobs: false,
-                    growable_output: false,
-                })
-                .unwrap()
+    let handle = scheduler
+        .admit(RequestSpec {
+            message_boundaries: vec![],
+            prompt: vec![7; 65],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
         })
-        .collect::<Vec<_>>();
+        .unwrap();
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(1)).unwrap();
     let mut completed = vec![CompletionRecord::default(); 4];
-    for h in &handles {
-        completed[h.slot as usize] = CompletionRecord {
-            generation: h.generation as i64,
-            submission_sequence: 1,
-            token_id: -1,
-            status: 1,
-            ..Default::default()
-        };
-    }
+    completed[0] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        token_id: -1,
+        status: 1,
+        ..Default::default()
+    };
     scheduler
         .complete(Fence(1), &completed, Default::default())
         .unwrap();
-    for h in &handles[..2] {
-        scheduler.cancel(*h).unwrap();
-    }
-    let handle = handles[2];
-    assert_eq!(handle.slot, 2);
-    let words = config.contract.vocabulary.div_ceil(32);
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
-    admissions[2] = Some(Admission {
+    admissions[0] = Some(Admission {
         handle,
         sampling: SamplingParameters::default(),
         core_parameters: Default::default(),
@@ -1162,22 +1128,15 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
             vision_token_indices: vec![-1; 65],
             ..Default::default()
         },
-        grammar_mask: Some(vec![1; words]),
+        grammar_mask: None,
         ignore_eos: false,
         prompt_logprobs: false,
     });
-    let mut inputs = Inputs::new(&config, &manifest(&config)).unwrap();
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(2)).unwrap();
     crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    assert!(
-        !inputs
-            .uploads()
-            .iter()
-            .any(|u| u.buffer == "draft_page_tables")
-    );
-    completed.fill(CompletionRecord::default());
-    completed[2] = CompletionRecord {
+    completed[0] = CompletionRecord {
         generation: handle.generation as i64,
         submission_sequence: 2,
         consumed_tokens: 65,
@@ -1190,21 +1149,9 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
         .complete(Fence(2), &completed, Default::default())
         .unwrap();
     retain_prompt(&mut scheduler, 3);
-    let masks = [vec![1; words], vec![2; words], vec![4; words]].concat();
-    scheduler
-        .set_copy_proposal(
-            handle,
-            CopyProposal {
-                consumed: 65,
-                tokens: vec![8, 9, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-                count: 2,
-                grammar_masks: masks.clone(),
-            },
-        )
-        .unwrap();
     let step = scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Speculative);
     assert_eq!(step.token_capacity, 8);
-    assert_eq!(step.lanes[0].tokens, 3);
     scheduler.commit(&step, Fence(4)).unwrap();
     crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
     let uploads = inputs.uploads();
@@ -1221,89 +1168,12 @@ fn copy_staging_uses_physical_slots_stochastic_defaults_and_bonus_mask() {
             .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(i64s("copy_generation"), [handle.generation as i64]);
-    assert_eq!(i64s("copy_expected_consumed"), [65]);
-    assert_eq!(i32s("query_lengths"), [3, 0, 0, 0]);
-    assert_eq!(i32s("copy_token_count"), [2]);
-    assert_eq!(i32s("copy_grammar_mask_count"), [3]);
-    assert_eq!(&i64s("copy_token_ids")[..], &[8, 9, -1, -1, -1, -1, -1]);
-    assert_eq!(i32s("copy_grammar_mask"), masks);
-    assert_eq!(
-        uploads
-            .iter()
-            .find(|u| u.buffer == "copy_grammar_mask")
-            .unwrap()
-            .offset,
-        2 * 8 * words * 4
-    );
-    assert!(!uploads.iter().any(|u| u.buffer == "draft_page_tables"));
-    completed[2] = CompletionRecord {
-        generation: handle.generation as i64,
-        submission_sequence: 4,
-        consumed_tokens: 66,
-        generated_tokens: 2,
-        token_id: 10,
-        status: 1,
-        vector: Some(crate::execution::TokenVector {
-            emitted_count: 1,
-            offered_drafts: 2,
-            accepted_drafts: 0,
-            copy_offered_mask: 3,
-            draft_cache_consumed: -1,
-            verification_width: 8,
-            tokens: vec![10, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    scheduler
-        .complete(Fence(4), &completed, Default::default())
-        .unwrap();
-    scheduler
-        .set_copy_proposal(
-            handle,
-            CopyProposal {
-                consumed: 66,
-                tokens: vec![-1; 15],
-                count: 0,
-                grammar_masks: vec![16; words],
-            },
-        )
-        .unwrap();
-    let step = scheduler.plan().unwrap();
-    assert_eq!(step.token_capacity, 8);
-    assert_eq!(step.lanes[0].tokens, 1);
-    scheduler.commit(&step, Fence(5)).unwrap();
-    crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    let uploads = inputs.uploads();
-    let counts = uploads
-        .iter()
-        .find(|u| u.buffer == "copy_grammar_mask_count")
-        .unwrap()
-        .bytes;
-    assert_eq!(i32::from_le_bytes(counts[..4].try_into().unwrap()), 1);
-    let mask = uploads
-        .iter()
-        .find(|u| u.buffer == "copy_grammar_mask")
-        .unwrap();
-    assert_eq!(mask.bytes.len(), words * 4);
-    assert!(
-        mask.bytes
-            .chunks_exact(4)
-            .all(|b| i32::from_le_bytes(b.try_into().unwrap()) == 16)
-    );
-}
-
-#[test]
-fn copy_proposal_capacity_tracks_prepared_token_and_grammar_extents() {
-    for width in [8, 16] {
-        let mut config = config();
-        config.speculative_widths = vec![1, width];
-        add_copy_inputs(&mut config);
-        let manifest = manifest(&config);
-        let inputs = Inputs::new(&config, &manifest).unwrap();
-        assert_eq!(inputs.copy_proposal_capacity(config.contract.vocabulary), width - 1);
-    }
+    assert_eq!(i64s("copy_token_ids"), [-1; 7]);
+    assert_eq!(i32s("copy_token_count"), [0]);
+    assert_eq!(i64s("copy_expected_consumed"), [-1]);
+    assert_eq!(i64s("copy_generation"), [0]);
+    assert_eq!(i32s("copy_grammar_mask_count"), [0]);
+    assert!(!uploads.iter().any(|u| u.buffer == "copy_grammar_mask"));
 }
 
 fn add_copy_inputs(config: &mut ModelConfig) {
@@ -1313,7 +1183,6 @@ fn add_copy_inputs(config: &mut ModelConfig) {
         if graph.kind != GraphOperation::Speculative {
             continue;
         }
-        graph.draft_cursor = None;
         for (name, source) in [
             ("copy_token_ids", CopyTokenIds),
             ("copy_token_count", CopyTokenCount),
@@ -2096,7 +1965,6 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
     for speculative in [false, true] {
         for source in [Some(ValueSource::ConsumedTokens), Some(ValueSource::SnapshotConsumedTokens), None] {
             let mut config = config();
-            config.history_drafts = false;
             config.limits.max_active = 1;
             if speculative {
                 config.speculative_widths = vec![1, 8];

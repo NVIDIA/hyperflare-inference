@@ -61,11 +61,11 @@ frame and its decoded length, while acceptance records trust and license terms.
 `ServingContract` holds the served identifier and aliases, cache identity,
 context and prefill extents, prepared page and snapshot capacities, selected
 concurrency, speculative widths, and serving defaults. Load-time selection may
-reduce captured concurrency and speculative width. Physical cache capacities
+reduce captured concurrency and speculative width, ignores any `COPY_DRAFT`
+graphs present in an exported core, and packs inactive sentinel values into any
+bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` input buffers. Physical cache capacities
 are chosen after graph loading and replace preparation's working-set counts.
-History drafting is a startup option that requires enabled learned speculation
-and concrete copied-token inputs in each selected wider graph. Export records
-no history preference. Core defaults fill missing settings; explicit startup options take precedence.
+Core defaults fill missing settings; explicit startup options take precedence.
 
 The optional core rebuild manifest and per-rank weight catalogs describe
 preparation inputs and stored tensor views. They do not select serving behavior.

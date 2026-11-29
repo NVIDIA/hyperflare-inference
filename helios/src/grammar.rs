@@ -669,56 +669,6 @@ pub struct RequestGrammar {
 }
 
 impl RequestGrammar {
-    /// Returns masks before each legal non-EOS draft and after the final draft.
-    /// The committed parser, including its lexer caches, remains independent.
-    pub fn copy_masks(&self, tokens: &[u32]) -> Result<(usize, Vec<i32>)> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        if self.stopped {
-            return Err(Error::admission(
-                AdmissionError::Grammar,
-                "cannot propose tokens for a stopped grammar",
-            ));
-        }
-        if tokens.len() > crate::scheduler::speculation::COPY_DRAFT_CAPACITY {
-            return Err(Error::admission(
-                AdmissionError::Grammar,
-                "copy grammar exceeds the signed provenance mask capacity",
-            ));
-        }
-        let mut tentative = Self {
-            matcher: self.matcher.deep_clone(),
-            mask: self.mask.clone(),
-            tokenizer_vocab: self.tokenizer_vocab,
-            eos_ids: self.eos_ids.clone(),
-            accepting: self.accepting,
-            stopped: false,
-            error: None,
-        };
-        let mut masks = Vec::with_capacity((tokens.len() + 1) * self.mask.len());
-        masks.extend_from_slice(&self.mask);
-        let mut count = 0;
-        for &token in tokens {
-            // EOS remains a target outcome; a stopped parser has no bonus mask.
-            if self.eos_ids.contains(&token) || !tentative.allows(token) {
-                break;
-            }
-            if let Err(error) = tentative.matcher.consume_token(token) {
-                return Err(Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                    format!("grammar advancement failed: {error:#}"),
-                    error.into_boxed_dyn_error(),
-                ))));
-            }
-            if !tentative.refresh_mask_available()? {
-                break;
-            }
-            masks.extend_from_slice(tentative.mask());
-            count += 1;
-        }
-        Ok((count, masks))
-    }
-
     /// Int32 words with token t stored in bit (t % 32) of word (t / 32).
     /// Padded model IDs and the mask of a stopped or failed parser are zero.
     pub fn mask(&self) -> &[i32] {
@@ -1331,38 +1281,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn output_envelope_copy_masks_cross_reasoning_and_tool_boundaries() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let envelope = OutputEnvelope {
-            recipient: None,
-            reasoning_end: Some("</think>"),
-            tool: Some(("<tool_call>", "</tool_call>")),
-            function: Some(("<function=", "</function>")),
-            tool_ends_reasoning: true,
-            response: None,
-            message_close: None,
-            tool_body_start: false,
-        };
-        let schema = json!({"const":7});
-        let text = "thought<tool_call><function=f></function></tool_call>7";
-        let tokens: Vec<_> = text.bytes().map(u32::from).collect();
-        let mut grammar = compiler
-            .compile_json_schema_in(&schema, Some(&envelope))
-            .unwrap();
-        for start in 0..tokens.len() {
-            let end = (start + 7).min(tokens.len());
-            let mask = grammar.mask().to_vec();
-            let (count, masks) = grammar.copy_masks(&tokens[start..end]).unwrap();
-            assert_eq!(count, end - start);
-            assert_eq!(grammar.mask(), mask);
-            assert_eq!(&masks[..mask.len()], mask);
-            grammar.advance(tokens[start]).unwrap();
-            assert_eq!(&masks[mask.len()..2 * mask.len()], grammar.mask());
-        }
-        grammar.advance(256).unwrap();
-    }
-
-    #[test]
     #[ignore = "requires FLARE_TEST_SNAPSHOT with the Qwen tokenizer"]
     fn qwen_output_envelope_uses_checkpoint_token_bytes() {
         let path = std::path::PathBuf::from(std::env::var_os("FLARE_TEST_SNAPSHOT").unwrap());
@@ -1437,11 +1355,7 @@ pub(crate) mod tests {
                     let mut grammar = compiler
                         .compile_json_schema_in(&schema, Some(&envelope))
                         .unwrap();
-                    for (at, &token) in tokens.iter().enumerate() {
-                        let (count, _) = grammar
-                            .copy_masks(&tokens[at..(at + 6).min(tokens.len())])
-                            .unwrap();
-                        assert_eq!(count, (tokens.len() - at).min(6), "at {at} in {text}");
+                    for &token in &tokens {
                         grammar.advance(token).unwrap();
                     }
                     grammar.advance(eos).unwrap();
@@ -1531,29 +1445,25 @@ pub(crate) mod tests {
                 ),
             )))
             .unwrap_err();
-        for cached in [
-            request.advance(b'a' as u32).unwrap_err(),
-            request.copy_masks(&[]).unwrap_err(),
-        ] {
-            assert!(matches!(
-                cached,
-                Error::Admission(AdmissionError::Grammar(_))
-            ));
-            assert_eq!(cached.to_string(), "parser fixture failure");
-            assert!(std::ptr::eq(
-                cached.source().unwrap(),
-                original.source().unwrap()
-            ));
-            assert_eq!(
-                cached
-                    .source()
-                    .unwrap()
-                    .downcast_ref::<std::io::Error>()
-                    .unwrap()
-                    .raw_os_error(),
-                Some(5)
-            );
-        }
+        let cached = request.advance(b'a' as u32).unwrap_err();
+        assert!(matches!(
+            cached,
+            Error::Admission(AdmissionError::Grammar(_))
+        ));
+        assert_eq!(cached.to_string(), "parser fixture failure");
+        assert!(std::ptr::eq(
+            cached.source().unwrap(),
+            original.source().unwrap()
+        ));
+        assert_eq!(
+            cached
+                .source()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5)
+        );
         assert!(request.mask().iter().all(|&word| word == 0));
     }
 
@@ -1600,70 +1510,6 @@ pub(crate) mod tests {
         assert_eq!(cached.to_string(), error.to_string());
         assert!(request.mask().iter().all(|&word| word == 0));
         assert!(!request.is_accepting());
-    }
-
-    #[test]
-    fn copy_masks_include_bonus_and_rejection_does_not_advance_committed_parser() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let mut committed = compiler.compile_lark("start: \"abc\" | \"axy\"").unwrap();
-        committed.advance(b'a' as u32).unwrap();
-        let before = committed.mask().to_vec();
-        let (count, masks) = committed
-            .copy_masks(&[b'b' as u32, b'c' as u32, 256])
-            .unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(masks.len(), 3 * before.len());
-        assert_eq!(committed.mask(), before);
-        let mut serial = compiler.compile_lark("start: \"abc\" | \"axy\"").unwrap();
-        serial.advance(b'a' as u32).unwrap();
-        for (index, mask) in masks.chunks(before.len()).enumerate() {
-            assert_eq!(mask, serial.mask());
-            if index < 2 {
-                serial.advance(b"bc"[index] as u32).unwrap();
-            }
-        }
-        assert!(serial.is_accepting());
-        assert!(masks[2 * before.len() + 256 / 32] as u32 & 1 != 0);
-        // A correction at the first candidate follows the unmodified parser.
-        committed.advance(b'x' as u32).unwrap();
-        committed.advance(b'y' as u32).unwrap();
-        committed.advance(257).unwrap();
-        assert!(committed.is_stopped());
-        assert!(committed.copy_masks(&[]).is_err());
-    }
-
-    #[test]
-    fn copy_masks_trim_forbidden_ids_without_poisoning_and_preserve_utf8_prefixes() {
-        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
-        let mut committed = compiler
-            .compile_json_schema(&json!({"const":"猫"}))
-            .unwrap();
-        let original = committed.mask().to_vec();
-        let tokens = "\"猫\""
-            .as_bytes()
-            .iter()
-            .map(|b| *b as u32)
-            .collect::<Vec<_>>();
-        let (count, masks) = committed.copy_masks(&tokens).unwrap();
-        assert_eq!(count, tokens.len());
-        assert_eq!(committed.mask(), original);
-        for (index, &token) in tokens.iter().enumerate() {
-            assert_eq!(&masks[index * 10..(index + 1) * 10], committed.mask());
-            committed.advance(token).unwrap();
-        }
-        assert_eq!(&masks[count * 10..], committed.mask());
-        assert_eq!(
-            committed.copy_masks(&[u32::MAX]).unwrap(),
-            (0, committed.mask().to_vec())
-        );
-        assert!(committed.advance(256).is_ok());
-        let parser = compiler.compile_lark("start: \"ab\"").unwrap();
-        let (count, masks) = parser.copy_masks(&[b'a' as u32, b'x' as u32]).unwrap();
-        assert_eq!((count, masks.len()), (1, 20));
-        assert_eq!(
-            parser.copy_masks(&[b'x' as u32]).unwrap(),
-            (0, parser.mask().to_vec())
-        );
     }
 
     #[test]

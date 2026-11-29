@@ -83,8 +83,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         speculative_fixed_width: None,
         speculative_token_capacity: 0,
         decode_weight_bytes: 0,
-        history_drafts: true,
-        speculative_proposal_source: Default::default(),
     };
     let mut text_count = 0;
     let mut tool_string_count = 0;

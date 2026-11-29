@@ -130,11 +130,9 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             })).collect::<Vec<_>>()).unwrap_or_default(),
         },
         "speculation": {
-            "proposal_source": contract.speculative_proposal_source,
             "widths": contract.speculative_widths,
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
-            "history_drafts": contract.history_drafts,
         },
         "sampling_defaults": {
             "seed": sampling.seed,

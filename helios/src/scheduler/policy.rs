@@ -585,7 +585,7 @@ impl RequestScheduler {
                 consider(
                     ns,
                     value.decode(
-                        r.acceptance.expected_tokens(self.proposal_source, tokens),
+                        r.acceptance.expected_tokens(tokens),
                         ns as f64 / 1e6,
                     ),
                 );

@@ -944,7 +944,7 @@ pub(crate) fn serving_metadata(
         .ok_or_else(|| super::invalid("serving metadata must be an object"))?
         .clone();
     if server.contains_key("history_drafts") {
-        return Err(super::invalid("history_drafts is a runtime option and cannot be exported"));
+        return Err(super::invalid("history_drafts is unsupported and cannot be exported"));
     }
     let assets = server
         .remove("assets")
@@ -1013,7 +1013,7 @@ pub(crate) fn serving_metadata(
             .any(|parameter| parameter.key == "speculation.history_drafts")
         {
             return Err(super::invalid(
-                "history_drafts is a runtime option and cannot be exported",
+                "history_drafts is unsupported and cannot be exported",
             ));
         }
         helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
@@ -1028,7 +1028,7 @@ pub(crate) fn serving_metadata(
                 .is_some()
             {
                 return Err(super::invalid(
-                    "history_drafts is a runtime option and cannot be exported",
+                    "history_drafts is unsupported and cannot be exported",
                 ));
             }
             let manifest: super::wire::RebuildManifest = message("RebuildManifest", &rebuild)?;
@@ -1037,6 +1037,11 @@ pub(crate) fn serving_metadata(
             }
             index.rebuild = Some(manifest);
         }
+    }
+    if let Some(source) = server.get("speculative_proposal_source")
+        && source.as_str() != Some("mtp")
+    {
+        return Err(super::invalid("speculative_proposal_source must be mtp"));
     }
     server
         .entry("speculative_proposal_source")
@@ -1349,13 +1354,30 @@ mod tests {
         );
     }
     #[test]
-    fn export_rejects_runtime_history_preferences() {
+    fn export_rejects_unsupported_history_and_copy_proposal_settings() {
         for enabled in [false, true] {
             let mut index = super::super::wire::ModelIndex::default();
             let error = serving_metadata(&mut index, &serde_json::json!({"history_drafts": enabled})).unwrap_err();
-            assert!(error.to_string().contains("runtime option and cannot be exported"));
+            assert!(error.to_string().contains("unsupported and cannot be exported"));
             assert!(index.contract.is_none());
         }
+        let mut index = super::super::wire::ModelIndex::default();
+        let error = serving_metadata(
+            &mut index,
+            &serde_json::json!({
+                "model_id": "test/model",
+                "frontend": {"eos_token_ids": [1]},
+                "sampling_defaults": {
+                    "seed": 0, "temperature": 1.0, "top_k": -1, "top_p": 1.0,
+                    "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+                    "frequency_penalty": 0.0
+                },
+                "assets": {"chat_template": "t", "tokenizer": "k"},
+                "speculative_proposal_source": "copy"
+            }),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("speculative_proposal_source must be mtp"));
     }
     #[test]
     #[allow(deprecated)]
@@ -1428,7 +1450,7 @@ mod tests {
             serving_metadata(&mut index, &history)
                 .unwrap_err()
                 .to_string()
-                .contains("runtime option and cannot be exported")
+                .contains("unsupported and cannot be exported")
         );
     }
     #[test]

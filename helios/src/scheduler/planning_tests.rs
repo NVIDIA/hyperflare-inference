@@ -41,7 +41,7 @@ fn planning_scheduler(active: usize, allocation: PrefixAllocation) -> RequestSch
         request.generated_tokens = 17;
         for sample in 0..8 {
             let accepted = (id + sample) % 8;
-            request.acceptance.observe(speculation::ProposalSource::Mtp, 17,
+            request.acceptance.observe(17,
                 7, accepted, accepted < 7, None);
         }
     }
@@ -61,7 +61,7 @@ fn greedy_lengths(scheduler: &RequestScheduler, mask: u64, batch: usize, drafts:
     let probabilities: [Vec<f64>; REQUEST_LANES] = std::array::from_fn(|slot| {
         let Some(request) = scheduler.slots.get(slot).and_then(|slot| slot.request.as_ref()) else { return Vec::new(); };
         if gpu { scheduler.speculative_curve(request, optimistic) }
-        else { request.acceptance.curve(scheduler.proposal_source, request.generated_tokens, optimistic)
+        else { request.acceptance.curve(request.generated_tokens, optimistic)
             .into_iter().map(|p| p.powf(scheduler.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
     });
     let mut lengths = [0; REQUEST_LANES];
@@ -79,64 +79,57 @@ fn greedy_lengths(scheduler: &RequestScheduler, mask: u64, batch: usize, drafts:
 fn ranked_prefix_allocation_matches_greedy_frontiers() {
     for active in [1, 3, 8, 32, 64] {
         for allocation in [PrefixAllocation::Host, PrefixAllocation::Gpu] {
-            for source in [speculation::ProposalSource::Mtp, speculation::ProposalSource::Copy] {
-                let mut scheduler = planning_scheduler(active, allocation);
-                scheduler.proposal_source = source;
-                let round = ScheduledStep {
-                    kind: GraphKind::Speculative, batch_capacity: active.next_power_of_two(),
-                    draft_tokens: 7, token_capacity: 8, packed_token_capacity: active.next_power_of_two() * 8,
-                    mixed: None, requires_feedback: false,
-                    lanes: scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).map(|request|
-                        ScheduledLane { request: request.handle, start_position: request.consumed_tokens, tokens: 8 }).collect(),
+            let mut scheduler = planning_scheduler(active, allocation);
+            let round = ScheduledStep {
+                kind: GraphKind::Speculative, batch_capacity: active.next_power_of_two(),
+                draft_tokens: 7, token_capacity: 8, packed_token_capacity: active.next_power_of_two() * 8,
+                mixed: None, requires_feedback: false,
+                lanes: scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).map(|request|
+                    ScheduledLane { request: request.handle, start_position: request.consumed_tokens, tokens: 8 }).collect(),
+            };
+            let mut records = vec![CompletionRecord::default(); scheduler.limits.request_capacity()];
+            let confidence: Vec<_> = round.lanes.iter().enumerate().map(|(row, lane)| {
+                records[lane.request.slot as usize] = CompletionRecord {
+                    status: 1, generated_tokens: 18, vector: Some(TokenVector {
+                        emitted_count: 1, offered_drafts: 7, verification_width: 8, ..Default::default()
+                    }), ..Default::default()
                 };
-                let mut records = vec![CompletionRecord::default(); scheduler.limits.request_capacity()];
-                let confidence: Vec<_> = round.lanes.iter().enumerate().map(|(row, lane)| {
-                    records[lane.request.slot as usize] = CompletionRecord {
-                        status: 1, generated_tokens: 18, vector: Some(TokenVector {
-                            emitted_count: 1, offered_drafts: 7, verification_width: 8, ..Default::default()
-                        }), ..Default::default()
-                    };
-                    (0..7).map(|depth| [0.0, 0.25, 0.75, 1.0][(row + depth) % 4]).collect::<Vec<_>>()
-                }).collect();
-                scheduler.observe_packed_forecasts(&round, &records, &confidence, &[]);
-                for seed in 0..4 {
-                    scheduler.policy.adaptive_verification_alpha = [0.5, 1.0, 2.0, 4.0][seed];
-                    let mut mask = 0u64;
-                    let mut values = [utility::LaneValue::default(); REQUEST_LANES];
-                    for (slot, entry) in scheduler.slots.iter_mut().enumerate() {
-                        let Some(request) = entry.request.as_mut() else { continue; };
-                        if (slot + seed) % 3 != 1 { mask |= 1 << slot; }
-                        request.max_new_tokens = request.generated_tokens + 1 + ((slot + seed) % 8) as u32;
-                        request.grammar_constrained = seed == 3 && slot % 11 == 0;
-                        request.copy_proposal = Some(speculation::CopyProposal {
-                            consumed: request.consumed_tokens, tokens: vec![9; 7], count: (slot + seed) % 8,
-                            grammar_masks: vec![],
-                        });
-                        if seed == 0 { request.acceptance = Default::default(); }
-                        else { request.acceptance.observe(source, request.generated_tokens,
-                            7, slot % 8, slot % 8 < 7, None); }
-                        values[slot].output_token = [0.0, 1.0, 1.0, 4.0][(slot + seed) % 4];
-                    }
-                    scheduler.limits.max_sequence_tokens = if seed == 3 { 83 } else { 8192 };
-                    scheduler.forecasts.population = vec![0.9, 0.9, 0.5, 0.5, 0.25, 0.0, 0.0];
-                    let lanes = mask.count_ones() as usize;
-                    for width in [1, 2, 4, 8] {
-                        for drafts in [width - 1, 7] {
-                            for packed in lanes..=lanes * width {
-                                scheduler.capabilities.speculative_allocations = vec![
-                                    (active.next_power_of_two(), drafts, width, packed, allocation)];
-                                for (fixed, preserve, optimistic) in [
-                                    (false, false, false), (false, false, true),
-                                    (false, true, false), (true, false, false),
-                                ] {
-                                    scheduler.speculative_fixed_width = fixed.then_some(width);
-                                    let expected = greedy_lengths(&scheduler, mask, active.next_power_of_two(),
-                                        drafts, width, packed, preserve, &values, optimistic);
-                                    let actual = scheduler.prefix_lengths_with_values(mask, active.next_power_of_two(),
-                                        drafts, width, packed, preserve, &values, optimistic);
-                                    assert_eq!(actual, expected,
-                                        "active={active} allocation={allocation:?} source={source:?} seed={seed} width={width} drafts={drafts} packed={packed} fixed={fixed} preserve={preserve} optimistic={optimistic}");
-                                }
+                (0..7).map(|depth| [0.0, 0.25, 0.75, 1.0][(row + depth) % 4]).collect::<Vec<_>>()
+            }).collect();
+            scheduler.observe_packed_forecasts(&round, &records, &confidence, &[]);
+            for seed in 0..4 {
+                scheduler.policy.adaptive_verification_alpha = [0.5, 1.0, 2.0, 4.0][seed];
+                let mut mask = 0u64;
+                let mut values = [utility::LaneValue::default(); REQUEST_LANES];
+                for (slot, entry) in scheduler.slots.iter_mut().enumerate() {
+                    let Some(request) = entry.request.as_mut() else { continue; };
+                    if (slot + seed) % 3 != 1 { mask |= 1 << slot; }
+                    request.max_new_tokens = request.generated_tokens + 1 + ((slot + seed) % 8) as u32;
+                    request.grammar_constrained = seed == 3 && slot % 11 == 0;
+                    if seed == 0 { request.acceptance = Default::default(); }
+                    else { request.acceptance.observe(request.generated_tokens,
+                        7, slot % 8, slot % 8 < 7, None); }
+                    values[slot].output_token = [0.0, 1.0, 1.0, 4.0][(slot + seed) % 4];
+                }
+                scheduler.limits.max_sequence_tokens = if seed == 3 { 83 } else { 8192 };
+                scheduler.forecasts.population = vec![0.9, 0.9, 0.5, 0.5, 0.25, 0.0, 0.0];
+                let lanes = mask.count_ones() as usize;
+                for width in [1, 2, 4, 8] {
+                    for drafts in [width - 1, 7] {
+                        for packed in lanes..=lanes * width {
+                            scheduler.capabilities.speculative_allocations = vec![
+                                (active.next_power_of_two(), drafts, width, packed, allocation)];
+                            for (fixed, preserve, optimistic) in [
+                                (false, false, false), (false, false, true),
+                                (false, true, false), (true, false, false),
+                            ] {
+                                scheduler.speculative_fixed_width = fixed.then_some(width);
+                                let expected = greedy_lengths(&scheduler, mask, active.next_power_of_two(),
+                                    drafts, width, packed, preserve, &values, optimistic);
+                                let actual = scheduler.prefix_lengths_with_values(mask, active.next_power_of_two(),
+                                    drafts, width, packed, preserve, &values, optimistic);
+                                assert_eq!(actual, expected,
+                                    "active={active} allocation={allocation:?} seed={seed} width={width} drafts={drafts} packed={packed} fixed={fixed} preserve={preserve} optimistic={optimistic}");
                             }
                         }
                     }

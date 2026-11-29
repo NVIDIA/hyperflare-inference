@@ -1682,9 +1682,8 @@ the contracts established by the preceding stages.
 4. **Agent request lifecycle.** Exercise repeated turns, tool-result append,
    shared-prefix branches, images, grammars, cancellation, and cache pressure
    through HTTP and SSE.
-5. **Speculation.** Validate verification, commit, and vector completions with
-   host-supplied copy proposals before depending on learned drafts. Add MTP
-   feedback and history absorption, then compare fixed depths before adaptive
+5. **Speculation.** Validate verification, commit, vector completions, MTP
+   feedback, and history absorption, then compare fixed depths before adaptive
    width selection. The [MTP design](mtp-design.md) defines the transaction.
 6. **Arithmetic and kernel efficiency.** Remove unjustified tuning constraints
    after calibrated component and continuation checks. Attribute graph cost to

@@ -386,10 +386,9 @@ struct Active<'a> {
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
 }
 
-/// Output accounting and decoded tail retained across admissions.
+/// Output accounting retained across admissions.
 #[derive(Clone, Copy, Default)]
 struct Carried {
-    decoded_sequence: crate::scheduler::decoded_history::DecodedSequence,
     prompt_tokens: Option<usize>,
     reused_prompt_tokens: Option<u64>,
     generated_tokens: u32,
@@ -595,7 +594,6 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
-        metrics.history_drafts = config.history_drafts;
         metrics.engram = manifest
             .engram
             .as_ref()
@@ -659,18 +657,6 @@ impl ModelRuntime {
                         _ => Ok(()),
                     })
                     .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
-                    .and_then(|()| {
-                        scheduler.proposal_source(worker_config.speculative_proposal_source)
-                    })
-                    .and_then(|()| {
-                        if worker_config.history_drafts
-                            || worker_config.speculative_proposal_source == crate::scheduler::speculation::ProposalSource::Copy
-                        {
-                            scheduler.enable_history_drafts()
-                        } else {
-                            Ok(())
-                        }
-                    })
                     .and_then(|()| {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
@@ -1183,7 +1169,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan(executor.outstanding())?;
+            let (step, planned) = self.plan()?;
             progress |= planned;
             if let Some(step) = step {
                 progress |= self.submit(executor, &step)?;
@@ -1630,7 +1616,6 @@ impl<'a> Worker<'a> {
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
-            self.scheduler.resume_decoded_sequence(handle, parked.carried.decoded_sequence)?;
             if !pending_pool_answer {
                 incoming.pool_lookup = None;
                 incoming.pool_plan = None;
@@ -1798,9 +1783,7 @@ impl<'a> Worker<'a> {
         if kind == GraphKind::Speculative {
             self.metrics.speculative_completed(
                 measured_step.batch_capacity, measured_step.token_capacity,
-                if self.config.speculative_proposal_source == crate::scheduler::speculation::ProposalSource::Mtp {
-                    measured_step.draft_tokens
-                } else { 0 },
+                measured_step.draft_tokens,
                 completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
                 &completion.records,
             );
@@ -2020,10 +2003,6 @@ impl<'a> Worker<'a> {
                                 }
                             }
                             if forced && !abandon {
-                                for &token in &injected {
-                                    self.scheduler
-                                        .record_decoded_token(request.request, token)?;
-                                }
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
@@ -2161,7 +2140,6 @@ impl<'a> Worker<'a> {
             trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
         }
         tokens.extend_from_slice(appended);
-        let decoded_sequence = live.decoded_sequence;
         let (generated, prompt_tokens, reused) = (
             live.generated_tokens,
             live.prompt_tokens,
@@ -2193,7 +2171,6 @@ impl<'a> Worker<'a> {
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
             carried: Carried {
-                decoded_sequence,
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
@@ -2214,57 +2191,13 @@ impl<'a> Worker<'a> {
         )
     }
 
-    fn plan(&mut self, outstanding: usize) -> Result<(Option<ScheduledPlan>, bool)> {
+    fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
         if self.retry_late_pool_answers()? {
             return Ok((None, true));
         }
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let mut progress = false;
-        if self.config.speculative_proposal_source
-            == crate::scheduler::speculation::ProposalSource::Copy
-            && outstanding == 0
-        {
-            let prepared_copy_capacity = self.inputs.as_ref()
-                .ok_or("copy proposals require prepared inputs")?
-                .copy_proposal_capacity(self.config.contract.vocabulary);
-            let copy_capacity = self.config.speculative_widths.iter().copied().max()
-                .unwrap_or(1).saturating_sub(1).min(prepared_copy_capacity);
-            for slot in 0..self.active.len() {
-                let Some(request) = self.active[slot].as_ref() else {
-                    continue;
-                };
-                let live = self.scheduler.request(request.request)?;
-                if live.phase != RequestPhase::Decode || live.copy_proposal().is_some() {
-                    continue;
-                }
-                let proposal = prepare_copy_proposal(
-                    self.scheduler.history_proposal(live.tokens(), copy_capacity),
-                    live.consumed_tokens,
-                    request.incoming.prompt.grammar.as_ref(),
-                    &self.config.eos_token_ids,
-                );
-                match proposal {
-                    Ok(proposal) => self
-                        .scheduler
-                        .set_copy_proposal(request.request, proposal)?,
-                    Err(error) => {
-                        let handle = request.request;
-                        request.incoming.fail(
-                            ExecutionError::State(Failure::caused_by(
-                                format!("copy grammar preparation failed: {error}"),
-                                error,
-                            ))
-                            .into(),
-                        );
-                        self.scheduler.cancel(handle)?;
-                        self.clear_active_slot(slot);
-                        progress = true;
-                    }
-                }
-            }
-        }
-        Ok((self.scheduler.plan(), progress))
+        Ok((self.scheduler.plan(), false))
     }
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
@@ -2997,38 +2930,6 @@ fn cancel_stopped(
     Ok(())
 }
 
-fn prepare_copy_proposal(
-    (mut ids, mut count): (Vec<i64>, usize),
-    consumed: u64,
-    grammar: Option<&crate::grammar::RequestGrammar>,
-    eos_ids: &[u32],
-) -> Result<crate::scheduler::speculation::CopyProposal> {
-    if count > ids.len() || count > crate::scheduler::speculation::COPY_DRAFT_CAPACITY {
-        return Err("copied-token count exceeds proposal storage".into());
-    }
-    if let Some(end) = ids[..count]
-        .iter()
-        .position(|id| eos_ids.contains(&(*id as u32)))
-    {
-        count = end;
-    }
-    let grammar_masks = if let Some(grammar) = grammar {
-        let tokens: Vec<_> = ids[..count].iter().map(|id| *id as u32).collect();
-        let (legal, masks) = grammar.copy_masks(&tokens)?;
-        count = legal;
-        masks
-    } else {
-        Vec::new()
-    };
-    ids[count..].fill(-1);
-    Ok(crate::scheduler::speculation::CopyProposal {
-        consumed,
-        tokens: ids,
-        count,
-        grammar_masks,
-    })
-}
-
 fn validate_sampling_admissions(
     step: &ScheduledStep,
     admissions: &[Option<crate::model::Admission>],
@@ -3163,17 +3064,6 @@ mod tests {
             step.kind = kind;
             validate_sampling_admissions(&step, &admissions).unwrap();
         }
-    }
-
-    #[test]
-    fn copy_preparation_trims_eos_and_preserves_empty_proposals() {
-        let copy = prepare_copy_proposal((vec![11, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1], 3), 11, None, &[12]).unwrap();
-        assert_eq!(copy.count, 1);
-        assert_eq!(copy.tokens, [11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]);
-        assert_eq!(copy.consumed, 11);
-        assert!(copy.grammar_masks.is_empty());
-        let empty = prepare_copy_proposal((vec![-1; 15], 0), 11, None, &[12]).unwrap();
-        assert_eq!((empty.count, empty.tokens), (0, vec![-1; 15]));
     }
 
     #[test]
@@ -3575,10 +3465,7 @@ mod tests {
         let mut scheduler = retirement_scheduler();
         scheduler.enable_speculation(&[1, 4]).unwrap();
         scheduler.fixed_speculative_width(Some(4)).unwrap();
-        scheduler
-            .proposal_source(crate::scheduler::speculation::ProposalSource::Copy)
-            .unwrap();
-        let failed = scheduler.admit(retirement_spec(true)).unwrap();
+        let failed = scheduler.admit(retirement_spec(false)).unwrap();
         for (sequence, expected) in [
             (1, GraphKind::Init),
             (2, GraphKind::Prefill),
@@ -3606,19 +3493,6 @@ mod tests {
                 .complete(Fence(sequence), &records, Default::default())
                 .unwrap();
         }
-        let (count, grammar_masks) = grammar.copy_masks(&[1, 2, 3]).unwrap();
-        assert_eq!(count, 3);
-        scheduler
-            .set_copy_proposal(
-                failed,
-                crate::scheduler::speculation::CopyProposal {
-                    consumed: 1,
-                    tokens: vec![1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
-                    count,
-                    grammar_masks,
-                },
-            )
-            .unwrap();
         let step = scheduler.plan().unwrap();
         assert_eq!(
             (step.kind, step.token_capacity),
@@ -3643,7 +3517,7 @@ mod tests {
                 emitted_count: 3,
                 offered_drafts: 3,
                 accepted_drafts: 2,
-                draft_cache_consumed: -1,
+                draft_cache_consumed: 3,
                 verification_width: 4,
                 tokens: vec![4, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
                 ..Default::default()

@@ -1122,18 +1122,7 @@ pub(super) fn offload_identity(config: &serde_json::Value) -> Result<[u8; 32]> {
     let widths = config["speculative_widths"]
         .as_array()
         .ok_or_else(|| invalid("selected speculative_widths must be an array"))?;
-    let state = if widths.is_empty() {
-        0u8
-    } else {
-        match config["speculative_proposal_source"]
-            .as_str()
-            .unwrap_or("mtp")
-        {
-            "mtp" => 1,
-            "copy" => 2,
-            _ => return Err(invalid("unknown speculative proposal source")),
-        }
-    };
+    let state = if widths.is_empty() { 0u8 } else { 1u8 };
     let mut hash = Blake2b::<U32>::new();
     hash.update(b"flare-prefix-state-v1\0");
     hash.update(digest);

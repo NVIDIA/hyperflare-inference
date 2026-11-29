@@ -68,11 +68,6 @@ def text_inputs(kind):
         values += [b("prompt_target_tokens", p.PROMPT_TARGET_TOKEN, p.PACKED_TOKEN, padding=-1)]
     if kind == "mixed":
         values += [b("prefill_row", p.PREFILL_ROW, p.SCALAR)]
-    if kind in ("speculative", "mixed"):
-        for name, source in (("copy_token_ids", p.COPY_TOKEN_IDS), ("copy_token_count", p.COPY_TOKEN_COUNT),
-                             ("copy_expected_consumed", p.COPY_CONSUMED_TOKENS), ("copy_generation", p.COPY_GENERATION),
-                             ("copy_grammar_mask", p.COPY_GRAMMAR_MASK), ("copy_grammar_mask_count", p.COPY_GRAMMAR_COUNT)):
-            values.append(b(name, source, p.REQUEST_ROW))
     if kind in ("init", "restore", "snapshot"):
         source = b("state_source_slots", p.CONSTANT, offset=-1, padding=-1) if kind == "init" else b(
             "state_source_slots", p.PREFIX_STATE_ROW if kind == "restore" else p.LIVE_STATE_ROW, padding=-1)

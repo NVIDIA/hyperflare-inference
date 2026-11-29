@@ -21,7 +21,6 @@ pub use policy::{PolicyConfig, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
-pub(crate) mod decoded_history;
 mod rounds;
 #[cfg(test)]
 mod valuation;
@@ -257,8 +256,6 @@ pub struct LiveRequest {
     terminal_snapshot_ready: bool,
     vision_patches: VecDeque<usize>,
     prefill_spans: Vec<std::ops::Range<usize>>,
-    copy_proposal: Option<speculation::CopyProposal>,
-    pub(crate) decoded_sequence: decoded_history::DecodedSequence,
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
@@ -369,14 +366,6 @@ impl LiveRequest {
     }
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
-    }
-    pub fn copy_allowed(&self) -> bool {
-        !self.grammar_constrained
-    }
-    pub fn copy_proposal(&self) -> Option<&speculation::CopyProposal> {
-        self.copy_proposal
-            .as_ref()
-            .filter(|p| p.consumed == self.consumed_tokens)
     }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
@@ -667,8 +656,6 @@ pub struct RequestScheduler {
     terminal_prefill_catalog: Vec<usize>,
     scored_prefill_catalog: Vec<usize>,
     mixed_catalog: Vec<(usize, usize, usize)>,
-    proposal_source: speculation::ProposalSource,
-    decoded_history: Option<decoded_history::DecodedHistory>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
     refresh: refresh::RefreshState,
@@ -763,8 +750,6 @@ impl RequestScheduler {
             terminal_prefill_catalog: Vec::new(),
             scored_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
-            proposal_source: speculation::ProposalSource::Mtp,
-            decoded_history: None,
             forecasts,
             costs: cost::ActionCosts::default(),
             refresh: refresh::RefreshState::default(),
@@ -1048,84 +1033,6 @@ impl RequestScheduler {
         self.speculative_catalog = catalog.into_iter().collect();
         Ok(())
     }
-    pub fn proposal_source(&mut self, source: speculation::ProposalSource) -> Result<()> {
-        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
-            return Err("proposal source must be configured before admission".into());
-        }
-        self.proposal_source = source;
-        Ok(())
-    }
-    pub fn set_copy_proposal(
-        &mut self,
-        handle: RequestHandle,
-        proposal: speculation::CopyProposal,
-    ) -> Result<()> {
-        let vocabulary = self.capabilities.vocabulary;
-        let capacity = self.capabilities.completion_token_capacity.saturating_sub(1).min(speculation::COPY_DRAFT_CAPACITY);
-        let words = vocabulary.div_ceil(32);
-        let request = self.request_mut(handle)?;
-        if request.phase != RequestPhase::Decode
-            || request.pending != 0
-            || proposal.consumed != request.consumed_tokens
-            || proposal.count > capacity
-            || proposal.count > proposal.tokens.len()
-            || proposal.tokens[..proposal.count]
-                .iter()
-                .any(|id| *id < 0 || *id >= vocabulary as i64)
-            || proposal.tokens[proposal.count..].iter().any(|id| *id != -1)
-            || proposal.grammar_masks.len()
-                != if request.grammar_constrained {
-                    (proposal.count + 1) * words
-                } else {
-                    0
-                }
-            || proposal
-                .grammar_masks
-                .chunks(words)
-                .any(|mask| mask.iter().all(|word| *word == 0))
-        {
-            return Err("invalid copy proposal for committed request state".into());
-        }
-        request.copy_proposal = Some(proposal);
-        Ok(())
-    }
-    pub fn enable_history_drafts(&mut self) -> Result<()> {
-        if self.submitted != Fence(0) || self.admissions != 0 {
-            return Err("decoded history must be enabled before admission".into());
-        }
-        self.decoded_history.get_or_insert_with(decoded_history::DecodedHistory::new);
-        Ok(())
-    }
-
-    pub fn history_proposal(&self, context: &[u32], maximum: usize) -> (Vec<i64>, usize) {
-        let maximum = maximum.min(self.capabilities.completion_token_capacity - 1).min(speculation::COPY_DRAFT_CAPACITY);
-        self.decoded_history.as_ref().map_or((vec![-1; maximum], 0), |history| history.lookup(context, maximum))
-    }
-
-    #[cfg(feature = "server")]
-    pub(crate) fn resume_decoded_sequence(
-        &mut self,
-        handle: RequestHandle,
-        sequence: decoded_history::DecodedSequence,
-    ) -> Result<()> {
-        let request = self.request_mut(handle)?;
-        if request.generated_tokens != 0 || request.pending != 0 {
-            return Err("decoded sequence must be restored before execution".into());
-        }
-        request.decoded_sequence = sequence;
-        Ok(())
-    }
-
-    /// Records host-forced output without changing device completion counters.
-    #[cfg(feature = "server")]
-    pub(crate) fn record_decoded_token(&mut self, handle: RequestHandle, token: u32) -> Result<()> {
-        let mut sequence = self.request(handle)?.decoded_sequence;
-        if let Some(history) = &mut self.decoded_history {
-            history.append(&mut sequence, token);
-            self.request_mut(handle)?.decoded_sequence = sequence;
-        }
-        Ok(())
-    }
 
     pub fn graph_durations(&mut self, graphs: &[crate::execution::GraphDescriptor]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
@@ -1181,9 +1088,7 @@ impl RequestScheduler {
         plan.requires_feedback || !matches!(plan.kind, GraphKind::Decode | GraphKind::Speculative)
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                request.grammar_constrained
-                    || self.proposal_source == speculation::ProposalSource::Copy
-                    || self.decoded_history.is_some()))
+                request.grammar_constrained))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
     }
@@ -1332,9 +1237,7 @@ impl RequestScheduler {
     }
 
     fn draft_pages(&self) -> usize {
-        if !self.speculative_widths.is_empty()
-            && self.proposal_source == speculation::ProposalSource::Mtp
-        {
+        if !self.speculative_widths.is_empty() {
             self.capabilities.draft_pages_per_request
         } else {
             0
@@ -1808,8 +1711,6 @@ impl RequestScheduler {
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
-            copy_proposal: None,
-            decoded_sequence: Default::default(),
             history,
             tokens: spec.prompt,
             prefix,
@@ -2353,15 +2254,7 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained
-            && self.proposal_source == speculation::ProposalSource::Mtp
-        {
-            1
-        } else if self.proposal_source == speculation::ProposalSource::Copy {
-            request.copy_proposal().map_or(1, |p| p.count + 1)
-        } else {
-            width
-        };
+        let proposal = if request.grammar_constrained { 1 } else { width };
         width.min(context).min(output).min(proposal)
     }
 
@@ -2714,10 +2607,9 @@ impl RequestScheduler {
         self.observe_execution(&submission.step, timing);
         let step = submission.step;
         let now_ns = self.now_ns;
-        let proposal_source = self.proposal_source;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
         let gpu_confidence = self.gpu_confidence();
-        let host_population = proposal_source == speculation::ProposalSource::Mtp && !gpu_confidence;
+        let host_population = !gpu_confidence;
         let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
         let mut calibration = Vec::new();
@@ -2778,7 +2670,6 @@ impl RequestScheduler {
                 let offered = vector.offered_drafts as usize;
                 let survival = survival.map(|rows| rows[lane.request.slot as usize].as_slice());
                 request.acceptance.observe(
-                    proposal_source,
                     record.generated_tokens as u32,
                     offered,
                     vector.accepted_drafts as usize,
@@ -2901,15 +2792,6 @@ impl RequestScheduler {
             let pending = self.pending_token_ceiling(lane.request) as u64;
             if let Ok(request) = self.request_mut(lane.request) {
                 request.scheduled_consumed = request.consumed_tokens.saturating_add(pending);
-            }
-        }
-        if let Some(history) = &mut self.decoded_history {
-            for event in &generated {
-                let slot = event.request.slot as usize;
-                if records[slot].status != 3 {
-                    let request = self.slots[slot].request.as_mut().unwrap();
-                    history.append(&mut request.decoded_sequence, event.token);
-                }
             }
         }
         self.advance_retirement(fence)?;
