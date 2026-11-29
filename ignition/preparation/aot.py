@@ -751,7 +751,17 @@ class ForwardCache:
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
         key = hashlib.sha256(pickle.dumps((namespace, options, torch_key(), runtime_patches.identity(),
             properties.name, properties.major, properties.minor, properties.multi_processor_count)))
-        for source in (Path(__file__).resolve().parents[1], Path(flashinfer.__file__).resolve().parent):
+        sources = [Path(__file__).resolve().parents[1], Path(flashinfer.__file__).resolve().parent]
+        try:
+            import b12x
+        except ImportError:
+            b12x = None
+        b12x_file = getattr(b12x, "__file__", None) if b12x is not None else None
+        if b12x_file:
+            b12x_root = Path(b12x_file).resolve().parent
+            if not any(b12x_root == root or b12x_root.is_relative_to(root) for root in sources):
+                sources.append(b12x_root)
+        for source in sources:
             for path in sorted(source.rglob('*.py')):
                 if source.name == 'ignition' and (path.name == '__main__.py'
                                                or path.relative_to(source).parts[0] in _COMMAND_SOURCES
