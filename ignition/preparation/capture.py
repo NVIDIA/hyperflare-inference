@@ -49,7 +49,7 @@ def _warmup_stream(device):
     return stream
 
 
-def _seed_warmup_workspaces(stream, device):
+def _seed_warmup_workspaces(stream, device, pool=None):
     """Seed the calling thread's warmup-stream workspace in a dedicated pool.
 
     Workspaces are cached per thread's cuBLAS handle, so seeding runs on
@@ -58,13 +58,16 @@ def _seed_warmup_workspaces(stream, device):
     address in the cache after the transient backing is released, and a
     later call could reuse it; a dedicated pool keeps the seed's backing
     mapped for the life of the cache entry, outside transient storage,
-    any caller-owned pool, and the exported graph pool.
+    any caller-owned pool, and the exported graph pool. When an export
+    storage supplies a persistent warmup pool, seed inside it so the
+    allocation stays within declared core mappings.
     """
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
-        pool = _warmup_pools.get(index)
         if pool is None:
-            pool = _warmup_pools[index] = torch.cuda.MemPool()
+            pool = _warmup_pools.get(index)
+            if pool is None:
+                pool = _warmup_pools[index] = torch.cuda.MemPool()
     with torch.cuda.device(index), torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool):
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         torch.mm(operand, operand, out=torch.empty_like(operand))
@@ -112,7 +115,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     graphs, compiled = {}, {}
     warmup = nullcontext if warmup_storage is None else warmup_storage.transient
     warm = _warmup_stream(device)
-    _seed_warmup_workspaces(warm, device)
+    warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
+    if warmup_pool is not None:
+        _seed_warmup_workspaces(warm, device, warmup_pool)
+    else:
+        _seed_warmup_workspaces(warm, device)
     if compile_decoder:
         cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
                              headroom_bytes=getattr(session, "headroom_bytes", 0),

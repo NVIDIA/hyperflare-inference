@@ -118,3 +118,56 @@ def test_first_capture_binds_workspace_from_the_recording_pool():
                     graph.reset()
     finally:
         torch.backends.cuda.preferred_blas_library(previous_blas)
+
+
+def test_export_warmup_pool_seeds_workspace_inside_storage_pool():
+    from ignition.preparation.capture import _seed_warmup_workspaces, capture_forwards
+    from ignition.preparation.execution import GraphSignature
+
+    torch.cuda.set_device(0)
+    previous_blas = torch.backends.cuda.preferred_blas_library()
+    torch.backends.cuda.preferred_blas_library("cublaslt")
+    try:
+        source = torch.randn((512, 512), device="cuda").bfloat16()
+        weight = torch.randn((512, 512), device="cuda").bfloat16()
+        output = torch.empty_like(source)
+
+        def forward():
+            torch.mm(source, weight, out=output)
+
+        export_warmup = torch.cuda.MemPool()
+        transient = torch.cuda.MemPool()
+        storage = SimpleNamespace(
+            transient=lambda: torch.cuda.use_mem_pool(transient),
+            warmup_pool=lambda: export_warmup,
+        )
+        pool = torch.cuda.graph_pool_handle()
+        session = SimpleNamespace(capture=nullcontext)
+        stream = torch.cuda.Stream()
+        graphs, _ = capture_forwards(
+            {"decode": forward},
+            {"decode": GraphSignature("decode", 1, 1)},
+            session=session,
+            device=0,
+            stream=stream,
+            pool=pool,
+            warmup_storage=storage,
+            compile_decoder=False,
+        )
+        try:
+            assert not _active_pool_blocks(transient.id)
+            assert torch.cuda.memory_snapshot(export_warmup.id, include_traces=False), (
+                "capture_forwards did not allocate warmup seed inside storage.warmup_pool()"
+            )
+            # On a fresh stream with no prior cached cuBLASLt workspace, seeding must
+            # retain the persistent workspace block inside export_warmup.
+            fresh_stream = torch.cuda.Stream()
+            _seed_warmup_workspaces(fresh_stream, 0, export_warmup)
+            assert _active_pool_blocks(export_warmup.id), (
+                "seeded cuBLASLt workspace did not land inside storage.warmup_pool()"
+            )
+        finally:
+            for graph in graphs.values():
+                graph.reset()
+    finally:
+        torch.backends.cuda.preferred_blas_library(previous_blas)

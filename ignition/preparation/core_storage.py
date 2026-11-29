@@ -297,6 +297,17 @@ class CoreStorage:
         self._preparation_pools.add(pool.pool.id)
         return pool
 
+    def warmup_pool(self):
+        """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
+        import torch
+
+        pool = getattr(self, "_warmup_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._warmup_pool = pool
+            self._preparation_pools.add(pool.id)
+        return pool
+
     def packed_weights(self):
         """Own aligned immutable weight storage until graph users have drained."""
         from .packed_weights import PackedWeights

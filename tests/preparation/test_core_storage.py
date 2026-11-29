@@ -78,3 +78,28 @@ def test_windows_host_range_stays_below_stalling_wddm_addresses():
     # RTX Spark's driver stalls on host-address hints at 16 TiB and 32 TiB.
     assert CoreStorage.DEVICE_BASE + CoreStorage.RESERVATION_BYTES <= CoreStorage.HOST_BASE
     assert CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES <= 16 << 40
+
+
+def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
+    from types import SimpleNamespace
+
+    created = []
+
+    class FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (0, 99 + len(created))
+            created.append(self)
+
+    sentinel_alloc = object()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage._allocator = SimpleNamespace(allocator=lambda: sentinel_alloc)
+    storage._preparation_pools = set()
+    monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
+
+    first = storage.warmup_pool()
+    second = storage.warmup_pool()
+    assert first is second
+    assert len(created) == 1
+    assert first.allocator is sentinel_alloc
+    assert first.id in storage._preparation_pools
