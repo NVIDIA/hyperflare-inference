@@ -52,9 +52,9 @@ peer runs `ignition join` exactly as for native `ignition debug-serve`
 
 Every host needs the same Flare, Ignition and FlashInfer sources, as for any
 multi-host preparation. Preparation flags (`--max-concurrency`,
-`--prefill-chunk-size`, `--mtp-draft-tokens`, `--no-mtp-adaptive-verification`,
-`--no-mtp`, `--no-context-parallel`, `--no-stream-overlap`, `--no-compile`)
-apply as they do without `--direct`; direct execution runs what they prepared.
+`--prefill-chunk-size`, `--request-context`, `--mtp-draft-tokens`,
+`--no-mtp-adaptive-verification`, `--no-mtp`, `--no-context-parallel`,
+`--no-stream-overlap`, `--no-compile`) apply as they do without `--direct`; direct execution runs what they prepared.
 `--eager` and `--graph-times` are rejected without `--direct`.
 `--verbose` also prints every step's graph, row count and GPU time.
 `--graph-times PATH` makes graph replay save its estimate of every graph's time

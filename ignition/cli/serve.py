@@ -68,9 +68,10 @@ def _server_options(configuration, model, plan) -> dict:
         "queue_capacity": 4 * plan.concurrency, "frontend_workers": plan.concurrency,
         "max_body_bytes": min(
             _MAX_BODY_BYTES,
-            plan.max_images * recipe.image_bytes + plan.declared_context * _BODY_BYTES_PER_TOKEN,
+            plan.max_images * recipe.image_bytes + plan.prepared_context * _BODY_BYTES_PER_TOKEN,
         ),
-        "context_hint": "context is limited by the checkpoint and available cache capacity",
+        "context_hint": ("context is limited by the checkpoint and cache capacity"
+                         + (", and the --request-context cap" if plan.prepared_context < plan.declared_context else "")),
         "capacity_hint": "--max-concurrency sets the request limit; a lower [memory] reserve leaves more KV pages",
         **({"decode_weight_bytes": checkpoint.decode_weight_bytes} if checkpoint.decode_weight_bytes > 0 else {}),
     }
