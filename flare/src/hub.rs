@@ -312,6 +312,7 @@ fn download_with_token_at(
         trust_store,
         supplied_profiles,
         None,
+        None,
         true,
         counters,
     )
@@ -328,6 +329,7 @@ fn download_for_model_at(
     trust_store: Option<&std::path::Path>,
     supplied_profiles: &[flare_helios::runtime_core::Publisher],
     expected_model: Option<&str>,
+    update_commit: Option<&str>,
     select_default: bool,
     counters: Option<flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<flare_helios::core::cache::Entry> {
@@ -425,12 +427,18 @@ fn download_for_model_at(
         check_cancel(Some(&report.progress))?;
 
         report.progress.set_phase(AcquisitionPhase::Checking);
+        let target = update_commit.map(|commit| {
+            Repo::with_revision(id.to_owned(), RepoType::Model, commit.to_owned())
+        });
         let (pinned, filename) = resolve_primary_target(
             &api,
-            &repo,
+            target.as_ref().unwrap_or(&repo),
             options.filename.as_deref(),
             Some(&report.progress),
         )?;
+        if update_commit.is_some_and(|commit| commit != pinned.revision()) {
+            return Err("Hugging Face did not resolve the requested update commit".into());
+        }
         if let Some((entry, expected_envelope, resolved_sizes)) = warm_entry_for_commit(
             &model_root,
             id,
@@ -1866,16 +1874,20 @@ fn source_selector(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct HubOrigin {
-    repository: String,
-    revision: String,
-    commit: String,
-    filename: Option<String>,
-    sizes: Vec<u32>,
+pub(crate) struct HubOrigin {
+    pub repository: String,
+    pub revision: String,
+    pub commit: String,
+    pub filename: Option<String>,
+    pub sizes: Vec<u32>,
     expected_envelope: [u8; 32],
 }
 
 impl HubOrigin {
+    pub fn tracks_revision(&self) -> bool {
+        !self.revision.eq_ignore_ascii_case(&self.commit)
+    }
+
     fn from_reference(reference: &flare_helios::core::cache::SourceRef) -> Result<Self> {
         let (provider, repository_id, revision, filename, sizes): (
             String,
@@ -1908,7 +1920,7 @@ impl HubOrigin {
     }
 }
 
-fn entry_origin(
+pub(crate) fn entry_origin(
     store: &flare_helios::core::cache::Root,
     entry: &flare_helios::core::cache::Entry,
 ) -> Result<Option<HubOrigin>> {
@@ -1956,6 +1968,79 @@ fn entry_origin(
         )?;
     }
     Ok(origin)
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(crate) struct HubRevision {
+    #[serde(flatten)]
+    info: RepoInfo,
+    #[serde(rename = "lastModified")]
+    pub updated_at: Option<String>,
+}
+
+impl HubRevision {
+    pub fn commit(&self) -> &str {
+        &self.info.sha
+    }
+
+    pub fn date_at(&self, commit: &str) -> Option<&str> {
+        self.updated_at.as_deref().filter(|_| self.commit().eq_ignore_ascii_case(commit))
+    }
+
+    pub fn updated_filename(&self, origin: &HubOrigin) -> Option<String> {
+        if self.commit().eq_ignore_ascii_case(&origin.commit) {
+            return None;
+        }
+        let filename = choose_file(
+            self.info.siblings.iter().map(|file| file.rfilename.clone()),
+            origin.filename.as_deref(),
+        ).ok()?;
+        self.info.siblings.iter().any(|file| file.rfilename == filename).then_some(filename)
+    }
+}
+
+pub(crate) struct RevisionClient {
+    agent: ureq::Agent,
+    token: Option<String>,
+    endpoint: String,
+}
+
+impl RevisionClient {
+    pub fn new(options: &HubOptions) -> Result<Self> {
+        Ok(Self::at("https://huggingface.co", token(options)?))
+    }
+
+    fn at(endpoint: &str, token: Option<String>) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .max_redirects(0)
+            .build()
+            .into();
+        Self { agent, token, endpoint: endpoint.into() }
+    }
+
+    pub fn revision(&self, repository: &str, revision: &str) -> Result<HubRevision> {
+        let get = |revision: &str| -> std::result::Result<_, ureq::Error> {
+            let encoded: String = url::form_urlencoded::byte_serialize(revision.as_bytes()).collect();
+            let mut request = self.agent.get(format!(
+                "{}/api/models/{repository}/revision/{encoded}", self.endpoint
+            ));
+            if let Some(token) = &self.token {
+                request = request.header("Authorization", format!("Bearer {token}"));
+            }
+            request.call()?.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
+        };
+        let body = match get(revision) {
+            Err(ureq::Error::StatusCode(404)) if tp1_revision_alias(revision) => {
+                get(&format!("{revision}-tp1"))?
+            }
+            result => result?,
+        };
+        let mut remote: HubRevision = serde_json::from_str(&body)?;
+        validate_commit(remote.commit())?;
+        remote.updated_at = remote.updated_at.filter(|date| !date.is_empty() && date.len() <= 64);
+        Ok(remote)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2072,6 +2157,7 @@ fn refresh_model_at(
         trust_store,
         supplied_profiles,
         Some(entry.model()),
+        None,
         true,
         None,
     )
@@ -3135,6 +3221,17 @@ fn fetch_primary(
     fetch_primary_with_progress(api, transport, repo, requested, None, None)
 }
 
+fn tp1_revision_alias(revision: &str) -> bool {
+    revision.starts_with("gb") && flare_helios::core::naming::PLATFORMS.contains(&revision)
+}
+
+fn validate_commit(commit: &str) -> Result<()> {
+    if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Hugging Face returned an invalid commit ID".into());
+    }
+    Ok(())
+}
+
 fn resolve_revision(
     api: &Api,
     repo: &Repo,
@@ -3145,8 +3242,7 @@ fn resolve_revision(
     let info = match with_transient_retry(|| api.repo(repo.clone()).info()) {
         Err(ApiError::RequestError(error))
             if matches!(error.as_ref(), ureq::Error::StatusCode(404))
-                && revision.starts_with("gb")
-                && flare_helios::core::naming::PLATFORMS.contains(&revision) =>
+                && tp1_revision_alias(revision) =>
         {
             check_cancel(progress)?;
             let alias = format!("{revision}-tp1");
@@ -3156,9 +3252,7 @@ fn resolve_revision(
         }
         result => result?,
     };
-    if info.sha.len() != 40 || !info.sha.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Hugging Face returned an invalid commit ID".into());
-    }
+    validate_commit(&info.sha)?;
     Ok(info)
 }
 
@@ -5793,6 +5887,81 @@ pub(crate) mod tests {
         worker.join().unwrap();
         assert_eq!(selected.id(), original);
         assert!(store.evict(selected.model(), selected.id()).is_err());
+    }
+
+    #[test]
+    fn desktop_update_checks_the_acquisition_branch_and_installs_the_reported_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, old, publisher, mut options) = origin_fixture(&temp.path().join("original"));
+        let mut origin = entry_origin(&store, &old).unwrap().unwrap();
+        origin.commit = "a".repeat(40);
+        let selector = source_selector(
+            &origin.repository, &origin.revision, origin.filename.as_deref(), &origin.sizes,
+        );
+        store.publish_entry_source(&selector, &origin.commit, &old, origin.expected_envelope)
+            .unwrap();
+
+        let (core, _, updated_publisher, _) = signed_payload_fixture(&temp.path().join("updated"));
+        let date = "2026-11-05T18:06:29.000Z";
+        let body = serde_json::json!({
+            "sha": COMMIT,
+            "lastModified": date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string();
+        let branch = "/api/models/publisher/prepared/revision/gb10";
+        let alias = "/api/models/publisher/prepared/revision/gb10-tp1";
+        let installed_date = "2026-10-22T08:30:00.000Z";
+        let installed = serde_json::json!({
+            "sha": origin.commit,
+            "lastModified": installed_date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string();
+        let routes = core_routes(&core, &origin.repository, COMMIT)
+            .document(branch, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+            .document(alias, publisher_response(body.as_bytes()))
+            .document(format!("/api/models/publisher/prepared/revision/{}", origin.commit), publisher_response(installed.as_bytes()))
+            .document("/api/models/publisher/prepared/revision/without-core", metadata_response_with(&["README.md"]));
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let client = RevisionClient::at(&endpoint, None);
+        let remote = client.revision(&origin.repository, &origin.revision).unwrap();
+        assert_eq!(remote.updated_filename(&origin).as_deref(), Some("model.safetensors"));
+        assert_eq!(remote.updated_at.as_deref(), Some(date));
+        assert_eq!(remote.date_at(&origin.commit), None);
+        let existing = client.revision(&origin.repository, &origin.commit).unwrap();
+        assert_eq!(existing.date_at(&origin.commit), Some(installed_date));
+        assert_eq!(existing.date_at(remote.commit()), None);
+        assert!(client.revision(&origin.repository, "without-core").unwrap().updated_filename(&origin).is_none());
+        assert!(log.lock().unwrap().files.is_empty());
+        assert_eq!(store.resolve(old.model()).unwrap().unwrap().id(), old.id());
+
+        options.revision = Some(origin.revision.clone());
+        options.filename = origin.filename.clone();
+        options.tensor_parallel = origin.sizes.clone();
+        let installed = download_for_model_at(
+            &endpoint,
+            &origin.repository,
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            &[publisher, updated_publisher],
+            Some(old.model()),
+            Some(remote.commit()),
+            true,
+            None,
+        ).unwrap();
+        worker.join().unwrap();
+
+        assert_ne!(installed.id(), old.id());
+        assert_eq!(store.resolve(old.model()).unwrap().unwrap().id(), installed.id());
+        let installed_origin = entry_origin(&store, &installed).unwrap().unwrap();
+        assert_eq!(installed_origin.revision, origin.revision);
+        assert_eq!(installed_origin.commit, remote.commit());
+        assert!(remote.updated_filename(&installed_origin).is_none());
+        assert_eq!(entry_origin(&store, &old).unwrap(), Some(origin));
+        assert_eq!(log.lock().unwrap().documents[alias], 1);
+        assert_eq!(log.lock().unwrap().documents[branch], 1);
     }
 
     #[test]
@@ -10642,6 +10811,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&publisher),
             None,
+            None,
             true,
             None,
         )
@@ -12592,6 +12762,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&publisher),
             None,
+            None,
             false,
             Some(progress.clone()),
         )
@@ -13540,7 +13711,39 @@ pub fn acquire_watched(
         trust_store,
         supplied_profiles,
         None,
+        None,
         false,
+        Some(progress),
+    )
+}
+
+/// Install the exact commit presented by the desktop update check.
+pub(crate) fn acquire_update(
+    source: &str,
+    options: &HubOptions,
+    publisher_keys: &[PathBuf],
+    trust_store: Option<&Path>,
+    profiles: &[flare_helios::runtime_core::Publisher],
+    model: &str,
+    commit: &str,
+    progress: flare_helios::core::progress::AcquisitionProgress,
+) -> Result<flare_helios::core::cache::Entry> {
+    if options.offline {
+        return Err("Model updates require an online connection".into());
+    }
+    validate_commit(commit)?;
+    download_for_model_at(
+        "https://huggingface.co",
+        source,
+        options,
+        1,
+        token(options)?,
+        publisher_keys,
+        trust_store,
+        profiles,
+        Some(model),
+        Some(commit),
+        true,
         Some(progress),
     )
 }
