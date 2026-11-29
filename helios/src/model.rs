@@ -333,6 +333,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
                 .max()
                 .unwrap_or(1),
         ),
+        core_parameters: config.contract.core_parameters.clone(),
     }
 }
 

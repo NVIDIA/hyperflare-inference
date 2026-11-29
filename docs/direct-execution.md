@@ -83,7 +83,10 @@ tokens, speculative rounds and outcome.
 `/v1/models` reports the core's declared `core_parameters` under `flare`. Chat
 requests accept the same top-level `core_parameters` object as native serving;
 omitting it or passing `null` uses declared defaults, and the direct scheduler
-resolves defaults and ranges before prefix lookup.
+resolves defaults and ranges before prefix lookup. Direct core-parameter
+resolution, packing, and checkpoint isolation are verified by CPU tests; live
+GPU direct execution with a recipe that declares `core_parameters` remains
+pending qualification.
 
 ## Design
 

@@ -91,15 +91,19 @@ impl GraphKind {
     }
 
     pub fn samples(self) -> bool {
+        self.is_text_forward()
+    }
+
+    pub(crate) fn is_text_forward(self) -> bool {
         matches!(
             self,
             Self::Prefill
                 | Self::TerminalPrefill
                 | Self::ScoredPrefill
+                | Self::Resume
                 | Self::Decode
                 | Self::Speculative
                 | Self::Mixed
-                | Self::Resume
         )
     }
 }

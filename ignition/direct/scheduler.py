@@ -41,28 +41,13 @@ import numpy as np
 
 from ignition.components.capacity import completion_token_capacity
 from ignition.preparation import runtime_core_pb2 as wire
+from ignition.preparation.contract import wire_fp32
 
 from .policy import Accounting, Policy
 
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 _MAINTENANCE = ("init", "restore", "snapshot")
 _TEXT_FORWARD_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "resume", "decode", "speculative", "mixed")
-_FP32_MAX = float(np.finfo(np.float32).max)
-
-
-def _wire_fp32(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError
-    try:
-        wide = float(value)
-    except (OverflowError, TypeError, ValueError) as error:
-        raise ValueError from error
-    if not math.isfinite(wide) or abs(wide) > _FP32_MAX:
-        raise ValueError
-    narrowed = float(np.float32(wide))
-    if not math.isfinite(narrowed) or (wide != 0.0 and narrowed == 0.0):
-        raise ValueError
-    return 0.0 if narrowed == 0.0 else narrowed
 
 
 def _row_contiguous(tensor):
@@ -134,7 +119,7 @@ class Layout:
             raise ValueError("direct execution requires distinct named core parameters")
         for parameter in parameters:
             try:
-                default = _wire_fp32(parameter.get("default_value"))
+                default = wire_fp32(parameter.get("default_value"))
             except ValueError:
                 raise ValueError("core parameter defaults must be finite FP32 values") from None
             range_ = parameter.get("range")
@@ -144,7 +129,7 @@ class Layout:
                 raise ValueError("core parameter ranges must be finite and contain their default")
             else:
                 try:
-                    minimum, maximum = _wire_fp32(range_["min"]), _wire_fp32(range_["max"])
+                    minimum, maximum = wire_fp32(range_["min"]), wire_fp32(range_["max"])
                 except ValueError:
                     raise ValueError("core parameter ranges must be finite and contain their default") from None
                 if minimum > maximum or not minimum <= default <= maximum:
@@ -237,7 +222,7 @@ class Layout:
             name = parameter["name"]
             if name in requested:
                 try:
-                    narrowed = _wire_fp32(requested[name])
+                    narrowed = wire_fp32(requested[name])
                 except ValueError as exc:
                     raise AdmissionError(f"core_parameters.{name} must be a finite FP32 number") from exc
             else:
@@ -890,8 +875,8 @@ class Scheduler:
         if physical > step.packed_tokens:
             raise CompletionError("packed completion exceeds its physical row capacity")
 
-    def _cache_key(self, request, tokens=None):
-        tokens = tuple(request.prompt if tokens is None else tokens)
+    def _cache_key(self, request):
+        tokens = tuple(request.prompt)
         if not self.layout.core_parameters:
             return tokens
         return self.layout.core_parameter_identity(request.core_parameters), tokens

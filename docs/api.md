@@ -894,7 +894,11 @@ independently of the six-column sampling layout. Prefix-cache identity hashes
 every declared effective parameter in declaration order (length-prefixed name
 and canonical FP32 bits) into the prefix root, so requests with different
 resolved values cannot share checkpoints. For cores without declared core
-parameters, the prefix root hashes only the domain tag and core identity.
+parameters, the prefix root hashes only the domain tag and core identity. CPU
+tests cover the wire contract, request decoding, prefix-cache identity, and
+packing paths, and Kani harnesses cover declaration validation and resolution.
+Live GPU export and serving with a core that declares `core_parameters` remain
+pending qualification.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values

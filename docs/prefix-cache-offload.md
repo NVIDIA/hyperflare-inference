@@ -833,13 +833,15 @@ both transports.
 `helios/src/scheduler.rs` and `helios/src/scheduler/sharing.rs` provide:
 
 - `RequestPhase::Inbound`, which `RequestScheduler::plan` never selects.
-- Admission in two steps. `plan_admission(&spec)` validates the request,
-  builds its history, performs the GPU lookup, and returns an `AdmissionPlan`
-  with the history and the lookup without reserving anything. `admit_planned(
-  spec, plan, inbound)` reserves and creates the request; `admit(spec)` is the
-  composition with no inbound. With an inbound hit at consumed count `c` and
-  `n` chain pages under GPU ancestor `A`, the request reserves pages and
-  snapshots as if its prefix depth were `c`, and the scheduler creates or joins
+- Admission in two steps. For a core with declared parameters, the caller
+  passes the request's resolved values to `plan_admission_with_core_parameters`.
+  For a core without declarations, it can call `plan_admission(&spec)`. Both
+  return the prefix history and GPU lookup in an `AdmissionPlan` without
+  reserving resources. `admit_planned(spec, plan, inbound)` reserves resources
+  and creates the request. `admit(spec)` combines these steps for a core
+  without declarations and no inbound hit. With an inbound hit at consumed
+  count `c` and `n` chain pages under GPU ancestor `A`, the request reserves
+  pages and snapshots as if its prefix depth were `c`, and the scheduler creates or joins
   an inbound ticket for the key: `n` pages and one snapshot popped from the
   free lists through `ensure_resources`, a pin on `A`, the plan's history, and
   the waiting request handles. The request starts in `Inbound` with no prefix,

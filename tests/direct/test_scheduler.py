@@ -992,3 +992,33 @@ def test_direct_core_parameter_destination_buffer_validation():
     with pytest.raises(ValueError, match="one named FP32 value per request row"):
         Layout.of(model(opaque, True))
     assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_wire_fp32_binary32_boundaries_and_type_gate():
+    import math
+
+    from ignition.preparation.contract import wire_fp32
+
+    f32_max = float(np.finfo(np.float32).max)
+    assert math.copysign(1.0, wire_fp32(-0.0)) == 1.0
+    assert wire_fp32(f32_max) == f32_max
+    assert wire_fp32(2**-149) == float(np.float32(2**-149))
+    assert wire_fp32(-(2**-149)) == float(np.float32(-(2**-149)))
+    assert wire_fp32(3 * 2**-150) == float(np.float32(3 * 2**-150))
+    assert wire_fp32(1.0 + 2**-24) == float(np.float32(1.0 + 2**-24))
+    assert wire_fp32(np.float64(0.5)) == 0.5
+    for invalid in (
+        True,
+        False,
+        np.float32(0.5),
+        np.int64(1),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        math.nextafter(f32_max, math.inf),
+        10**400,
+        2**-150,
+        -(2**-150),
+    ):
+        with pytest.raises(ValueError):
+            wire_fp32(invalid)

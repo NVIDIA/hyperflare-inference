@@ -1446,12 +1446,7 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
-            begin_pool_lookup(
-                &mut self.scheduler,
-                store.as_mut(),
-                &self.config.contract.core_parameters,
-                incoming,
-            );
+            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
         }
     }
 
@@ -1569,12 +1564,7 @@ impl<'a> Worker<'a> {
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
-                    begin_pool_lookup(
-                        &mut self.scheduler,
-                        store.as_mut(),
-                        &self.config.contract.core_parameters,
-                        incoming,
-                    );
+                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
@@ -1620,12 +1610,7 @@ impl<'a> Worker<'a> {
             let plan_refreshed = if let Some(store) =
                 self.store.as_mut().filter(|store| store.pooled())
             {
-                begin_pool_lookup(
-                    &mut self.scheduler,
-                    store.as_mut(),
-                    &self.config.contract.core_parameters,
-                    &mut incoming,
-                )
+                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
             } else {
                 false
             };
@@ -1654,7 +1639,6 @@ impl<'a> Worker<'a> {
                         spec,
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
-                        core_parameter_defs: &self.config.contract.core_parameters,
                         core_parameters: &incoming.prompt.core_parameters,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
@@ -1676,7 +1660,6 @@ impl<'a> Worker<'a> {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
                     spec,
-                    &self.config.contract.core_parameters,
                     &incoming.prompt.core_parameters,
                     checkpoint_accounting,
                 )
@@ -3227,7 +3210,6 @@ fn issue_pool_lookup(incoming: &mut Incoming, store: &mut dyn flare_selene::Host
 fn begin_pool_lookup(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
-    core_parameter_defs: &[crate::model::contract::CoreParameter],
     incoming: &mut Incoming,
 ) -> bool {
     if !incoming.host_lookup || incoming.prompt_scored < incoming.prompt_score_end {
@@ -3285,7 +3267,6 @@ fn begin_pool_lookup(
     } else {
         let Ok(plan) = scheduler.plan_admission_with_core_parameters(
             &incoming.spec(),
-            core_parameter_defs,
             &incoming.prompt.core_parameters,
         ) else {
             return false;
@@ -3302,15 +3283,10 @@ fn begin_pool_lookup(
 fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
-    core_parameter_defs: &[crate::model::contract::CoreParameter],
     core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(
-        &spec,
-        core_parameter_defs,
-        core_parameters,
-    )?;
+    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -3353,7 +3329,6 @@ struct HostAdmissionProbe<'a> {
     spec: RequestSpec,
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
-    core_parameter_defs: &'a [crate::model::contract::CoreParameter],
     core_parameters: &'a crate::model::CoreParameters,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
@@ -3376,7 +3351,6 @@ fn admit_with_host_store(
         spec,
         prefill_spans,
         conditioned_images,
-        core_parameter_defs,
         core_parameters,
         pool_lookup,
         queued_plan,
@@ -3390,11 +3364,7 @@ fn admit_with_host_store(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(
-            &spec,
-            core_parameter_defs,
-            core_parameters,
-        )?,
+        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -3493,7 +3463,6 @@ fn admit_with_host_store(
                 let handle = admit_with_checkpoint_accounting(
                     scheduler,
                     spec,
-                    core_parameter_defs,
                     core_parameters,
                     accounting.clone(),
                 )?;
@@ -3522,7 +3491,6 @@ fn admit_with_host_store(
             return admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
-                core_parameter_defs,
                 core_parameters,
                 Some(admitted_accounting),
             )
@@ -3793,6 +3761,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -4054,6 +4023,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -4571,6 +4541,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();

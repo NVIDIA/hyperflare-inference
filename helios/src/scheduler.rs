@@ -106,6 +106,8 @@ pub struct SchedulerCapabilities {
     pub speculative_allocations: Vec<(usize, usize, usize, usize, crate::execution::PrefixAllocation)>,
     /// Execution state rows each active request holds; None, the widest speculative graph's width.
     pub state_rows_per_request: Option<usize>,
+    /// Core-declared FP32 forward parameters validated and hashed into every admission plan.
+    pub core_parameters: Vec<crate::model::contract::CoreParameter>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -704,6 +706,7 @@ impl RequestScheduler {
     ) -> Result<Self> {
         limits.validate_prefill()?;
         capabilities.vision.validate()?;
+        crate::model::contract::validate_core_parameter_declarations(&capabilities.core_parameters)?;
         if capabilities.completion_token_capacity == 0
             || capabilities.draft_pages_per_request > limits.pages as usize
             || capabilities.vocabulary == 0
@@ -1590,25 +1593,28 @@ impl RequestScheduler {
             + self.draft_pages()
     }
 
+    /// Admits a request with no inbound host restore. Rejects cores that
+    /// declare `core_parameters`.
     pub fn admit(&mut self, spec: RequestSpec) -> Result<RequestHandle> {
         let plan = self.plan_admission(&spec)?;
         Ok(self.admit_planned(spec, plan, None)?.handle)
     }
 
     /// Validates the request, builds its prefix history, and looks up the GPU
-    /// cache without reserving anything.
+    /// cache without reserving anything. Rejects cores that declare core parameters.
     pub fn plan_admission(&mut self, spec: &RequestSpec) -> Result<AdmissionPlan> {
-        self.plan_admission_with_core_parameters(spec, &[], &Default::default())
+        self.plan_admission_with_core_parameters(spec, &Default::default())
     }
 
-    /// Validates the request and its resolved core parameters, builds its
-    /// salted prefix history, and looks up the GPU cache without reserving anything.
+    /// Validates the request and its resolved core parameters against the
+    /// scheduler's declared core parameters, builds its salted prefix history,
+    /// and looks up the GPU cache without reserving anything.
     pub fn plan_admission_with_core_parameters(
         &mut self,
         spec: &RequestSpec,
-        parameters: &[crate::model::contract::CoreParameter],
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        let parameters = &self.capabilities.core_parameters;
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
             || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())

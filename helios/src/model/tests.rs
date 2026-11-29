@@ -133,24 +133,30 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         growable_output: false,
         preserve_message_anchor: false,
     };
+    // Parameterless plan_admission/admit reject declaring cores at admission time
+    // rather than building plans without core-parameter prefix identity.
+    assert!(scheduler.plan_admission(&spec).is_err());
+    assert!(scheduler.admit(spec.clone()).is_err());
+    assert_eq!(scheduler.free_slot_count(), 4);
+
     // Unified validation rejects out-of-range and non-canonical -0.0 values in plan_admission_with_core_parameters.
     let out_of_range =
         std::collections::BTreeMap::from([("gain".into(), 2.), ("offset".into(), 0.25)]);
     assert!(
         scheduler
-            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &out_of_range)
+            .plan_admission_with_core_parameters(&spec, &out_of_range)
             .is_err()
     );
     let neg_zero =
         std::collections::BTreeMap::from([("gain".into(), -0.0f32), ("offset".into(), 0.25)]);
     assert!(
         scheduler
-            .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &neg_zero)
+            .plan_admission_with_core_parameters(&spec, &neg_zero)
             .is_err()
     );
 
     let plan = scheduler
-        .plan_admission_with_core_parameters(&spec, &config.contract.core_parameters, &resolved)
+        .plan_admission_with_core_parameters(&spec, &resolved)
         .unwrap();
     let handle = scheduler.admit_planned(spec, plan, None).unwrap().handle;
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -386,11 +392,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         .map(|gain| {
             let parameters = std::collections::BTreeMap::from([("gain".into(), gain)]);
             let plan = scheduler
-                .plan_admission_with_core_parameters(
-                    &spec,
-                    &config.contract.core_parameters,
-                    &parameters,
-                )
+                .plan_admission_with_core_parameters(&spec, &parameters)
                 .unwrap();
             let handle = scheduler
                 .admit_planned(spec.clone(), plan, None)

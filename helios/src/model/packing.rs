@@ -126,7 +126,7 @@ impl Inputs {
                                 binding.indexing == Scalar
                             }
                             CoreParameter => {
-                                is_text_forward_graph(graph.kind)
+                                graph.kind.is_text_forward()
                                     && matches!(
                                         binding.indexing,
                                         SubmissionRow | RequestRow | ActiveRow

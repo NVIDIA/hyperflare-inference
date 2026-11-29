@@ -53,7 +53,8 @@ _CODEC_BLOCK_BYTES = {
 }
 
 
-def _wire_fp32(value, label):
+def wire_fp32(value, label="value"):
+    """Validate and narrow a numeric value to canonical finite FP32."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label} must be a finite FP32 number")
     try:
@@ -181,13 +182,13 @@ def core_parameter(name, default, *, minimum=None, maximum=None):
     """Declare one named per-request FP32 core parameter."""
     if not isinstance(name, str) or not name:
         raise ValueError("core parameter name must be a nonempty string")
-    default_value = _wire_fp32(default, f"core parameter {name!r} default")
+    default_value = wire_fp32(default, f"core parameter {name!r} default")
     if (minimum is None) != (maximum is None):
         raise ValueError("core parameter range requires both minimum and maximum")
     result = dict(name=name, default_value=default_value)
     if minimum is not None:
-        min_value = _wire_fp32(minimum, f"core parameter {name!r} minimum")
-        max_value = _wire_fp32(maximum, f"core parameter {name!r} maximum")
+        min_value = wire_fp32(minimum, f"core parameter {name!r} minimum")
+        max_value = wire_fp32(maximum, f"core parameter {name!r} maximum")
         if min_value > max_value or not min_value <= default_value <= max_value:
             raise ValueError(
                 f"core parameter {name!r} range [{min_value}, {max_value}] must contain default {default_value}")

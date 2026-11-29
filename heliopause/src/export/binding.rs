@@ -1120,7 +1120,7 @@ pub(crate) fn serving_metadata(
         .or_insert("mtp".into());
     let contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
     if let Some(model_contract) = contract.model_contract.as_ref() {
-        helios_core::runtime_core::validate_core_parameters(model_contract)?;
+        helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
     }
     index.contract = Some(contract);
     Ok(assets.clone())

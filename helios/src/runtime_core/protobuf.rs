@@ -51,7 +51,7 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -82,7 +82,7 @@ pub(super) fn serving_contract(
     if !(1..=3).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
-    validate_core_parameters(contract)?;
+    validate_core_parameter_declarations(contract)?;
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -949,7 +949,7 @@ mod tests {
         };
         let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
         assert_eq!(restored, contract);
-        validate_core_parameters(&restored).unwrap();
+        validate_core_parameter_declarations(&restored).unwrap();
         let binding: crate::model::contract::ValueBinding = serde_json::from_value(
             serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
         )
@@ -963,7 +963,7 @@ mod tests {
         let previous = wire::ModelContract::decode(b"\x08\x03".as_slice()).unwrap();
         assert_eq!(previous.version, 3);
         assert!(previous.core_parameters.is_empty());
-        validate_core_parameters(&previous).unwrap();
+        validate_core_parameter_declarations(&previous).unwrap();
 
         for invalid_contract in [
             wire::ModelContract {
@@ -1009,7 +1009,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(validate_core_parameters(&invalid_contract).is_err());
+            assert!(validate_core_parameter_declarations(&invalid_contract).is_err());
         }
     }
 

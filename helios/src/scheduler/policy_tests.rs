@@ -114,6 +114,7 @@ fn engine_with_geometry(
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -1159,6 +1160,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -3247,6 +3249,7 @@ fn feedback_window_engine(rows: Option<usize>, policy: PolicyConfig) -> RequestS
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: rows,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -4683,6 +4686,7 @@ fn prefill_catalog_engine(
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -6268,6 +6272,7 @@ fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -7852,6 +7857,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -8066,6 +8072,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -8150,6 +8157,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -8276,6 +8284,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -8374,6 +8383,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -8498,6 +8508,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -8618,6 +8629,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -8852,6 +8864,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -8937,6 +8950,7 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();

@@ -14,6 +14,14 @@
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
 
+[ ] Qualify core-declared FP32 `core_parameters` on GPU: export and serve a
+    core that declares `core_parameters` through `flare run` (including
+    mixed-parameter batches and speculative decoding), verify loading and
+    serving a pre-existing declaration-free core on the same runtime, and
+    verify `--direct` GPU execution with a recipe that declares
+    `core_parameters`. Close when those GPU runs pass and the qualification
+    notes in docs/api.md and docs/direct-execution.md are updated.
+
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.

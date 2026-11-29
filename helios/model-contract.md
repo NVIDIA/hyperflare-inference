@@ -128,9 +128,10 @@ each active lane's resolved value rather than reading stale slot contents.
 Inactive rows of a `SUBMISSION_ROW` core-parameter binding receive `0.0`. Shared
 admission fills omitted names from declared defaults, clamps finite FP32 request
 values to declared inclusive ranges, accepts any finite FP32 value when `range`
-is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names or
-out-of-range numeric encodings. The six-column `SAMPLING_PARAMETERS` layout
-remains unchanged.
+is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names and values
+outside the finite FP32 range (non-finite numbers, magnitude above `f32::MAX`,
+or nonzero values underflowing to FP32 zero). The six-column
+`SAMPLING_PARAMETERS` layout remains unchanged.
 
 The execution transport owns frame index and submission sequence.
 

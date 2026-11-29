@@ -3499,7 +3499,6 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     begin_pool_lookup(
         &mut worker.scheduler,
         worker.store.as_mut().unwrap().as_mut(),
-        &worker.config.contract.core_parameters,
         &mut incoming,
     );
     incoming.pool_lookup_started =
@@ -3576,7 +3575,6 @@ fn pooled_lookup_passes_resident_tokens_and_bounds_stale_ticket_reissues() {
     begin_pool_lookup(
         &mut worker.scheduler,
         worker.store.as_mut().unwrap().as_mut(),
-        &worker.config.contract.core_parameters,
         &mut queued,
     );
     assert!(queued.pool_lookup_reissued);
@@ -7421,10 +7419,12 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         .map(|active| active.request)
         .collect::<Vec<_>>();
     worker.retire(&running).unwrap();
+    assert!(worker.scheduler.plan_admission(&request).is_err());
+    let other_parameters = std::collections::BTreeMap::from([("gain".into(), 0.25f32)]);
     assert_eq!(
         worker
             .scheduler
-            .plan_admission(&request)
+            .plan_admission_with_core_parameters(&request, &other_parameters)
             .unwrap()
             .resident_tokens(),
         0
@@ -7432,11 +7432,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     assert!(
         worker
             .scheduler
-            .plan_admission_with_core_parameters(
-                &request,
-                &fixture.config.contract.core_parameters,
-                &parameters,
-            )
+            .plan_admission_with_core_parameters(&request, &parameters)
             .unwrap()
             .resident_tokens()
             > 0

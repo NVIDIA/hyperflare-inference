@@ -425,19 +425,6 @@ pub fn canonical_core_parameter(value: f32) -> f32 {
     if value == 0. { 0. } else { value }
 }
 
-pub(crate) fn is_text_forward_graph(kind: GraphKind) -> bool {
-    matches!(
-        kind,
-        GraphKind::Prefill
-            | GraphKind::TerminalPrefill
-            | GraphKind::ScoredPrefill
-            | GraphKind::Resume
-            | GraphKind::Decode
-            | GraphKind::Speculative
-            | GraphKind::Mixed
-    )
-}
-
 impl CoreParameter {
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty()
@@ -666,7 +653,7 @@ impl PreparedContract {
                     return Err("prompt lookahead requires paired packed lookahead_token_ids and int32 submission-row lookahead_query_lengths bindings".into());
                 }
             }
-            let text_forward = is_text_forward_graph(descriptor.kind);
+            let text_forward = descriptor.kind.is_text_forward();
             saw_text_forward |= text_forward;
             let mut graph_parameters = std::collections::HashSet::new();
             let mut destinations = std::collections::HashSet::new();
