@@ -1365,7 +1365,7 @@ impl Metrics {
             ),
             (
                 "reserved_kv_pages",
-                "KV pages set aside for the growth of requests owning a model slot that no request holds a page for yet, and which are not counted in flare_cached_kv_pages.",
+                "KV pages set aside for upcoming prefill, decode, and draft writes of requests owning a model slot: not yet held by a request and not counted in flare_cached_kv_pages.",
                 &self.reserved_pages,
             ),
             (

@@ -130,7 +130,8 @@ pub struct SchedulerStats {
     pub cached_pages: usize,
     /// Distinct KV pages requests owning a model slot reference: private pages plus their pinned prefix-checkpoint pages.
     pub request_pages: usize,
-    /// KV pages set aside for those requests' growth that no request holds a page for yet.
+    /// KV pages set aside for those requests' upcoming prefill, decode, and draft
+    /// writes that no request holds a page for yet.
     pub reserved_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
