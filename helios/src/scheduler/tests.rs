@@ -2650,6 +2650,28 @@ fn disabled_publication_tracking_keeps_gpu_reuse_without_allocating_a_notificati
 }
 
 #[test]
+fn retire_rejects_a_missing_request_pin_before_recording_the_retired_prefix() {
+    let mut scheduler = host_scheduler(1, 4, 2);
+    let checkpoint = seed_checkpoint(&mut scheduler, 1);
+    scheduler.take_publications();
+    let hit = scheduler.admit(spec(64, 2)).unwrap();
+    assert_eq!(scheduler.request(hit).unwrap().prefix(), Some(checkpoint));
+    // Drop the pin the request took, so the release has nothing to settle.
+    scheduler.cache.unpin_request(checkpoint).unwrap();
+    let before = scheduler.cache().stats();
+    assert!(scheduler.cancel(hit).is_err());
+    assert_eq!(scheduler.cache().stats(), before);
+    assert!(scheduler.take_publications().is_empty());
+    // Restoring the pin lets the same request retire.
+    scheduler.cache.pin_request(checkpoint).unwrap();
+    scheduler.cancel(hit).unwrap();
+    assert_eq!(
+        scheduler.cache().checkpoint(checkpoint).unwrap().pin_count(),
+        0
+    );
+}
+
+#[test]
 fn inbound_request_waits_unscheduled_then_restores_like_a_gpu_prefix_hit() {
     let mut scheduler = host_scheduler(2, 8, 4);
     let admitted = inbound(&mut scheduler, spec(65, 2), 64);
