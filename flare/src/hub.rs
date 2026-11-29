@@ -7,9 +7,10 @@
 //! Download prepared cores from hardware-specific Hugging Face revisions.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hf_hub::{
@@ -1927,6 +1928,27 @@ pub(crate) fn entry_origin(
     if let Some(reference) = store.entry_source(entry)? {
         return HubOrigin::from_reference(&reference).map(Some);
     }
+    let origin = recover_entry_origin(store, entry)?;
+    if let Some(origin) = &origin {
+        store.publish_entry_source(
+            &source_selector(
+                &origin.repository,
+                &origin.revision,
+                origin.filename.as_deref(),
+                &origin.sizes,
+            ),
+            &origin.commit,
+            entry,
+            origin.expected_envelope,
+        )?;
+    }
+    Ok(origin)
+}
+
+fn recover_entry_origin(
+    store: &flare_helios::core::cache::Root,
+    entry: &flare_helios::core::cache::Entry,
+) -> Result<Option<HubOrigin>> {
     // Source selectors can recover an origin only when they identify one acquisition unambiguously.
     let mut origins = std::collections::BTreeSet::new();
     for reference in store.entry_source_refs(entry)? {
@@ -1953,21 +1975,107 @@ pub(crate) fn entry_origin(
     if origins.len() > 1 {
         return Err("model version has multiple recorded Hugging Face origins; download the intended source explicitly to record its origin".into());
     }
-    let origin = origins.into_iter().next();
-    if let Some(origin) = &origin {
-        store.publish_entry_source(
-            &source_selector(
-                &origin.repository,
-                &origin.revision,
-                origin.filename.as_deref(),
-                &origin.sizes,
-            ),
-            &origin.commit,
-            entry,
-            origin.expected_envelope,
-        )?;
+    Ok(origins.into_iter().next())
+}
+
+pub(crate) type HubRevisionKey = (String, String);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstalledHubCore {
+    pub(crate) model: String,
+    pub(crate) origin: HubOrigin,
+    pub(crate) ready_sizes: Vec<u32>,
+}
+
+impl InstalledHubCore {
+    /// Read cached acquisition provenance for an inventory entry.
+    pub fn read(
+        store: &flare_helios::core::cache::Root,
+        entry: &flare_helios::core::cache::Entry,
+        ready_sizes: Vec<u32>,
+    ) -> Result<Option<Self>> {
+        let origin = match store.entry_source(entry)? {
+            Some(reference) => Some(HubOrigin::from_reference(&reference)?),
+            None => recover_entry_origin(store, entry)?,
+        };
+        Ok(origin.map(|origin| Self { model: entry.model().into(), origin, ready_sizes }))
     }
-    Ok(origin)
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelUpdateNotice {
+    pub commit: String,
+    pub updated_at: String,
+}
+
+pub(crate) fn update_notice<'a>(
+    core: &InstalledHubCore,
+    revision: &HubRevision,
+    mut installed: impl Iterator<Item = &'a InstalledHubCore>,
+) -> Option<ModelUpdateNotice> {
+    let filename = revision.updated_filename(&core.origin)?;
+    let already_installed = installed.any(|candidate| {
+        candidate.model == core.model
+            && candidate.origin.repository.eq_ignore_ascii_case(&core.origin.repository)
+            && candidate.origin.commit.eq_ignore_ascii_case(revision.commit())
+            && candidate.origin.filename.as_deref() == Some(filename.as_str())
+            && core.origin.sizes.iter().all(|size| candidate.ready_sizes.contains(size))
+    });
+    (!already_installed).then(|| ModelUpdateNotice {
+        commit: revision.commit().into(),
+        updated_at: revision.updated_at.clone().unwrap_or_default(),
+    })
+}
+
+#[derive(Debug)]
+pub struct CoreUpdateReport {
+    pub installed_updated_at: Option<String>,
+    pub update_available: Option<bool>,
+    pub update: Option<ModelUpdateNotice>,
+}
+
+/// Resolve dates and update availability for installed cores without downloading model data.
+pub fn check_core_updates(options: &HubOptions, installed: &[InstalledHubCore]) -> Vec<CoreUpdateReport> {
+    let client = if options.offline || installed.is_empty() {
+        None
+    } else {
+        RevisionClient::new(options).ok()
+    };
+    core_update_reports(client.as_ref(), installed)
+}
+
+fn core_update_reports(client: Option<&RevisionClient>, installed: &[InstalledHubCore]) -> Vec<CoreUpdateReport> {
+    let mut revisions = HashMap::new();
+    let mut dates = HashMap::new();
+    if let Some(client) = client {
+        let branches = installed.iter().map(|core| &core.origin).filter(|origin| origin.tracks_revision())
+            .map(|origin| (origin.repository.clone(), origin.revision.clone())).collect();
+        let commits = installed.iter().map(|core| &core.origin)
+            .map(|origin| (origin.repository.clone(), origin.commit.to_ascii_lowercase())).collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        client.scan_revisions(branches, commits, || Instant::now() >= deadline, |key, _, revision| {
+            if let Some(date) = &revision.updated_at {
+                dates.insert((key.0.clone(), revision.commit().to_ascii_lowercase()), date.clone());
+            }
+            revisions.insert(key, revision);
+            true
+        });
+    }
+    installed.iter().map(|core| {
+        let origin = &core.origin;
+        let head = revisions.get(&(origin.repository.clone(), origin.revision.clone()));
+        let (update_available, update) = if origin.tracks_revision() {
+            let update = head.and_then(|revision| update_notice(core, revision, installed.iter()));
+            (head.map(|_| update.is_some()), update)
+        } else {
+            (Some(false), None)
+        };
+        CoreUpdateReport {
+            installed_updated_at: dates.get(&(origin.repository.clone(), origin.commit.to_ascii_lowercase())).cloned(),
+            update_available,
+            update,
+        }
+    }).collect()
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -2040,6 +2148,37 @@ impl RevisionClient {
         validate_commit(remote.commit())?;
         remote.updated_at = remote.updated_at.filter(|date| !date.is_empty() && date.len() <= 64);
         Ok(remote)
+    }
+
+    pub(crate) fn scan_revisions(
+        &self,
+        branches: BTreeSet<HubRevisionKey>,
+        commits: BTreeSet<HubRevisionKey>,
+        stopped: impl Fn() -> bool,
+        mut publish: impl FnMut(HubRevisionKey, Instant, HubRevision) -> bool,
+    ) {
+        let mut dated_commits = BTreeSet::new();
+        let lookups = branches.into_iter().map(|key| (key, false))
+            .chain(commits.into_iter().map(|key| (key, true)));
+        for (key, pinned) in lookups {
+            if stopped() {
+                break;
+            }
+            if pinned && dated_commits.contains(&key) {
+                continue;
+            }
+            let checked_at = Instant::now();
+            let Ok(remote) = self.revision(&key.0, &key.1) else { continue; };
+            if pinned && !remote.commit().eq_ignore_ascii_case(&key.1) {
+                continue;
+            }
+            if remote.updated_at.is_some() {
+                dated_commits.insert((key.0.clone(), remote.commit().to_ascii_lowercase()));
+            }
+            if !publish(key, checked_at, remote) {
+                break;
+            }
+        }
     }
 }
 
@@ -5887,6 +6026,47 @@ pub(crate) mod tests {
         worker.join().unwrap();
         assert_eq!(selected.id(), original);
         assert!(store.evict(selected.model(), selected.id()).is_err());
+    }
+
+    #[test]
+    fn core_update_reports_use_the_date_of_each_commit_and_suppress_installed_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, entry, _, _) = origin_fixture(temp.path());
+        let mut older = InstalledHubCore::read(&store, &entry, vec![1]).unwrap().unwrap();
+        let mut current = older.clone();
+        older.origin.commit = "a".repeat(40);
+        current.origin.revision = COMMIT.into();
+        let installed_date = "2026-10-22T08:30:00.000Z";
+        let update_date = "2026-11-05T18:06:29.000Z";
+        let response = |commit: &str, date: &str| publisher_response(serde_json::json!({
+            "sha": commit,
+            "lastModified": date,
+            "siblings": [{"rfilename": "model.safetensors"}],
+        }).to_string().as_bytes());
+        let routes = HubRoutes::default()
+            .document("/api/models/publisher/prepared/revision/gb10", response(COMMIT, update_date))
+            .document(format!("/api/models/publisher/prepared/revision/{}", older.origin.commit),
+                response(&older.origin.commit, installed_date));
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let client = RevisionClient::at(&endpoint, None);
+
+        let only_older = core_update_reports(Some(&client), std::slice::from_ref(&older));
+        assert_eq!(only_older[0].installed_updated_at.as_deref(), Some(installed_date));
+        assert_eq!(only_older[0].update_available, Some(true));
+        let notice = only_older[0].update.as_ref().unwrap();
+        assert_eq!(notice.commit, COMMIT);
+        assert_eq!(notice.updated_at, update_date);
+
+        let both = core_update_reports(Some(&client), &[older.clone(), current]);
+        assert_eq!(both[0].installed_updated_at.as_deref(), Some(installed_date));
+        assert_eq!(both[0].update_available, Some(false));
+        assert!(both[0].update.is_none());
+        assert_eq!(both[1].installed_updated_at.as_deref(), Some(update_date));
+        assert_eq!(both[1].update_available, Some(false));
+        let offline = check_core_updates(&HubOptions { offline: true, ..Default::default() }, &[older]);
+        assert!(offline[0].update_available.is_none() && offline[0].installed_updated_at.is_none());
+        worker.join().unwrap();
+        assert!(log.lock().unwrap().files.is_empty());
     }
 
     #[test]

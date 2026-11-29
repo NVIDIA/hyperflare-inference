@@ -143,6 +143,9 @@ The Library shows each managed core's cache version and the Hugging Face update
 date for the installed commit when available. **Added** shows the local cache
 entry's creation date when the Hub date is unavailable.
 
+Home shows the newest readable cached version of each managed model. The
+Library lists each retained version.
+
 **Previous Version** marks earlier cache entries for the same model, platform,
 and tensor-parallel configuration. **Delete** asks for confirmation before
 removing the version shown on the card. Flare blocks deletion while a process

@@ -10,10 +10,11 @@ use crate::{
     application::{
         AuthorizedModel, ModelStore, Source, TrustAcceptance, TrustOptions, TrustReview,
     },
-    hub::{HubOrigin, HubRevision, RevisionClient},
+    hub::{HubOrigin, HubRevision, HubRevisionKey, InstalledHubCore, RevisionClient, update_notice},
     settings::{Settings, RuntimeIdentity},
 };
 pub use crate::settings::RuntimeSettings;
+pub use crate::hub::ModelUpdateNotice;
 use flare_helios::{
     core::{cache::Entry, progress::{AcquisitionPhase, AcquisitionProgress}},
     runtime_core::NativeModel,
@@ -111,12 +112,7 @@ pub struct ModelView {
 
 const MODEL_SELECTED: u32 = 64;
 const MODEL_PREVIOUS: u32 = 128;
-
-#[derive(Clone, Debug)]
-pub struct ModelUpdateNotice {
-    pub commit: String,
-    pub updated_at: String,
-}
+const MODEL_HOME: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub struct ModelUpdateCheck {
@@ -1214,15 +1210,6 @@ struct UpdateScan {
     revisions: mpsc::Receiver<(HubRevisionKey, Instant, HubRevision)>,
 }
 
-type HubRevisionKey = (String, String);
-
-#[derive(Clone, PartialEq, Eq)]
-struct InstalledHubCore {
-    model: String,
-    origin: HubOrigin,
-    ready_sizes: Vec<u32>,
-}
-
 impl InstalledHubCore {
     fn new(entry: &crate::application::LibraryEntry, origin: HubOrigin) -> Self {
         Self {
@@ -1741,25 +1728,6 @@ fn visible_download_model(
     }
 }
 
-fn update_notice<'a>(
-    core: &InstalledHubCore,
-    revision: &HubRevision,
-    mut installed: impl Iterator<Item = &'a InstalledHubCore>,
-) -> Option<ModelUpdateNotice> {
-    let filename = revision.updated_filename(&core.origin)?;
-    let already_installed = installed.any(|candidate| {
-        candidate.model == core.model
-            && candidate.origin.repository.eq_ignore_ascii_case(&core.origin.repository)
-            && candidate.origin.commit.eq_ignore_ascii_case(revision.commit())
-            && candidate.origin.filename.as_deref() == Some(filename.as_str())
-            && core.origin.sizes.iter().all(|size| candidate.ready_sizes.contains(size))
-    });
-    (!already_installed).then(|| ModelUpdateNotice {
-        commit: revision.commit().into(),
-        updated_at: revision.updated_at.clone().unwrap_or_default(),
-    })
-}
-
 fn client_address(mut address: std::net::SocketAddr) -> std::net::SocketAddr {
     if address.ip().is_unspecified() {
         address.set_ip(if address.is_ipv4() {
@@ -1795,6 +1763,26 @@ fn version_order(version: &str) -> Option<(&str, (&str, u32))> {
     };
     (build.contains("-tp") && timestamp.len() == 12 && timestamp.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some((build, (timestamp, ordinal)))
+}
+
+fn home_versions(entries: &[crate::application::LibraryEntry]) -> HashMap<&str, &str> {
+    fn priority(entry: &crate::application::LibraryEntry) -> (bool, Option<(&str, u32)>, bool) {
+        (
+            entry.error.is_none(),
+            version_order(&entry.version).map(|(_, order)| order),
+            entry.selected,
+        )
+    }
+    let mut newest = HashMap::<&str, &crate::application::LibraryEntry>::new();
+    for entry in entries {
+        let current = newest.entry(&entry.model_key).or_insert(entry);
+        if priority(entry) > priority(current)
+            || (priority(entry) == priority(current) && entry.version > current.version)
+        {
+            *current = entry;
+        }
+    }
+    newest.into_iter().map(|(model, entry)| (model, entry.version.as_str())).collect()
 }
 
 fn ready_deployments(entry: &crate::application::LibraryEntry) -> impl Iterator<Item = &serde_json::Value> {
@@ -1891,6 +1879,27 @@ mod tests {
         assert!(tenth < version_order("gb10-tp1-202611282213").unwrap().1);
         assert_ne!(build, version_order("gb10-tp1+tp2-202611282213").unwrap().0);
         assert!(version_order("custom-core").is_none());
+    }
+
+    #[test]
+    fn home_uses_the_newest_readable_version_of_each_model() {
+        let entry = |model: &str, version: &str, selected, error: Option<String>| crate::application::LibraryEntry {
+            model: model.into(), model_key: model.into(), version: version.into(), selected, leased: false,
+            verification: crate::application::VerificationState::Unverified,
+            hub_repositories: Vec::new(), metadata: None, error,
+        };
+        let entries = [
+            entry("example", "gb10-tp1-202611282212-2", true, None),
+            entry("example", "gb202-tp1-202611282211", false, None),
+            entry("example", "gb10-tp1-202611282212-10", false, None),
+            entry("example", "gb10-tp1-202611292212", false, Some("unreadable".into())),
+            entry("another", "gb10-tp1-202611282210", true, None),
+        ];
+        let versions = home_versions(&entries);
+        assert_eq!(versions, HashMap::from([
+            ("example", "gb10-tp1-202611282212-10"),
+            ("another", "gb10-tp1-202611282210"),
+        ]));
     }
 
     #[test]
@@ -2424,6 +2433,7 @@ impl Worker {
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
         let entries = store.inventory().map_err(|e| e.to_string())?;
+        let home = home_versions(&entries);
         let mut newest = HashMap::new();
         for entry in entries.iter().filter(|entry| entry.error.is_none()) {
             if let Some((build, order)) = version_order(&entry.version) {
@@ -2461,6 +2471,9 @@ impl Worker {
             }
             if previous {
                 flags |= MODEL_PREVIOUS;
+            }
+            if home.get(entry.model_key.as_str()) == Some(&entry.version.as_str()) {
+                flags |= MODEL_HOME;
             }
             if recommendations::is_recommended(&entry.hub_repositories) {
                 flags |= recommendations::RECOMMENDED;
@@ -2621,28 +2634,8 @@ impl Worker {
         let options = self.settings.hub.clone();
         if let Ok(worker) = thread::Builder::new().name("flare-model-updates".into()).spawn(move || {
             let Ok(client) = RevisionClient::new(&options) else { return; };
-            let mut dated_commits = std::collections::BTreeSet::new();
-            let lookups = branches.into_iter().map(|key| (key, false))
-                .chain(commits.into_iter().map(|key| (key, true)));
-            for (key, pinned) in lookups {
-                if shared.closing.load(Ordering::Acquire) {
-                    break;
-                }
-                if pinned && dated_commits.contains(&key) {
-                    continue;
-                }
-                let checked_at = Instant::now();
-                let Ok(remote) = client.revision(&key.0, &key.1) else { continue; };
-                if pinned && !remote.commit().eq_ignore_ascii_case(&key.1) {
-                    continue;
-                }
-                if remote.updated_at.is_some() {
-                    dated_commits.insert((key.0.clone(), remote.commit().to_ascii_lowercase()));
-                }
-                if sender.send((key, checked_at, remote)).is_err() {
-                    break;
-                }
-            }
+            client.scan_revisions(branches, commits, || shared.closing.load(Ordering::Acquire),
+                |key, checked_at, revision| sender.send((key, checked_at, revision)).is_ok());
         }) {
             self.update_scan = Some(UpdateScan { worker, revisions });
         }

@@ -43,8 +43,10 @@
         if(!root_)return;
         std::vector<ModelItem const*> local,recommended;
         auto fingerprint=std::to_wstring(can_change_model_)+L"/"+std::to_wstring(current_operation_)+L"/"+std::to_wstring(session_state_)+L"/"+std::to_wstring(home_inventory_pending_)+L"/"+std::to_wstring(card_padding_);
-        for(auto const& model:models_)if((model.available()&&!model.catalog())||(model.catalog()&&model.recommended())){
-            if(model.catalog())recommended.push_back(&model);else local.push_back(&model);
+        for (auto const& model : models_) {
+            if (model.catalog() && model.recommended()) recommended.push_back(&model);
+            else if (!model.catalog() && (model.flags & (FLARE_MODEL_HOME | FLARE_MODEL_EXTERNAL))) local.push_back(&model);
+            else continue;
             for(auto const& field:{std::wstring(to_hstring(model.id)),model.name,model.source,model.error,model.revision_updated_at,std::wstring(to_hstring(model.update_commit)),model.update_updated_at})fingerprint+=std::to_wstring(field.size())+L":"+field;
             fingerprint+=L"/"+std::to_wstring(model.flags)+L"/"+std::to_wstring(model.size)+L"/"+std::to_wstring(model.size_known);
             fingerprint+=L"/"+std::to_wstring(model.metadata_known)+L"/"+std::to_wstring(model.revision_bytes);

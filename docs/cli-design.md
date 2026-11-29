@@ -1884,7 +1884,7 @@ is an error. If the default `cores` directory does not exist and
 moving files. The CLI and desktop use the same resolution.
 
 ```sh
-flare models list [MODEL] [--json]
+flare models list [MODEL] [--json] [--offline]
 flare models inspect CORE|MODEL[@VERSION] [inspection flags]
 flare models download REPOSITORY [download flags]
 flare models select MODEL@VERSION
@@ -2071,6 +2071,12 @@ tensor-parallel size and serving capacities, and distinct storage figures:
 
 `list` metadata is explicitly unverified: it decodes the manifest to report
 identity, deployments, and capacities without claiming authentication.
+For downloaded versions with acquisition records, `list` checks Hugging Face
+revision metadata. It reports `installed_updated_at` for the installed commit
+and `update_available` for the tracked revision. An available update also has
+`update_commit` and `update_updated_at` when the Hub reports a date. A matching
+deployment already in the cache suppresses the offer. `--offline` skips Hub
+lookups. Dates and uncompleted update checks are reported as unavailable.
 `inspect` resolves `MODEL[@VERSION]` to the selected version while holding its
 lease and then runs the normal core inspection path, so
 `--json`, `--unverified`, `--publisher-keys`, `--trust-store`, `--rank`,

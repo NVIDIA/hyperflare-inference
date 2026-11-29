@@ -878,8 +878,8 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             if (managed) {
                 StackPanel management; management.Orientation(Orientation::Horizontal); management.Spacing(8);
                 if (!model.update_commit.empty()) management.Children().Append(model_update_button(model));
-                Button remove;
-                remove.Content(box_value(L"Delete"));
+                auto remove = theme_resources_.Lookup(box_value(L"DeleteCoreButton"))
+                    .as<DataTemplate>().LoadContent().as<Button>();
                 remove.IsEnabled(!(model.flags & FLARE_MODEL_ACTIVE));
                 Automation::AutomationProperties::SetName(remove, L"Delete " + model.name + L" version " + model.version);
                 remove.Click([this, model, directory=model_directory_](auto const&, auto const&) {

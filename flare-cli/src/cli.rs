@@ -146,6 +146,10 @@ pub struct CacheList {
     /// Print the listing as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// List the cache without checking Hugging Face for revision dates or updates.
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2429,6 +2433,7 @@ mod cache_cli_tests {
             "/cache",
             "list",
             "--json",
+            "--offline",
         ]);
         assert_eq!(
             list.core_cache.as_deref(),
@@ -2438,6 +2443,7 @@ mod cache_cli_tests {
             CacheCommand::List(CacheList {
                 model: None,
                 json: true,
+                offline: true,
             }) => {}
             other => panic!("unexpected list command: {other:?}"),
         }
