@@ -489,12 +489,13 @@ impl Agent {
         self.deliver_owed();
         if goodbye && let Some(att) = &self.att {
             let quiesced = drained && self.xfers.is_empty() && !self.quarantined;
-            let _ = att
-                .tx
-                .send(wire::RankClientMessage {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                att.tx.send(wire::RankClientMessage {
                     m: Some(rc::M::Goodbye(wire::RankGoodbye { quiesced })),
-                })
-                .await;
+                }),
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -1712,6 +1713,8 @@ impl Agent {
             return;
         }
         self.quarantined = true;
+        self.jobs.clear();
+        self.pending.clear();
         let ids: Vec<u64> = self.xfers.keys().copied().collect();
         for xfer in ids {
             if let Some(run) = self.xfers.remove(&xfer) {

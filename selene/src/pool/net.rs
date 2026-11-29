@@ -71,7 +71,10 @@ pub(crate) struct Staging {
 impl Staging {
     /// The bytes `Staging::new(.., slots, slot_bytes)` maps.
     pub(crate) fn planned_bytes(slots: u32, slot_bytes: u64) -> u64 {
-        slot_bytes.div_ceil(ALIGN) * ALIGN * u64::from(slots)
+        slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .and_then(|aligned| aligned.checked_mul(u64::from(slots)))
+            .unwrap_or(u64::MAX)
     }
 
     /// `slots` windows of up to `slot_bytes` each, mapped and registered with
@@ -82,9 +85,13 @@ impl Staging {
         slots: u32,
         slot_bytes: u64,
     ) -> Result<Self> {
-        let slot_bytes = slot_bytes.div_ceil(ALIGN) * ALIGN;
-        let total = usize::try_from(slot_bytes * u64::from(slots))
-            .map_err(|_| Error::new("the data channel's staging is too large"))?;
+        let slot_bytes = slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .ok_or_else(|| Error::new("the data channel's slot size overflows"))?;
+        let total = slot_bytes
+            .checked_mul(u64::from(slots))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| Error::new("the data channel's staging is too large"))?;
         let mut region = Region::anonymous(total)?;
         region.register(registrar, context)?;
         Ok(Self {

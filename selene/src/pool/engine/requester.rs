@@ -883,12 +883,16 @@ impl Engine {
         let failed = result.err();
         let restore = claim.restore;
         if let Some(error) = failed {
-            self.fail_restore(
-                restore,
-                Some(id),
-                error,
-                wire::CopyOutcome::CopyErrorOutcome,
-            );
+            let outcome = if error.carried().is_some_and(|cause| {
+                cause
+                    .downcast_ref::<crate::shared::packed::Checksum>()
+                    .is_some()
+            }) {
+                wire::CopyOutcome::CopyChecksum
+            } else {
+                wire::CopyOutcome::CopyErrorOutcome
+            };
+            self.fail_restore(restore, Some(id), error, outcome);
         }
         let done = self
             .requester

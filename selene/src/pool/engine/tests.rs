@@ -1589,6 +1589,65 @@ fn mid_session_quarantine_retains_active_session_and_attachment_regions() {
 }
 
 #[test]
+fn late_or_rejected_put_accept_always_emits_fence_ack_drained() {
+    let mut rig = Rig::new();
+    rig.open();
+    // Late PutAccept for a put already removed locally (cancelled/timed out in Phase::Begun).
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 777,
+        first_page: 0,
+        record_bytes: 4096,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(777))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+
+    // Raw put that receives `accept.packed = true` fails cleanly AND emits FenceAck(Drained).
+    let _ = rig.command(Command::Put {
+        id: 888,
+        request: host_put(None),
+    });
+    let out = rig.send(In::PutAccept(wire::PutAccept {
+        put_id: 888,
+        first_page: 0,
+        record_bytes: record_len(3),
+        packed: true,
+        ..Default::default()
+    }));
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(
+        fences[0].subject,
+        Some(wire::fence_ack::Subject::PutId(888))
+    );
+    assert_eq!(fences[0].outcome, wire::FenceOutcome::Drained as i32);
+}
+
+#[test]
+fn session_lost_preserves_unsent_fence_messages_for_next_session() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.emit(Out::FenceAck(wire::FenceAck {
+        subject: Some(wire::fence_ack::Subject::PutId(42)),
+        outcome: wire::FenceOutcome::Drained as i32,
+    }));
+    rig.engine.session_lost(rig.now);
+    let out = rig.open_session(Some(rig.regions.clone()));
+    let fences = pick!(out, FenceAck);
+    assert!(
+        fences
+            .iter()
+            .any(|f| f.subject == Some(wire::fence_ack::Subject::PutId(42))),
+        "unsent fence-class messages must survive session loss in owed"
+    );
+}
+
+#[test]
 fn a_failed_d2h_fails_the_fill_and_ends_the_export_after_the_drain() {
     let mut rig = Rig::new();
     rig.open();

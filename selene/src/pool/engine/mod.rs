@@ -337,7 +337,16 @@ impl Engine {
         };
         self.dial = None;
         self.announce.end_session();
-        self.out.clear();
+        for msg in self.out.drain(..) {
+            if let Some(m) = msg.m
+                && matches!(
+                    m,
+                    Out::FenceAck(_) | Out::ExportEnd(_) | Out::WindowReleased(_)
+                )
+            {
+                self.owed.push(m);
+            }
+        }
         if let Some(regions) = sess.regions {
             self.draining.push(regions);
         }
@@ -575,13 +584,20 @@ impl Engine {
     /// Poll the copier, submit queued jobs, and send resync chunks and notices.
     /// Returns whether another call has more to do right away.
     pub(crate) fn pump(&mut self, now: Instant) -> bool {
+        self.pump_flow(now, true)
+    }
+
+    /// Poll the copier and host fillers, optionally pausing index resync/notice
+    /// emission when the outbound channel has no headroom.
+    pub(crate) fn pump_flow(&mut self, now: Instant, flow_index: bool) -> bool {
         self.collect_net();
         self.collect_ranks();
+        self.collect_outbound_fills();
         for (owner, result) in poll_jobs(&self.copier, &mut self.jobs) {
             self.copy_done(owner, result);
         }
         self.submit_pending();
-        let more = self.flow_index();
+        let more = if flow_index { self.flow_index() } else { false };
         let _ = now;
         more
     }
