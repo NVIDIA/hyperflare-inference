@@ -7,8 +7,10 @@
 from types import SimpleNamespace
 
 import flashinfer
+import pytest
 
 from ignition.preparation import aot
+from ignition.preparation.source_identity import source_roots
 
 
 def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidate(tmp_path, monkeypatch):
@@ -27,6 +29,10 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     kernels.mkdir()
     operator = kernels / "operator.py"
     operator.write_text("kernel = 1\n")
+    external = tmp_path / "external_recipes"
+    external.mkdir()
+    recipe = external / "recipe.py"
+    recipe.write_text("recipe = 1\n")
     monkeypatch.setattr(aot, "__file__", str(backend))
     monkeypatch.setattr(flashinfer, "__file__", str(kernels / "__init__.py"))
     monkeypatch.setattr(aot.torch.cuda, "get_device_properties", lambda device:
@@ -44,29 +50,13 @@ def test_presentation_edits_preserve_forward_cache_but_execution_edits_invalidat
     changed = root()
     assert changed != original
     operator.write_text("kernel = 2\n")
-    assert root() != changed
-
-
-def test_bound_external_source_roots_invalidate_forward_cache(tmp_path, monkeypatch):
-    import pytest
-    from ignition.preparation.source_identity import source_roots
-
-    monkeypatch.setattr(aot.torch.cuda, "get_device_properties", lambda device:
-        SimpleNamespace(name="NVIDIA Thor", major=11, minor=0, multi_processor_count=20))
-
-    ext_pkg = tmp_path / "ext_pkg"
-    ext_pkg.mkdir()
-    mod = ext_pkg / "kernel.py"
-    mod.write_text("VERSION = 1\n")
-
-    without_roots = aot.ForwardCache(namespace={"model": "example"}, device="cuda:0", root=tmp_path).root
-    with source_roots((("ext_pkg", ext_pkg),)):
-        v1 = aot.ForwardCache(namespace={"model": "example"}, device="cuda:0", root=tmp_path).root
-        mod.write_text("VERSION = 2\n")
-        v2 = aot.ForwardCache(namespace={"model": "example"}, device="cuda:0", root=tmp_path).root
-
-    assert without_roots != v1
-    assert v1 != v2
+    after_kernel = root()
+    assert after_kernel != changed
+    with source_roots((("external_recipes", external),)):
+        with_external = root()
+        assert with_external != after_kernel
+        recipe.write_text("recipe = 2\n")
+        assert root() != with_external
     with source_roots((("missing", tmp_path / "does_not_exist"),)):
         with pytest.raises(ValueError, match="does not exist"):
-            aot.ForwardCache(namespace={"model": "example"}, device="cuda:0", root=tmp_path)
+            root()

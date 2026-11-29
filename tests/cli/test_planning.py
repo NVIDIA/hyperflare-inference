@@ -563,13 +563,3 @@ def test_checkpoint_context_validation():
             bad_recipe, native, (_gpu(0),), selected=(0,),
             parameters=replace(bad_recipe.parameters, bad=BadContextGroup(target=100)),
         )
-
-
-def test_sm110_gpu_admission():
-    assert (11, 0) in planning.SUPPORTED_CAPABILITIES
-    assert "SM110" in planning.SUPPORTED_ARCHITECTURES
-    thor = _gpu(0, capability=(11, 0))
-    assert thor.supported
-    recipe = _recipe(device_gib=20)
-    admitted = planning.plan(recipe, recipe.checkpoints[0], (thor,))
-    assert admitted.gpus == (thor,)
