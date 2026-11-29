@@ -71,6 +71,7 @@ class CoreStorage:
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
         self._retention_pool = None
+        self._warmup_pool = None
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()

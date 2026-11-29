@@ -88,7 +88,10 @@ before the session's capture guard forbids further kernel resolution.
   When `capture_forwards` receives `warmup_storage`, the preparation's
   `CoreStorage` (`ignition/preparation/core_storage.py`), eager warmups allocate
   from its transient pools and release them before capture, so
-  their workspaces do not coexist with retained graph intermediates. Ranks
+  their workspaces do not coexist with retained graph intermediates, while
+  cuBLAS warmup workspaces are seeded into `CoreStorage.warmup_pool()` so they
+  stay outside transient and graph pools while remaining inside declared core
+  mappings. Ranks
   synchronize before each warmup and each capture. Retain compiled kernel owners
   until native replay has drained. Compiled forwards retain Inductor memory-pool
   planning, storage reuse, and default peak-memory operation reordering; callers

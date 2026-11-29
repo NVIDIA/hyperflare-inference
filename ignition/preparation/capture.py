@@ -56,11 +56,12 @@ def _seed_warmup_workspaces(stream, device, pool=None):
     each capture call under the ambient BLAS backend, the backend the
     warmups use. A workspace created inside transient storage keeps its
     address in the cache after the transient backing is released, and a
-    later call could reuse it; a dedicated pool keeps the seed's backing
-    mapped for the life of the cache entry, outside transient storage,
-    any caller-owned pool, and the exported graph pool. When an export
-    storage supplies a persistent warmup pool, seed inside it so the
-    allocation stays within declared core mappings.
+    later call could reuse it. When ``pool`` is omitted, seeding uses a
+    module-level pool outside transient storage, caller-owned pools, and
+    the exported graph pool. When an export storage supplies
+    ``warmup_pool()``, seeding uses that persistent pool instead so the
+    backing stays mapped outside transient storage, ``storage.pool``, and
+    ``storage.graph_pool`` while remaining inside declared core mappings.
     """
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
@@ -119,6 +120,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     if warmup_pool is not None:
         _seed_warmup_workspaces(warm, device, warmup_pool)
     else:
+        # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
     if compile_decoder:
         cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
