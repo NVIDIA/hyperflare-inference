@@ -814,17 +814,24 @@ constraint. Violations return HTTP 400.
 Responses, and Messages. It caps generated reasoning tokens from the start of
 this request's output. At the cap, if reasoning is unambiguously open, output
 capacity remains, and any grammar allows it, Flare emits the prepared reasoning
-close token and continues with the remaining output limit. The forced close
-counts as a generated token within that limit; forced tokens are omitted from
-logprobs. No transition text is inserted.
+close token and continues with the remaining output limit. For all reasoning
+formats, any incomplete multi-byte UTF-8 tail tokens at a forced cut boundary are
+trimmed from the re-prefilled continuation context before the close token is
+appended. For TMLv0 content-header reasoning (`ContentHeaders`), when no tools or
+grammar are active and output capacity remains beyond the frame opener, Flare also
+emits the silent `<|message_model|><|content_text|>` control tokens after
+`<|end_message|>` so continuation enters a text frame directly; when tools or a
+grammar are active, only `<|end_message|>` is emitted. Forced close tokens count
+as generated tokens within the output limit and are omitted from logprobs. No
+transition text is inserted.
 If reasoning closed earlier, a tool opener is still undecided, or the grammar
 disallows the close, generation continues without an injected token.
 EOS, user stops, and errors terminate normally without continuation.
 
 The budget requires prepared reasoning syntax with a single-token close delimiter
-when output starts in reasoning. Unsupported formats and raw Completions
-return HTTP 400 naming `thinking_token_budget`. When output starts in content,
-the budget is accepted without a cut.
+when output starts in reasoning or a content-header frame. Unsupported formats and
+raw Completions return HTTP 400 naming `thinking_token_budget`. When output starts
+in content, the budget is accepted without a cut.
 
 `[server] thinking_token_budget = N` sets a default for Chat Completions, Responses,
 and Messages requests that omit a budget, including when the request field is null.

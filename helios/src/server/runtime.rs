@@ -49,7 +49,10 @@ pub struct Prompt {
 
 #[derive(Clone)]
 pub struct ReasoningCut {
-    pub close: u32,
+    /// Forced token sequence emitted when reasoning is still open at the cap
+    /// (the contract's close token, optionally followed by silent text-frame
+    /// opener control tokens such as TMLv0 `<|message_model|><|content_text|>`).
+    pub close: Vec<u32>,
     /// Output tokens available after the budget pass.
     pub after: u32,
     pub output: Option<crate::output::OutputConfig>,
@@ -62,7 +65,7 @@ impl Prompt {
 
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
-        // optional observation. A reasoning cut's forced token is part of `after`.
+        // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
@@ -409,6 +412,52 @@ fn continuation_seed(seed: u64, generated: u32) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     value ^ (value >> 31)
+}
+
+/// Drops trailing generated tokens (at indices `>= prompt_tokens`) that form an
+/// incomplete multi-byte UTF-8 suffix (`Utf8Error::error_len().is_none()`).
+/// Valid characters—including a legitimately generated literal U+FFFD—are preserved.
+fn trim_incomplete_utf8_tail(
+    frontend: &crate::frontend::Frontend,
+    tokens: &mut Vec<u32>,
+    prompt_tokens: usize,
+) {
+    if tokens.len() <= prompt_tokens {
+        return;
+    }
+    // A UTF-8 character is at most 4 bytes, so an incomplete suffix spans at most 3 bytes.
+    let window_start = tokens.len().saturating_sub(8).max(prompt_tokens);
+    let mut raw = Vec::new();
+    let mut token_ends = Vec::with_capacity(tokens.len() - window_start);
+    for &token in &tokens[window_start..] {
+        let Ok(bytes) = frontend.token_bytes(token) else {
+            return;
+        };
+        raw.extend_from_slice(bytes);
+        token_ends.push(raw.len());
+    }
+    let mut pos = 0;
+    let mut incomplete_start = None;
+    while pos < raw.len() {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(_) => break,
+            Err(error) => {
+                pos += error.valid_up_to();
+                match error.error_len() {
+                    Some(len) => pos += len,
+                    None => {
+                        incomplete_start = Some(pos);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(start) = incomplete_start
+        && let Some(offset) = token_ends.iter().position(|&end| end > start)
+    {
+        tokens.truncate(window_start + offset);
+    }
 }
 
 /// The output state of a preempted request whose history waits for readmission.
@@ -1943,34 +1992,42 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
-                            let close_allowed = request
-                                .incoming
-                                .prompt
-                                .grammar
-                                .as_ref()
-                                .is_none_or(|grammar| grammar.allows(cut.close));
+                            let close_allowed = !cut.close.is_empty()
+                                && request.incoming.prompt.grammar.as_ref().is_none_or(
+                                    |grammar| cut.close.len() == 1 && grammar.allows(cut.close[0]),
+                                );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
-                            let abandon = forced
-                                && match request
-                                    .close_reasoning(cut.close, &self.config.eos_token_ids)
-                                {
-                                    Ok(stopped) => {
-                                        budget_stop = stopped;
-                                        false
+                            let mut injected = Vec::new();
+                            let mut abandon = false;
+                            if forced {
+                                for token in cut.close {
+                                    match request.close_reasoning(token, &self.config.eos_token_ids)
+                                    {
+                                        Ok(stopped) => {
+                                            injected.push(token);
+                                            if stopped {
+                                                budget_stop = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            request.incoming.fail(error);
+                                            abandon = true;
+                                            break;
+                                        }
                                     }
-                                    Err(error) => {
-                                        request.incoming.fail(error);
-                                        true
-                                    }
-                                };
+                                }
+                            }
                             if forced && !abandon {
-                                self.scheduler
-                                    .record_decoded_token(request.request, cut.close)?;
+                                for &token in &injected {
+                                    self.scheduler
+                                        .record_decoded_token(request.request, token)?;
+                                }
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, 1, 0, 0, 0, 0);
+                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -1982,13 +2039,9 @@ impl<'a> Worker<'a> {
                                 progress = true;
                                 continue;
                             }
-                            let remaining = cut.after - u32::from(forced);
+                            let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
-                                let appended = if forced {
-                                    std::slice::from_ref(&cut.close)
-                                } else {
-                                    &[]
-                                };
+                                let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
                                 progress = true;
                                 continue;
@@ -2104,6 +2157,9 @@ impl<'a> Worker<'a> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let mut tokens = live.tokens().to_vec();
+        if !appended.is_empty() {
+            trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
+        }
         tokens.extend_from_slice(appended);
         let decoded_sequence = live.decoded_sequence;
         let (generated, prompt_tokens, reused) = (
@@ -3344,7 +3400,11 @@ mod tests {
         prompt.max_new_tokens = 1_000_000;
         assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
-        prompt.reasoning_cut = Some(ReasoningCut { close: 8, after: 20, output: None });
+        prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![8],
+            after: 20,
+            output: None,
+        });
         prompt.prompt_logprobs = true;
         assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;

@@ -413,7 +413,7 @@ fn budget_cut(close: u32, after: u32) -> ReasoningCut {
         terminal_markers: vec![],
     });
     ReasoningCut {
-        close,
+        close: vec![close],
         after,
         output: Some(crate::output::OutputConfig {
             syntax,
@@ -674,6 +674,198 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
         budget_events(&mut generation),
         (vec![2], vec![(13, 6, "length")], vec![])
     );
+}
+
+#[test]
+fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+    use crate::output::tagged::OutputStart;
+
+    let fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &[
+            "<eos>",
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "<|content_text|>",
+            "<|end_message|>",
+        ],
+        &[],
+    );
+    let tok = |name| fixture.frontend.tokenizer().token_to_id(name).unwrap();
+    let model_tok = tok("<|message_model|>");
+    let think_tok = tok("<|content_thinking|>");
+    let text_tok = tok("<|content_text|>");
+    let end_tok = tok("<|end_message|>");
+    let make_cut = |after: u32| {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ContentHeaders,
+            open: "<|content_thinking|>".into(),
+            close: "<|end_message|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        ReasoningCut {
+            close: vec![end_tok, model_tok, text_tok],
+            after,
+            output: Some(crate::output::OutputConfig {
+                syntax,
+                content: crate::output::tagged::OutputConfig {
+                    structured: false,
+                    start: OutputStart::RecipientFrame,
+                    tools: vec![],
+                },
+                control_tokens: vec![
+                    (model_tok, "<|message_model|>".into()),
+                    (think_tok, "<|content_thinking|>".into()),
+                    (text_tok, "<|content_text|>".into()),
+                    (end_tok, "<|end_message|>".into()),
+                ],
+            }),
+        }
+    };
+
+    // Case 1: reasoning still open at budget -> injects [end, model, text] and enters Body::Text.
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
+        let cut = make_cut(5);
+        let output_cfg = cut.output.clone();
+        incoming.prompt.reasoning_cut = Some(cut);
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let mut sequence = 0;
+        budget_pass(&mut worker, &mut sequence, &[model_tok, think_tok, 0]);
+        let (mut tokens, finished, _) = budget_events(&mut generation);
+        assert!(finished.is_empty());
+        assert_eq!(tokens, vec![model_tok, think_tok, 0, end_tok, model_tok, text_tok]);
+        let (parked_in, parked) = worker.parked.front().unwrap();
+        assert_eq!(
+            parked_in.prompt.tokens,
+            vec![0, model_tok, think_tok, 0, end_tok, model_tok, text_tok]
+        );
+        assert_eq!(parked_in.prompt.max_new_tokens, 2);
+        assert_eq!(parked.carried.generated_tokens, 6);
+        assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 1);
+        let _ = worker.admit().unwrap();
+        budget_pass(&mut worker, &mut sequence, &[1, 2]);
+        let (tail, finished, _) = budget_events(&mut generation);
+        tokens.extend(tail);
+        assert_eq!(finished, vec![(1, 8, "length")]);
+
+        let mut decoder = super::super::output::Decoder::<crate::output::OutputPipeline>::new(
+            &fixture.frontend,
+            &fixture.config.eos_token_ids,
+            output_cfg,
+        );
+        let mut out = crate::server::output::Accumulator::new("tml".into());
+        for token in tokens {
+            out.apply(decoder.push(token).unwrap()).unwrap();
+        }
+        out.apply(
+            decoder
+                .finish(crate::output::Termination::OutputLimit)
+                .unwrap(),
+        )
+        .unwrap();
+        out.finish().unwrap();
+        assert_eq!(out.message()["reasoning_content"], "a");
+        assert_eq!(out.message()["content"], "bc");
+    }
+
+    // Case 2: reasoning already closed before budget -> no close tokens injected.
+    {
+        let cuts_before = fixture.metrics.snapshot(false).reasoning_budget_cuts;
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
+        incoming.prompt.reasoning_cut = Some(make_cut(5));
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let mut sequence = 0;
+        budget_pass(&mut worker, &mut sequence, &[model_tok, think_tok, end_tok]);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert!(finished.is_empty());
+        assert_eq!(tokens, vec![model_tok, think_tok, end_tok]);
+        let (parked_in, parked) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.max_new_tokens, 5);
+        assert_eq!(parked.carried.generated_tokens, 3);
+        assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, cuts_before);
+    }
+}
+
+#[test]
+fn reasoning_budget_park_trims_incomplete_utf8_tail_without_affecting_plain_continuation() {
+    // ByteLevel identity bytes 0xE2 ('â'), 0xAC ('¬'), 0xA2 ('¢') form '⬢' (U+2B22),
+    // and "\u{00EF}\u{00BF}\u{00BD}" encodes a valid literal U+FFFD ([0xEF, 0xBF, 0xBD]).
+    let fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        &["<eos>"],
+        &["\u{00E2}", "\u{00AC}", "\u{00A2}", "\u{00EF}\u{00BF}\u{00BD}"],
+    );
+    fixture.frontend.prepare_token_bytes().unwrap();
+    let e2 = fixture.frontend.tokenizer().token_to_id("\u{00E2}").unwrap();
+    let ac = fixture.frontend.tokenizer().token_to_id("\u{00AC}").unwrap();
+    let a2 = fixture.frontend.tokenizer().token_to_id("\u{00A2}").unwrap();
+    let literal_fffd = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("\u{00EF}\u{00BF}\u{00BD}")
+        .unwrap();
+    assert_eq!(fixture.frontend.token_bytes(literal_fffd).unwrap(), "\u{FFFD}".as_bytes());
+    assert_eq!(fixture.frontend.decode(&[0, e2, ac, a2], false).unwrap(), "a\u{2B22}");
+
+    // Incomplete 1-byte and 2-byte tails (including small generated_len <= 2) are trimmed;
+    // complete multi-byte characters and literal U+FFFD tokens are preserved.
+    for (first_pass, expected_parked_prompt) in [
+        (vec![0, 1, e2], vec![0, 0, 1, 4]),
+        (vec![0, e2, ac], vec![0, 0, 4]),
+        (vec![e2, ac], vec![0, 4]),
+        (vec![e2], vec![0, 4]),
+        (vec![0, 1, literal_fffd], vec![0, 0, 1, literal_fffd, 4]),
+        (vec![0, e2, ac, a2], vec![0, 0, e2, ac, a2, 4]),
+    ] {
+        let (sender, receiver) = mpsc::channel();
+        let budget = first_pass.len() as u32;
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], budget);
+        incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let mut sequence = 0;
+        budget_pass(&mut worker, &mut sequence, &first_pass);
+        let (parked_in, parked) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, expected_parked_prompt, "pass={first_pass:?}");
+        assert_eq!(parked_in.prompt.data.positions.len(), expected_parked_prompt.len());
+        assert_eq!(parked_in.prompt.max_new_tokens, 2);
+        assert_eq!(parked.carried.generated_tokens, budget + 1);
+        let _ = worker.admit().unwrap();
+        budget_pass(&mut worker, &mut sequence, &[2, 2]);
+        let (_, finished, _) = budget_events(&mut generation);
+        assert_eq!(finished, vec![(1, budget + 3, "length")]);
+    }
+
+    // When no close tokens are injected (`appended` is empty), incomplete UTF-8 tails are preserved untouched.
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, _generation) = fixture.incoming(vec![0], 3);
+        incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let mut sequence = 0;
+        budget_pass(&mut worker, &mut sequence, &[4, 1, e2]);
+        let (parked_in, _) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, 4, 1, e2]);
+        assert_eq!(parked_in.prompt.max_new_tokens, 3);
+    }
 }
 
 fn prepared_budget_request(
@@ -3891,15 +4083,17 @@ fn exercise_text_preemption(
             .prompt
             .reasoning_cut
             .as_ref()
-            .map(|cut| (cut.close, cut.after)),
-        reasoning_cut.as_ref().map(|cut| (cut.close, cut.after))
+            .map(|cut| (cut.close.as_slice(), cut.after)),
+        reasoning_cut
+            .as_ref()
+            .map(|cut| (cut.close.as_slice(), cut.after))
     );
     assert_eq!(
         parked
             .reasoning
             .as_ref()
             .is_some_and(|parser| parser.reasoning_open()),
-        reasoning_cut.as_ref().is_some_and(|cut| cut.close != 1)
+        reasoning_cut.as_ref().is_some_and(|cut| cut.close != [1])
     );
     let index = usize::from(incoming.prompt.tokens[0] == 2);
     let decoded_sequence = parked.carried.decoded_sequence;
@@ -4006,20 +4200,21 @@ fn exercise_text_preemption(
         emitted[index].extend(tokens);
         if worker.active.iter().all(Option::is_none) {
             let cut = reasoning_cut.as_ref().unwrap();
-            let forced = cut.close != 1;
+            let forced = cut.close != [1];
+            let forced_tokens = if forced { cut.close.len() as u32 } else { 0 };
             let mut expected = vec![1; budget as usize];
             if forced {
-                expected.push(cut.close);
+                expected.extend_from_slice(&cut.close);
             }
             let _ = worker.admit().unwrap();
             budget_pass(
                 &mut worker,
                 &mut sequence,
-                &vec![2; (cut.after - u32::from(forced)) as usize],
+                &vec![2; (cut.after - forced_tokens) as usize],
             );
             let (tokens, finished, _) = budget_events(generation);
             emitted[index].extend(tokens);
-            expected.extend(vec![2; (cut.after - u32::from(forced)) as usize]);
+            expected.extend(vec![2; (cut.after - forced_tokens) as usize]);
             assert_eq!(emitted[index], expected);
             assert_eq!(finished, vec![(60, budget + cut.after, "length")]);
             assert!(worker.parked.is_empty());
