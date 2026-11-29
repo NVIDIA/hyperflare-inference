@@ -601,6 +601,7 @@ pub(crate) struct ThreadedExecutor {
     local: GraphExecutor,
     peers: Vec<Peer>,
     ring: Arc<DispatchRing>,
+    started: bool,
     next_epoch: u64,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
@@ -640,6 +641,7 @@ impl ThreadedExecutor {
             local,
             peers: Vec::new(),
             ring,
+            started: false,
             next_epoch: 1,
             pending: VecDeque::with_capacity(2),
             poison: None,
@@ -806,6 +808,7 @@ impl ThreadedExecutor {
             result.shutdown = Some(shutdown);
             return Err(error);
         }
+        result.started = true;
         Ok(result)
     }
     #[cfg(feature = "server")]
@@ -980,54 +983,12 @@ impl ThreadedExecutor {
             if let Some(error) = &self.poison {
                 return Err(error.clone());
             }
-            self.ring.request_drain();
-            for peer in &mut self.peers {
-                if !matches!(peer.receive()?, Reply::Drained) {
-                    return Err(invalid("rank thread did not drain"));
-                }
-                let shutdown = peer
-                    .thread
-                    .take()
-                    .unwrap()
-                    .join()
-                    .map_err(|_| invalid("rank thread panicked"))?;
-                if !shutdown.drained {
-                    return Err(invalid("rank thread did not confirm drain"));
-                }
-                if let Some(error) = shutdown.error {
-                    return Err(error);
-                }
-            }
-            Ok(())
+            close_peers(&self.ring, &mut self.peers, self.started, TIMEOUT)
         })();
         if result.is_err() {
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
-            self.ring.request_drain();
-            for peer in &mut self.peers {
-                if peer.thread.is_none() {
-                    continue;
-                }
-                let deadline = Instant::now() + TIMEOUT;
-                let mut exited = false;
-                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    match receive(&peer.receiver, Some(remaining)) {
-                        Ok(Ok(Reply::Drained))
-                        | Ok(Err(_))
-                        | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            exited = true;
-                            break;
-                        }
-                        Ok(Ok(_)) => continue,
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    }
-                }
-                if exited {
-                    if let Some(thread) = peer.thread.take() {
-                        let _ = thread.join();
-                    }
-                }
-            }
+            best_effort_drain_peers(&self.ring, &mut self.peers, self.started, TIMEOUT);
         }
         let shutdown = match result {
             Ok(()) => self.local.close(),
@@ -1043,10 +1004,84 @@ impl Drop for ThreadedExecutor {
     }
 }
 
+fn close_peers(
+    ring: &DispatchRing,
+    peers: &mut [Peer],
+    started: bool,
+    timeout: Duration,
+) -> Result<()> {
+    ring.request_drain();
+    if !started {
+        for peer in peers.iter() {
+            peer.send(Command::Drain)?;
+        }
+    }
+    for peer in peers.iter_mut() {
+        let reply = receive(&peer.receiver, Some(timeout))
+            .map_err(|_| invalid("rank thread response deadline expired"))??;
+        if !matches!(reply, Reply::Drained) {
+            return Err(invalid("rank thread did not drain"));
+        }
+        let shutdown = peer
+            .thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| invalid("rank thread panicked"))?;
+        if !shutdown.drained {
+            return Err(invalid("rank thread did not confirm drain"));
+        }
+        if let Some(error) = shutdown.error {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn best_effort_drain_peers(
+    ring: &DispatchRing,
+    peers: &mut [Peer],
+    started: bool,
+    timeout: Duration,
+) {
+    ring.request_drain();
+    if !started {
+        for peer in peers.iter() {
+            if peer.thread.is_some() {
+                let _ = peer.send(Command::Drain);
+            }
+        }
+    }
+    for peer in peers.iter_mut() {
+        if peer.thread.is_none() {
+            continue;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut exited = false;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match receive(&peer.receiver, Some(remaining)) {
+                Ok(Ok(Reply::Drained))
+                | Ok(Err(_))
+                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    exited = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        if exited {
+            if let Some(thread) = peer.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
 fn drain_rank(
     executor: &mut GraphExecutor,
     started: &mut VecDeque<Instant>,
-    send: &impl Fn(Reply) -> Result<()>,
+    send: &(impl Fn(Reply) -> Result<()> + ?Sized),
 ) -> Result<()> {
     drain_outstanding_frames(
         executor,
@@ -1069,6 +1104,45 @@ fn drain_rank(
     Ok(())
 }
 
+/// Startup control loop executed by each peer rank before entering `DispatchRing` serving.
+/// Returns `Ok(true)` once `Command::FinishStartup` succeeds, or `Ok(false)` on drain/exit.
+fn run_startup_phase<E>(
+    executor: &mut E,
+    commands: &mpsc::Receiver<Command>,
+    replies: &mpsc::Sender<Result<Reply>>,
+    mut run_tuning: impl FnMut(&mut E, usize) -> Result<()>,
+    mut finish_startup: impl FnMut(&mut E) -> Result<()>,
+    mut drain: impl FnMut(&mut E, &dyn Fn(Reply) -> Result<()>) -> Result<()>,
+) -> Result<bool> {
+    let send = |reply| {
+        replies
+            .send(Ok(reply))
+            .map_err(|_| invalid("rank coordinator disconnected"))
+    };
+    send(Reply::Initialized)?;
+    loop {
+        match receive(commands, None) {
+            Ok(Command::Tune(index)) => {
+                let status = run_tuning(executor, index);
+                send(Reply::Tuned(index, status))?;
+            }
+            Ok(Command::FinishStartup) => {
+                if let Err(error) = finish_startup(executor) {
+                    let _ = replies.send(Err(error));
+                    return Ok(false);
+                }
+                send(Reply::Started)?;
+                return Ok(true);
+            }
+            Ok(Command::Drain) => {
+                drain(executor, &send)?;
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 fn rank_loop(
     peer_index: usize,
     executor: &mut GraphExecutor,
@@ -1081,28 +1155,17 @@ fn rank_loop(
             .send(Ok(reply))
             .map_err(|_| invalid("rank coordinator disconnected"))
     };
-    send(Reply::Initialized)?;
     let mut started = VecDeque::with_capacity(2);
     // Startup phase: run startup tuning graphs and FinishStartup over the control channel.
-    loop {
-        match receive(&commands, None) {
-            Ok(Command::Tune(index)) => {
-                let status = executor.run_tuning_graph(index);
-                send(Reply::Tuned(index, status))?;
-            }
-            Ok(Command::FinishStartup) => {
-                if let Err(error) = executor.finish_startup() {
-                    let _ = replies.send(Err(error));
-                    return Ok(());
-                }
-                send(Reply::Started)?;
-                break;
-            }
-            Ok(Command::Drain) => {
-                return drain_rank(executor, &mut started, &send);
-            }
-            Err(_) => return Ok(()),
-        }
+    if !run_startup_phase(
+        executor,
+        &commands,
+        replies,
+        |exec, index| exec.run_tuning_graph(index),
+        |exec| exec.finish_startup(),
+        |exec, send| drain_rank(exec, &mut started, send),
+    )? {
+        return Ok(());
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
@@ -2904,6 +2967,194 @@ mod tests {
                 "production coordinate_step trace must exercise action {required}"
             );
         }
+    }
+
+    #[test]
+    fn close_before_startup_drains_initialized_peers_without_timeout() {
+        let ring = Arc::new(DispatchRing::new(64, 4));
+        let drained_count = Arc::new(AtomicUsize::new(0));
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (sender, commands) = mpsc::channel();
+            let (replies, receiver) = mpsc::channel();
+            let drained = drained_count.clone();
+            let peer_ring = ring.clone();
+            let thread = thread::spawn(move || {
+                let _exit_guard = PeerExitGuard(peer_ring);
+                let mut state = ();
+                let entered = run_startup_phase(
+                    &mut state,
+                    &commands,
+                    &replies,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                    |_, send| {
+                        drained.fetch_add(1, Ordering::SeqCst);
+                        send(Reply::Drained)
+                    },
+                )
+                .unwrap();
+                assert!(!entered);
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            });
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+                Reply::Initialized
+            ));
+            peers.push(Peer {
+                sender,
+                receiver,
+                thread: Some(thread),
+            });
+        }
+        let started = Instant::now();
+        close_peers(&ring, &mut peers, false, Duration::from_secs(5)).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "pre-start close should wake peers immediately via Command::Drain"
+        );
+        assert_eq!(drained_count.load(Ordering::SeqCst), 2);
+        assert!(peers.iter().all(|peer| peer.thread.is_none()));
+    }
+
+    #[test]
+    fn best_effort_drain_before_startup_wakes_surviving_peers_after_peer_disconnect() {
+        let ring = Arc::new(DispatchRing::new(64, 4));
+        let drained_count = Arc::new(AtomicUsize::new(0));
+        let mut peers = Vec::new();
+
+        // Peer 0 exits early so its command channel is disconnected before close.
+        let (dead_sender, dead_commands) = mpsc::channel();
+        let (dead_replies, dead_receiver) = mpsc::channel();
+        let dead_thread = thread::spawn(move || {
+            let _ = dead_replies.send(Ok(Reply::Initialized));
+            drop(dead_commands);
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        });
+        assert!(matches!(
+            dead_receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            Reply::Initialized
+        ));
+        peers.push(Peer {
+            sender: dead_sender,
+            receiver: dead_receiver,
+            thread: Some(dead_thread),
+        });
+
+        // Peer 1 stays blocked in the startup command loop waiting on mpsc.
+        let (live_sender, live_commands) = mpsc::channel();
+        let (live_replies, live_receiver) = mpsc::channel();
+        let drained = drained_count.clone();
+        let peer_ring = ring.clone();
+        let live_thread = thread::spawn(move || {
+            let _exit_guard = PeerExitGuard(peer_ring);
+            let mut state = ();
+            let entered = run_startup_phase(
+                &mut state,
+                &live_commands,
+                &live_replies,
+                |_, _| Ok(()),
+                |_| Ok(()),
+                |_, send| {
+                    drained.fetch_add(1, Ordering::SeqCst);
+                    send(Reply::Drained)
+                },
+            )
+            .unwrap();
+            assert!(!entered);
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        });
+        assert!(matches!(
+            live_receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+            Reply::Initialized
+        ));
+        peers.push(Peer {
+            sender: live_sender,
+            receiver: live_receiver,
+            thread: Some(live_thread),
+        });
+
+        // Wait until peer 0 has dropped its receiver so close_peers hits an error on peer 0.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            peers[0].receiver.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ) {
+            assert!(Instant::now() < wait_deadline);
+            thread::yield_now();
+        }
+
+        let started = Instant::now();
+        assert!(close_peers(&ring, &mut peers, false, Duration::from_secs(5)).is_err());
+        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "best-effort pre-start drain should wake surviving peers immediately"
+        );
+        assert_eq!(drained_count.load(Ordering::SeqCst), 1);
+        assert!(peers.iter().all(|peer| peer.thread.is_none()));
+    }
+
+    #[test]
+    fn close_after_startup_drains_serving_peers_through_dispatch_ring() {
+        let ring = Arc::new(DispatchRing::new(64, 4));
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (sender, commands) = mpsc::channel();
+            let (replies, receiver) = mpsc::channel();
+            let peer_ring = ring.clone();
+            let thread = thread::spawn(move || {
+                let _exit_guard = PeerExitGuard(peer_ring.clone());
+                let mut state = ();
+                let entered = run_startup_phase(
+                    &mut state,
+                    &commands,
+                    &replies,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                    |_, send| send(Reply::Drained),
+                )
+                .unwrap();
+                assert!(entered);
+                assert_eq!(peer_ring.wait_next(1), DispatchEvent::Drain);
+                replies.send(Ok(Reply::Drained)).unwrap();
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            });
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+                Reply::Initialized
+            ));
+            peers.push(Peer {
+                sender,
+                receiver,
+                thread: Some(thread),
+            });
+        }
+        for peer in &peers {
+            peer.send(Command::FinishStartup).unwrap();
+        }
+        for peer in &peers {
+            assert!(matches!(
+                peer.receiver.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(),
+                Reply::Started
+            ));
+        }
+        let started = Instant::now();
+        close_peers(&ring, &mut peers, true, Duration::from_secs(5)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(peers.iter().all(|peer| peer.thread.is_none()));
     }
 
     #[test]

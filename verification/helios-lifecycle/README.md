@@ -16,7 +16,7 @@ Install Java 11 or later and download the
 The check uses Python 3, Cargo, `protoc`, and the build dependencies of Helios's
 `server` feature, including CMake and a C compiler for the bundled libjpeg-turbo.
 It requires no CUDA device or model checkpoint. The `Helios lifecycle` workflow
-in `.github/workflows/helios-lifecycle.yml` pins Java 21.0.13.
+in `.github/workflows/helios-lifecycle.yml` uses Java 21.
 
 From the repository root, run:
 
@@ -379,15 +379,17 @@ cargo kani setup
 Run the sequential validator proofs from the repository root:
 
 ```sh
-cargo kani --manifest-path helios/Cargo.toml --lib
+cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
 ```
 
 The harnesses call production functions in `execution/transport.rs`, `model.rs`,
-and `model/contract.rs`. They compile only under `cfg(kani)` and do not select a
-serving path. Kani 0.68.0 uses CBMC 6.11.0 and nightly-2026-08-21. Automatic
-safety and unwinding checks remain enabled. The completion harnesses use unwind
-bound 20, the 65-token mask-boundary harness uses 66, and the state-view
-harnesses use 16.
+`model/contract.rs`, and `output/tagged.rs`. They compile only under `cfg(kani)`
+and do not select a serving path. Kani 0.68.0 uses CBMC 6.11.0 and
+nightly-2026-08-21. Automatic safety and unwinding checks remain enabled. The
+completion harnesses use unwind bound 20, the 65-token mask-boundary harness
+uses 66, the state-view harnesses use 16, the output-parser `partial_marker`
+harnesses use 8, and the output-parser EOS-decision and closer-selection
+harnesses use 4.
 
 The vector safety harness supplies arbitrary `i64` fields and token IDs in
 owned vectors of every length zero through sixteen, including inactive and
@@ -442,6 +444,33 @@ vectors represent empty and single-element inputs; the predicate reads only
 their lengths and first elements. Core validity, allocation failure,
 resource-owner destruction, GPU state, and rank interleavings require their
 separate checks.
+
+The output-parser proofs verify four sequential properties in
+`helios/src/output/tagged.rs`:
+
+- `partial_marker_ascii_matches_oracle` checks `partial_marker` against an
+  independent longest-proper-prefix specification across all ASCII strings of
+  length zero through six and three markers, including UTF-8 char-boundary
+  preservation on `text.len() - hold`.
+- `partial_marker_utf8_preserves_char_boundaries` checks `partial_marker`
+  across representative 1-, 2-, and 3-byte UTF-8 sequences and multibyte
+  markers.
+- `tagged_tools_eos_decision_enforces_termination_and_confirmation` checks
+  `TaggedTools::eos_decision` across all five `Termination` causes, both
+  `confirmed` states, and both `in_json_string` states: non-EOS always omits,
+  unconfirmed or `in_json_string` at EOS always rejects, and only confirmed
+  non-JSON-string EOS parses. It keeps the empty `Arc<[serde_json::Value]>`
+  fixture alive via `mem::forget` so the proof isolates the borrowed decision
+  method rather than `serde_json::Value::drop`.
+- `select_candidate_picks_earliest_closer_and_tracks_outer_closed` checks
+  `select_candidate` over all buffer lengths through the 1 MiB parser bound,
+  marker lengths 1 through 64, and distinct non-prefix outer/inner match
+  positions for overflow safety, earliest-closer selection, `end <= consumed <= buf_len`,
+  and `outer_closed == (end < consumed)`.
+
+JSON argument parsing, schema-guided coercion, dialect-specific tag grammars,
+and full streaming state-machine transitions remain covered by ordinary Rust
+unit, protocol, logprob, and mutation tests.
 
 ## Mutation coverage with cargo-mutants
 

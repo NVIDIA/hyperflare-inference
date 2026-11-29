@@ -67,11 +67,12 @@ fn main() {
     #[cfg(feature = "roce")]
     {
         println!("cargo:rerun-if-changed=native/roce_proxy.c");
+        println!("cargo:rerun-if-changed=native/roce_proxy_dlopen.c");
         cc::Build::new()
-            .file("native/roce_proxy.c")
+            .file("native/roce_proxy_dlopen.c")
             .std("gnu11")
             .compile("flare_roce_proxy");
-        println!("cargo:rustc-link-lib=ibverbs");
+        println!("cargo:rustc-link-lib=dl");
         println!("cargo:rustc-link-lib=pthread");
     }
 }

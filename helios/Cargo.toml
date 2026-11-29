@@ -23,7 +23,7 @@ frontend = ["dep:serde", "dep:tokenizers", "dep:serde_json", "dep:sha2", "dep:ry
 images = ["frontend", "dep:png", "dep:turbojpeg", "dep:image-webp", "dep:gif"]
 grammar = ["frontend", "dep:llguidance"]
 server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe"]
-# RoCEnante's RDMA proxy for ranks on separate hosts; links libibverbs.
+# RoCEnante's RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
 roce = ["runtime-core", "dep:cc"]
 # Lets the prefix cache pool's data channel use RDMA when its manager offers it (experimental);
 # links libibverbs.

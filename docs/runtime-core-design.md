@@ -7,8 +7,8 @@ interpreter. The [core format](core-format-design.md) defines a packed
 payload companions. The Flare model cache stores the directory form. Engine upgrades preserve previously supported models without re-export.
 Execution ABI labels do not gate loading; declared operations and layouts are validated. Preparation happens in Python with PyTorch, Transformers, and b12x. Serving requires the NVIDIA driver,
 the core, the Rust `flare` executable, and its system library dependencies:
-the C and C++ runtime libraries, plus libibverbs on aarch64 Linux builds, which
-enable RoCE. libjpeg-turbo is compiled from source through the `turbojpeg`
+the C and C++ runtime libraries, plus `libibverbs.so.1` loaded lazily at run
+time on aarch64 Linux builds only when serving multi-host RoCE cores. libjpeg-turbo is compiled from source through the `turbojpeg`
 crate's `cmake` feature; the x86-64 Linux executable has no dynamic
 libturbojpeg dependency. Python and preparation tools are not required.
 The [core design](core-design.md) defines the model contracts, scheduling,

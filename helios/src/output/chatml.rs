@@ -22,10 +22,13 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     const FUNCTION: Option<(&'static str, &'static str)> = Some(("<function=", "</function>"));
     const TOOL_ENDS_REASONING: bool = true;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
-        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES)?])
+        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, false)?])
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Ok(parse_tool_candidate(body, tools, WRAPPING_NEWLINES)?.map(|call| vec![call]))
+        Ok(parse_tool_candidate(body, tools, WRAPPING_NEWLINES, true)?.map(|call| vec![call]))
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        Ok(vec![parse_tool(body, tools, WRAPPING_NEWLINES, true)?])
     }
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
@@ -79,8 +82,13 @@ fn possible_parameter_start(text: &str) -> bool {
 pub type ChatMlOutput = TaggedOutput<FunctionTags<true>>;
 pub type CompactChatMlOutput = TaggedOutput<FunctionTags<false>>;
 
-fn parse_tool(body: &str, tools: &[Value], wrapped_parameters: bool) -> Result<(String, String)> {
-    parse_tool_candidate(body, tools, wrapped_parameters)?
+fn parse_tool(
+    body: &str,
+    tools: &[Value],
+    wrapped_parameters: bool,
+    allow_unclosed_function: bool,
+) -> Result<(String, String)> {
+    parse_tool_candidate(body, tools, wrapped_parameters, allow_unclosed_function)?
         .ok_or_else(|| "incomplete JSON parameter".into())
 }
 
@@ -88,6 +96,7 @@ fn parse_tool_candidate(
     body: &str,
     tools: &[Value],
     wrapped_parameters: bool,
+    allow_unclosed_function: bool,
 ) -> Result<Option<(String, String)>> {
     let body = body
         .trim()
@@ -113,6 +122,9 @@ fn parse_tool_candidate(
             if !tail.trim().is_empty() {
                 return Err("unexpected content after tool function".into());
             }
+            break;
+        }
+        if allow_unclosed_function && !strict && !arguments.is_empty() && rest.is_empty() {
             break;
         }
         let (parameter, tail) =
@@ -392,12 +404,13 @@ mod tests {
         );
         parser.push("<tool_call><function=lookup>").unwrap();
         assert!(parser.finish().is_err());
-        assert!(parse_tool("<function=></function>", &config().tools, true).is_err());
+        assert!(parse_tool("<function=></function>", &config().tools, true, false).is_err());
         assert!(
             parse_tool(
                 "<function=lookup><parameter=n>1</parameter><parameter=n>2</parameter></function>",
                 &config().tools,
-                true
+                true,
+                false,
             )
             .is_err()
         );
@@ -884,5 +897,293 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn unclosed_function_tags_recover_complete_parameters_at_eos_or_tool_close() {
+        let cases: &[(&str, crate::output::tagged::OutputStart, Option<&str>, Option<&str>, &[(&str, Value)])] = &[
+            (
+                "<tool_call>\n<function=lookup>\n<parameter=city>\nParis\n</parameter>\n",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris<parameter=n>3</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris","n":3}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city></parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":""}))],
+            ),
+            (
+                "<function=lookup><parameter=city>Paris</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call>Done.",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                Some("Done."),
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call></tool_call>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                Some("</tool_call>"),
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call><tool_call><function=lookup><parameter=city>Lyon</parameter></tool_call>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[
+                    ("lookup", json!({"city":"Paris"})),
+                    ("lookup", json!({"city":"Lyon"})),
+                ],
+            ),
+            (
+                "Plan.<tool_call><function=lookup><parameter=city>Paris</parameter>",
+                crate::output::tagged::OutputStart::Reasoning,
+                Some("Plan."),
+                None,
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></function>\n<tool_call><function=lookup><parameter=city>Lyon</parameter>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                None,
+                &[
+                    ("lookup", json!({"city":"Paris"})),
+                    ("lookup", json!({"city":"Lyon"})),
+                ],
+            ),
+        ];
+        for &(text, start, reasoning, content, expected_calls) in cases {
+            for split in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+                let mut parser = Harness::new(OutputConfig { start, ..config() }, "eos".into());
+                parser.push(&text[..split]).unwrap();
+                parser.push(&text[split..]).unwrap();
+                parser.finish().unwrap();
+                let message = parser.message();
+                assert_eq!(
+                    message.get("reasoning_content").and_then(Value::as_str),
+                    reasoning,
+                    "{text:?} split {split}"
+                );
+                assert_eq!(
+                    message.get("content").and_then(Value::as_str),
+                    content,
+                    "{text:?} split {split}"
+                );
+                let calls = message["tool_calls"].as_array().unwrap();
+                assert_eq!(calls.len(), expected_calls.len(), "{text:?} split {split}");
+                for ((name, expected_args), call) in expected_calls.iter().zip(calls.iter()) {
+                    assert_eq!(call["function"]["name"], *name, "{text:?} split {split}");
+                    let args: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(&args, expected_args, "{text:?} split {split}");
+                }
+            }
+        }
+        // Compact dialect preserves wrapping newlines verbatim on EOS recovery too.
+        let compact = "<tool_call><function=lookup><parameter=city>\n  café\n</parameter>\n";
+        for split in compact.char_indices().map(|(at, _)| at) {
+            let mut parser = CompactChatMlOutput::new(OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            });
+            let mut output = Accumulator::new("compact-eos".into());
+            for part in [&compact[..split], &compact[split..]] {
+                output
+                    .apply(parser.push(Input::Text(part)).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let args: Value = serde_json::from_str(
+                output.message()["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(args, json!({"city":"\n  café\n"}), "split {split}");
+        }
+    }
+
+    #[test]
+    fn unclosed_function_tags_reject_partial_values_strict_and_non_eos() {
+        for invalid in [
+            "<tool_call><function=lookup>",
+            "<tool_call><function=lookup><parameter=city>Paris",
+            "<tool_call><function=lookup><parameter=city>Paris</tool_call>",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter><parameter=n>3",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter></func",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter>trailing",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter><parameter=n>3</tool_call>",
+        ] {
+            for split in invalid.char_indices().map(|(at, _)| at) {
+                let mut parser = ChatMlOutput::new(OutputConfig {
+                    start: crate::output::tagged::OutputStart::Content,
+                    ..config()
+                });
+                let pushed = parser
+                    .push(Input::Text(&invalid[..split]))
+                    .and_then(|_| parser.push(Input::Text(&invalid[split..])));
+                assert!(
+                    pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                    "{invalid:?} at split {split}"
+                );
+            }
+        }
+        // Strict function tools still require explicit `</function>`.
+        let strict_config = OutputConfig {
+            structured: false,
+            start: crate::output::tagged::OutputStart::Content,
+            tools: vec![json!({"type":"function","function":{
+                "name":"lookup","strict":true,
+                "parameters":{"type":"object","additionalProperties":false,"required":["city"],
+                    "properties":{"city":{"type":"string"}}}
+            }})],
+        };
+        for strict_missing in [
+            "<tool_call><function=lookup><parameter=city>Paris</parameter>",
+            "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call>",
+        ] {
+            let mut parser = ChatMlOutput::new(strict_config.clone());
+            let pushed = parser.push(Input::Text(strict_missing));
+            assert!(
+                pushed.is_err() || parser.finish(Termination::Eos).is_err(),
+                "{strict_missing:?}"
+            );
+        }
+        // Direct ToolDialect::parse / parse_eos and OutputStart::ToolBody enforce closing rules.
+        assert_eq!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter></function>",
+                &config().tools,
+            )
+            .unwrap(),
+            vec![("lookup".into(), r#"{"city":"Paris"}"#.into())]
+        );
+        assert!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter>",
+                &config().tools,
+            )
+            .is_err()
+        );
+        assert!(FunctionTags::<true>::parse_eos("<function=lookup>", &config().tools).is_err());
+        let mut tool_body = ChatMlOutput::new(OutputConfig {
+            start: crate::output::tagged::OutputStart::ToolBody,
+            ..config()
+        });
+        tool_body.push(Input::Text("<function=lookup>")).unwrap();
+        assert!(tool_body.finish(Termination::Eos).is_err());
+
+        // Non-EOS termination causes always omit unclosed calls.
+        for cause in [
+            Termination::OutputLimit,
+            Termination::UserStop,
+            Termination::Cancelled,
+            Termination::ExecutionError,
+        ] {
+            let mut parser = ChatMlOutput::new(OutputConfig {
+                start: crate::output::tagged::OutputStart::Content,
+                ..config()
+            });
+            parser
+                .push(Input::Text(
+                    "<tool_call><function=lookup><parameter=city>Paris</parameter>",
+                ))
+                .unwrap();
+            assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn starts_call_is_prefix_monotonic_and_possible_parameter_start_covers_all_prefixes() {
+        // Every whitespace-padded `< parameter = name >` prefix before `>` must keep
+        // `possible_parameter_start` true so streaming never misclassifies it as prose.
+        for sp1 in ["", " ", "\n\t"] {
+            for sp2 in ["", " ", "\n"] {
+                for sp3 in ["", " ", "\t"] {
+                    for name in ["k", "city", "α_1"] {
+                        let full = format!("<{sp1}parameter{sp2}={sp3}{name}>");
+                        assert_eq!(parameter_start(&full), Some((name, "")), "{full:?}");
+                        for (at, _) in full.char_indices() {
+                            if at == 0 {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            assert!(parameter_start(prefix).is_none(), "{prefix:?}");
+                            assert!(possible_parameter_start(prefix), "{prefix:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Exhaustively check prefix monotonicity of `FunctionTags::starts_call` across
+        // `<tool_call>` and bare `<function=` openers and every UTF-8 prefix boundary.
+        const TOKENS: [&str; 10] = [
+            "<function=",
+            "f",
+            ">",
+            " ",
+            "\n",
+            "<parameter=",
+            "< param",
+            "</function>",
+            "ized>",
+            "α",
+        ];
+        let (mut saw_true, mut saw_false, mut saw_none) = (false, false, false);
+        for opener in ["<tool_call>", "<function="] {
+            for &a in &TOKENS {
+                for &b in &TOKENS {
+                    for &c in &TOKENS {
+                        let full = format!("{opener}{a}{b}{c}");
+                        let mut prev: Option<bool> = None;
+                        for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                            if at < opener.len() {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            let decision = FunctionTags::<true>::starts_call(prefix);
+                            match decision {
+                                Some(true) => saw_true = true,
+                                Some(false) => saw_false = true,
+                                None => saw_none = true,
+                            }
+                            if let Some(settled) = prev {
+                                assert_eq!(
+                                    decision,
+                                    Some(settled),
+                                    "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                                );
+                            }
+                            prev = prev.or(decision);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_true && saw_false && saw_none);
     }
 }

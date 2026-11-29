@@ -47,7 +47,7 @@ pub enum Command {
     Download(Download),
     /// Summarize a core's metadata, with optional memory, graph, and frontend details.
     Inspect(Inspect),
-    /// Check Linux host PCIe, NVIDIA driver, IOMMU, and ACS settings for TP>1 serving.
+    /// Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
     Doctor(Doctor),
     #[command(hide = true)]
     HardwareRevision {
@@ -199,7 +199,7 @@ pub struct CacheGc {
 
 #[derive(Debug, Args, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HubOptions {
-    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, or gb300.
+    /// Hub revision; uses the model origin when cached, otherwise detects ga102, gb10, gb202, gb206, or gb300.
     #[arg(long, value_name = "REVISION", help_heading = "Download options")]
     pub revision: Option<String>,
 

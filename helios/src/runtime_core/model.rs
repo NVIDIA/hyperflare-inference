@@ -906,7 +906,7 @@ impl NativeModel {
                 });
             }
             Files::release_page_cache(&files);
-            model.allocate_caches(
+            let planned_offload_host = model.allocate_caches(
                 &mut cores,
                 progress,
                 active,
@@ -915,7 +915,7 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(root, options, progress, active)?;
+            model.prepare_offload(root, options, progress, active, planned_offload_host)?;
         }
         Ok(model)
     }
@@ -928,6 +928,7 @@ impl NativeModel {
         options: &LoadOptions,
         progress: &StartupProgress,
         max_active: usize,
+        planned_host_budget: Option<u64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
@@ -963,7 +964,7 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let prepared = crate::offload::prepare_with_inputs(
+        let prepared = crate::offload::prepare_with_inputs_budget(
             &options.prefix_cache,
             root,
             identity,
@@ -972,6 +973,7 @@ impl NativeModel {
             max_active,
             staging,
             shard,
+            planned_host_budget,
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())
@@ -1317,7 +1319,7 @@ mod tests {
             };
             unsafe {
                 model
-                    .prepare_offload(Path::new("unopened-core"), &options, &progress, 1)
+                    .prepare_offload(Path::new("unopened-core"), &options, &progress, 1, None)
                     .unwrap();
             }
             assert!(model.offload.shared().is_none());
@@ -1330,7 +1332,7 @@ mod tests {
             ..Default::default()
         };
         let error =
-            unsafe { model.prepare_offload(Path::new("unopened-core"), &options, &progress, 1) }
+            unsafe { model.prepare_offload(Path::new("unopened-core"), &options, &progress, 1, None) }
                 .unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }

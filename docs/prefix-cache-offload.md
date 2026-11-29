@@ -474,8 +474,9 @@ offload event.
 
 Transfers move records in windows of at most 64 pages plus the multi-slot row.
 The pool contains warm checkpoint slots plus automatic intake slots. It is one
-4 KiB aligned anonymous mapping (`MAP_PRIVATE`, `MAP_ANONYMOUS`, `MAP_POPULATE`,
-advised for transparent huge pages), registered once at startup. Rows use each
+4 KiB aligned anonymous mapping (`MAP_PRIVATE`, `MAP_ANONYMOUS`, advised for
+transparent huge pages with `MADV_HUGEPAGE` before prefaulting via
+`MADV_POPULATE_WRITE`), registered once at startup. Rows use each
 rank's page share across as many slots as needed; their pieces need not be
 contiguous. CPU readers traverse pieces in rank order, preserving disk bytes
 and streaming xxh3 checksum values. After copy-out, Selene compares local ranks'
@@ -524,7 +525,10 @@ slabs the same way in a split pool and a registered pool; each transfer
 thread holds its rank's `RankPart` and places a
 split slab's planes at their offsets relative to the rank's first plane.
 Composite and disk stores, whose disk threads read and write whole records,
-keep the registered mapping. Cache sizing leaves each device 1/512 of the
+keep the registered mapping. On hosts where `HOST_NUMA` virtual memory
+allocation is unsupported (such as Windows WDDM and integrated Tegra/GA10B
+GPUs), a memory-only store also falls back to a registered anonymous mapping.
+Cache sizing leaves each device 1/512 of the
 host memory it maps, its share of a split pool or the whole registered pool
 including intake, plus 16 MiB for transfer streams.
 
@@ -642,7 +646,8 @@ that drain cannot finish before the deadline.
 driver symbol `cuMemcpyBatchAsync_v2`, with the CUDA 13
 signature (destinations, sources, sizes, count, attributes, attribute indices,
 attribute count, stream) and one attribute whose source access order is
-stream-ordered; `cuMemHostRegister_v2` with the portable flag;
+stream-ordered, falling back to per-entry `cuMemcpyAsync` on CUDA < 13.0 drivers
+where `cuMemcpyBatchAsync_v2` is absent; `cuMemHostRegister_v2` with the portable flag;
 `cuMemHostUnregister`; `cuEventSynchronize`; `cuStreamCreateWithPriority`;
 `cuDeviceGetAttribute` for the integrated-memory check and the host NUMA node,
 which the loader's driver binding also provides; and `cuMemAddressReserve`,
@@ -1133,8 +1138,10 @@ startup retries its existing attachment after a lost connection.
 Before any CUDA registration, the complete Hello plan must fit both budgets:
 the manager's arena plus staging on this host, or the client's data staging for
 a remote manager. Host supply is available physical memory less future local
-host allocations, a 2 GiB server allowance and five percent of total RAM for the
-system. Every GPU is charged one device byte per 512 registered host bytes,
+host allocations and, unless an explicit `--memory-limit` overrides implicit
+reserves on an integrated GPU, a scaled service allowance (`64 MiB` at or below
+`16 GiB` total RAM, `min(2 GiB, total / 32)` above `16 GiB`) plus five percent
+of total RAM for the system. Every GPU is charged one device byte per 512 registered host bytes,
 rounded up separately for each region, as for local registered tiers. Integrated
 GPUs also share the host-byte charge once per host. The check preserves runtime
 headroom, explicit memory limits and minimum execution/KV capacity; accepted

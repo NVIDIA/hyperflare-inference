@@ -549,6 +549,9 @@ impl Shared {
             } else {
                 0
             };
+            let warm_batch = WARM_BATCH_ROWS
+                .min(max_tokens.saturating_mul(table.heads))
+                .max(1);
             let worker = thread::Builder::new()
                 .name(format!("flare-{}", table.event))
                 .spawn(move || {
@@ -608,7 +611,7 @@ impl Shared {
                                 buffers.signal(job.generation);
                             }
                             ReaderAction::Warm => {
-                                let end = (warm_cursor + WARM_BATCH_ROWS).min(pending_warm.len());
+                                let end = (warm_cursor + warm_batch).min(pending_warm.len());
                                 // Advisory warming is best-effort and never poisons a staging frame.
                                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                     || reader.warm(&planes, &pending_warm[warm_cursor..end]),
@@ -779,6 +782,16 @@ impl Transfers {
                 .as_deref()
                 .map(|name| {
                     let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = binding
+                        .shared
+                        .max_tokens
+                        .checked_mul(table.heads)
+                        .and_then(|rows| rows.checked_add(1))
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram request mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err("n-gram request mailbox is smaller than staged capacity".into());
+                    }
                     Ok::<_, Error>((address, address + nbytes - 8))
                 })
                 .transpose()?;
@@ -787,6 +800,15 @@ impl Transfers {
                 .as_ref()
                 .map(|(name, max_rows)| {
                     let (address, nbytes) = resolve_mailbox(name)?;
+                    let required = max_rows
+                        .checked_add(2)
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
+                    if nbytes < required {
+                        return Err(
+                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
+                        );
+                    }
                     Ok::<_, Error>(AdvisoryMailbox {
                         address,
                         count: address + nbytes - 16,

@@ -89,7 +89,7 @@ pub fn prepare_with_inputs(
     input_staging: u64,
     shard: Option<(usize, usize)>,
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs(
+    prepare_with_inputs_budget(
         options,
         core,
         identity,
@@ -98,6 +98,32 @@ pub fn prepare_with_inputs(
         max_active,
         input_staging,
         shard,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget(
+    options: &PrefixCacheOffload,
+    core: &std::path::Path,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    max_active: usize,
+    input_staging: u64,
+    shard: Option<(usize, usize)>,
+    host_budget: Option<u64>,
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_with_inputs_budget(
+        options,
+        core,
+        identity,
+        geometry,
+        contexts,
+        max_active,
+        input_staging,
+        shard,
+        host_budget,
         &registrar::CudaRegistrar,
     )?)
 }

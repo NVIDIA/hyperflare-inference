@@ -701,3 +701,162 @@ fn intake_shrinks_to_two_full_windows_without_refusing() {
         intake_slots(&layout, 1) as u64 * layout.page_record_bytes
     );
 }
+
+#[test]
+fn host_pool_budget_scales_small_socs_and_honors_explicit_limit_override() {
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    // <= 16 GiB SoCs use 64 MiB service headroom + total/20.
+    assert_eq!(host_service_headroom_bytes(8 * gib), 64 * mib);
+    assert_eq!(host_service_headroom_bytes(16 * gib), 64 * mib);
+    // Above 16 GiB scales as min(2 GiB, total/32).
+    assert_eq!(host_service_headroom_bytes(32 * gib), gib);
+    assert_eq!(host_service_headroom_bytes(64 * gib), 2 * gib);
+    assert_eq!(host_service_headroom_bytes(128 * gib), 2 * gib);
+
+    // 8 GiB Jetson Orin with 3 GiB available: scaled reserve is 64 MiB + 409.6 MiB,
+    // leaving ~2.54 GiB rather than 0 (which an unscaled 2 GiB + total/20 reserve would leave).
+    let expected_8g = 3 * gib - (64 * mib + (8 * gib) / HOST_SYSTEM_SHARE);
+    assert_eq!(host_pool_budget_from(3 * gib, 8 * gib, 0, true), expected_8g);
+    // Explicit limit bypasses implicit service/system reserves.
+    assert_eq!(host_pool_budget_from(3 * gib, 8 * gib, 512 * mib, false), 3 * gib - 512 * mib);
+    assert_eq!(host_pool_budget_from(3 * gib, 128 * gib, 512 * mib, false), 3 * gib - 512 * mib);
+}
+
+#[test]
+fn prepare_with_inputs_budget_avoids_post_kv_alloc_shrinkage_and_capture_failure() {
+    let g = qualified_rank();
+    let layout = Layout::new(std::slice::from_ref(&g)).unwrap();
+    let full_intake = intake_slots(&layout, 16) as u64 * layout.page_record_bytes;
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(8 * layout.page_record_bytes),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    // Explicit pre-planned host budget preserves exact reserved intake slots.
+    let Preparation::Store(prepared) = super::prepare_with_inputs_budget(
+        &options,
+        std::path::Path::new("unused"),
+        [0; 32],
+        vec![g.clone()],
+        vec![(0, 0)],
+        16,
+        0,
+        None,
+        Some(full_intake),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("missing store");
+    };
+    let pool_mem = prepared.memory_pool.as_ref().unwrap();
+    assert_eq!(pool_mem.intake_slots(), intake_slots(&layout, 16));
+    assert!(prepared.intake_warning(16).is_none());
+
+    // Pool-only capture honors the pre-planned host budget without failing post-KV-alloc.
+    let mut ranked = g;
+    ranked.page_capacity = 256;
+    let capture_opts = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let capture_bytes = (256 + layout.row_slots() as u64) * layout.page_record_bytes;
+    let Preparation::Store(captured) = super::prepare_with_inputs_budget(
+        &capture_opts,
+        std::path::Path::new("unused"),
+        [0; 32],
+        vec![ranked],
+        vec![(0, 0)],
+        4,
+        0,
+        None,
+        Some(capture_bytes),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("missing capture store");
+    };
+    assert_eq!(
+        captured.memory_pool.as_ref().unwrap().slot_count(),
+        256 + layout.row_slots()
+    );
+}
+
+struct UnsupportedSplitRegistrar {
+    inner: crate::testing::TrackingRegistrar,
+    split_error: Option<&'static str>,
+}
+
+impl crate::HostRegistrar for UnsupportedSplitRegistrar {
+    fn register(
+        &self,
+        context: usize,
+        address: usize,
+        bytes: usize,
+    ) -> Result<Box<dyn crate::Registration>> {
+        self.inner.register(context, address, bytes)
+    }
+
+    fn map_split(&self, _requests: &[(usize, i32, usize)]) -> Result<Box<dyn crate::SplitMapping>> {
+        Err(self
+            .split_error
+            .unwrap_or("HOST_NUMA split mapping unsupported")
+            .into())
+    }
+
+    fn try_map_split(
+        &self,
+        _requests: &[(usize, i32, usize)],
+    ) -> Result<Option<Box<dyn crate::SplitMapping>>> {
+        match self.split_error {
+            Some(err) => Err(err.into()),
+            None => Ok(None),
+        }
+    }
+}
+
+#[test]
+fn memory_only_falls_back_to_registered_mapping_when_host_numa_split_is_unsupported() {
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(16 * 4096),
+        ..Default::default()
+    };
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
+    let registrar = UnsupportedSplitRegistrar {
+        inner: crate::testing::TrackingRegistrar::default(),
+        split_error: None,
+    };
+    let Preparation::Store(prepared) = super::prepare(
+        &options,
+        std::path::Path::new("model.safetensors"),
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        &registrar,
+    )
+    .unwrap() else {
+        panic!("missing memory store");
+    };
+    let pool = prepared.memory_pool.as_ref().unwrap();
+    assert!(pool.registered());
+    assert!(pool.rank_parts().is_none());
+    assert_eq!(registrar.inner.calls.lock().unwrap().len(), 1);
+
+    // Real split allocation errors (e.g. OOM) must propagate rather than falling back.
+    let oom = UnsupportedSplitRegistrar {
+        inner: crate::testing::TrackingRegistrar::default(),
+        split_error: Some("out of memory"),
+    };
+    let error = super::prepare(
+        &options,
+        std::path::Path::new("model.safetensors"),
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        &oom,
+    )
+    .err()
+    .expect("OOM must not fall back");
+    assert!(error.to_string().contains("out of memory"));
+    assert!(oom.inner.calls.lock().unwrap().is_empty());
+}

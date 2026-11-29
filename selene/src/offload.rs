@@ -128,17 +128,52 @@ impl PrefixCacheOffload {
         let memory = self.memory_bytes.unwrap_or(0);
         let disk = self.disk.is_some() && self.disk_limit != Some(0);
         let capture = local_pages.filter(|_| self.pool_only());
+        let host_budget = if capture.is_some() {
+            host_pool_budget(0)?
+        } else if memory != 0 || disk {
+            host_pool_budget(memory)?
+        } else {
+            0
+        };
+        self.headroom_with_inputs_for_budget(
+            ranks,
+            layout,
+            max_active,
+            inputs,
+            local_pages,
+            host_budget,
+        )
+    }
+
+    /// Like [`Self::headroom_with_inputs`], using a caller-supplied host budget
+    /// (bytes available beyond `memory_bytes` for intake, or total host bytes for
+    /// a pool-only capture buffer) instead of re-reading system memory.
+    pub fn headroom_with_inputs_for_budget(
+        &self,
+        ranks: usize,
+        layout: &Layout,
+        max_active: usize,
+        inputs: bool,
+        local_pages: Option<u64>,
+        host_budget: u64,
+    ) -> Result<(u64, u64)> {
+        if !self.enabled() {
+            return Ok((0, 0));
+        }
+        let memory = self.memory_bytes.unwrap_or(0);
+        let disk = self.disk.is_some() && self.disk_limit != Some(0);
+        let capture = local_pages.filter(|_| self.pool_only());
         let intake = if let Some(pages) = capture {
             let chain = pages.checked_add(layout.row_slots() as u64)
                 .ok_or("pool capture slot count overflow")?;
-            let budget = host_pool_budget(0)? / layout.page_record_bytes;
+            let budget = host_budget / layout.page_record_bytes;
             if chain > budget {
                 return Err("host budget cannot hold a full pool capture".into());
             }
             chain.max(intake_slots(layout, max_active) as u64).min(budget)
         } else if memory != 0 || disk {
             intake_slots(layout, max_active)
-                .min((host_pool_budget(memory)? / layout.page_record_bytes) as usize)
+                .min((host_budget / layout.page_record_bytes) as usize)
                 .max(intake_slots(layout, 1)) as u64
         } else {
             0
@@ -463,11 +498,38 @@ pub fn prepare_with_inputs(
     options: &PrefixCacheOffload,
     core: &std::path::Path,
     identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    max_active: usize,
+    input_staging: u64,
+    shard: Option<(usize, usize)>,
+    registrar: &dyn crate::HostRegistrar,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget(
+        options,
+        core,
+        identity,
+        geometry,
+        contexts,
+        max_active,
+        input_staging,
+        shard,
+        None,
+        registrar,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget(
+    options: &PrefixCacheOffload,
+    core: &std::path::Path,
+    identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
     max_active: usize,
     input_staging: u64,
     shard: Option<(usize, usize)>,
+    host_budget: Option<u64>,
     registrar: &dyn crate::HostRegistrar,
 ) -> Result<Preparation> {
     options.validate_compression()?;
@@ -538,22 +600,42 @@ pub fn prepare_with_inputs(
     let capture = local_pages.is_some() && options.pool_only();
     let memory_pool = (capture || checkpoint_memory != 0 || directory.is_some())
         .then(|| {
-            let (_, host) = options.headroom_with_inputs(
-                contexts.len(),
-                &layout,
-                max_active,
-                input_staging != 0,
-                local_pages,
-            )?;
+            let (_, host) = match host_budget {
+                Some(budget) => options.headroom_with_inputs_for_budget(
+                    contexts.len(),
+                    &layout,
+                    max_active,
+                    input_staging != 0,
+                    local_pages,
+                    budget,
+                )?,
+                None => options.headroom_with_inputs(
+                    contexts.len(),
+                    &layout,
+                    max_active,
+                    input_staging != 0,
+                    local_pages,
+                )?,
+            };
             let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
             let intake = if capture { 0 } else { transfer_slots as usize };
             let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots) * layout.page_record_bytes;
             // Shared and compressed records must be readable by the CPU.
+            // Memory-only pools split by rank through HOST_NUMA VMM where the driver
+            // supports it, and fall back to a registered anonymous mapping on hosts
+            // without HOST_NUMA VMM (such as GA10B or Windows).
             let pool = if directory.is_none()
                 && options.pool.is_none()
                 && options.compression == KvCompression::Off
             {
-                slab::SlabPool::sized_by_rank(&layout, bytes, intake, &contexts, registrar)?
+                match slab::SlabPool::try_sized_by_rank(&layout, bytes, intake, &contexts, registrar)? {
+                    Some(pool) => pool,
+                    None => {
+                        let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
+                        pool.register(registrar, context)?;
+                        pool
+                    }
+                }
             } else {
                 let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
                 pool.register(registrar, context)?;
@@ -719,6 +801,40 @@ mod tests;
 
 pub const HOST_SERVICE_HEADROOM_BYTES: u64 = 2 << 30;
 pub const HOST_SYSTEM_SHARE: u64 = 20;
+
+/// Service headroom kept for later host allocations on a host with `total` bytes of RAM.
+/// Small unified-memory SoCs (<= 16 GiB) scale down to 64 MiB; larger hosts scale up to
+/// `min(2 GiB, total / 32)`, matching integrated GPU cache planning.
+pub fn host_service_headroom_bytes(total: u64) -> u64 {
+    if total <= (16u64 << 30) {
+        64 << 20
+    } else {
+        HOST_SERVICE_HEADROOM_BYTES.min(total / 32)
+    }
+}
+
+/// Implicit host reserve (service headroom plus the system share) when no explicit
+/// memory limit overrides it.
+pub fn host_reserve_bytes(total: u64) -> u64 {
+    host_service_headroom_bytes(total) + total / HOST_SYSTEM_SHARE
+}
+
+/// Available host memory for prefix-cache pools after reserving `future` bytes and,
+/// when `apply_reserve` is true, the scaled host service and system reserves.
+pub fn host_pool_budget_from(
+    available: u64,
+    total: u64,
+    future: u64,
+    apply_reserve: bool,
+) -> u64 {
+    let reserve = if apply_reserve {
+        host_reserve_bytes(total)
+    } else {
+        0
+    };
+    available.saturating_sub(future).saturating_sub(reserve)
+}
+
 pub fn available_memory(meminfo: &str, total: usize) -> Result<usize> {
     let available = meminfo.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
@@ -732,8 +848,14 @@ pub fn available_memory(meminfo: &str, total: usize) -> Result<usize> {
         crate::Error::new("Linux MemAvailable is required to size integrated GPU memory")
     })
 }
-/// Keep the same server allowance and system share as integrated GPU planning.
+/// Keep the same scaled server allowance and system share as integrated GPU planning.
 pub fn host_pool_budget(future: u64) -> Result<u64> {
+    host_pool_budget_with_reserve(future, true)
+}
+
+/// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit
+/// to omit the implicit service and system reserves.
+pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result<u64> {
     #[cfg(unix)]
     let (available, total) = {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
@@ -760,9 +882,7 @@ pub fn host_pool_budget(future: u64) -> Result<u64> {
         }
         (memory.ullAvailPhys, memory.ullTotalPhys)
     };
-    Ok(available
-        .saturating_sub(future)
-        .saturating_sub(HOST_SERVICE_HEADROOM_BYTES + total / HOST_SYSTEM_SHARE))
+    Ok(host_pool_budget_from(available, total, future, apply_reserve))
 }
 
 /// Resources retained from pre-sizing registration through the worker's store attachment.
