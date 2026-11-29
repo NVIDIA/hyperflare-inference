@@ -759,6 +759,15 @@ class ForwardCache:
                     continue
                 key.update(str(path.relative_to(source)).encode())
                 key.update(path.read_bytes())
+        from .source_identity import _EXTRA_ROOTS
+
+        for label, extra_root in _EXTRA_ROOTS.get():
+            extra_root = Path(extra_root).resolve()
+            if not extra_root.is_dir():
+                raise ValueError(f"bound source root {label!r} does not exist: {extra_root}")
+            for path in sorted(extra_root.rglob('*.py')):
+                rel = f'{label}/{path.relative_to(extra_root).as_posix()}'.encode()
+                key.update(b'\0' + rel + b'\0' + hashlib.sha256(path.read_bytes()).digest())
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
         self.root = root / 'forwards' / key.hexdigest()
 
