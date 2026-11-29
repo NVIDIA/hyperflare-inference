@@ -1616,14 +1616,14 @@ impl HostStore for CompositeStore {
             events.clear();
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.disk.close()?;
-        self.memory.close()?;
+        let disk = self.disk.close();
+        let memory = self.memory.close();
         self.outbound.clear();
         self.parked.clear();
         self.inbound.clear();
         self.jobs.clear();
         self.stale.clear();
-        Ok(())
+        disk.and(memory)
     }
 }
 

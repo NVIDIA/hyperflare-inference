@@ -1729,6 +1729,9 @@ impl Agent {
         if let Some(att) = &self.att {
             std::mem::forget(att.regions.clone());
         }
+        if let Some((_, regions)) = self.shared.take() {
+            std::mem::forget(regions);
+        }
         if let Some(staging) = self.staging.take() {
             std::mem::forget(staging);
         }

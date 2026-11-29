@@ -546,13 +546,19 @@ impl Engine {
 
     /// Drain cannot be established: keep every pin, mapping and registration
     /// for the life of the process and report it.
-    fn quarantine(&mut self) {
+    pub(crate) fn quarantine(&mut self) {
         if self.quarantined {
             return;
         }
         self.quarantined = true;
         self.shared.set_quarantined();
         for regions in self.draining.drain(..) {
+            std::mem::forget(regions);
+        }
+        if let Some(regions) = self.sess.as_mut().and_then(|sess| sess.regions.take()) {
+            std::mem::forget(regions);
+        }
+        if let Some(super::shm::Attachment::Shm { regions, .. }) = self.attachment.take() {
             std::mem::forget(regions);
         }
         if let Some(staging) = self.net.take() {

@@ -2029,6 +2029,10 @@ impl ReadAhead {
             return Err(invalid("read-ahead range is not block aligned"));
         }
         let ring = Ring::new()?;
+        #[cfg(windows)]
+        ring.queue
+            .attach(&file)
+            .map_err(|e| io_failure("attach read-ahead file", e))?;
         let (free, recycled) = mpsc::channel::<AlignedBuffer>();
         let (sender, blocks) = mpsc::channel::<Result<AheadBlock>>();
         let count = AHEAD_BLOCKS.min(((end - start) as usize).div_ceil(AHEAD_BLOCK_BYTES).max(1));

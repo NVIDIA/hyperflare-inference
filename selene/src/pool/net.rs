@@ -61,7 +61,7 @@ pub(crate) struct Staging {
     /// Registrations by local data socket address. Declared first so staging is
     /// unregistered before the region is unmapped.
     rdma: Mutex<HashMap<IpAddr, Option<Arc<rdma::Device>>>>,
-    region: Region,
+    region: Arc<Region>,
     slot_bytes: u64,
     free: Mutex<Vec<u32>>,
     permits: Semaphore,
@@ -89,7 +89,7 @@ impl Staging {
         region.register(registrar, context)?;
         Ok(Self {
             rdma: Mutex::new(HashMap::new()),
-            region,
+            region: Arc::new(region),
             slot_bytes,
             free: Mutex::new((0..slots).rev().collect()),
             permits: Semaphore::new(slots as usize),
@@ -111,11 +111,7 @@ impl Staging {
             .unwrap()
             .entry(local_address)
             .or_insert_with(|| {
-                // SAFETY: the region stays mapped at this address for as long as `self`
-                // lives, and the device is dropped first (field order).
-                match unsafe {
-                    rdma::Device::open(self.region.base() as *mut u8, self.region.len(), local_address)
-                } {
+                match rdma::Device::open(self.region.clone(), local_address) {
                     Ok(device) => Some(device),
                     Err(error) => {
                         eprintln!(

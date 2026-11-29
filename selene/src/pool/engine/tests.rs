@@ -1569,6 +1569,26 @@ fn a_copy_that_never_drains_quarantines_the_pin_and_the_regions() {
 }
 
 #[test]
+fn mid_session_quarantine_retains_active_session_and_attachment_regions() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.engine.attachment = Some(super::super::shm::Attachment::Shm {
+        shared: wire::SharedMemory::default(),
+        regions: rig.regions.clone(),
+    });
+    let weak = Arc::downgrade(&rig.regions);
+    let regions = rig.regions.clone();
+    rig.engine.quarantine();
+    assert!(rig.engine.quarantined());
+    drop(rig);
+    drop(regions);
+    assert!(
+        weak.upgrade().is_some(),
+        "quarantined SHM regions must remain mapped after the engine drops"
+    );
+}
+
+#[test]
 fn a_failed_d2h_fails_the_fill_and_ends_the_export_after_the_drain() {
     let mut rig = Rig::new();
     rig.open();

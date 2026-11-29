@@ -206,11 +206,11 @@ impl Buffers {
 /// The threads and pool every pipeline draws on, with the counters that keep
 /// submissions within the queues' depths so a refusal is a failure, not backpressure.
 struct Resources {
-    /// Declared before `pool` so Drop joins `DiskThread` before unmapping pinned slabs.
+    /// Declared before `pool` so Drop joins `DiskThread` and copy threads before unmapping slabs.
     disk: DiskThread,
+    transfers: SharedCopier,
     /// Shared slots for device transfers; host-buffer-only users may omit them.
     pool: Option<SlabPool>,
-    transfers: SharedCopier,
     /// Disk jobs submitted whose replies have not been polled.
     disk_outstanding: usize,
     next_disk: u64,

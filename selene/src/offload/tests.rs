@@ -656,16 +656,7 @@ fn disk_and_memory_share_one_registration_with_independent_copiers_and_safe_clos
             );
             assert_eq!(store.close().is_err(), fail.is_some());
             let order = factory.closed.lock().unwrap().clone();
-            assert_eq!(
-                order,
-                if warm == 0 {
-                    vec![0]
-                } else if fail == Some(1) {
-                    vec![1]
-                } else {
-                    vec![1, 0]
-                }
-            );
+            assert_eq!(order, if warm == 0 { vec![0] } else { vec![1, 0] });
             drop(store);
             assert_eq!(*registrar.drops.lock().unwrap(), 0);
             pool.release_page(slot);

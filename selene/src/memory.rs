@@ -2021,14 +2021,20 @@ impl AsyncCompressor {
         let slab_bytes = self.slab_bytes;
         let tx = self.tx.clone();
         let active = self.active.clone();
+        struct ActiveGuard(Arc<(Mutex<usize>, Condvar)>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                let mut count = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.0.1.notify_all();
+                }
+            }
+        }
         pool.spawn(move || {
+            let _guard = ActiveGuard(active);
             let record = encode_host_task(pool, &encoder, &layout, slab_bytes, scratch, task);
             let _ = tx.send(record);
-            let mut count = active.0.lock().unwrap_or_else(PoisonError::into_inner);
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.1.notify_all();
-            }
         });
     }
 }
@@ -2231,12 +2237,12 @@ fn encode_host_task(
 
 pub struct MemoryStore {
     pass_through: bool,
-    // Dropped first: checksum and async compression threads read slots the core frees.
+    // Dropped first: checksum, async compression, and copy threads access slabs the core owns.
     announce: Option<Announce>,
     #[cfg(feature = "codec")]
     compressor: Option<AsyncCompressor>,
-    core: Core,
     transfers: SharedCopier,
+    core: Core,
     /// Reply scratch reused across polls.
     replies: Vec<Reply>,
     /// Completions produced outside `poll`, delivered by the next `poll`.
@@ -3086,11 +3092,28 @@ impl HostStore for MemoryStore {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        self.transfers
+        #[cfg(feature = "codec")]
+        let compressor_busy = self.compressor.as_ref().is_some_and(|c| !c.is_idle());
+        #[cfg(not(feature = "codec"))]
+        let compressor_busy = false;
+        let closed = self
+            .transfers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .close()
-            .inspect_err(|_| self.core.pool.leak())?;
+            .close();
+        if closed.is_err() || compressor_busy {
+            self.core.pool.leak();
+        }
+        closed?;
+        if compressor_busy {
+            #[cfg(feature = "codec")]
+            if let Some(compressor) = self.compressor.take() {
+                std::mem::forget(compressor);
+            }
+            return Err(Error::new(
+                "host KV compression did not finish before close",
+            ));
+        }
         self.core.abandon();
         self.events.clear();
         Ok(())

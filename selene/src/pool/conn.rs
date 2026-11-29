@@ -216,6 +216,7 @@ async fn shutdown(engine: &mut Engine, link: &Link) -> Result<()> {
     if engine.quiet() && !engine.quarantined() {
         Ok(())
     } else {
+        engine.quarantine();
         Err(Error::new(
             "the pool could not drain its transfers at close",
         ))
