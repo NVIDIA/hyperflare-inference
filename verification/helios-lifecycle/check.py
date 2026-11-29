@@ -15,7 +15,7 @@ TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -187,6 +187,10 @@ def main():
             for module, needle, replacement, invariant in [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
+                ("Lifecycle",
+                 "IF s \\in released THEN 0\n                                ELSE IF s \\in withheld THEN 1\n                                ELSE before.failed[s]]",
+                 "IF s \\in released THEN before.failed[s]\n                                ELSE IF s \\in withheld THEN 1\n                                ELSE before.failed[s]]",
+                 "FailedClearedOnFree"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",

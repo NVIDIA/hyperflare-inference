@@ -7,6 +7,7 @@
 //! Host- or graph-produced n-gram requests and asynchronous compact-row delivery.
 
 mod cache;
+pub mod fabric;
 #[cfg(unix)]
 mod prepared;
 mod reader;
@@ -17,6 +18,7 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
+pub(crate) use fabric::transient;
 pub(crate) use reader::Plane;
 #[cfg(feature = "server")]
 use std::fmt::Write;
@@ -48,12 +50,33 @@ pub(crate) struct Stats {
     disk_complete_ns: AtomicU64,
     prefetch_rows_loaded: AtomicU64,
     prefetch_errors: AtomicU64,
+    /// Fabric storage, whose counters are rendered only then.
+    #[cfg(feature = "engram-rdma")]
+    fabric: bool,
+    #[cfg(feature = "engram-rdma")]
+    fabric_reads: AtomicU64,
+    #[cfg(feature = "engram-rdma")]
+    fabric_bytes: AtomicU64,
+    #[cfg(feature = "engram-rdma")]
+    fabric_wait_ns: AtomicU64,
+}
+
+/// Write each `(name, kind, help, counter)` as one `flare_engram_` series.
+#[cfg(feature = "server")]
+fn series(text: &mut String, rows: &[(&str, &str, &str, &AtomicU64)]) {
+    for (name, kind, help, counter) in rows {
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
+            counter.load(Ordering::Relaxed)
+        );
+    }
 }
 
 impl Stats {
     #[cfg(feature = "server")]
     pub(crate) fn render(&self, text: &mut String) {
-        for (name, kind, help, counter) in [
+        series(text, &[
             (
                 "gathers_total",
                 "counter",
@@ -156,12 +179,29 @@ impl Stats {
                 "Disk errors ignored by advisory warming; real gathers still report storage failures.",
                 &self.prefetch_errors,
             ),
-        ] {
-            let _ = writeln!(
-                text,
-                "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
-                counter.load(Ordering::Relaxed)
-            );
+        ]);
+        #[cfg(feature = "engram-rdma")]
+        if self.fabric {
+            series(text, &[
+                (
+                    "fabric_reads_total",
+                    "counter",
+                    "RDMA READ requests posted to the Engram store.",
+                    &self.fabric_reads,
+                ),
+                (
+                    "fabric_bytes_total",
+                    "counter",
+                    "Bytes requested by RDMA READs from the Engram store.",
+                    &self.fabric_bytes,
+                ),
+                (
+                    "fabric_wait_nanoseconds_total",
+                    "counter",
+                    "Cumulative worker wall time posting and completing Engram store READs.",
+                    &self.fabric_wait_ns,
+                ),
+            ]);
         }
     }
 }
@@ -171,6 +211,8 @@ pub enum Storage {
     #[default]
     Disk,
     Ram,
+    /// Rows the row cache misses are read over RDMA from an Engram store host's RAM.
+    Fabric,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +463,21 @@ struct Layer {
     state: Mutex<[State; STAGING_FRAMES]>,
     cancelled: Arc<AtomicBool>,
 }
+impl Layer {
+    /// The first fatal reader error, which disables this layer until the process restarts.
+    /// Transient store errors fail only the sequence that observed them.
+    fn poisoned(&self) -> Result<()> {
+        for staging in self.staging.iter() {
+            if let Some(error) = staging.error.lock().unwrap().as_ref() {
+                if !transient(error) {
+                    return Err(error.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Layer {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
@@ -437,6 +494,9 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
+    /// Reachability of the Engram store for fabric storage.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    store: Option<Arc<fabric::Status>>,
 }
 impl Shared {
     #[cfg(test)]
@@ -447,6 +507,7 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
+            store: None,
         })
     }
 
@@ -462,40 +523,82 @@ impl Shared {
         workers: usize,
         resident_scales: bool,
         prefetch: bool,
+        store: Option<fabric::Connect>,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
+        let status = store.as_ref().map(|connect| connect.status.clone());
         let index = Arc::new(index);
-        let stats = Arc::new(Stats::default());
         let table_bytes: u128 = index
             .tables
             .iter()
             .flat_map(|table| &table.planes)
             .map(|plane| plane.nbytes as u128)
             .sum();
-        let readers = index
-            .tables
-            .iter()
-            .map(|table| {
-                let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
-                let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
-                    .map_err(|_| "embedding row cache exceeds host address range")?;
-                let rows = max_tokens
-                    .checked_mul(table.heads)
-                    .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
-                    files,
-                    &table.planes,
-                    storage == Storage::Ram,
-                    budget,
-                    rows,
-                    stats.clone(),
-                    workers,
-                    resident_scales,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Each table's share of the row-cache budget and its gather capacity in rows.
+        let sizes = |table: &Table| -> Result<(usize, usize)> {
+            let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
+            let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
+                .map_err(|_| "embedding row cache exceeds host address range")?;
+            let rows = max_tokens
+                .checked_mul(table.heads)
+                .ok_or("embedding row capacity exceeds host range")?;
+            Ok((budget, rows))
+        };
+        let (stats, readers) = match store {
+            None => {
+                let stats = Arc::new(Stats::default());
+                let readers = index
+                    .tables
+                    .iter()
+                    .map(|table| {
+                        let (budget, rows) = sizes(table)?;
+                        reader::Reader::from_files(
+                            files,
+                            &table.planes,
+                            storage == Storage::Ram,
+                            budget,
+                            rows,
+                            stats.clone(),
+                            workers,
+                            resident_scales,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (stats, readers)
+            }
+            #[cfg(feature = "engram-rdma")]
+            Some(connect) => {
+                let stats = Arc::new(Stats {
+                    fabric: true,
+                    ..Stats::default()
+                });
+                let planes = index.tables.iter().map(|table| table.planes).collect::<Vec<_>>();
+                let session = fabric::Session::connect(connect, &planes)?;
+                let readers = index
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, table)| {
+                        let (budget, rows) = sizes(table)?;
+                        reader::Reader::from_fabric(
+                            files,
+                            &table.planes,
+                            session.clone(),
+                            ordinal,
+                            budget,
+                            rows,
+                            stats.clone(),
+                            resident_scales,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (stats, readers)
+            }
+            #[cfg(not(feature = "engram-rdma"))]
+            Some(_) => return Err(fabric::NO_RDMA.into()),
+        };
         Self::with_readers(
             index,
             readers,
@@ -505,6 +608,7 @@ impl Shared {
             device,
             stats,
             prefetch,
+            status,
         )
     }
 
@@ -517,6 +621,7 @@ impl Shared {
         device: i32,
         stats: Arc<Stats>,
         prefetch: bool,
+        store: Option<Arc<fabric::Status>>,
     ) -> Result<Arc<Self>> {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
@@ -598,9 +703,15 @@ impl Shared {
                                 )
                                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
                                 if let Err(error) = result {
+                                    // The zeroed rows only let the frame handshake drain. `finish`
+                                    // returns the stored error for this sequence, so no completion
+                                    // of the consuming graph is delivered as output.
                                     output.fill(0);
+                                    let fatal = !transient(&error);
                                     *buffers.error.lock().unwrap() = Some(error);
-                                    stop.store(true, Ordering::Release);
+                                    if fatal {
+                                        stop.store(true, Ordering::Release);
+                                    }
                                 } else if let Some((sequence, mailbox)) = advisory {
                                     // Snapshot the step's lookahead IDs before signalling the ready
                                     // flag so the GPU graph cannot advance and overwrite the mailbox.
@@ -648,6 +759,7 @@ impl Shared {
             ranks,
             max_tokens,
             stats,
+            store,
         }))
     }
 
@@ -659,17 +771,19 @@ impl Shared {
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
     }
+
+    /// Reachability of the Engram store for fabric storage.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn store_status(&self) -> Option<Arc<fabric::Status>> {
+        self.store.clone()
+    }
     fn validate_start(&self, table: usize, rank: usize, sequence: u64, rows: usize) -> Result<()> {
         if rows > self.max_tokens * self.index.tables[table].heads {
             return Err("Engram input exceeds staged capacity".into());
         }
         let layer = &self.layers[table];
         let states = layer.state.lock().unwrap();
-        for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
-                return Err(error.clone());
-            }
-        }
+        layer.poisoned()?;
         let mut state = states[sequence as usize % STAGING_FRAMES];
         state.prepare(rank, sequence, rows, self.ranks)?;
         Ok(())
@@ -688,15 +802,18 @@ impl Shared {
         }
         let layer = &self.layers[table];
         let mut states = layer.state.lock().unwrap();
-        for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
-                return Err(error.clone());
-            }
-        }
+        layer.poisoned()?;
         let frame = sequence as usize % STAGING_FRAMES;
         let mut state = states[frame];
         let fresh = state.prepare(rank, sequence, rows, self.ranks)?;
         if fresh {
+            // Every rank finished this frame's previous sequence before `prepare` accepted a
+            // new one, so a transient error stored for it has been returned and is cleared.
+            let mut stored = layer.staging[frame].error.lock().unwrap();
+            if stored.as_ref().is_some_and(transient) {
+                *stored = None;
+            }
+            drop(stored);
             layer
                 .sender
                 .as_ref()

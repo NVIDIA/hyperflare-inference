@@ -111,3 +111,17 @@ jobs:
           cargo check --locked --manifest-path selene/Cargo.toml --tests --features rdma
           cargo check --locked --manifest-path selene-manager/Cargo.toml --tests --features rdma
           cargo check --locked --manifest-path flare-cli/Cargo.toml --tests --features roce,rdma
+      - name: Compile fabric Engram storage
+        run: |
+          cargo check --locked --manifest-path helios/Cargo.toml --tests --features runtime-core,server,engram-rdma
+          cargo check --locked --manifest-path flare-cli/Cargo.toml --tests --features engram-rdma
+      - name: Add a soft-RoCE device
+        run: |
+          sudo apt-get install -y ibverbs-providers ibverbs-utils "linux-modules-extra-$(uname -r)"
+          sudo modprobe rdma_rxe
+          sudo rdma link add rxe0 type rxe netdev "$(ip -o -4 route show default | awk '{print $5; exit}')"
+          ibv_devices | grep -q rxe0
+      - name: Test fabric Engram storage
+        run: |
+          sudo prlimit --pid $$ --memlock=67108864:67108864
+          cargo test --locked --manifest-path helios/Cargo.toml --features runtime-core,server,engram-rdma fabric -- --test-threads=1

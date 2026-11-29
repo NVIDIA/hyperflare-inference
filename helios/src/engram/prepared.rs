@@ -290,6 +290,7 @@ impl PreparedTables {
                 manifest.device,
                 stats,
                 false,
+                None,
             )?,
             rank: 0,
             events: handles,
