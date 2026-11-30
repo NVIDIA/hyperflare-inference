@@ -53,6 +53,9 @@ pub fn prepare_image_inputs(
         Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input(
             frontend, processor, rendered, &images,
         )?,
+        Some(ImageLayoutKind::Windowed) => crate::frontend::images::layouts::bracketed::prepare_input(
+            frontend, processor, rendered, &images,
+        )?,
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -423,7 +426,7 @@ mod tests {
     #[test]
     fn every_image_layout_describes_history_larger_than_the_feature_window() {
         use crate::frontend::images::{DeepseekRowMajorImageSettings, ImageSettings,
-            MimoImageSettings, QwenImageSettings};
+            MimoImageSettings, MuseGlimmerImageSettings, QwenImageSettings};
         use crate::model::contract::{ImageSpan, ImageTokenLayout};
         let frontend = image_frontend();
         let token = |text: &str| frontend.encode(text, false).unwrap()[0];
@@ -443,6 +446,11 @@ mod tests {
             (ImageLayoutKind::Step, ImageSettings::Step {}, "<im_patch>", 16),
             (ImageLayoutKind::Radio, ImageSettings::Radio {}, "<image>", 4),
             (ImageLayoutKind::ClassToken, ImageSettings::PaddedGrid {}, "<image>", 4),
+            (ImageLayoutKind::Windowed, ImageSettings::MuseGlimmer(MuseGlimmerImageSettings {
+                patch_size: 14, merge_size: 2, max_image_tokens: 4096,
+                image_mean: [0.5; 3], image_std: [0.5; 3],
+                image_token: "<image>".into(), start_token: "<img>".into(), end_token: "</img>".into(),
+            }), "<image>", 4),
         ];
         for (layout, settings, placeholder, merge) in profiles {
             let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();

@@ -200,6 +200,12 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
                 Profile::Radio(_) => serde_json::json!({"radio": {}}),
                 Profile::Glm(_) => serde_json::json!({"glm": {}}),
                 Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
+                Profile::MuseGlimmer(config) => serde_json::json!({"muse_glimmer": {
+                    "patch_size": config.patch_size, "merge_size": config.merge_size,
+                    "max_image_tokens": config.max_image_tokens,
+                    "image_mean": config.image_mean, "image_std": config.image_std,
+                    "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
+                }}),
             })
         })
         .transpose()?;
@@ -826,6 +832,93 @@ mod tests {
                 crate::frontend::images::ImageProcessor::load(settings, Default::default())
                     .unwrap();
             assert_eq!(processor.geometry(81, 40).unwrap().tokens, 3);
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_image_settings_and_preparation_kind_round_trip_on_wire() {
+        // Muse Glimmer image settings occupy ImageSettings oneof field 11 (tag 0x5a), while
+        // MUSE_GLIMMER_IMAGE_PREPARATION (field 3, tag 0x18) and WINDOWED_IMAGE_LAYOUT
+        // (field 4, tag 0x20) each encode as enum value 11 in FrontendContract.
+        let profile = wire::MuseGlimmerImageSettings {
+            patch_size: 14,
+            merge_size: 2,
+            max_image_tokens: 4096,
+            image_mean: vec![0.5; 3],
+            image_std: vec![0.5; 3],
+            image_token: "<|patch|>".into(),
+            start_token: "<|image_start|>".into(),
+            end_token: "<|image_end|>".into(),
+        };
+        let image_settings = wire::ImageSettings {
+            profile: Some(wire::image_settings::Profile::MuseGlimmer(profile)),
+        };
+        let image_bytes = image_settings.encode_to_vec();
+        assert_eq!(image_bytes[0], 0x5a);
+        let value = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(image_settings),
+            eos_token_ids: vec![1],
+            ..Default::default()
+        };
+        let decoded = wire::FrontendSettings::decode(value.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, value);
+        let json = frontend_settings(decoded).unwrap();
+        assert_eq!(
+            json["image"],
+            serde_json::json!({
+                "muse_glimmer": {
+                    "patch_size": 14,
+                    "merge_size": 2,
+                    "max_image_tokens": 4096,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_std": [0.5, 0.5, 0.5],
+                    "image_token": "<|patch|>",
+                    "start_token": "<|image_start|>",
+                    "end_token": "<|image_end|>",
+                }
+            })
+        );
+        assert_eq!(
+            wire::ImagePreparationKind::MuseGlimmerImagePreparation as i32,
+            11
+        );
+        assert_eq!(
+            wire::ImageLayoutKind::WindowedImageLayout as i32,
+            11
+        );
+        let contract_wire = wire::FrontendContract {
+            image_preparation: Some(wire::ImagePreparationKind::MuseGlimmerImagePreparation as i32),
+            image_layout: Some(wire::ImageLayoutKind::WindowedImageLayout as i32),
+            assistant_marker: "assistant".into(),
+            ..Default::default()
+        };
+        let contract_bytes = contract_wire.encode_to_vec();
+        assert!(contract_bytes.starts_with(&[0x18, 0x0b, 0x20, 0x0b]));
+        let decoded_contract = wire::FrontendContract::decode(contract_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_contract, contract_wire);
+        let contract: crate::model::contract::FrontendContract =
+            serde_json::from_value(serde_json::to_value(decoded_contract).unwrap()).unwrap();
+        assert_eq!(
+            contract.image_preparation,
+            Some(crate::model::contract::ImagePreparationKind::MuseGlimmer)
+        );
+        assert_eq!(
+            contract.image_layout,
+            Some(crate::model::contract::ImageLayoutKind::Windowed)
+        );
+        #[cfg(feature = "server")]
+        {
+            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                crate::model::contract::ImagePreparationKind::MuseGlimmer
+            );
+            let processor =
+                crate::frontend::images::ImageProcessor::load(settings, Default::default())
+                    .unwrap();
+            assert_eq!(processor.geometry(112, 112).unwrap().tokens, 16);
         }
     }
 

@@ -353,3 +353,163 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+
+[ ] Run `tests/preparation/test_capture_cublas_workspace_cuda.py` (`test_first_capture_binds_workspace_from_the_recording_pool`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_capture_order_cuda.py` (`test_capture_pool_reuses_larger_compiled_request_on_fresh_and_cached_load`, `test_compiled_warmup_orders_largest_allocation_first_under_retention`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_core_snapshot.py` (`test_payload_cache_convert_combine_and_promote`); gate: payload fixture generation requires explicit CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_core_snapshot.py` (`test_payload_sign_uses_external_source_profile_namespace`); gate: requires an actual payload core and its source publisher profile. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_core_storage.py` (`test_windows_host_range_stays_below_stalling_wddm_addresses`); gate: Windows WDDM address layout. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_export_progress.py` (`test_native_export_terminal_progress[0]`, `test_native_export_terminal_progress[1]`); gate: requires a POSIX PTY and explicit CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_gelu_storage.py` (`test_compiled_gelu_reuses_storage_after_opaque_consumer[cuda]`); gate: requires CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_graph_local_scratch_cuda.py` (`test_graph_local_prepared_scratch_survives_alternating_capture_variants[False]`, `test_graph_local_prepared_scratch_survives_alternating_capture_variants[True]`, `test_storage_backend_reuses_graph_local_prepared_outputs_and_workspace`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_inductor_tuning_cuda.py` (`test_clock_lock_covers_only_actual_inductor_trials`, `test_cooperative_vision_validation_freezes_and_restores[single]`, `test_cooperative_vision_validation_freezes_and_restores[tp2]`, `test_distributed_catalog_reconciles_real_conflicting_candidates[False]`, `test_distributed_catalog_reconciles_real_conflicting_candidates[True]`, `test_frozen_restore_ignores_conflicting_enabled_local_cache`, `test_input_reset_survives_tuning_and_frozen_warmup[single-False]`, `test_input_reset_survives_tuning_and_frozen_warmup[single-True]`, `test_input_reset_survives_tuning_and_frozen_warmup[tp2-False]`, `test_input_reset_survives_tuning_and_frozen_warmup[tp2-True]`, `test_long_generated_kernel_names_freeze_and_restore`, `test_single_rank_default_tuning_is_frozen_on_reload`, `test_unreferenced_bundled_candidates_are_dropped_and_named_kernels_still_bind`); gate: requires explicitly assigned CUDA devices. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_inductor_workspace_lifetimes_cuda.py` (`test_combined_pool_cooperative_validation_replays_without_workspace_aliasing`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_memory_inventory.py` (`test_cuda_inventory_tracks_shared_scratch_and_bounded_cache`, `test_overlapping_views_bound_claims_and_preserve_first_owner`, `test_repeated_strided_views_have_one_owner_and_preserve_holes`); gate: requires an assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_module_images.py` (`test_native_recorder_tracks_real_driver_allocation_and_context_lifetimes`); gate: requires explicit CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_packed_weights_cuda.py` (`test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype0]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype1]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype2]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype3]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype4]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype5]`, `test_weight_packing_preserves_raw_bits_and_transposed_storage[dtype6]`, `test_weight_packing_preserves_recorded_checkpoint_sources`, `test_weight_tree_identity_and_dense_layout_validation`); gate: requires an assigned CUDA GPU. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_peer_storage_cuda.py` (`test_fixed_and_dynamic_peer_mappings`); gate: requires two assigned CUDA devices and FLARE_RUN_TP_CUDA_TESTS=1. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_prompt_catalog.py` (`test_flag_off_export_preserves_ordinary_catalog_and_buffers`); gate: requires matching flag-off and flag-on exports. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_recorded_export_graph_cuda.py` (`test_export_capture_retains_cuda_handles_and_preserves_storage`, `test_exported_node_priority_core_loads_and_replays_in_helios`); gate: requires explicit CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_runtime_core.py` (`test_captured_shared_memory_exceeds_function_allowance`, `test_captured_weight_payloads_survive_relocation_and_capacity_changes`, `test_cooperative_core_clamps_to_device_capacity`, `test_core_replays_without_python[67108864-fixed_core_fixture.py-test_fixed_runtime_core-native fixed-address replay passed-False]`, `test_core_replays_without_python[67108864-fixed_core_fixture.py-test_fixed_runtime_core-native fixed-address replay passed-True]`, `test_core_replays_without_python[67108864-runtime_core_fixture.py-test_runtime_core-192 graph launches-False]`, `test_core_replays_without_python[68719476736-fixed_core_fixture.py-test_fixed_runtime_core-native fixed-address replay passed-False]`, `test_core_replays_without_python[68719476736-fixed_core_fixture.py-test_fixed_runtime_core-native fixed-address replay passed-True]`, `test_core_replays_without_python[68719476736-runtime_core_fixture.py-test_runtime_core-192 graph launches-False]`, `test_native_graph_export_preserves_construction_order_across_branches`, `test_payload_forms_preserve_signatures_and_replay[fixed_core_fixture.py-test_fixed_runtime_core-native fixed-address replay passed-False]`, `test_payload_forms_preserve_signatures_and_replay[runtime_core_fixture.py-test_runtime_core-192 graph launches-False]`, `test_payload_forms_preserve_signatures_and_replay[runtime_core_fixture.py-test_runtime_core-192 graph launches-True]`, `test_payload_forms_preserve_signatures_and_replay[runtime_core_fixture.py-test_runtime_core-192 graph launches-template]`); gate: requires explicit CUDA test opt-in. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_runtime_dynamo.py` (`test_real_dynamo_trace_accepts_event_before_mutation[False]`, `test_real_dynamo_trace_accepts_event_before_mutation[True]`, `test_real_dynamo_trace_accepts_event_on_unmutated_stream`, `test_real_dynamo_trace_keeps_checks_after_an_earlier_event`, `test_real_dynamo_trace_restarts_and_rejects_event_after_mutation[False]`, `test_real_dynamo_trace_restarts_and_rejects_event_after_mutation[True]`, `test_real_dynamo_trace_without_events_never_scans_inputs`); gate: CUDA stream tracing requires explicitly assigned devices. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_scratch_cuda.py` (`test_auxiliary_stream_remains_independent_after_pool_wraparound`, `test_partitioned_scratch_rebinds_and_alternates_with_whole_buffer_graph`); gate: explicit CUDA assignment required. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_storage_lifetimes_cuda.py` (`test_compiled_copy_does_not_defer_past_mutated_temporary`, `test_compiled_multi_output_fresh_ops_preserve_pre_mutation_values`, `test_compiled_multi_output_views_preserve_pre_mutation_values[chunk]`, `test_compiled_multi_output_views_preserve_pre_mutation_values[split]`, `test_compiled_multi_output_views_preserve_pre_mutation_values[unbind]`, `test_compiled_split_view_of_mutable_storage_observes_mutation`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_unavailable_resources.py` (`test_collective_transport_metadata_leaves_cuda_resources_on_the_owning_rank`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_virtual_storage_cuda.py` (`test_virtual_pages_grow_in_place_after_compilation`); gate: requires an explicitly assigned CUDA device. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`scheduler::policy_tests::planning_tests::benchmark_packed_planning`); gate: CPU planning benchmark; run in release mode with --ignored --nocapture --test-threads=1. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::transfer::codec::tests::cpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption`); gate: exercises CPU VRAM <-> DRAM capture and restore onto a GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::transfer::codec::tests::gpu_vram_capture_and_restore_copies_exact_bytes_and_rejects_corruption`); gate: exercises GPU GKV1 VRAM <-> DRAM capture and restore onto a GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::transfer::codec::tests::mixed_cpu_and_gpu_modes_restore_each_others_packets_and_write_their_own`); gate: exercises mixed CPU ZKV1 <-> GPU GKV1 cross-mode restore without abandoning cache. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::transfer::gpu_codec::imp::tests::gpu_codec_latent576_24_layer_roundtrip_and_compression_vs_bytes`, `offload::transfer::gpu_codec::imp::tests::gpu_codec_round_trips_all_encodings_and_rejects_corruption`); gate: exercises pure-CUDA GPU KV codec on real CUDA GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`scheduler::policy_tests::mixed_tail_planning_cpu_measurement`); gate: manual CPU scheduler planning measurement. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`scheduler::cache_memory::tests::snapshot_quote_cost_at_production_geometry`); gate: measures cost; run explicitly in release. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`scheduler::cache_memory::tests::production_geometry_quote_matches_reference`); gate: reference search takes seconds at production geometry. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`server::runtime::prompt_tests::prompt_prefill_gpu_and_native_costs`); gate: requires CUDA and FLARE_PROMPT_TEST_CORE plus FLARE_PROMPT_TEST_PUBLISHERS. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`cuda::tests::host_registration_unregisters_when_dropped_on_another_thread`, `cuda::tests::pinned_host_event_and_stream_release_when_dropped_on_another_thread`); gate: requires CUDA device 0. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`grammar::tests::checkpoint_mask_trace`); gate: requires FLARE_CHECKPOINT pointing to the exact Qwen3.8 checkpoint. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::cooperative_tests::oversized_cooperative_grids_replay_at_device_capacity`); gate: requires FLARE_COOPERATIVE_TEST_CORE exported by cooperative_core_fixture.py on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`grammar::strict::tests::ds41_checkpoint_strict_dsml_fixture_replays_complete_masks`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash-1017. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::event_tests::disk_cached_and_resident_tables_feed_native_b12x_graphs`); gate: requires FLARE_ENGRAM_TEST_CORE exported by engram_core_fixture.py on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::event_tests::named_external_wait_survives_export_and_native_replay`); gate: requires FLARE_EVENT_TEST_CORE exported by fixed_core_fixture.py on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`server::request::tml_tests::images_preserve_reference_order_feature_spans_and_message_endpoints`, `server::request::tml_tests::message_endpoints_are_prefixes_of_longer_conversations`, `server::request::tml_tests::outputs_match_reference_parses`, `server::request::tml_tests::prompts_match_tml_renderers_token_for_token`, `server::request::tml_tests::structured_output_grammars_constrain_frames`, `server::request::tml_tests::thinking_budget_prepares_content_headers_cut`); gate: requires FLARE_INKLING2_TEST_SNAPSHOT with the Inkling 2 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`grammar::recipient_tests::recipient_headers_constrain_checkpoint_answers_and_tool_recipients`, `server::request::recipient_tests::recipient_request_preparation_preserves_protocols_tools_and_continuation`); gate: requires FLARE_MUSE_SPARK_SNAPSHOT checkpoint tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::node_priority_tests::exported_node_priority_core_instantiates_and_replays_in_helios`); gate: requires FLARE_NODE_PRIORITY_TEST_CORE exported by node_priority_core_fixture.py on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::gpu_tests::composite::composite_round_trips_through_memory_and_disk_on_a_loaded_core`, `offload::gpu_tests::composite::composite_writes_a_child_published_while_its_parent_is_in_flight`, `offload::gpu_tests::disk_store::staged_store_round_trips_records_through_files_and_a_restart`, `offload::gpu_tests::geometry::core_geometry_lists_every_plane`, `offload::gpu_tests::memory::memory_store_round_trips_a_checkpoint_through_a_loaded_core`, `offload::gpu_tests::memory::memory_store_round_trips_a_multi_window_checkpoint`, `offload::transfer::tests::transfers_round_trip_pages_and_a_row_through_a_loaded_core`); gate: requires FLARE_OFFLOAD_TEST_CORE naming an exported core and a free GPU 0. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::programmatic_edge_tests::native_core_preserves_programmatic_overlap`); gate: requires FLARE_PROGRAMMATIC_EDGE_TEST_CORE exported on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::shared_memory_tests::captured_shared_memory_exceeding_function_allowance_replays`); gate: requires FLARE_SHARED_MEMORY_TEST_CORE exported by shared_memory_core_fixture.py on the assigned GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`grammar::tests::qwen_output_envelope_uses_checkpoint_token_bytes`); gate: requires FLARE_TEST_SNAPSHOT with the Qwen tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`execution::transport::confidence_tests::mapped_and_device_confidence_survive_repeated_graph_replay`); gate: requires a CUDA device selected through CUDA_VISIBLE_DEVICES. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`cuda::tests::batched_copies_round_trip_through_registered_memory`); gate: requires a CUDA device; FLARE_OFFLOAD_TEST_DIR names a directory supporting direct I/O. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`core::export::cache_tests::verify_actual_tp16_cached_payloads`); gate: requires a validated TP16 cache entry and exclusive authorization for payload I/O. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::cache_memory::tests::cuda_aliases_preserve_rows_while_unowned_pages_are_rewritten`, `runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations`); gate: requires an assigned CUDA_VISIBLE_DEVICES GPU. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`runtime_core::persistent_worker::tests::cuda_graph_executor_starts_worker_after_startup_tuning_and_drains_on_close`, `runtime_core::persistent_worker::tests::cuda_green_context_persistent_worker_runs_concurrently_with_cooperative_compute_and_drains_cleanly`, `runtime_core::persistent_worker::tests::cuda_persistent_worker_drain_timeout_transitions_to_failed_drain`); gate: requires an assigned CUDA_VISIBLE_DEVICES GPU supporting Green Contexts. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`execution::threaded::cuda_tests::four_cuda_rank_threads_preserve_two_frames_and_device_continuations`); gate: requires four assigned CUDA devices and FLARE_THREADED_TEST_CORE. Close when every listed case passes.
+
+[ ] Run `helios/src/lib.rs` `--ignored` (`offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units`); gate: requires two CUDA devices. Close when every listed case passes.
+
+[ ] Run `helios/tests/actual_qwen38_tp2.rs` `--ignored` (`actual_qwen38_tp2_local_acquisition_matches_independent_export`); gate: requires FLARE_QWEN38_TP_QUALIFICATION with signed TP1/TP2 and an externally combined core. Close when every listed case passes.
+
+[ ] Run `helios/tests/actual_w4a16.rs` `--ignored` (`actual_w4a16_combine_preserves_all_initializers_and_globals`); gate: requires FLARE_ACTUAL_W4A16_FIXTURE with signed TP1/TP2 actual W4A16 cores. Close when every listed case passes.
+
+[ ] Run `helios/tests/deepseek_encoder.rs` `--ignored` (`checkpoint_tokenizer_preserves_canonical_image_order_and_prefixes`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to a DeepSeek tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/deepseek_frontend.rs` `--ignored` (`numeric_effort_matches_python_reference_bytes_and_checkpoint_token_ids`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash-1017. Close when every listed case passes.
+
+[ ] Run `helios/tests/deepseek_frontend.rs` `--ignored` (`official_encoder_renders_and_initializes_native_output_state`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to the DeepSeek checkpoint. Close when every listed case passes.
+
+[ ] Run `helios/tests/glm_frontend.rs` `--ignored` (`checkpoint_template_tokenization_requests_and_message_boundaries_match_transformers`); gate: requires FLARE_GLM_TEST_SNAPSHOT and FLARE_GLM_FRONTEND_REFERENCE from generate_glm_fixtures.py. Close when every listed case passes.
+
+[ ] Run `helios/tests/image_admission.rs` `--ignored` (`nemotron_text_spelling_the_image_placeholder_positions_an_attached_image`); gate: requires FLARE_NEMOTRON_TEST_SNAPSHOT with the Nemotron-3.5 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/image_admission.rs` `--ignored` (`jpeg_and_oriented_png_use_actual_checkpoint_request_preparation`); gate: requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint. Close when every listed case passes.
+
+[ ] Run `helios/tests/instruction_boundary.rs` `--ignored` (`complete_user_and_empty_system_messages_have_checkpoints`, `completed_prompt_and_invalid_messages_do_not_produce_reusable_final_cuts`, `exact_short_instruction_boundary_survives_changed_user_content`, `inline_system_messages_render_in_place_without_changing_the_prefix`, `omitted_output_limit_fills_context_after_chat_tokenization`, `reasoning_defaults_and_explicit_overrides_follow_actual_system_rendering`, `tool_and_system_prefix_survives_assistant_continuation`, `tool_instructions_are_rendered_without_explicit_system_and_disable_with_none`); gate: requires FLARE_TEST_SNAPSHOT pointing to the pinned Qwen checkpoint. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`deepseek_ordinary_tokens`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT with the DeepSeek V4.1 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`gemma4_ordinary_tokens`); gate: requires FLARE_GEMMA4_TEST_SNAPSHOT with the Gemma 4 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`glm53_ordinary_tokens`); gate: requires FLARE_GLM_TEST_SNAPSHOT with the GLM-5.3 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`mimo_ordinary_tokens`); gate: requires FLARE_MIMO_TEST_SNAPSHOT with the MiMo-V2.6 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`nemotron_ordinary_tokens`); gate: requires FLARE_NEMOTRON_TEST_SNAPSHOT with the Nemotron-3.5 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`step5_ordinary_tokens`); gate: requires FLARE_STEP5_TEST_SNAPSHOT with the Step-5 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/ordinary_tokens.rs` `--ignored` (`qwen38_ordinary_tokens`); gate: requires FLARE_TEST_SNAPSHOT with the Qwen3.8 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/parser_start.rs` `--ignored` (`glm53_parser_start`); gate: requires FLARE_GLM_TEST_SNAPSHOT with the GLM-5.3 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/parser_start.rs` `--ignored` (`mimo_v2_parser_start`); gate: requires FLARE_MIMO_TEST_SNAPSHOT with the MiMo-V2 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/parser_start.rs` `--ignored` (`nemotron_h_parser_start`); gate: requires FLARE_NEMOTRON_TEST_SNAPSHOT with the Nemotron-3.5 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/parser_start.rs` `--ignored` (`step5_parser_start`); gate: requires FLARE_STEP5_TEST_SNAPSHOT with the Step-5 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/parser_start.rs` `--ignored` (`qwen38_parser_start`); gate: requires FLARE_TEST_SNAPSHOT with the Qwen3.8 tokenizer and FLARE_TEST_TEMPLATE_DIR. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`deepseek41_dsml_reasoning_uses_special_tokens`); gate: requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to the DeepSeek checkpoint. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`gemma4_channel_close_is_a_single_token`); gate: requires FLARE_GEMMA4_TEST_SNAPSHOT with the Gemma 4 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`glm53_close_delimiter_tokens_never_become_content`, `glm53_think_tags_are_single_tokens`); gate: requires FLARE_GLM_TEST_SNAPSHOT with the GLM-5.3 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`mimo_v2_think_tags_are_single_tokens`); gate: requires FLARE_MIMO_TEST_SNAPSHOT with the MiMo-V2 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`minimax_m3_think_tags_are_single_tokens`); gate: requires FLARE_MINIMAX_TEST_SNAPSHOT with the MiniMax M3 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`nemotron_h_think_tags_are_single_tokens`); gate: requires FLARE_NEMOTRON_TEST_SNAPSHOT with the Nemotron-3.5 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`step5_think_tags_are_single_tokens`); gate: requires FLARE_STEP5_TEST_SNAPSHOT with the Step-5 tokenizer. Close when every listed case passes.
+
+[ ] Run `helios/tests/reasoning_delimiters.rs` `--ignored` (`qwen38_think_tags_are_single_tokens`); gate: requires FLARE_TEST_SNAPSHOT with the Qwen3.8 tokenizer. Close when every listed case passes.
