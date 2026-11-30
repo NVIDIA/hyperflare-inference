@@ -12,22 +12,32 @@ from pathlib import Path
 from .model import Graph, Value
 from .simulator import run
 from .utility import UtilityConfig, UtilityScheduler
-from .workloads import catalog, workloads
+from .workloads import catalog, deepseek_flash_tp4_return_catalog, return_workloads, workloads
+
+
+MEASURED_CATALOGS = {"deepseek-v41-flash-gb202-tp4-return": deepseek_flash_tp4_return_catalog}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cases = workloads()
-    parser.add_argument("--workload", choices=["all", *cases], default="all")
+    returns = return_workloads()
+    parser.add_argument("--workload", choices=["all", *cases, *returns], default="all",
+                        help="all runs every workload that finishes; a return_beside_N workload is one "
+                             "204-token return beside N generations that outlast the horizon")
     parser.add_argument("--decode-values", required=True, help="comma-separated values per emitted token")
     parser.add_argument("--policy", choices=("value", "utility"), default="value")
     parser.add_argument("--token-fairness", type=float)
     parser.add_argument("--delivery-fairness", type=float)
     parser.add_argument("--adaptation-ms", type=float)
     parser.add_argument("--age-price", type=float)
+    parser.add_argument("--first-output-age-price", type=float,
+                        help="price of waiting for first output beside a decoding request; 0 when omitted")
     parser.add_argument("--rate-history", choices=("exponential", "cumulative", "service"))
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--catalog", type=Path, help="JSON array of Graph fields, durations in ms")
+    parser.add_argument("--measured-catalog", choices=tuple(MEASURED_CATALOGS),
+                        help="graph durations measured on a served core, instead of the synthetic table")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--horizon-ms", type=float, default=10_000)
     parser.add_argument("--output", type=Path, help="summary.csv, requests.csv, and trace.jsonl")
@@ -35,14 +45,37 @@ def main():
     preferences = (args.token_fairness, args.delivery_fairness, args.adaptation_ms, args.age_price)
     if args.policy == "utility" and any(v is None for v in preferences):
         parser.error("utility requires --token-fairness, --delivery-fairness, --adaptation-ms, and --age-price")
-    if args.policy == "value" and (any(v is not None for v in preferences) or args.rate_history is not None):
+    if args.policy == "value" and (
+        any(v is not None for v in preferences)
+        or args.rate_history is not None
+        or args.first_output_age_price is not None
+    ):
         parser.error("fairness and age preferences require --policy utility")
-    config = UtilityConfig(*preferences, rate_history=args.rate_history or "exponential") if args.policy == "utility" else None
-    graphs = tuple(Graph(**row) for row in json.loads(args.catalog.read_text())) if args.catalog else catalog(mixed=args.mixed)
+    if sum(bool(flag) for flag in (args.mixed, args.catalog, args.measured_catalog)) > 1:
+        parser.error("choose at most one of --mixed, --catalog, and --measured-catalog")
+    config = (
+        UtilityConfig(
+            *preferences,
+            rate_history=args.rate_history or "exponential",
+            first_output_age_price=args.first_output_age_price or 0.0,
+        )
+        if args.policy == "utility"
+        else None
+    )
+    if args.catalog:
+        graphs = tuple(Graph(**row) for row in json.loads(args.catalog.read_text()))
+    elif args.measured_catalog:
+        graphs = MEASURED_CATALOGS[args.measured_catalog]()
+    else:
+        graphs = catalog(mixed=args.mixed)
     values = [Value(float(v)) for v in args.decode_values.split(",")]
-    selected = cases if args.workload == "all" else {args.workload: cases[args.workload]}
+    all_cases = cases | returns
+    selected = cases if args.workload == "all" else {args.workload: all_cases[args.workload]}
     summaries, rows, traces = [], [], []
-    print(f"{args.policy} policy; synthetic timings unless --catalog supplies measurements.")
+    if args.catalog or args.measured_catalog:
+        print(f"{args.policy} policy; supplied graph durations.")
+    else:
+        print(f"{args.policy} policy; synthetic timings unless --catalog or --measured-catalog supplies measurements.")
     print("Preferences are experimental inputs; there is no hard output-gap guarantee.")
     for name, requests in selected.items():
         for value in values:

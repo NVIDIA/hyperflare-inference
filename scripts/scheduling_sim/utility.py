@@ -20,6 +20,7 @@ class UtilityConfig:
     age_price: float = 0.0
     rate_history: str = "exponential"
     coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
+    first_output_age_price: float = 0.0
 
     def __post_init__(self):
         if any(not isfinite(v) or v < 0 for v in (
@@ -27,6 +28,7 @@ class UtilityConfig:
             self.delivery_fairness,
             self.age_price,
             self.coalescing_horizon_tokens,
+            self.first_output_age_price,
         )):
             raise ValueError("fairness values must be finite and nonnegative")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
@@ -123,12 +125,15 @@ class UtilityScheduler:
         self.prices: dict[str, RequestPrices] = {}
         self.log_scale = 0.0
         self.ages: dict[str, tuple[float, float, float]] = {}
+        self.first_output: dict[str, tuple[float, float, float, int]] = {}
         self._references: dict[str, float] = {}
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
         self._coalesce_token: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
+        self._known_graphs: set[str] | None = None
+        self._prefill_graphs: tuple[Graph, ...] = ()
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
                 *, known_graphs: set[str] | None = None, mask_unknown_prices: bool = False):
@@ -146,7 +151,13 @@ class UtilityScheduler:
                 self._initial_prefill[view.name] = view.remaining_prefill
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
+        self.first_output.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
+        self._known_graphs = known_graphs
+        self._prefill_graphs = tuple(sorted(
+            (g for g in catalog if g.prefill_capacity and not g.decode_capacity),
+            key=lambda g: g.prefill_capacity,
+        ))
         decoding = sum(not view.remaining_prefill for view in views)
         reference = min(
             ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
@@ -186,6 +197,25 @@ class UtilityScheduler:
                     has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
                                        reference_wait, view.weight)
+        # Waiting for first output is priced only against a decoding request. The
+        # reference is the delivery interval the waiting requests would have if they
+        # were decoding too, so it does not depend on a request's own prompt length.
+        waiting = [view for view in views if view.remaining_prefill]
+        if self.config.first_output_age_price and self.ages and waiting:
+            clocked = len(self.ages) + len(waiting)
+            first_output_ms = min(
+                (clocked * graph.duration_ms / min(clocked, graph.decode_capacity)
+                 for graph in measured if graph.decode_capacity),
+                default=0.0,
+            )
+            if first_output_ms:
+                for view in waiting:
+                    self.first_output[view.name] = (
+                        now_ms - view.last_service_ms,
+                        first_output_ms,
+                        view.weight,
+                        view.remaining_prefill,
+                    )
         raw_coalesce: dict[str, float] = {}
         decoders = [v for v in views if not v.remaining_prefill]
         prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
@@ -234,6 +264,7 @@ class UtilityScheduler:
                             )
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
+                             log(self.config.first_output_age_price) if self.first_output else float("-inf"),
                              *(log(value) for value in raw_coalesce.values() if value > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
@@ -274,7 +305,58 @@ class UtilityScheduler:
             age, excluded_wait, weight = self.ages[lane.name]
             reward += exp(-self.log_scale) * self.config.age_price * weight * (
                 excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
+        if lane.prefill and lane.name in self.first_output and self.measured(graph):
+            age, reference, weight, prompt = self.first_output[lane.name]
+            remaining = self.remaining_prefill_ms(prompt - lane.prefill)
+            if remaining is not None:
+                # Wait plus service over the service still needed. The price credits
+                # the served lane only; it stays out of the common waiting cost.
+                duration = graph.duration_ms
+                reward += (exp(-self.log_scale) * self.config.first_output_age_price * weight * reference
+                           * (age + duration) * duration / (duration + remaining))
         return reward
+
+    def measured(self, graph: Graph) -> bool:
+        return self._known_graphs is None or graph.name in self._known_graphs
+
+    def remaining_prefill_ms(self, tokens: int) -> float | None:
+        """Exclusive prefill time for `tokens`, or None when the target graph is unmeasured.
+
+        Each chunk uses the measured prefill graph with the least time per consumed
+        token, preferring more tokens on a tie, and drops larger graphs that add no
+        work. Unmeasured graphs other than the target capacity (the smallest graph
+        covering `tokens`, or the largest graph when `tokens` exceeds all capacities)
+        are skipped; returning `None` when the target capacity itself is unmeasured.
+        """
+        total = 0.0
+        capacities = sorted({g.prefill_capacity for g in self._prefill_graphs})
+        while tokens > 0:
+            target_capacity = next(
+                (c for c in capacities if c >= tokens),
+                capacities[-1] if capacities else None,
+            )
+            usable, most = [], 0
+            for capacity in capacities:
+                work = min(capacity, tokens)
+                if work <= most:
+                    continue
+                most = work
+                measured_at_cap = [
+                    g for g in self._prefill_graphs
+                    if g.prefill_capacity == capacity and self.measured(g)
+                ]
+                if not measured_at_cap:
+                    if capacity != target_capacity:
+                        continue
+                    return None
+                usable.extend(measured_at_cap)
+            if not usable:
+                return None
+            graph = min(usable, key=lambda g: (
+                g.duration_ms / min(g.prefill_capacity, tokens), -min(g.prefill_capacity, tokens)))
+            total += graph.duration_ms
+            tokens -= min(graph.prefill_capacity, tokens)
+        return total
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
         self.prepare(views, catalog, now_ms)

@@ -22,6 +22,49 @@ def catalog(*, mixed: bool = False) -> tuple[Graph, ...]:
     return tuple(graphs)
 
 
+def deepseek_flash_tp4_return_catalog() -> tuple[Graph, ...]:
+    """Graph durations of a returning agent step on the DeepSeek V4.1 Flash GB202 TP4 core.
+
+    The durations are medians of the scheduler's estimates in the choice traces of
+    the returning-agent benchmark on four RTX PRO 6000 Blackwell GPUs with seven
+    draft tokens. The simulator has no checkpoint cut and resets the wait clock
+    after every consumed chunk (it does not model Helios's checkpoint-cut tail
+    wait preservation), so the two prefill graphs stand for the two chunks of a
+    return of 204 appended tokens: the 256-token terminal prefill graph, which
+    consumes the 202 tokens to the last message boundary, and the 128-token
+    prefill graph, which consumes the two-token tail. The 0.1 ms snapshot between
+    them is not modeled. A generation round of `batch` rows and `width` tokens
+    per row takes the duration of the packed graph of that batch capacity with
+    `batch * width` positions. Three such capacities do not occur in the traces
+    and are interpolated between their two neighbors: 12 positions at batch 4, 48
+    at batch 16, and 96 at batch 32. Width-one rounds below batch 8 and packed
+    capacities above 128 positions do not occur and are absent, so batch 32 has a
+    width of four as its widest round.
+    """
+    rounds = {1: {3: 6.71, 8: 8.58}, 2: {3: 8.0, 8: 11.81}, 4: {3: 10.8, 8: 17.22},
+              8: {1: 8.41, 3: 15.79, 8: 20.87}, 16: {1: 11.9, 3: 23.05, 8: 28.95},
+              32: {1: 14.3, 3: 31.4, 4: 34.74}}
+    return (Graph("return-chunk-202", 39.19, prefill_capacity=202),
+            Graph("return-tail-2", 16.52, prefill_capacity=2),
+            *(Graph(f"round-b{batch}-w{width}", ms, decode_capacity=batch, width=width)
+              for batch, widths in rounds.items() for width, ms in widths.items()))
+
+
+def return_beside_streams(streams: int) -> list[Request]:
+    """One 204-token return arriving at 500 ms beside `streams` long generations.
+
+    Every draft is accepted with an assumed probability of 0.72.
+    """
+    acceptance = (0.72,) * 7
+    return [*(Request(f"d{i:02}", 0, 10**6, acceptance=acceptance, max_new_tokens=10**6) for i in range(streams)),
+            Request("return", 204, 48, arrival_ms=500.0, acceptance=acceptance)]
+
+
+def return_workloads() -> dict[str, list[Request]]:
+    """Returns beside generations that outlast the horizon, which never finish."""
+    return {f"return_beside_{streams}": return_beside_streams(streams) for streams in (8, 16, 31)}
+
+
 def workloads() -> dict[str, list[Request]]:
     def prefill(name, tokens=32_768, **kwargs):
         return Request(name, tokens, 128, **kwargs)

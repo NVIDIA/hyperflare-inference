@@ -12,11 +12,13 @@ from scripts.scheduling_sim.analysis import fair_allocation
 from scripts.scheduling_sim.model import Action, Graph, Lane, Request, Value, View, expected_output
 from scripts.scheduling_sim.simulator import run
 from scripts.scheduling_sim.utility import ServicePrice, UtilityConfig, UtilityScheduler
-from scripts.scheduling_sim.workloads import catalog, workloads
+from scripts.scheduling_sim.workloads import (catalog, deepseek_flash_tp4_return_catalog, return_beside_streams,
+                                              workloads)
 
 
-def scheduler(*, beta=64, token=4, delivery=4, age=0, adaptation=100):
-    return UtilityScheduler(Value(beta), UtilityConfig(token, delivery, adaptation, age))
+def scheduler(*, beta=64, token=4, delivery=4, age=0, adaptation=100, first_output=0):
+    return UtilityScheduler(Value(beta), UtilityConfig(token, delivery, adaptation, age,
+                                                       first_output_age_price=first_output))
 
 
 def test_rate_update_uses_elapsed_time_and_actual_service():
@@ -358,6 +360,8 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
 def test_invalid_preferences_are_rejected(config):
     with pytest.raises(ValueError):
         UtilityConfig(*config)
+    with pytest.raises(ValueError):
+        UtilityConfig(0, 0, 1, 0, first_output_age_price=-1)
 
 
 def test_simultaneous_burst_coalesces_prefills_into_full_decode_batches():
@@ -417,3 +421,172 @@ def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget(
     prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
     policy.prepare([*decoders, *prefills], graphs_jump)
     assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)
+
+
+RETURN_GRAPHS = (Graph("small", 20, prefill_capacity=64), Graph("large", 40, prefill_capacity=256),
+                 Graph("decode", 30, decode_capacity=4, width=8))
+
+
+@pytest.mark.parametrize("price", [0, 1])
+def test_no_request_prepares_with_a_measured_generation_graph(price):
+    policy = scheduler(first_output=price)
+    policy.prepare([], RETURN_GRAPHS)
+    assert (policy.ages, policy.first_output) == ({}, {})
+
+
+def return_views():
+    decoders = [View(f"d{i}", 0, 4096, (1.0,) * 7) for i in range(2)]
+    return [View("p", 300, 4096, (1.0,) * 7, last_service_ms=100), *decoders]
+
+
+def test_first_output_age_value_is_wait_plus_service_over_remaining_service():
+    priced = scheduler(token=0, delivery=0, age=0.1, first_output=0.5)
+    unpriced = scheduler(token=0, delivery=0, age=0.1)
+    for policy in (priced, unpriced):
+        policy.prepare(return_views(), RETURN_GRAPHS, 350)
+    assert priced.log_scale == unpriced.log_scale
+    small, large, decode = RETURN_GRAPHS
+    # Three clocked streams would share the four-row decode graph: sigma = 3 * 30 / 3.
+    # The prompt has waited 250 ms. Each chunk uses the graph with the least time per
+    # consumed token, so 44 remaining tokens cost one small graph and 236 one large.
+    for graph, tokens, remaining in ((large, 256, 20), (small, 64, 40)):
+        action = Action(graph, (Lane("p", tokens, 0, 0.0, 1),))
+        credit = (priced.score(action) - unpriced.score(action)) / exp(-priced.log_scale)
+        duration = graph.duration_ms
+        assert credit == pytest.approx(0.5 * 30 * (250 + duration) / (duration + remaining))
+    # A graph that yields the first output leaves no further work.
+    priced.prepare([View("p", 200, 4096, (1.0,) * 7, last_service_ms=100), *return_views()[1:]],
+                   RETURN_GRAPHS, 350)
+    unpriced.prepare([View("p", 200, 4096, (1.0,) * 7, last_service_ms=100), *return_views()[1:]],
+                     RETURN_GRAPHS, 350)
+    finishing = Action(large, (Lane("p", 200, 0, 1.0, 1),))
+    credit = (priced.score(finishing) - unpriced.score(finishing)) / exp(-priced.log_scale)
+    assert credit == pytest.approx(0.5 * 30 * (250 + 40) / 40)
+    # With a prerequisite, the service time is the whole sequence.
+    credit = (priced.score(finishing, preceding_ms=10)
+              - unpriced.score(finishing, preceding_ms=10)) / exp(-priced.log_scale)
+    assert credit == pytest.approx(0.5 * 30 * (250 + 50) / 50)
+    # Decode actions earn none of it, and it adds nothing to the common waiting cost.
+    burst = Action(decode, tuple(Lane(f"d{i}", 0, 8, 8.0, 1) for i in range(2)))
+    assert priced.score(burst) == unpriced.score(burst)
+
+
+@pytest.mark.parametrize("price", [0.5, 1, 1e6])
+def test_first_output_price_is_absent_without_a_decoding_request(price):
+    views = [View("old", 3000, 4096, (1.0,) * 7, last_service_ms=0),
+             View("new", 300, 4096, (1.0,) * 7, last_service_ms=900)]
+    priced = scheduler(age=0.1, first_output=price)
+    unpriced = scheduler(age=0.1)
+    for policy in (priced, unpriced):
+        policy.prepare(views, RETURN_GRAPHS, 1000)
+    assert not priced.first_output
+    assert priced.log_scale == unpriced.log_scale
+    actions = [Action(graph, (Lane(view.name, min(view.remaining_prefill, graph.prefill_capacity), 0, 0.0, 1),))
+               for graph in RETURN_GRAPHS[:2] for view in views]
+    assert [priced.score(a) for a in actions] == [unpriced.score(a) for a in actions]
+    assert priced.choose(views, RETURN_GRAPHS, 1000) == unpriced.choose(views, RETURN_GRAPHS, 1000)
+
+
+def test_first_output_price_needs_measured_prefill_and_generation_graphs():
+    priced = scheduler(token=0, delivery=0, age=0.1, first_output=0.5)
+    unpriced = scheduler(token=0, delivery=0, age=0.1)
+    chunk = Action(RETURN_GRAPHS[1], (Lane("p", 256, 0, 0.0, 1),))
+    for known in ({"decode"}, {"small", "large"}):
+        for policy in (priced, unpriced):
+            policy.prepare(return_views(), RETURN_GRAPHS, 350, known_graphs=known)
+        assert priced.remaining_prefill_ms(44) == (None if known == {"decode"} else 20)
+        assert priced.score(chunk) == unpriced.score(chunk)
+
+
+def test_first_output_price_skips_an_unmeasured_graph_and_a_chunk_that_needs_one():
+    priced = scheduler(token=0, delivery=0, age=0.1, first_output=0.5)
+    unpriced = scheduler(token=0, delivery=0, age=0.1)
+    views = [View("p", 200, 4096, (1.0,) * 7, last_service_ms=100),
+             *(View(f"d{i}", 0, 4096, (1.0,) * 7) for i in range(2))]
+    # The 256-token graph would finish the prompt, and its duration is unknown.
+    finishing = Action(RETURN_GRAPHS[1], (Lane("p", 200, 0, 0.0, 1),))
+    for policy in (priced, unpriced):
+        policy.prepare(views, RETURN_GRAPHS, 350, known_graphs={"decode", "small"})
+    assert priced.score(finishing) == unpriced.score(finishing)
+    # The measured 64-token graph covers a 44-token tail. A 100-token tail could
+    # use the unmeasured 256-token graph, so its duration is unknown.
+    assert priced.remaining_prefill_ms(44) == 20
+    assert priced.remaining_prefill_ms(100) is None
+    # Without the 64-token duration, a 44-token tail (whose target capacity is 64)
+    # is unknown, while a 200-token tail (whose target capacity is the measured
+    # 256-token graph) skips the unmeasured non-target 64-token bucket.
+    priced.prepare(views, RETURN_GRAPHS, 350, known_graphs={"decode", "large"})
+    assert priced.remaining_prefill_ms(44) is None
+    assert priced.remaining_prefill_ms(200) == 40
+    priced.prepare(views, RETURN_GRAPHS, 350)
+    assert priced.remaining_prefill_ms(44) == 20 and priced.score(finishing) > unpriced.score(finishing)
+    # Custom catalogs with multiple graphs at the same prefill capacity must evaluate
+    # measurements per capacity independently of catalog ordering.
+    dup_a = Graph("prefill-128-a", 25, prefill_capacity=128)
+    dup_b = Graph("prefill-128-b", 30, prefill_capacity=128)
+    decode = RETURN_GRAPHS[2]
+    for catalog in ((dup_a, dup_b, decode), (dup_b, dup_a, decode)):
+        priced.prepare(views, catalog, 350, known_graphs={"decode", "prefill-128-b"})
+        assert priced.remaining_prefill_ms(100) == 30
+        priced.prepare(views, catalog, 350, known_graphs={"decode"})
+        assert priced.remaining_prefill_ms(100) is None
+
+
+def return_catalog():
+    """Durations shaped like a tensor-parallel core, in milliseconds."""
+    graphs = [Graph(f"prefill-{p}", 15 + p / 10, prefill_capacity=p) for p in (64, 256, 1024, 4096)]
+    for batch in (1, 2, 4, 8, 16, 32):
+        for width, solo in ((1, 15.0), (3, 17.3), (8, 30.0)):
+            graphs.append(Graph(f"decode-b{batch}-w{width}", solo + 2 * (batch - 1),
+                                decode_capacity=batch, width=width))
+    return tuple(graphs)
+
+
+def returns_beside_decoders(decoders, price):
+    requests = [Request(f"d{i:02}", 0, 100000, max_new_tokens=100000) for i in range(decoders)]
+    requests += [Request(f"p{i}", 197, 100000, arrival_ms=500 + 250 * i, max_new_tokens=100000)
+                 for i in range(4)]
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service",
+                                                       first_output_age_price=price))
+    result = run(requests, return_catalog(), Value(64), scheduler=policy, horizon_ms=5000)
+    rows = {row["name"]: row for row in result.requests}
+    waits = [rows[f"p{i}"]["ttft_ms"] for i in range(4)]
+    gap = max(rows[f"d{i:02}"]["max_output_gap_ms"] for i in range(decoders))
+    return waits, gap, result.summary["output_tokens"]
+
+
+@pytest.mark.parametrize("decoders", [8, 16, 28])
+def test_short_prompts_beside_decoders_start_within_a_few_rounds(decoders):
+    waits, gap, tokens = returns_beside_decoders(decoders, 1)
+    unpriced_waits, unpriced_gap, unpriced_tokens = returns_beside_decoders(decoders, 0)
+    assert all(wait is not None and wait <= 400 for wait in waits)
+    assert all(wait >= 2 * max(waits) for wait in unpriced_waits)
+    assert gap <= 1.25 * unpriced_gap
+    assert tokens >= 0.95 * unpriced_tokens
+
+
+def return_beside(streams, price):
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", first_output_age_price=price))
+    result = run(return_beside_streams(streams), deepseek_flash_tp4_return_catalog(), Value(64),
+                 scheduler=policy, horizon_ms=10_000, max_steps=10**6)
+    rows = {row["name"]: row for row in result.requests}
+    gap = max(row["max_output_gap_ms"] for name, row in rows.items() if name != "return")
+    return rows["return"]["ttft_ms"], gap, [event["graph"] for event in result.trace]
+
+
+@pytest.mark.parametrize("streams, priced_ms, unpriced_ms", [(8, 724, 2248), (16, 1148, 4188), (31, 1744, 6434)])
+def test_a_return_on_the_measured_catalog_waits_for_its_chunk_and_again_for_its_tail(streams, priced_ms,
+                                                                                    unpriced_ms):
+    graphs = {graph.name: graph for graph in deepseek_flash_tp4_return_catalog()}
+    assert (graphs["return-chunk-202"].duration_ms, graphs["return-tail-2"].duration_ms) == (39.19, 16.52)
+    assert all(graph.decode_capacity * graph.width <= 128 for graph in graphs.values())
+    priced, gap, launches = return_beside(streams, 1)
+    unpriced, unpriced_gap, _ = return_beside(streams, 0)
+    # Time to first output runs from the return's arrival, 500 ms after the generations start.
+    assert (round(priced), round(unpriced)) == (priced_ms, unpriced_ms)
+    # The 204-token return runs as its 202-token chunk and its two-token tail. The age
+    # restarts at the chunk, so generation rounds run between the two at price 1 as well.
+    chunk, tail = launches.index("return-chunk-202"), launches.index("return-tail-2")
+    assert launches.count("return-chunk-202") == launches.count("return-tail-2") == 1 and tail - chunk > 5
+    # The streams' longest gap is at most the unpriced gap plus the two prefill graphs.
+    assert gap <= unpriced_gap + 39.19 + 16.52
