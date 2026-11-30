@@ -23,6 +23,7 @@ from .host_memory import cpu_workers, device_memory_info
 _WORKER_DEVICE_BYTES = 2 << 30
 # A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+_DEFAULT_MAX_WORKERS = 8
 
 
 @dataclass(frozen=True)
@@ -42,21 +43,25 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     limit = min(cpu_workers(compile_workers), cpu_workers())
     if compile_workers is None:
         limit = min(limit, options['compile_threads'])
-    available = host_memory.available_bytes()
-    free = device_memory_info(device)[0]
     shared = torch.cuda.get_device_properties(device).is_integrated
     device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
-    if free - headroom_bytes < device_bytes:
-        torch.cuda.empty_cache()
-        free = device_memory_info(device)[0]
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
-    if compile_workers is None:
-        capacity = min(8, capacity)
+    worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+    max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
+    available = host_memory.available_bytes()
+    free = device_memory_info(device)[0]
     if shared:
         available = min(available, free)
-    return CompilerResources(capacity, available, limit,
-        host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0),
-        max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0))
+    if (available - headroom < max_workers * worker_bytes if shared
+            else free - headroom_bytes < max_workers * device_bytes):
+        torch.cuda.empty_cache()
+        free = device_memory_info(device)[0]
+        if shared:
+            available = min(host_memory.available_bytes(), free)
+    capacity = max(0, (free - headroom_bytes) // device_bytes)
+    if compile_workers is None:
+        capacity = min(_DEFAULT_MAX_WORKERS, capacity)
+    return CompilerResources(capacity, available, limit, worker_bytes, headroom)
 
 
 def allocate_workers(resources, counts, hosts):

@@ -1067,9 +1067,10 @@ class ForwardCache:
             resources = None
             try:
                 release_unused()
+                torch.cuda.empty_cache()
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
-            # Include every rank's retained cache-restoration owners in host memory admission.
+            # Include every rank's retained cache-restoration owners and flushed CUDA caches in host memory admission.
             dist.barrier(group=group)
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
