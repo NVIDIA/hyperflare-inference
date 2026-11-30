@@ -18,8 +18,11 @@ CUDA VMM (`cuMemCreate`, `cuMemMap`, `cuMemSetAccess`) with one access descripto
 device and no CUDA IPC handle import. Peer traffic crosses PCIe identically across processes
 or threads. The b12x PCIe spin-barriers issue system-scope stores to peer signal slots, loads
 from local slots, and local-memory atomics; preparation must verify worker-grid residency on
-every GPU, and collective transport plus signal and payload buffers stay alive until all
-ranks drain.
+every GPU. When rank 0 declares a persistent worker, its compute green-context partition has
+fewer SMs than unpartitioned peer ranks, so peer-accessing cooperative collectives must fit
+rank 0's compute partition without grid reduction (Helios rejects loading a rank-0
+persistent-worker core if clamping would shrink a peer-accessing cooperative grid). Collective
+transport plus signal and payload buffers stay alive until all ranks drain.
 
 ## 2. Address layout and preparation
 

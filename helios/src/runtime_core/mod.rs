@@ -663,6 +663,25 @@ fn clamp_cooperative_grid_for_cluster(
     Ok(grid)
 }
 
+/// Reject asymmetric grid reduction when a peer-accessing cooperative kernel does not fit
+/// rank zero's persistent-worker compute partition without shrinking relative to peer ranks.
+fn check_peer_cooperative_clamp(
+    captured: [u32; 3],
+    clamped: [u32; 3],
+    node_access_peer: bool,
+    has_persistent_worker: bool,
+    graph_name: &str,
+    partition_sms: Option<u32>,
+) -> Result<()> {
+    if node_access_peer && has_persistent_worker && clamped != captured {
+        let sms = partition_sms.unwrap_or(0);
+        return Err(invalid(format!(
+            "graph {graph_name} peer-access cooperative kernel grid {captured:?} exceeds rank 0 compute partition ({sms} SMs, clamped to {clamped:?}); multi-rank cooperative collectives must fit rank 0's compute partition without grid reduction",
+        )));
+    }
+    Ok(())
+}
+
 /// An accepted core from either on-disk format, ready for a loader entry point.
 pub enum ModelCore {
     Legacy(AuthorizedCore),
@@ -2204,6 +2223,7 @@ impl NativeResources {
                                      regular_dims,
                                      preferred_dims,
                                      active_cluster_cta_cap| {
+                                        let captured_grid = kernel_params.grid;
                                         if self.resolve_cooperative_launch(
                                             kernel_params,
                                             avail_sms,
@@ -2216,6 +2236,14 @@ impl NativeResources {
                                             preferred_dims,
                                             active_cluster_cta_cap,
                                         )? {
+                                            check_peer_cooperative_clamp(
+                                                captured_grid,
+                                                kernel_params.grid,
+                                                node_access_peer,
+                                                worker_graph_name.is_some(),
+                                                &graph.name,
+                                                partition_sms,
+                                            )?;
                                             driver.check(
                                                 "cuGraphKernelNodeSetParams_v2",
                                                 (driver.graph_kernel_params)(result, kernel_params),
@@ -2296,6 +2324,7 @@ impl NativeResources {
                                         && (status == 720
                                             || (status == 0 && partition_sms.is_some()))
                                     {
+                                        let captured_grid = params.grid;
                                         if self.resolve_cooperative_launch(
                                             &mut params,
                                             avail_sms,
@@ -2308,6 +2337,14 @@ impl NativeResources {
                                             None,
                                             None,
                                         )? {
+                                            check_peer_cooperative_clamp(
+                                                captured_grid,
+                                                params.grid,
+                                                node_access_peer,
+                                                worker_graph_name.is_some(),
+                                                &graph.name,
+                                                partition_sms,
+                                            )?;
                                             driver.check(
                                                 "cuGraphKernelNodeSetParams_v2",
                                                 (driver.graph_kernel_params)(result, &params),

@@ -353,7 +353,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         if !manifest.persistent_workers.is_empty() {
             return Err(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             ));
         }
         if manifest.grammar_delivery.is_some() {
@@ -1902,7 +1902,7 @@ pub unsafe fn serve_rank_with_sleep(
         return Shutdown {
             drained: true,
             error: Some(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             )),
         };
     }

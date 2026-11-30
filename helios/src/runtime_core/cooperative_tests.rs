@@ -170,6 +170,29 @@ fn plan_cooperative_grid_enforces_fixed_policy_and_clamps_clampable_or_legacy() 
 }
 
 #[test]
+fn peer_cooperative_clamp_rejects_asymmetric_reduction_on_rank_zero_worker_partition() {
+    let captured = [48, 1, 1];
+    let clamped = clamp_cooperative_grid(captured, 40).unwrap();
+    assert_eq!(clamped, [40, 1, 1]);
+
+    // A peer-accessing collective that shrinks under rank 0's worker partition is rejected.
+    let err = check_peer_cooperative_clamp(captured, clamped, true, true, "decode_1", Some(40))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("peer-access cooperative kernel"), "{err}");
+    assert!(err.contains("40 SMs"), "{err}");
+
+    // A peer-accessing collective that already fits rank 0's compute partition succeeds.
+    check_peer_cooperative_clamp(clamped, clamped, true, true, "decode_1", Some(40)).unwrap();
+
+    // Local (non-peer) cooperative kernels may still clamp on rank 0's compute partition.
+    check_peer_cooperative_clamp(captured, clamped, false, true, "decode_1", Some(40)).unwrap();
+
+    // Cores without a persistent worker (symmetric partitions across ranks) are unaffected.
+    check_peer_cooperative_clamp(captured, clamped, true, false, "decode_1", Some(40)).unwrap();
+}
+
+#[test]
 #[ignore = "requires FLARE_COOPERATIVE_TEST_CORE exported by cooperative_core_fixture.py on the assigned GPU"]
 fn oversized_cooperative_grids_replay_at_device_capacity() {
     let root =
