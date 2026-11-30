@@ -16,11 +16,14 @@
 //!
 #[cfg(all(test, feature = "runtime-core"))]
 mod gpu_tests;
+pub mod copy_gate;
 #[cfg(feature = "runtime-core")]
 pub(crate) mod pool;
 mod registrar;
 pub mod shard;
 pub mod transfer;
+
+pub use copy_gate::{CopyEngineGate, OffloadBatchGuard, PeerGraphGuard};
 
 pub use flare_selene::pool::{PoolOptions, parse_pool_address};
 use flare_selene::{CacheGeometry, HostStore};
@@ -36,14 +39,24 @@ pub use flare_selene::offload::{
 pub struct Binding {
     inner: flare_selene::offload::Binding,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: std::sync::Arc<CopyEngineGate>,
 }
 
 impl Binding {
     pub(crate) fn new(
         inner: flare_selene::offload::Binding,
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: std::sync::Arc<CopyEngineGate>,
     ) -> Self {
-        Self { inner, gpu_cubins }
+        Self {
+            inner,
+            gpu_cubins,
+            copy_gate,
+        }
+    }
+
+    pub(crate) fn copy_gate(&self) -> std::sync::Arc<CopyEngineGate> {
+        std::sync::Arc::clone(&self.copy_gate)
     }
 
     pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {
@@ -102,9 +115,17 @@ pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
 ) -> Result<Box<dyn HostStore>> {
+    open_with_gate(prepared, gpu_cubins, None)
+}
+
+pub fn open_with_gate(
+    prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+) -> Result<Box<dyn HostStore>> {
     Ok(flare_selene::offload::open(
         prepared,
-        &transfer::Copiers::new(gpu_cubins),
+        &transfer::Copiers::with_gate(gpu_cubins, copy_gate),
     )?)
 }
 

@@ -433,12 +433,21 @@ pub struct ExecutionManifest {
     pub input_frame_bytes: usize,
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
+    /// True for each graph index whose reconstructed CUDA graph contains at least
+    /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
+    /// populated (e.g. non-core manifests); absent entries default to `false`.
+    pub peer_copy_graphs: Vec<bool>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
 impl ExecutionManifest {
+    /// Whether graph `index` executes in-graph peer-to-peer Copy Engine nodes.
+    pub fn has_peer_copies(&self, index: usize) -> bool {
+        self.peer_copy_graphs.get(index).copied().unwrap_or(false)
+    }
+
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
             return Err(Error::execution(

@@ -116,6 +116,7 @@ pub struct NativeResources {
     templates: Vec<Handle>,
     executables: Vec<Handle>,
     names: Vec<String>,
+    peer_copy_graphs: Vec<bool>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
@@ -413,6 +414,7 @@ impl NativeResources {
                 templates: vec![],
                 executables: vec![],
                 names: vec![],
+                peer_copy_graphs: vec![],
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
@@ -914,6 +916,7 @@ impl NativeResources {
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
+                let mut has_peer_copies = false;
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
@@ -1143,6 +1146,14 @@ impl NativeResources {
                             destination,
                             nbytes,
                         } => {
+                            let is_peer = |reference: &Reference| {
+                                self.allocations
+                                    .get(&reference.allocation)
+                                    .is_some_and(|storage| matches!(storage.memory, Memory::Peer))
+                            };
+                            if is_peer(source) || is_peer(destination) {
+                                has_peer_copies = true;
+                            }
                             let endpoint = |reference| CopyEndpoint {
                                 memory_type: 2,
                                 device: self.address(reference),
@@ -1224,6 +1235,7 @@ impl NativeResources {
                 )?;
                 self.executables.push(executable);
                 self.names.push(graph.name.clone());
+                self.peer_copy_graphs.push(has_peer_copies);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),

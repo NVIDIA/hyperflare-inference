@@ -149,6 +149,7 @@ impl RankCodec {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
         rank: usize,
@@ -156,17 +157,34 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
         let mut stats = DecodeStats::default();
         let result = match job.direction {
-            Direction::In => {
-                self.restore_window(rank, geometry, layout, stream, event, job, window, &mut stats)
-            }
-            Direction::Out => {
-                self.capture_window(rank, geometry, layout, stream, event, job, window, &mut stats)
-            }
+            Direction::In => self.restore_window(
+                rank,
+                geometry,
+                layout,
+                stream,
+                event,
+                copy_gate,
+                job,
+                window,
+                &mut stats,
+            ),
+            Direction::Out => self.capture_window(
+                rank,
+                geometry,
+                layout,
+                stream,
+                event,
+                copy_gate,
+                job,
+                window,
+                &mut stats,
+            ),
         };
         {
             let mut totals = self.counters.lock().unwrap();
@@ -206,6 +224,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -268,6 +287,7 @@ impl RankCodec {
                             .collect();
                         let stored_len = {
                             let mut guard = gpu.codec.lock().unwrap();
+                            let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
                             let res = guard.encode_pages_batches_with(
                                 page_plan,
                                 &batch_refs,
@@ -295,6 +315,7 @@ impl RankCodec {
                         let start = Instant::now();
                         let stored_len = {
                             let mut guard = gpu.codec.lock().unwrap();
+                            let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
                             let res = guard.encode_from_device_with(
                                 page_plan,
                                 base_unit,
@@ -328,6 +349,7 @@ impl RankCodec {
                     let start = Instant::now();
                     let stored_len = {
                         let mut guard = gpu.codec.lock().unwrap();
+                        let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
                         let res = guard.encode_from_device_with(
                             &self.cpu.gpu_row,
                             base_unit,
@@ -370,6 +392,7 @@ impl RankCodec {
                     copy_spans_batch(
                         stream,
                         event,
+                        copy_gate,
                         Direction::Out,
                         &batch_spans,
                         self.cpu.staging_alias,
@@ -440,6 +463,7 @@ impl RankCodec {
                     copy_spans_batch(
                         stream,
                         event,
+                        copy_gate,
                         Direction::Out,
                         &[(0, spans)],
                         self.cpu.staging_alias,
@@ -509,6 +533,7 @@ impl RankCodec {
         batch_spans: &[(usize, Vec<DeviceSpan>)],
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         stats: &mut DecodeStats,
     ) -> Result<()> {
         let pool = cpu_pool()?;
@@ -542,6 +567,7 @@ impl RankCodec {
         copy_spans_batch(
             stream,
             event,
+            copy_gate,
             Direction::In,
             batch_spans,
             self.cpu.staging_alias,
@@ -556,6 +582,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        copy_gate: Option<&super::super::CopyEngineGate>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -597,7 +624,7 @@ impl RankCodec {
                     items.push((u, route, chunks));
                     batch_spans.push((slot_idx * page_bytes, spans));
                 }
-                self.decode_pages_cpu_batch(&items, &batch_spans, stream, event, stats)?;
+                self.decode_pages_cpu_batch(&items, &batch_spans, stream, event, copy_gate, stats)?;
                 transferred += (chunk.len() * page_bytes) as u64;
                 remaining_pages_offset += chunk.len();
             }
@@ -637,6 +664,8 @@ impl RankCodec {
                         let start = Instant::now();
                         let gpu_ran = {
                             if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
+                                let _ce =
+                                    copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
                                 let packets: Vec<(&[&[u8]], u32, u32)> = run_chunks
                                     .iter()
                                     .zip(&run_units)
@@ -680,6 +709,7 @@ impl RankCodec {
                                     &batch_spans,
                                     stream,
                                     event,
+                                    copy_gate,
                                     stats,
                                 )?;
                                 off += take;
@@ -719,6 +749,7 @@ impl RankCodec {
                 let start = Instant::now();
                 let gpu_ran = {
                     if let Ok(mut guard) = self.gpu.as_mut().unwrap().codec.try_lock() {
+                        let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
                         let res = guard.decode_to_device(
                             plan,
                             &chunks,
@@ -757,6 +788,7 @@ impl RankCodec {
                 copy_spans_batch(
                     stream,
                     event,
+                    copy_gate,
                     Direction::In,
                     &[(0, spans)],
                     self.cpu.staging_alias,
@@ -926,6 +958,7 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
 fn copy_spans_batch(
     stream: &Stream,
     event: &Event,
+    copy_gate: Option<&super::super::CopyEngineGate>,
     direction: Direction,
     batch: &[(usize, Vec<DeviceSpan>)],
     host: u64,
@@ -936,16 +969,28 @@ fn copy_spans_batch(
             let _ = self.0.synchronize();
         }
     }
-    let fence = Fence(stream);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
     let mut queued = 0usize;
     let flush = |dsts: &mut Vec<u64>, srcs: &mut Vec<u64>, lens: &mut Vec<usize>, queued: &mut usize| -> Result<()> {
         if !lens.is_empty() {
-            // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
-            unsafe {
-                stream.copy_batch(dsts, srcs, lens)?;
+            if let Some(gate) = copy_gate {
+                let _ce = gate.enter_offload_batch();
+                // Declared after `_ce` so any error drains the stream before releasing the gate.
+                let fence = Fence(stream);
+                // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
+                unsafe {
+                    stream.copy_batch(dsts, srcs, lens)?;
+                }
+                stream.record(event)?;
+                event.synchronize()?;
+                std::mem::forget(fence);
+            } else {
+                // SAFETY: Each span is inside this rank's cache and the pinned staging buffer stays mapped.
+                unsafe {
+                    stream.copy_batch(dsts, srcs, lens)?;
+                }
             }
             dsts.clear();
             srcs.clear();
@@ -954,6 +999,7 @@ fn copy_spans_batch(
         }
         Ok(())
     };
+    let fence = copy_gate.is_none().then_some(Fence(stream));
     for (slot_start, spans) in batch {
         let base = host + *slot_start as u64;
         for p in spans {
@@ -976,8 +1022,10 @@ fn copy_spans_batch(
         }
     }
     flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
-    stream.record(event)?;
-    event.synchronize()?;
+    if copy_gate.is_none() {
+        stream.record(event)?;
+        event.synchronize()?;
+    }
     std::mem::forget(fence);
     Ok(())
 }

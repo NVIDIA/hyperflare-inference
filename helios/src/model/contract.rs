@@ -980,7 +980,7 @@ mod tests {
             buffers: vec![BufferDescriptor {
                 name: "other".into(), shape: vec![], ..buffer.clone()
             }, buffer],
-            graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();

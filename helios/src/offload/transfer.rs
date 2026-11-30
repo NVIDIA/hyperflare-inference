@@ -290,6 +290,7 @@ struct RankWorker {
     /// Resolves slab identities to GPU addresses; without it host addresses are
     /// already GPU-addressable, as for memory registered with identical addresses.
     part: Option<RankPart>,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
     descriptors: Vec<Descriptor>,
@@ -301,6 +302,7 @@ struct RankWorker {
 impl RankWorker {
     /// Bind the rank's context to the calling thread and size the descriptor
     /// arrays for one window and one batch.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         rank: usize,
         context: usize,
@@ -310,6 +312,7 @@ impl RankWorker {
         decode: Option<flare_selene::codec_copy::DecodeCounters>,
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
@@ -341,6 +344,7 @@ impl RankWorker {
             geometry,
             layout,
             part: None,
+            copy_gate,
             stream,
             event,
             descriptors: Vec::with_capacity(window),
@@ -363,6 +367,7 @@ impl RankWorker {
                     &self.layout,
                     &self.stream,
                     &self.event,
+                    self.copy_gate.as_deref(),
                     job,
                     window,
                 );
@@ -390,17 +395,43 @@ impl RankWorker {
                 self.sizes.push(descriptor.bytes);
                 bytes += descriptor.bytes as u64;
             }
-            // SAFETY: Device ranges lie inside the rank's cache allocations by
-            // the id checks in `expand`, and the submitting store keeps every
-            // slab mapped, registered, and unchanged until this job's reply.
-            unsafe {
-                self.stream
-                    .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+            if let Some(gate) = self.copy_gate.as_deref() {
+                struct DrainOnDrop<'a>(&'a Stream, &'a Event);
+                impl Drop for DrainOnDrop<'_> {
+                    fn drop(&mut self) {
+                        if self.0.record(self.1).is_err() || self.1.synchronize().is_err() {
+                            let _ = self.0.synchronize();
+                        }
+                    }
+                }
+                let _ce = gate.enter_offload_batch();
+                // Declared after `_ce` so any error drains the stream before releasing the gate.
+                let drain = DrainOnDrop(&self.stream, &self.event);
+                // SAFETY: Device ranges lie inside the rank's cache allocations by
+                // the id checks in `expand`, and the submitting store keeps every
+                // slab mapped, registered, and unchanged until this job's reply.
+                unsafe {
+                    self.stream
+                        .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+                }
+                self.stream.record(&self.event)?;
+                self.event.synchronize()?;
+                std::mem::forget(drain);
+            } else {
+                // SAFETY: Device ranges lie inside the rank's cache allocations by
+                // the id checks in `expand`, and the submitting store keeps every
+                // slab mapped, registered, and unchanged until this job's reply.
+                unsafe {
+                    self.stream
+                        .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+                }
             }
             start = end;
         }
-        self.stream.record(&self.event)?;
-        self.event.synchronize()?;
+        if self.copy_gate.is_none() {
+            self.stream.record(&self.event)?;
+            self.event.synchronize()?;
+        }
         Ok(bytes)
     }
 
@@ -446,6 +477,7 @@ impl Transfers {
         parts: Vec<Option<RankPart>>,
         gpu_cubins: &[std::sync::Arc<Vec<u8>>],
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
@@ -505,6 +537,7 @@ impl Transfers {
                 .or_else(|| gpu_cubins.first())
                 .cloned();
             let shared_gpu = shared_gpu.clone();
+            let copy_gate = copy_gate.clone();
             let replies = reply_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
@@ -518,6 +551,7 @@ impl Transfers {
                         decode,
                         gpu_cubin,
                         shared_gpu,
+                        copy_gate,
                     ) {
                         Ok(mut worker) => {
                             worker.part = part;
@@ -2036,13 +2070,22 @@ mod tests {
 pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
 }
 
 impl Copiers {
     pub(crate) fn new(gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>) -> Self {
+        Self::with_gate(gpu_cubins, None)
+    }
+
+    pub(crate) fn with_gate(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    ) -> Self {
         Self {
             gpu_cubins,
             shared_gpu: Default::default(),
+            copy_gate,
         }
     }
 
@@ -2064,6 +2107,7 @@ impl Copiers {
             parts,
             &self.gpu_cubins,
             Some(self.shared_gpu.clone()),
+            self.copy_gate.clone(),
         )
     }
 }

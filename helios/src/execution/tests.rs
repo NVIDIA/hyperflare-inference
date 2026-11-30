@@ -203,6 +203,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
+        peer_copy_graphs: vec![],
     }
 }
 

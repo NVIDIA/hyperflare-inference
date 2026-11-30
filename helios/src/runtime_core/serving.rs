@@ -46,6 +46,7 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut peer_copy_graphs = Vec::with_capacity(execution.graphs.len());
         let graphs = execution
             .graphs
             .iter()
@@ -55,6 +56,7 @@ impl NativeResources {
                     .iter()
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
+                peer_copy_graphs.push(self.peer_copy_graphs.get(index).copied().unwrap_or(false));
                 Ok(GraphDescriptor {
                     tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
                         buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
@@ -197,6 +199,7 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
+            peer_copy_graphs,
         };
         manifest.validate()?;
         Ok(manifest)

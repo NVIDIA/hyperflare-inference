@@ -715,15 +715,20 @@ impl ModelRuntime {
                     .manifest()
                     .offload
                     .as_ref()
-                    .and_then(|binding| binding.take())
-                    .map(|(prepared, gpu_cubins)| {
+                    .and_then(|binding| {
+                        let copy_gate = binding.copy_gate();
+                        binding
+                            .take()
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                    })
+                    .map(|(prepared, gpu_cubins, copy_gate)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
                         if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
-                        crate::offload::open(prepared, gpu_cubins)
+                        crate::offload::open_with_gate(prepared, gpu_cubins, Some(copy_gate))
                     })
                     .transpose()
                 {

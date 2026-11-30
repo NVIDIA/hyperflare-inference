@@ -24,6 +24,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
+    copy_gate: std::sync::Arc<crate::offload::CopyEngineGate>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
@@ -658,6 +659,7 @@ impl NativeModel {
             server_config,
             engram: Vec::new(),
             offload: Default::default(),
+            copy_gate: std::sync::Arc::new(crate::offload::CopyEngineGate::new()),
             gpu_codec_cubins,
             cluster,
             roce,
@@ -981,7 +983,10 @@ impl NativeModel {
     }
 
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
-        let copiers = crate::offload::transfer::Copiers::new(self.gpu_codec_cubins.clone());
+        let copiers = crate::offload::transfer::Copiers::with_gate(
+            self.gpu_codec_cubins.clone(),
+            Some(std::sync::Arc::clone(&self.copy_gate)),
+        );
         Ok(self.offload.attach(prepared, &copiers)?)
     }
 
@@ -1024,10 +1029,13 @@ impl NativeModel {
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
-                manifest.offload = self
-                    .offload
-                    .binding(index)
-                    .map(|b| crate::offload::Binding::new(b, self.gpu_codec_cubins.clone()));
+                manifest.offload = self.offload.binding(index).map(|b| {
+                    crate::offload::Binding::new(
+                        b,
+                        self.gpu_codec_cubins.clone(),
+                        std::sync::Arc::clone(&self.copy_gate),
+                    )
+                });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
                     let events = shared
                         .index
@@ -1294,6 +1302,7 @@ mod tests {
             server_config: serde_json::Value::Null,
             engram: Vec::new(),
             offload: Default::default(),
+            copy_gate: std::sync::Arc::new(crate::offload::CopyEngineGate::new()),
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),
