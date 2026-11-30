@@ -563,17 +563,22 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
-    plan_sizes = params.filter_world_sizes(world_sizes, pre_context)
-    if not plan_sizes:
-        raise UsageError(f"no supported tensor-parallel size remains for {checkpoint.alias} with the selected parameters")
-    sizes = " or ".join(map(str, plan_sizes))
-    supported = [gpu for gpu in gpus if gpu.supported]
+    supported = tuple(gpu for gpu in gpus if gpu.supported)
     chosen = None
     if selected is not None:
         if any(index >= len(gpus) for index in selected):
             raise UsageError(f"--gpus {format_gpus(selected)} names a GPU this host does not have;"
                              f" it has {len(gpus)}")
         chosen = tuple(gpus[index] for index in selected)
+        for gpu in chosen:
+            if not gpu.supported:
+                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {SUPPORTED_ARCHITECTURES} device")
+    filter_gpus = chosen if chosen is not None else supported
+    plan_sizes = params.filter_world_sizes(world_sizes, replace(pre_context, gpus=filter_gpus))
+    if not plan_sizes:
+        raise UsageError(f"no supported tensor-parallel size remains for {checkpoint.alias} with the selected parameters")
+    sizes = " or ".join(map(str, plan_sizes))
+    if chosen is not None:
         if len(chosen) not in plan_sizes:
             # Let parameter validation surface explicit UsageErrors (such as TP restrictions)
             # before falling back to a generic capacity/GPU-count error.
@@ -582,9 +587,6 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             first = max(0, min(selected[0], len(gpus) - size))
             example = format_gpus(range(first, first + size))
             raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
-        for gpu in chosen:
-            if not gpu.supported:
-                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {SUPPORTED_ARCHITECTURES} device")
     elif len(supported) < plan_sizes[0]:
         raise CapacityError(f"{checkpoint.alias} needs {sizes} {SUPPORTED_ARCHITECTURES} GPUs; this host has {len(supported)}")
 
@@ -606,7 +608,9 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
         if chosen is not None:
             return [fitted(chosen, candidate_params, flags=flags)]
-        candidate_sizes = candidate_params.filter_world_sizes(world_sizes, replace(pre_context, root=candidate_params))
+        candidate_sizes = candidate_params.filter_world_sizes(
+            world_sizes, replace(pre_context, root=candidate_params, gpus=filter_gpus)
+        )
         return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if size <= len(supported)]
 
     def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset()) -> Plan | None:

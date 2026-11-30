@@ -563,3 +563,38 @@ def test_checkpoint_context_validation():
             bad_recipe, native, (_gpu(0),), selected=(0,),
             parameters=replace(bad_recipe.parameters, bad=BadContextGroup(target=100)),
         )
+
+
+def test_filter_world_sizes_receives_selected_or_supported_gpus():
+    @dataclass(frozen=True)
+    class CapabilityAwareParams(RecipeParameters):
+        def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+            sizes = super().filter_world_sizes(world_sizes, context)
+            if any(not gpu.supported for gpu in context.gpus):
+                return ()
+            if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
+                return tuple(size for size in sizes if size in (3, 4))
+            return tuple(size for size in sizes if size == 4)
+
+    model = _recipe(
+        "toy",
+        device_gib=60,
+        ranks=(3, 4),
+        parameters=CapabilityAwareParams(max_concurrency=4, prefill_chunk=512),
+    )
+    ckpt = model.checkpoints[0]
+    sm120_gpus = tuple(_gpu(i) for i in range(4))
+    sm121_gpus = tuple(_gpu(i, capability=(12, 1)) for i in range(3))
+
+    # Automatic planning on 4x SM120 selects TP4, not TP3.
+    assert planning.plan(model, ckpt, sm120_gpus).world_size == 4
+    with pytest.raises(CapacityError, match="needs 4"):
+        planning.plan(model, ckpt, sm120_gpus[:3], selected=(0, 1, 2))
+    # Explicit and automatic planning on 3x SM121 allow TP3.
+    assert planning.plan(model, ckpt, sm121_gpus, selected=(0, 1, 2)).world_size == 3
+    assert planning.plan(model, ckpt, sm121_gpus).world_size == 3
+    # Explicitly selecting an unsupported GPU raises CapacityError before world-size filtering.
+    unsupported_gpus = tuple(_gpu(i, capability=(9, 0)) for i in range(4))
+    with pytest.raises(CapacityError, match="not an SM"):
+        planning.plan(model, ckpt, unsupported_gpus, selected=(0, 1, 2, 3))
+

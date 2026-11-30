@@ -558,7 +558,11 @@ class ParameterGroup:
             subgroup.validate(context)
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
-        """Restrict candidate tensor-parallel world sizes during planning."""
+        """Restrict candidate tensor-parallel world sizes during planning.
+
+        ``context.gpus`` contains the explicitly selected GPUs (when ``--gpus`` is given)
+        or all supported host GPUs (during automatic planning), and ``context.world_size`` is ``None``.
+        """
         for _, subgroup in self._subgroups():
             world_sizes = subgroup.filter_world_sizes(world_sizes, context)
         return world_sizes
