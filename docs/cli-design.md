@@ -177,7 +177,7 @@ defaulting to `~/.config/flare/orbit.toml` and
 `~/.config/flare/orbit/controller.key`. `flare orbit run` takes the serving
 flags of `flare run` and applies them to every rank; `--host`, `--port`,
 `--served-model-name`, `--scheduler-policy`, `--scheduler-terminal-value`,
-`--scheduler-terminal-age-price`, and `--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
+`--scheduler-terminal-age-price`, `--api-key-file`, and `--enable-per-request-metrics` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
 not upload it. Core inputs are Hugging Face repositories
 `ORG/NAME[@REVISION]`, controller-local files, or `NODE:/absolute/path` on a
 paired node. Orbit downloads repository cores on a candidate node and
@@ -737,6 +737,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--port N` | Listener port | `[server] port`, otherwise `8000` |
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
+| `--enable-per-request-metrics` | Add vLLM's per-request `metrics` timing object to OpenAI Chat, Completions, and Responses output; see [per-request metrics](api.md#per-request-metrics). The flag can only enable the option; `[server] per_request_metrics` sets it per host | `[server] per_request_metrics`, read on rank zero's node under `flare orbit run`, otherwise off |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
@@ -1333,7 +1334,7 @@ An absent default file supplies no overrides; an explicitly selected missing
 file or an invalid runtime setting is an error. Help does not read the file.
 
 Native `flare run` applies `[server] host`, `port`, `api_key`, `thinking_token_budget`,
-and `scheduler_checkpoint_extra_work_fraction`,
+`scheduler_checkpoint_extra_work_fraction`, and `per_request_metrics`,
 `[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
 use `[paths] core_cache`. Flags override these defaults, including explicit
@@ -1364,6 +1365,7 @@ port = 8000
 api_key = ""                      # Empty: no authentication.
 # thinking_token_budget = 1536    # Optional default reasoning-token cap.
 # scheduler_checkpoint_extra_work_fraction = 0.05  # Fraction of productive work for extra captures.
+# per_request_metrics = false     # Add vLLM's per-request `metrics` to OpenAI output.
 
 [defaults]
 model = "qwen3.8-flash"
@@ -1403,9 +1405,11 @@ accepts `compile_workers`, `autotune_effort`, and `checkpoint_token_file`.
 Recipe preparation options—including image concurrency, speculation method,
 token capacity, graph budget, quantization, and layout flags—are controlled by
 the recipe's `RecipeParameters` defaults and explicit command-line flags rather
-than configuration-file keys. Native Flare ignores keys it does not use, except
-in `[prefix_cache]`, where it accepts only `memory`, `disk_limit`,
-`drain_on_shutdown`, `max_age`, and `compression`.
+than configuration-file keys. `ignition debug-serve` applies
+`[server] thinking_token_budget`, `scheduler_checkpoint_extra_work_fraction`,
+and `per_request_metrics` as native `flare run` does. Native Flare ignores keys
+it does not use, except in `[prefix_cache]`, where it accepts only `memory`,
+`disk_limit`, `drain_on_shutdown`, `max_age`, and `compression`.
 
 `[models.<alias>]` overrides `[defaults]`; flags override both.
 
