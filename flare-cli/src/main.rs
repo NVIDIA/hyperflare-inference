@@ -353,6 +353,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(price) = args.scheduler_terminal_age_price {
         config["scheduler_terminal_age_price"] = price.into();
     }
+    if let Some(price) = args.scheduler_first_output_age_price {
+        config["scheduler_first_output_age_price"] = price.into();
+    }
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }

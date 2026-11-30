@@ -545,6 +545,7 @@ impl OrbitPush {
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
+            scheduler_first_output_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
             bypass_performance_check: false,
             serving: self.serving.clone(),
@@ -648,6 +649,10 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
     pub scheduler_terminal_age_price: Option<f64>,
 
+    /// Cost in value/ms² of waiting for first output beside decoding requests [default: 0].
+    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
+    pub scheduler_first_output_age_price: Option<f64>,
+
     /// Extra checkpoint work as a fraction of prefill work [default: 0.05; 0 disables extras].
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
@@ -696,6 +701,9 @@ impl OrbitRun {
         if let Some(price) = self.scheduler_terminal_age_price {
             options.extend(["--scheduler-terminal-age-price".into(), price.to_string()]);
         }
+        if let Some(price) = self.scheduler_first_output_age_price {
+            options.extend(["--scheduler-first-output-age-price".into(), price.to_string()]);
+        }
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
@@ -728,6 +736,7 @@ impl OrbitRun {
                 .unwrap_or_else(|| "balanced".into()),
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
+            scheduler_first_output_age_price: self.scheduler_first_output_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
             bypass_performance_check: false,
             serving: self.serving.clone(),
@@ -850,6 +859,10 @@ pub struct Run {
     /// Terminal waiting cost in value/ms², independent of output cadence [default: 1].
     #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
     pub scheduler_terminal_age_price: Option<f64>,
+
+    /// Cost in value/ms² of waiting for first output beside decoding requests [default: 0].
+    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Serving options")]
+    pub scheduler_first_output_age_price: Option<f64>,
 
     /// Extra checkpoint work as a fraction of prefill work [default: 0.05; 0 disables extras].
     /// Terminal checkpoints also earn allowance from completed decode work.
@@ -1371,6 +1384,8 @@ mod tests {
                     "256",
                     "--scheduler-terminal-age-price",
                     "0",
+                    "--scheduler-first-output-age-price",
+                    "0",
                     "--scheduler-checkpoint-extra-work-fraction",
                     "0",
                     "--mtp-adaptive-verification-alpha",
@@ -1410,6 +1425,8 @@ mod tests {
                 "512".into(),
                 "--scheduler-terminal-age-price".into(),
                 "2".into(),
+                "--scheduler-first-output-age-price".into(),
+                "1".into(),
                 "--scheduler-checkpoint-extra-work-fraction".into(),
                 "0.25".into(),
                 "--mtp-adaptive-verification-alpha".into(),
@@ -1436,12 +1453,20 @@ mod tests {
                 Some(if explicit { 0.0 } else { 2.0 })
             );
             assert_eq!(
+                effective.scheduler_first_output_age_price,
+                Some(if explicit { 0.0 } else { 1.0 })
+            );
+            assert_eq!(
                 orbit.run_args().scheduler_terminal_value,
                 orbit.scheduler_terminal_value
             );
             assert_eq!(
                 orbit.run_args().scheduler_terminal_age_price,
                 orbit.scheduler_terminal_age_price
+            );
+            assert_eq!(
+                orbit.run_args().scheduler_first_output_age_price,
+                orbit.scheduler_first_output_age_price
             );
             assert_eq!(
                 effective.mtp_adaptive_verification_alpha,
@@ -1479,9 +1504,11 @@ mod tests {
         let defaults = run(&["flare", "run", "model"]);
         assert_eq!(defaults.scheduler_terminal_value, None);
         assert_eq!(defaults.scheduler_terminal_age_price, None);
+        assert_eq!(defaults.scheduler_first_output_age_price, None);
         for flag in [
             "--scheduler-terminal-value",
             "--scheduler-terminal-age-price",
+            "--scheduler-first-output-age-price",
         ] {
             for value in ["0", "0.5", "256", "1024"] {
                 assert!(Cli::try_parse_from(["flare", "run", "model", flag, value]).is_ok());
