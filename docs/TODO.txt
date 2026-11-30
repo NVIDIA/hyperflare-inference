@@ -1,3 +1,10 @@
+[ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
+    A/B startup timing checks against `main` under Linux THP `enabled=madvise,
+    defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
+    `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
+    for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
+    unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
+
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.

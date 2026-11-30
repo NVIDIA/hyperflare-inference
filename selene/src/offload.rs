@@ -10,7 +10,10 @@ use crate::{
     CacheGeometry, HostStore, Layout, Result, composite, disk, disk_store, geometry, input, memory,
     pool, pool::PoolOptions, record, shard, slab,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// The host supplies CUDA copy engines after the final cache geometry is known.
 pub trait CopierFactory {
@@ -325,6 +328,17 @@ pub struct PrepareInputs {
     pub integrated: bool,
 }
 
+/// Elapsed durations for host prefix-cache startup sub-steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrepareTimings {
+    /// Time spent allocating a split pool or populating a contiguous host slab.
+    pub slab_populate: Option<Duration>,
+    /// Time spent registering a contiguous host slab with CUDA.
+    pub cuda_register: Option<Duration>,
+    /// Time spent scanning existing disk records.
+    pub disk_scan: Option<Duration>,
+}
+
 /// Host resources the loader prepares once per process and the model worker
 /// turns into a store: registered pools, the scanned record directory, and
 /// every rank's geometry and CUDA context.
@@ -351,6 +365,7 @@ pub struct Prepared {
     pub pool: Option<pool::PreparedPool>,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
+    pub timings: PrepareTimings,
 }
 
 /// The loader's result: either prepared resources or the reason no store exists.
@@ -400,8 +415,22 @@ impl Prepared {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(pool) = &self.memory_pool {
+            let mut details = vec![format!("{} slots", pool.slot_count())];
+            if pool.rank_parts().is_some() {
+                details.push("split by rank".to_owned());
+                if let Some(allocate) = self.timings.slab_populate {
+                    details.push(format!("allocate {}", elapsed_seconds(allocate)));
+                }
+            } else {
+                if let Some(populate) = self.timings.slab_populate {
+                    details.push(format!("populate {}", elapsed_seconds(populate)));
+                }
+                if let Some(register) = self.timings.cuda_register {
+                    details.push(format!("register {}", elapsed_seconds(register)));
+                }
+            }
             parts.push(format!(
-                "{} {} ({} slots{})",
+                "{} {} ({})",
                 if self.warm_bytes != 0 {
                     "memory"
                 } else if pool.intake_slots() == 0 {
@@ -410,12 +439,7 @@ impl Prepared {
                     "intake"
                 },
                 gibibytes(pool.bytes()),
-                pool.slot_count(),
-                if pool.rank_parts().is_some() {
-                    ", split by rank"
-                } else {
-                    ""
-                }
+                details.join(", "),
             ));
         } else {
             let mode = if self.rank_process {
@@ -433,15 +457,26 @@ impl Prepared {
             ));
         }
         if let Some(directory) = &self.resolved.directory {
+            let mut details = vec![
+                format!("limit {}", gibibytes(self.resolved.disk_limit)),
+                format!("{} records", self.scanned.len()),
+                "staged".to_owned(),
+            ];
+            if let Some(scan) = self.timings.disk_scan {
+                details.push(format!("scan {}", elapsed_seconds(scan)));
+            }
             parts.push(format!(
-                "disk {} (limit {}, {} records, staged)",
+                "disk {} ({})",
                 directory.display(),
-                gibibytes(self.resolved.disk_limit),
-                self.scanned.len(),
+                details.join(", "),
             ));
         }
         parts.join(" · ")
     }
+}
+
+fn elapsed_seconds(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
 }
 
 pub fn gibibytes(bytes: u64) -> String {
@@ -538,11 +573,34 @@ pub fn prepare_with_inputs(
 pub fn prepare_with_inputs_budget(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        registrar,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
     inputs: PrepareInputs,
     host_budget: Option<u64>,
     registrar: &dyn crate::HostRegistrar,
+    mut on_step: impl FnMut(&str),
 ) -> Result<Preparation> {
     let PrepareInputs {
         max_active,
@@ -623,44 +681,70 @@ pub fn prepare_with_inputs_budget(
     let checkpoint_memory = memory_bytes - input_memory;
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
     let capture = local_pages.is_some() && options.pool_only();
-    let memory_pool = (capture || checkpoint_memory != 0 || directory.is_some())
-        .then(|| {
-            let (_, host) = effective.headroom_inner(
-                contexts.len(),
-                &layout,
-                inputs,
-                local_pages,
-                host_budget,
-            )?;
-            let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
-            let intake = if capture { 0 } else { transfer_slots as usize };
-            let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots) * layout.page_record_bytes;
-            // Shared and compressed records must be readable by the CPU.
-            // Memory-only pools split by rank through HOST_NUMA VMM where the driver
-            // supports it, and fall back to a registered anonymous mapping on hosts
-            // without HOST_NUMA VMM (such as GA10B or Windows).
-            let pool = if directory.is_none()
-                && effective.pool.is_none()
-                && effective.compression == KvCompression::Off
-            {
-                match slab::SlabPool::try_sized_by_rank(&layout, bytes, intake, &contexts, registrar)? {
-                    Some(pool) => pool,
-                    None => {
-                        let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
-                        pool.register(registrar, context)?;
-                        pool
-                    }
-                }
-            } else {
+    let mut timings = PrepareTimings::default();
+    let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
+        let (_, host) = effective.headroom_inner(
+            contexts.len(),
+            &layout,
+            inputs,
+            local_pages,
+            host_budget,
+        )?;
+        let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
+        let intake = if capture { 0 } else { transfer_slots as usize };
+        let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
+            * layout.page_record_bytes;
+        let size_label = gibibytes(bytes);
+        // Shared and compressed records must be readable by the CPU.
+        // Memory-only pools split by rank through HOST_NUMA VMM where the driver
+        // supports it, and fall back to a registered anonymous mapping on hosts
+        // without HOST_NUMA VMM (such as GA10B or Windows).
+        let split = if directory.is_none()
+            && effective.pool.is_none()
+            && effective.compression == KvCompression::Off
+        {
+            on_step(&format!("allocating {size_label} split host slab"));
+            let started = Instant::now();
+            slab::SlabPool::try_sized_by_rank(&layout, bytes, intake, &contexts, registrar)?
+                .map(|pool| {
+                    timings.slab_populate = Some(started.elapsed());
+                    pool
+                })
+        } else {
+            None
+        };
+        let pool = match split {
+            Some(pool) => pool,
+            None => {
+                on_step(&format!("populating {size_label} host slab"));
+                let started = Instant::now();
                 let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
+                timings.slab_populate = Some(started.elapsed());
+                on_step(&format!("registering {size_label} host slab with CUDA"));
+                let started = Instant::now();
                 pool.register(registrar, context)?;
+                timings.cuda_register = Some(started.elapsed());
                 pool
-            };
-            Ok::<_, crate::Error>(pool)
-        })
-        .transpose()?;
+            }
+        };
+        Some(pool)
+    } else {
+        None
+    };
     let scanned = match &directory_lock {
-        Some(directory) => record::scan(directory, &identity, &fingerprint, geometry[0].page_tokens, &record::rank_sizes(&geometry))?,
+        Some(directory) => {
+            on_step("scanning disk records");
+            let started = Instant::now();
+            let records = record::scan(
+                directory,
+                &identity,
+                &fingerprint,
+                geometry[0].page_tokens,
+                &record::rank_sizes(&geometry),
+            )?;
+            timings.disk_scan = Some(started.elapsed());
+            records
+        }
         None => Vec::new(),
     };
     let disk_budget = input::DiskBudget::new(disk_limit, scanned.iter().map(|r| r.bytes).sum());
@@ -701,6 +785,7 @@ pub fn prepare_with_inputs_budget(
         directory_lock,
         shards: Vec::new(),
         pool: None,
+        timings,
     })))
 }
 
@@ -741,6 +826,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         directory_lock,
         shards,
         pool,
+        timings: _,
     } = prepared;
     if let Some(pool) = &pool {
         pool.start_copies(&contexts, geometry.clone(), factory)?;

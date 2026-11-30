@@ -28,8 +28,8 @@ use flare_selene::{CacheGeometry, HostStore};
 use crate::Result;
 
 pub use flare_selene::offload::{
-    KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, Prepared, Resolved, Shared,
-    input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
+    KvCompression, PrefixCacheOffload, Preparation, PrepareInputs, PrepareTimings, Prepared,
+    Resolved, Shared, input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
 };
 
 #[derive(Clone, Debug)]
@@ -87,7 +87,27 @@ pub fn prepare_with_inputs_budget(
     inputs: PrepareInputs,
     host_budget: Option<u64>,
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs_budget(
+    prepare_with_inputs_budget_with_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        |_| {},
+    )
+}
+
+pub fn prepare_with_inputs_budget_with_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    on_step: impl FnMut(&str),
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_with_inputs_budget_with_progress(
         options,
         identity,
         geometry,
@@ -95,6 +115,7 @@ pub fn prepare_with_inputs_budget(
         inputs,
         host_budget,
         &registrar::CudaRegistrar,
+        on_step,
     )?)
 }
 
