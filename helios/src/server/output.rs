@@ -12,6 +12,41 @@ use crate::{
     output::{Event, Input, ModelOutput, Termination},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// OpenAI Chat Completions enforces a 40-character maximum on `tool_calls[].id`,
+/// the strictest limit among Chat Completions (40), Responses (64), and
+/// Anthropic Messages (64).
+const MAX_SYNTHESIZED_TOOL_CALL_ID_LEN: usize = 40;
+const SYNTHESIZED_TOOL_CALL_ID_LEN: usize = 37;
+const _: () = assert!(SYNTHESIZED_TOOL_CALL_ID_LEN <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
+
+/// Derives a deterministic, fixed-length ASCII tool-call identifier (`call_`
+/// followed by 32 lowercase hexadecimal digits) from a scope identifier and
+/// call index.
+///
+/// The length-delimited SHA-256 input makes the `(scope_id, index)` encoding
+/// injective and bounds the identifier at 37 characters regardless of request
+/// counter magnitude or call index.
+fn synthesize_tool_call_id(scope_id: &str, index: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"flare-tool-call-id-v1\0");
+    hasher.update((scope_id.len() as u64).to_le_bytes());
+    hasher.update(scope_id.as_bytes());
+    hasher.update((index as u64).to_le_bytes());
+    let digest = hasher.finalize();
+
+    let mut id = String::with_capacity(SYNTHESIZED_TOOL_CALL_ID_LEN);
+    id.push_str("call_");
+    for byte in &digest[..16] {
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    debug_assert_eq!(id.len(), SYNTHESIZED_TOOL_CALL_ID_LEN);
+    debug_assert!(id.len() <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
+    id
+}
 
 struct Call {
     id: String,
@@ -63,7 +98,7 @@ impl Accumulator {
                                 .into(),
                         );
                     }
-                    let id = id.unwrap_or_else(|| format!("call_{}_{}", self.id, index));
+                    let id = id.unwrap_or_else(|| synthesize_tool_call_id(&self.id, index));
                     if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
                         return Err("tool call IDs must be nonempty and unique".into());
                     }
@@ -473,7 +508,6 @@ pub(crate) mod tests {
         output::chatml::{ChatMlOutput, OutputConfig},
         output::{Progress, ReasoningParser, ToolCallParser},
     };
-    use sha2::{Digest, Sha256};
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1258,6 +1292,383 @@ pub(crate) mod tests {
             }
         }
     }
+
+    fn assert_synthesized_tool_call_id(id: &str) {
+        assert_eq!(id.len(), SYNTHESIZED_TOOL_CALL_ID_LEN);
+        assert!(id.len() <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
+        let hex = id
+            .strip_prefix("call_")
+            .expect("synthesized tool-call ID must start with call_");
+        assert_eq!(hex.len(), 32);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        );
+    }
+
+    #[test]
+    fn synthesized_tool_call_ids_are_bounded_deterministic_and_distinct() {
+        use std::collections::HashSet;
+
+        let run_a = "0123456789abcdef";
+        let run_b = "fedcba9876543210";
+        let long_scope = format!("chatcmpl-{run_a}-{}", "9".repeat(256));
+
+        let mut chat_ids = HashSet::new();
+        let mut response_ids = HashSet::new();
+        for seq in [0u64, 99_999, 100_000, u64::MAX] {
+            for run in [run_a, run_b] {
+                let req_id = format!("chatcmpl-{run}-{seq}");
+                for choice in [0usize, 1] {
+                    let scope = format!("{req_id}_{choice}");
+                    let mut acc = Accumulator::new(scope.clone());
+                    let deltas = acc
+                        .apply(vec![
+                            Event::ToolBegin {
+                                index: 0,
+                                name: "lookup".into(),
+                                id: None,
+                            },
+                            Event::ToolArguments {
+                                index: 0,
+                                text: "{}".into(),
+                            },
+                            Event::ToolEnd { index: 0 },
+                        ])
+                        .unwrap();
+                    acc.finish().unwrap();
+                    let delta_id = deltas[0]["tool_calls"][0]["id"].as_str().unwrap().to_owned();
+                    let msg_id = acc.message()["tool_calls"][0]["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    assert_eq!(delta_id, msg_id);
+                    assert_synthesized_tool_call_id(&msg_id);
+                    assert_eq!(msg_id, synthesize_tool_call_id(&scope, 0));
+                    assert!(chat_ids.insert(msg_id));
+                }
+
+                let resp_req_id = format!("resp-{run}-{seq}");
+                let mut out = ResponseOutput::default();
+                out.apply(
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: None,
+                    },
+                    &resp_req_id,
+                )
+                .unwrap();
+                out.apply(
+                    Event::ToolArguments {
+                        index: 0,
+                        text: "{}".into(),
+                    },
+                    &resp_req_id,
+                )
+                .unwrap();
+                out.apply(Event::ToolEnd { index: 0 }, &resp_req_id)
+                    .unwrap();
+                out.finish().unwrap();
+                let Block::Tool { id, .. } = &out.blocks[0] else {
+                    panic!("expected tool block");
+                };
+                assert_synthesized_tool_call_id(id);
+                assert_eq!(id, &synthesize_tool_call_id(&resp_req_id, 0));
+                assert!(response_ids.insert(id.clone()));
+            }
+        }
+
+        // Multi-digit call indices (0..128) and arbitrarily long scopes stay fixed at 37 chars.
+        for scope in [
+            format!("chatcmpl-{run_a}-100000_0"),
+            format!("resp-{run_a}-{}", u64::MAX),
+            long_scope,
+        ] {
+            let mut acc = Accumulator::new(scope.clone());
+            let mut out = ResponseOutput::default();
+            let mut seen = HashSet::new();
+            for index in 0..128usize {
+                acc.apply(vec![
+                    Event::ToolBegin {
+                        index,
+                        name: "lookup".into(),
+                        id: None,
+                    },
+                    Event::ToolArguments {
+                        index,
+                        text: "{}".into(),
+                    },
+                    Event::ToolEnd { index },
+                ])
+                .unwrap();
+                out.apply(
+                    Event::ToolBegin {
+                        index,
+                        name: "lookup".into(),
+                        id: None,
+                    },
+                    &scope,
+                )
+                .unwrap();
+                out.apply(
+                    Event::ToolArguments {
+                        index,
+                        text: "{}".into(),
+                    },
+                    &scope,
+                )
+                .unwrap();
+                out.apply(Event::ToolEnd { index }, &scope).unwrap();
+            }
+            acc.finish().unwrap();
+            out.finish().unwrap();
+            let acc_calls = acc.message()["tool_calls"].as_array().unwrap().clone();
+            assert_eq!(acc_calls.len(), 128);
+            assert_eq!(out.blocks.len(), 128);
+            for index in 0..128 {
+                let acc_id = acc_calls[index]["id"].as_str().unwrap();
+                let Block::Tool { id: out_id, .. } = &out.blocks[index] else {
+                    panic!("expected tool block");
+                };
+                assert_eq!(acc_id, out_id);
+                assert_synthesized_tool_call_id(acc_id);
+                assert_eq!(acc_id, synthesize_tool_call_id(&scope, index));
+                assert!(seen.insert(acc_id.to_owned()));
+            }
+        }
+
+        // Length-delimited hashing prevents suffix-concatenation collisions.
+        assert_ne!(
+            synthesize_tool_call_id("scope_1", 23),
+            synthesize_tool_call_id("scope_12", 3)
+        );
+        assert_ne!(
+            synthesize_tool_call_id("a", 10),
+            synthesize_tool_call_id("a1", 0)
+        );
+
+        // Explicit model-supplied tool-call IDs are preserved unchanged.
+        let explicit = "explicit_provider_id_42";
+        let mut acc = Accumulator::new(format!("chatcmpl-{run_a}-100000_0"));
+        let deltas = acc
+            .apply(vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some(explicit.into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ])
+            .unwrap();
+        assert_eq!(deltas[0]["tool_calls"][0]["id"], explicit);
+        assert_eq!(acc.message()["tool_calls"][0]["id"], explicit);
+
+        let mut out = ResponseOutput::default();
+        out.apply(
+            Event::ToolBegin {
+                index: 0,
+                name: "lookup".into(),
+                id: Some(explicit.into()),
+            },
+            &format!("resp-{run_a}-100000"),
+        )
+        .unwrap();
+        let Block::Tool { id, .. } = &out.blocks[0] else {
+            panic!("expected tool block");
+        };
+        assert_eq!(id, explicit);
+    }
+
+    #[test]
+    fn response_output_rejects_invalid_tool_begin_and_unclosed_close_without_partial_mutation() {
+        let req_id = "resp-0123456789abcdef-100000";
+
+        // Rejecting empty and duplicate Event::ToolBegin leaves an open Text or Reasoning block intact.
+        for reasoning in [false, true] {
+            let mut out = ResponseOutput::default();
+            let open_event = |text: &str| {
+                if reasoning {
+                    Event::Reasoning(text.into())
+                } else {
+                    Event::Content(text.into())
+                }
+            };
+            out.apply(open_event("first "), req_id).unwrap();
+            let blocks_before = out.blocks.clone();
+            let calls_before = out.calls.clone();
+            assert_eq!(out.open, Some(0));
+
+            let err = out
+                .apply(
+                    Event::ToolBegin {
+                        index: 0,
+                        name: "lookup".into(),
+                        id: Some(String::new()),
+                    },
+                    req_id,
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), "tool IDs must be unique and nonempty");
+            assert_eq!(out.open, Some(0));
+            assert_eq!(out.blocks, blocks_before);
+            assert_eq!(out.calls, calls_before);
+
+            // Original open block remains active and absorbs subsequent deltas.
+            out.apply(open_event("part"), req_id).unwrap();
+            assert_eq!(out.blocks.len(), 1);
+            assert_eq!(out.open, Some(0));
+            let expected_block = if reasoning {
+                Block::Reasoning("first part".into())
+            } else {
+                Block::Text("first part".into())
+            };
+            assert_eq!(out.blocks[0], expected_block);
+
+            // Emit one synthesized tool call, open a second text/reasoning block, then reject a duplicate ID.
+            out.apply(
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                req_id,
+            )
+            .unwrap();
+            out.apply(
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                req_id,
+            )
+            .unwrap();
+            out.apply(Event::ToolEnd { index: 0 }, req_id).unwrap();
+            let Block::Tool { id: first_id, .. } = &out.blocks[1] else {
+                panic!("expected tool block");
+            };
+            let first_id = first_id.clone();
+
+            out.apply(open_event("more "), req_id).unwrap();
+            assert_eq!(out.open, Some(2));
+            let blocks_before = out.blocks.clone();
+            let calls_before = out.calls.clone();
+
+            let err = out
+                .apply(
+                    Event::ToolBegin {
+                        index: 1,
+                        name: "lookup".into(),
+                        id: Some(first_id),
+                    },
+                    req_id,
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), "tool IDs must be unique and nonempty");
+            assert_eq!(out.open, Some(2));
+            assert_eq!(out.blocks, blocks_before);
+            assert_eq!(out.calls, calls_before);
+
+            out.apply(open_event("tail"), req_id).unwrap();
+            assert_eq!(out.blocks.len(), 3);
+            assert_eq!(out.open, Some(2));
+            let expected_tail = if reasoning {
+                Block::Reasoning("more tail".into())
+            } else {
+                Block::Text("more tail".into())
+            };
+            assert_eq!(out.blocks[2], expected_tail);
+        }
+
+        // Accumulator also rejects empty and duplicate IDs without mutating calls.
+        let mut acc = Accumulator::new("chatcmpl-0123456789abcdef-100000_0".into());
+        assert!(
+            acc.apply(vec![Event::ToolBegin {
+                index: 0,
+                name: "lookup".into(),
+                id: Some(String::new()),
+            }])
+            .is_err()
+        );
+        assert!(!acc.has_tools());
+        acc.apply(vec![
+            Event::ToolBegin {
+                index: 0,
+                name: "lookup".into(),
+                id: None,
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: "{}".into(),
+            },
+            Event::ToolEnd { index: 0 },
+        ])
+        .unwrap();
+        let existing = acc.message()["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            acc.apply(vec![Event::ToolBegin {
+                index: 1,
+                name: "lookup".into(),
+                id: Some(existing),
+            }])
+            .is_err()
+        );
+        assert_eq!(acc.message()["tool_calls"].as_array().unwrap().len(), 1);
+
+        // ResponseOutput::finish and close on an unclosed tool block reject without clearing self.open.
+        let mut unclosed = ResponseOutput::default();
+        unclosed
+            .apply(
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: None,
+                },
+                req_id,
+            )
+            .unwrap();
+        assert_eq!(unclosed.open, Some(0));
+        let blocks_before = unclosed.blocks.clone();
+        let calls_before = unclosed.calls.clone();
+
+        let err = unclosed.finish().unwrap_err();
+        assert_eq!(err.to_string(), "incomplete emitted tool call");
+        assert_eq!(unclosed.open, Some(0));
+        assert_eq!(unclosed.blocks, blocks_before);
+        assert_eq!(unclosed.calls, calls_before);
+
+        let err = unclosed
+            .apply(Event::Content("trailing".into()), req_id)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "incomplete emitted tool call");
+        assert_eq!(unclosed.open, Some(0));
+        assert_eq!(unclosed.blocks, blocks_before);
+        assert_eq!(unclosed.calls, calls_before);
+
+        // Because self.open remained intact, completing the tool call still closes it cleanly.
+        unclosed
+            .apply(
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                req_id,
+            )
+            .unwrap();
+        unclosed
+            .apply(Event::ToolEnd { index: 0 }, req_id)
+            .unwrap();
+        assert_eq!(unclosed.open, None);
+        assert!(unclosed.finish().unwrap().is_empty());
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1301,10 +1712,11 @@ impl ResponseOutput {
             .collect()
     }
     fn close(&mut self, changes: &mut Vec<Change>) -> Result<()> {
-        if let Some(index) = self.open.take() {
+        if let Some(index) = self.open {
             if let Block::Tool { ended: false, .. } = &self.blocks[index] {
                 return Err("incomplete emitted tool call".into());
             }
+            self.open = None;
             changes.push(Change::End(index));
         }
         Ok(())
@@ -1353,16 +1765,16 @@ impl ResponseOutput {
                 if index != self.calls.len() || name.is_empty() {
                     return Err("tool calls require sequential indices and names".into());
                 }
-                self.close(&mut changes)?;
-                let id = id.unwrap_or_else(|| format!("call_{request_id}_{index}"));
+                let id = id.unwrap_or_else(|| synthesize_tool_call_id(request_id, index));
                 if id.is_empty()
                     || self
                         .blocks
                         .iter()
-                        .any(|b| matches!(b,Block::Tool{id:existing,..} if existing==&id))
+                        .any(|b| matches!(b, Block::Tool { id: existing, .. } if existing == &id))
                 {
                     return Err("tool IDs must be unique and nonempty".into());
                 }
+                self.close(&mut changes)?;
                 let i = self.blocks.len();
                 self.blocks.push(Block::Tool {
                     index,

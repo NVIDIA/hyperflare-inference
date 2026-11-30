@@ -440,7 +440,15 @@ encoders that tokenize request text as ordinary text.
 
 Model output parsers emit neutral semantic events. The ordered accumulator in
 `server/output.rs` retains text, reasoning, and tool blocks. Protocol encoders use
-the same accumulated output for buffered responses and SSE. Tool arguments are
+the same accumulated output for buffered responses and SSE. When a model output
+parser supplies no tool-call identifier, Helios synthesizes a deterministic
+37-character ASCII identifier (`call_` followed by 32 lowercase hexadecimal
+digits hashed from the request identifier—which embeds a random per-server-start
+run ID and monotonic counter—together with the choice index on Chat Completions
+and the call index). This format stays within the 40-character OpenAI Chat
+Completions maximum and the `[a-zA-Z0-9_-]+` character set accepted across Chat
+Completions, Responses, and Messages, keeping synthesized identifiers distinct
+across calls, choices, requests, server restarts, and hosts. Tool arguments are
 JSON objects, bounded to 8 MiB. The model parsers buffer tool envelopes until
 they are complete, so argument events do not imply incremental generation of an
 unfinished call. Truncated tool envelopes are omitted and the response reports
