@@ -199,7 +199,7 @@ impl TensorParallelExecutor {
         }
         if !manifest.persistent_workers.is_empty() {
             return Err(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             ));
         }
         manifest.validate()?;
@@ -878,7 +878,7 @@ pub unsafe fn serve_rank(
         return Shutdown {
             drained: true,
             error: Some(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             )),
         };
     }

@@ -1435,7 +1435,7 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
     two_workers.persistent_workers.push(second);
     assert!(two_workers.validate().is_err());
 
-    // Multi-rank execution rejects persistent workers explicitly.
+    // Multi-rank execution rejects peer-rank persistent workers explicitly.
     assert!(unsafe { threaded::ThreadedExecutor::new(value.clone(), vec![value.clone()]) }.is_err());
     assert!(unsafe { threaded::ThreadedExecutor::new(manifest(), vec![value.clone()]) }.is_err());
 

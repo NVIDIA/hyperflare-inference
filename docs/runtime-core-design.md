@@ -502,7 +502,10 @@ cooperative reductions via `ignition.runtime_patches.static_triton`, which bake
 `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`; `CLAMP_LARGEST_AXIS` and
 `UNSPECIFIED` kernels query max active blocks per SM, reduce the single largest
 grid dimension (X, Y, or Z) to fit `blocks_per_sm * available_sms`, and retry
-once (failing load if single-dimension reduction cannot fit).
+once (failing load if single-dimension reduction cannot fit). On a rank
+declaring a persistent worker, a peer-accessing cooperative kernel whose grid
+would be reduced by clamping also rejects loading so rank 0 cannot silently
+launch fewer cooperative CTAs than peer ranks.
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on

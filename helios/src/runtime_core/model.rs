@@ -152,14 +152,15 @@ fn validate_persistent_worker_topology(
     cores: &[Core],
     cluster: Option<&ClusterRank>,
 ) -> Result<()> {
-    let has_worker = cores.iter().any(|core| {
+    let unsupported = cores.iter().enumerate().any(|(rank, core)| {
         core.execution
             .as_ref()
             .is_some_and(|execution| !execution.persistent_workers.is_empty())
+            && (rank > 0 || cluster.is_some())
     });
-    if has_worker && (cores.len() > 1 || cluster.is_some()) {
+    if unsupported {
         return Err(invalid(
-            "persistent workers are only supported on single-rank cores",
+            "persistent workers are only supported on rank 0 of a local core",
         ));
     }
     Ok(())
@@ -2717,7 +2718,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn persistent_worker_topology_rejects_multi_rank_and_cluster_cores() {
+    fn persistent_worker_topology_rejects_peer_rank_and_cluster_cores() {
         let worker_core = || Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -2755,18 +2756,24 @@ mod identity_tests {
         };
 
         validate_persistent_worker_topology(&[worker_core()], None).unwrap();
+        validate_persistent_worker_topology(&[worker_core(), plain_core()], None).unwrap();
         validate_persistent_worker_topology(&[plain_core(), plain_core()], None).unwrap();
         validate_persistent_worker_topology(&[plain_core()], Some(&cluster)).unwrap();
 
         let multi_err = validate_persistent_worker_topology(&[worker_core(), worker_core()], None)
             .unwrap_err()
             .to_string();
-        assert!(multi_err.contains("single-rank"), "{multi_err}");
+        assert!(multi_err.contains("rank 0 of a local core"), "{multi_err}");
+
+        let peer_err = validate_persistent_worker_topology(&[plain_core(), worker_core()], None)
+            .unwrap_err()
+            .to_string();
+        assert!(peer_err.contains("rank 0 of a local core"), "{peer_err}");
 
         let cluster_err = validate_persistent_worker_topology(&[worker_core()], Some(&cluster))
             .unwrap_err()
             .to_string();
-        assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+        assert!(cluster_err.contains("rank 0 of a local core"), "{cluster_err}");
     }
 
     #[test]
