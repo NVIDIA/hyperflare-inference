@@ -17,26 +17,16 @@ from triton.runtime import build
 from ignition.runtime_patches import triton as patch
 
 
-def _module(clean):
-    source = Path(build.__file__).read_text()
-    if clean:
-        source = source.replace(
-            '    from platform import machine, system\n'
-            '    from struct import calcsize\n'
-            '    return ",".join([machine(), system(), f"{calcsize(\'P\') * 8}bit"])',
-            '    from platform import machine, system, architecture\n'
-            '    return ",".join([machine(), system(), *architecture()])',
-        )
+def _module():
     module = ModuleType("triton.runtime._test_build")
     module.__package__ = "triton.runtime"
-    exec(compile(source, build.__file__, "exec"), module.__dict__)
+    exec(compile(Path(build.__file__).read_text(), build.__file__, "exec"), module.__dict__)
     return module
 
 
-@pytest.mark.parametrize("clean", [False, True])
 @pytest.mark.parametrize("width", [4, 8])
-def test_host_identity_is_cached_without_subprocess(monkeypatch, clean, width):
-    module = _module(clean)
+def test_host_identity_is_cached_without_subprocess(monkeypatch, width):
+    module = _module()
     patch.platform_key.cache_clear()
     module.platform_key = patch.platform_key
     calls = []
@@ -59,9 +49,8 @@ def test_host_identity_is_cached_without_subprocess(monkeypatch, clean, width):
     patch.platform_key.cache_clear()
 
 
-@pytest.mark.parametrize("clean", [False, True])
-def test_helper_cache_uses_pointer_width_identity(monkeypatch, clean):
-    module = _module(clean)
+def test_helper_cache_uses_pointer_width_identity(monkeypatch):
+    module = _module()
     patch.platform_key.cache_clear()
     module.platform_key = patch.platform_key
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
@@ -90,17 +79,15 @@ def test_replacements_points_to_live_helper_module():
     assert patch.replacements() == ((build, "platform_key", patch.platform_key),)
 
 
-def test_replaces_clean_architecture_probe_and_preserves_patched_key(monkeypatch):
-    clean = _module(True)
-    patched = _module(False)
+def test_replaces_stock_architecture_probe_with_pointer_width_key(monkeypatch):
+    module = _module()
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     calcsize = struct.calcsize
     monkeypatch.setattr(struct, "calcsize", lambda value: 8 if value == "P" else calcsize(value))
     monkeypatch.setattr(platform, "architecture", lambda: ("64bit", "ELF"))
-    assert clean.platform_key() == "x86_64,Linux,64bit,ELF"
-    expected = patched.platform_key()
+    assert module.platform_key() == "x86_64,Linux,64bit,ELF"
     patch.platform_key.cache_clear()
-    clean.platform_key = patch.platform_key
-    assert clean.platform_key() == expected == "x86_64,Linux,64bit"
+    module.platform_key = patch.platform_key
+    assert module.platform_key() == "x86_64,Linux,64bit"
     patch.platform_key.cache_clear()

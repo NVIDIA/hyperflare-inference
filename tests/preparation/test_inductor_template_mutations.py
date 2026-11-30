@@ -12,8 +12,11 @@ from ignition.runtime_patches import scheduler as patches
 
 
 def _clean_replace_node(function):
-    from inspect import getsource
+    from inspect import getsource, unwrap
     from textwrap import dedent
+
+    # Earlier tests may install the runtime patches process-wide; unwrap recovers the stock method.
+    function = unwrap(function)
 
     applied = """    # Rebuild unmet dependencies after renaming inputs to their mutation outputs.
     # Initial pruning treats the original graph inputs as already available.
