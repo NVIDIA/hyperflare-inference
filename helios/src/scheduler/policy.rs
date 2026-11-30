@@ -19,6 +19,9 @@ pub struct PolicyConfig {
     pub decode_age_price: f64,
     pub terminal_value: f64,
     pub terminal_age_price: f64,
+    /// Linear cost coefficient for the wait of a request that has not produced
+    /// output while another request is decoding; zero disables the term.
+    pub first_output_age_price: f64,
     pub adaptation_ms: f64,
     pub estimate_ttl_ns: u64,
     pub adaptive_verification_alpha: f64,
@@ -35,6 +38,7 @@ impl Default for PolicyConfig {
             decode_age_price: 0.1,
             terminal_value: 256.0,
             terminal_age_price: 1.0,
+            first_output_age_price: 0.0,
             adaptation_ms: 100.0,
             estimate_ttl_ns: 30_000_000_000,
             checkpoint_extra_work_fraction: 0.05,
@@ -46,9 +50,14 @@ impl Default for PolicyConfig {
 
 impl PolicyConfig {
     /// Prefer token throughput with token-service fairness, without pricing
-    /// the frequency of output bursts or their age separately.
+    /// the frequency of output bursts, their age, or the wait for first output.
     pub fn throughput() -> Self {
-        Self { delivery_fairness: 0.0, decode_age_price: 0.0, ..Self::default() }
+        Self {
+            delivery_fairness: 0.0,
+            decode_age_price: 0.0,
+            first_output_age_price: 0.0,
+            ..Self::default()
+        }
     }
 }
 
@@ -56,7 +65,14 @@ impl PolicyConfig {
 pub struct RequestAccounting {
     pub arrival_ns: u64,
     pub last_progress_ns: u64,
+    /// Start of the wait for first output; preserved across armed checkpoint
+    /// cuts that split a single-graph prefill so the post-cut snapshot and tail
+    /// do not restart their wait from zero.
+    pub first_output_wait_ns: u64,
     pub last_output_ns: Option<u64>,
+    /// When the response last published output under an earlier admission of the
+    /// same request, for a request readmitted after preemption.
+    pub readmitted_output_ns: Option<u64>,
     pub terminal_since_ns: Option<u64>,
     pub last_output_fence: Option<Fence>,
     pub published_deliveries: u64,
@@ -73,6 +89,14 @@ impl RequestAccounting {
         if prefill != 0 || output != 0 {
             self.last_progress_ns = now;
         }
+    }
+
+    /// Start of the wait for first output: arrival or the last prompt progress
+    /// that reset the wait clock, whichever is later. A readmitted request does
+    /// not wait from before the last output its response published.
+    pub(crate) fn first_output_wait_start_ns(&self) -> u64 {
+        self.first_output_wait_ns
+            .max(self.readmitted_output_ns.unwrap_or(0))
     }
 }
 
@@ -225,6 +249,7 @@ impl RequestScheduler {
                 policy.decode_age_price,
                 policy.terminal_value,
                 policy.terminal_age_price,
+                policy.first_output_age_price,
                 policy.coalescing_horizon_tokens,
             ]
             .into_iter()
@@ -246,14 +271,27 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub fn set_arrival(&mut self, handle: RequestHandle, arrival_ns: u64) -> Result<()> {
+    /// Assigns the request's arrival time. `readmitted_output_ns` is when the response
+    /// last published output before a readmission, absent for a first admission.
+    pub fn set_arrival(
+        &mut self,
+        handle: RequestHandle,
+        arrival_ns: u64,
+        readmitted_output_ns: Option<u64>,
+    ) -> Result<()> {
         let request = self.request(handle)?;
-        if arrival_ns > self.now_ns || request.last_use != Fence(0) {
+        if arrival_ns > self.now_ns
+            || readmitted_output_ns.is_some_and(|published| published > self.now_ns)
+            || request.last_use != Fence(0)
+        {
             return Err("arrival must precede admission and be assigned before dispatch".into());
         }
         let request = self.slots[handle.slot as usize].request.as_mut().unwrap();
         request.accounting.arrival_ns = arrival_ns;
         request.accounting.last_progress_ns = arrival_ns;
+        request.accounting.readmitted_output_ns = readmitted_output_ns;
+        request.accounting.first_output_wait_ns =
+            arrival_ns.max(readmitted_output_ns.unwrap_or(0));
         Ok(())
     }
 
@@ -284,6 +322,7 @@ impl RequestScheduler {
         RequestAccounting {
             arrival_ns: self.now_ns,
             last_progress_ns: self.now_ns,
+            first_output_wait_ns: self.now_ns,
             ..Default::default()
         }
     }
@@ -630,6 +669,9 @@ impl RequestScheduler {
             .max(self.policy.decode_age_price.ln())
             .max(self.policy.terminal_value.ln())
             .max(self.policy.terminal_age_price.ln());
+        // Streams holding a decode delivery clock, those among them in the generation
+        // family, and requests whose prompt has not produced output.
+        let (mut delivering, mut generating, mut awaiting) = (0usize, 0usize, 0u64);
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
                 .request
@@ -649,6 +691,9 @@ impl RequestScheduler {
                     values[slot].age_price = self.policy.terminal_age_price;
                 }
                 continue;
+            }
+            if r.consumed_tokens < r.prompt_tokens as u64 {
+                awaiting |= 1 << slot;
             }
             let service = self.projected_service(r);
             if let Some(rate) = tokens {
@@ -678,11 +723,52 @@ impl RequestScheduler {
                     .unwrap_or_else(|| r.accounting.last_output_ns.unwrap_or(r.accounting.last_progress_ns));
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns)
                     .saturating_sub(last_delivery) as f64 / 1e6;
+                delivering += 1;
+                generating += usize::from(r.phase == RequestPhase::Decode);
             }
             scale = scale
                 .max(token_log[slot])
                 .max(delivery_log[slot])
                 .max(coalesce_log[slot]);
+        }
+        // Waiting for first output is priced only against a decoding stream. Without
+        // one the term is absent from the values and from the common scale, so it
+        // cannot change a decision among prompts alone.
+        if self.policy.first_output_age_price > 0.0 && delivering > 0 && awaiting != 0 {
+            let waiting = awaiting.count_ones() as usize;
+            for slot in bits(awaiting) {
+                let request = self.slots[slot].request.as_ref().unwrap();
+                let Some(reference) = self.first_output_reference_ms(
+                    request,
+                    delivering + waiting,
+                    generating + waiting,
+                ) else {
+                    continue;
+                };
+                values[slot].first_output_age_price = self.policy.first_output_age_price;
+                values[slot].first_output_reference_ms = reference;
+                // A pipelined nonterminal prefill submission resets first_output_wait_ns
+                // when it finishes, so project the wait clock from its expected finish.
+                let last_wait = self
+                    .submissions
+                    .values()
+                    .filter(|submission| {
+                        submission.kind.is_prefill()
+                            && submission
+                                .lanes
+                                .iter()
+                                .any(|lane| lane.request == request.handle)
+                    })
+                    .map(|submission| submission.expected_finish_ns)
+                    .max()
+                    .unwrap_or_else(|| request.accounting.first_output_wait_start_ns());
+                values[slot].first_output_age_ms = self
+                    .now_ns
+                    .saturating_add(window_ns)
+                    .saturating_sub(last_wait) as f64
+                    / 1e6;
+                scale = scale.max(self.policy.first_output_age_price.ln());
+            }
         }
         let unit = (-scale).exp();
         let mut age_price = 0.0;
@@ -694,6 +780,9 @@ impl RequestScheduler {
             value.delivery = (delivery_log[slot] - scale).exp();
             value.terminal *= unit;
             value.age_price *= unit;
+            // The first-output price credits served lanes only. It stays out of the
+            // common waiting cost, which would shorten every prefill chunk.
+            value.first_output_age_price *= unit;
             age_price += value.age_price;
         }
         (values, age_price, scale)
@@ -814,6 +903,19 @@ impl RequestScheduler {
             let ms = duration_ns as f64 / 1e6;
             return value.finish(ms, ms);
         }
+        self.prerequisite_progress(r, kind, duration_ns, value)
+            + self.first_output_value(r, None, kind, 0, 0, duration_ns, value)
+    }
+
+    /// Value of the progress a prerequisite enables, discounted by the further time
+    /// to that progress.
+    fn prerequisite_progress(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        duration_ns: u64,
+        value: LaneValue,
+    ) -> f64 {
         let Some((mut following, work)) = self.next_progress(r, value) else {
             return 0.0;
         };
@@ -853,6 +955,103 @@ impl RequestScheduler {
             following = following.saturating_add(cost);
         }
         work * duration_ns as f64 / duration_ns.saturating_add(following) as f64
+    }
+
+    /// Age value a graph earns for a request waiting for its first output. `kind` is
+    /// the request's role in the graph, `capacity` is the pure prefill capacity (0
+    /// for mixed or non-prefill graphs), and `work` is the prompt tokens it consumes
+    /// there. `after` names a prerequisite graph that serves the request earlier in
+    /// the same horizon, so `duration_ns` covers both graphs.
+    fn first_output_value(
+        &self,
+        r: &LiveRequest,
+        after: Option<GraphKind>,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+        duration_ns: u64,
+        value: LaneValue,
+    ) -> f64 {
+        if value.first_output_age_price == 0.0 || duration_ns == 0 {
+            return 0.0;
+        }
+        self.first_output_remaining_ns_for(r, after, kind, capacity, work)
+            .map_or(0.0, |remaining| {
+                value.first_output(duration_ns as f64 / 1e6, remaining as f64 / 1e6)
+            })
+    }
+
+    /// Estimated exclusive time between the end of a graph and the request's first
+    /// output: the rest of the prompt with its checkpoint snapshots, the active
+    /// window's remaining vision graphs, and the snapshot, restore, and vision graphs
+    /// of each later conditioned window. `after` is a prerequisite that has served
+    /// the request before the graph starts. `None` when a needed graph is
+    /// unmeasured, so that no duration is invented.
+    #[cfg(test)]
+    pub(super) fn first_output_remaining_ns(
+        &self,
+        r: &LiveRequest,
+        after: Option<GraphKind>,
+        kind: GraphKind,
+        work: usize,
+    ) -> Option<u64> {
+        self.first_output_remaining_ns_for(r, after, kind, 0, work)
+    }
+
+    pub(super) fn first_output_remaining_ns_for(
+        &self,
+        r: &LiveRequest,
+        after: Option<GraphKind>,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+    ) -> Option<u64> {
+        let through = Self::prefill_cursor(r) + work;
+        let deferred_after = match kind {
+            GraphKind::TerminalPrefill => false,
+            GraphKind::Prefill => {
+                r.deferred_prefill || self.is_non_terminal_prefill(kind, capacity)
+            }
+            _ => r.deferred_prefill,
+        };
+        let mut remaining =
+            self.remaining_prompt_ns(r, through, kind.is_prefill(), deferred_after)?;
+        let vision = |patches: usize| {
+            self.capabilities
+                .vision
+                .patch_capacities
+                .iter()
+                .filter(|capacity| **capacity >= patches)
+                .filter_map(|capacity| self.costs.duration(GraphKind::Vision, 1, *capacity))
+                .filter(|nanos| *nanos > 0)
+                .min()
+        };
+        // The graph, or the prerequisite before it, executes the first image.
+        let executed = kind == GraphKind::Vision || after == Some(GraphKind::Vision);
+        for patches in r.vision_patches.iter().skip(usize::from(executed)) {
+            remaining = remaining.checked_add(vision(*patches)?)?;
+        }
+        // A later window starts after the snapshot of the state consumed so far and
+        // its restore. The first of those snapshots is the graph itself when the
+        // request is at its window boundary.
+        let mut snapshots = r.conditioned_windows.len().saturating_sub(1) as u64;
+        if snapshots > 0 {
+            let restore = self.measured_batch_duration(GraphKind::Restore)?;
+            remaining = remaining.checked_add(restore.checked_mul(snapshots)?)?;
+            for window in r.conditioned_windows.iter().skip(1) {
+                for patches in &window.patches {
+                    remaining = remaining.checked_add(vision(*patches)?)?;
+                }
+            }
+            if kind == GraphKind::Snapshot && r.following_conditioned_window().is_some() {
+                snapshots -= 1;
+            }
+            if snapshots > 0 {
+                let copy = self.measured_batch_duration(GraphKind::Snapshot)?;
+                remaining = remaining.checked_add(copy.checked_mul(snapshots)?)?;
+            }
+        }
+        Some(remaining)
     }
 
     fn following_kind(&self, r: &LiveRequest, kind: GraphKind) -> Option<GraphKind> {
@@ -960,8 +1159,16 @@ impl RequestScheduler {
                         ns.saturating_add(duration_ns)
                     };
                     let total_ms = horizon as f64 / 1e6;
-                    let mut value =
-                        self.lane_value_for_tokens(request, following, work, horizon, values[slot]);
+                    let mut value = self.lane_value_for_tokens_within(
+                        request,
+                        Some(kind),
+                        following,
+                        width,
+                        work,
+                        0,
+                        horizon,
+                        values[slot],
+                    );
                     let mut selected = 1u64 << slot;
                     if capacity > 1 {
                         let mut finishing = [(0usize, 0.0); REQUEST_LANES];
@@ -1064,7 +1271,16 @@ impl RequestScheduler {
                 let preceding = if horizon == 0 { 0 } else { duration_ns };
                 let offer = (
                     slot,
-                    self.lane_value_within(request, role, extent, preceding, horizon, values[slot]),
+                    self.lane_value_for_tokens_within(
+                        request,
+                        promoted.then_some(kind),
+                        role,
+                        if mixed { 0 } else { extent },
+                        self.lane_tokens(request, role, extent),
+                        preceding,
+                        horizon,
+                        values[slot],
+                    ),
                 );
                 if mixed && role == GraphKind::Prefill {
                     let best = &mut prompts[usize::from(promoted)];
@@ -1177,24 +1393,14 @@ impl RequestScheduler {
         duration_ns: u64,
         value: LaneValue,
     ) -> f64 {
-        self.lane_value_within(r, kind, capacity, 0, duration_ns, value)
-    }
-
-    fn lane_value_within(
-        &self,
-        r: &LiveRequest,
-        kind: GraphKind,
-        capacity: usize,
-        preceding_ns: u64,
-        horizon_ns: u64,
-        value: LaneValue,
-    ) -> f64 {
         self.lane_value_for_tokens_within(
             r,
+            None,
             kind,
+            capacity,
             self.lane_tokens(r, kind, capacity),
-            preceding_ns,
-            horizon_ns,
+            0,
+            duration_ns,
             value,
         )
     }
@@ -1202,28 +1408,36 @@ impl RequestScheduler {
     fn lane_value_for_tokens(
         &self,
         r: &LiveRequest,
+        after: Option<GraphKind>,
         kind: GraphKind,
+        capacity: usize,
         tokens: usize,
         duration_ns: u64,
         value: LaneValue,
     ) -> f64 {
-        self.lane_value_for_tokens_within(r, kind, tokens, 0, duration_ns, value)
+        self.lane_value_for_tokens_within(r, after, kind, capacity, tokens, 0, duration_ns, value)
     }
 
+    /// `after` names the prerequisite that serves the request before this graph in a
+    /// two-graph sequence.
     fn lane_value_for_tokens_within(
         &self,
         r: &LiveRequest,
+        after: Option<GraphKind>,
         kind: GraphKind,
+        capacity: usize,
         tokens: usize,
         preceding_ns: u64,
         horizon_ns: u64,
         value: LaneValue,
     ) -> f64 {
         match kind {
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => value.prefill(
-                tokens,
-                r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
-            ),
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                value.prefill(
+                    tokens,
+                    r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
+                ) + self.first_output_value(r, after, kind, capacity, tokens, horizon_ns, value)
+            }
             GraphKind::Decode | GraphKind::Speculative => value.decode_within(
                 self.expected_speculative_tokens(r, tokens),
                 preceding_ns as f64 / 1e6,
@@ -1270,7 +1484,15 @@ impl RequestScheduler {
                     continue;
                 }
                 let slot_ns = predictor.map_or(0, |p| p.predict(work, r.scheduled_consumed));
-                let expected = self.lane_value_for_tokens(r, kind, work, slot_ns, values[slot]);
+                let expected = self.lane_value_for_tokens(
+                    r,
+                    None,
+                    kind,
+                    capacity,
+                    work,
+                    slot_ns,
+                    values[slot],
+                );
                 let rate = ValueRate::new(slot_ns, expected, age_price);
                 if winner.is_none_or(|(best_slot, _, _, best_rate)| {
                     match rate.compare(best_rate) {
@@ -1340,16 +1562,35 @@ impl RequestScheduler {
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained
             });
-        let (selected, rate) = self
-            .continuation_candidate(
-                kind,
-                batch,
-                duration_ns,
-                &offers[..count],
-                values,
-                age_price,
-            )
-            .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
+        let standalone = ValueRate::new(duration_ns, expected, age_price);
+        // A sequence serves only requests whose next graph is inference. A request
+        // that earns a first-output age value here and needs a further prerequisite
+        // earns it in the standalone cohort alone, so that cohort competes with the
+        // sequence instead of yielding to it.
+        let waits_behind_sequence = || {
+            bits(selected).any(|slot| {
+                let r = self.slots[slot].request.as_ref().unwrap();
+                !terminal_cleanup(r)
+                    && self.following_kind(r, kind).is_none()
+                    && self.first_output_value(r, None, kind, 0, 0, duration_ns, values[slot]) > 0.0
+            })
+        };
+        let (selected, rate) = match self.continuation_candidate(
+            kind,
+            batch,
+            duration_ns,
+            &offers[..count],
+            values,
+            age_price,
+        ) {
+            Some((_, sequence))
+                if standalone.compare(sequence).is_gt() && waits_behind_sequence() =>
+            {
+                (selected, standalone)
+            }
+            Some(sequence) => sequence,
+            None => (selected, standalone),
+        };
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
@@ -1465,10 +1706,14 @@ impl RequestScheduler {
                         }) {
                             continue;
                         }
-                        let value = self.lane_value(
+                        // Mixed graphs never set deferred_prefill at dispatch, so pass 0
+                        // rather than the mixed prompt capacity for deferred projection.
+                        let value = self.lane_value_for_tokens(
                             r,
+                            None,
                             GraphKind::Prefill,
-                            prefill,
+                            0,
+                            self.lane_tokens(r, GraphKind::Prefill, prefill),
                             duration_ns,
                             values[slot],
                         );
@@ -1688,7 +1933,16 @@ impl RequestScheduler {
         candidate.feedback = !kind.pipelines();
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
-        let mut expected = self.lane_value_for_tokens(request, kind, work, duration_ns, values[slot]);
+        let prefill_cap = if mixed { 0 } else { candidate.capacity };
+        let mut expected = self.lane_value_for_tokens(
+            request,
+            None,
+            kind,
+            prefill_cap,
+            work,
+            duration_ns,
+            values[slot],
+        );
         if mixed {
             let decode = if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative };
             expected += bits(candidate.mask & !(1 << slot)).map(|slot| {

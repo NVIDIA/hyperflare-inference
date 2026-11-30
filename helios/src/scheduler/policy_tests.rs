@@ -13,6 +13,9 @@ const MS: u64 = 1_000_000;
 #[path = "planning_tests.rs"]
 mod planning_tests;
 
+#[path = "first_output_tests.rs"]
+mod first_output_tests;
+
 #[test]
 fn padding_pruning_keeps_three_requests_on_batch_four_and_two_requests_on_batch_two() {
     let mut s = engine(8, false);
@@ -171,7 +174,7 @@ fn completion_records(
             continue;
         };
         let count = match kind {
-            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
                 usize::from(r.consumed_tokens + lane.tokens as u64 == r.prompt_tokens as u64)
             }
             GraphKind::Resume | GraphKind::Decode => 1,
@@ -202,7 +205,7 @@ fn completion_records(
             tokens[..count].fill(99);
             record.vector = Some(TokenVector {
                 emitted_count: count as i64,
-                offered_drafts: (plan.token_capacity - 1) as i64,
+                offered_drafts: (lane.tokens.min(plan.token_capacity) - 1) as i64,
                 accepted_drafts: (count - 1) as i64,
                 verification_width: plan.token_capacity as i64,
                 draft_cache_consumed: -1,
@@ -1850,6 +1853,14 @@ fn invalid_utility_configuration_is_rejected_before_admission() {
         },
         PolicyConfig {
             terminal_value: f64::INFINITY,
+            ..Default::default()
+        },
+        PolicyConfig {
+            first_output_age_price: -1.0,
+            ..Default::default()
+        },
+        PolicyConfig {
+            first_output_age_price: f64::INFINITY,
             ..Default::default()
         },
         PolicyConfig {

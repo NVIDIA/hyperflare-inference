@@ -8,7 +8,15 @@
 
 use super::*;
 
-pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
+/// Results reused within one planning scope, in which request state and costs are fixed.
+#[derive(Default)]
+pub(super) struct SelectionCache {
+    selections: HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>,
+    /// Remaining prompt time by request, prompt position, whether a cut at that
+    /// position still needs its snapshot, and whether deferred continuation state
+    /// is active upon entering that position.
+    remaining_prompt_ns: HashMap<(RequestHandle, usize, bool, bool), Option<u64>>,
+}
 
 pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
 
@@ -132,7 +140,7 @@ impl LiveRequest {
 
 impl RequestScheduler {
     pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
-        *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
+        *self.checkpoint_selections.borrow_mut() = Some(SelectionCache::default());
         PlanningScope(&self.checkpoint_selections)
     }
     pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
@@ -164,8 +172,9 @@ impl RequestScheduler {
 
     /// Each prefill capacity this request can use, with its measured non-terminal and terminal
     /// costs when known and nonzero. Selection reads the costs once instead of once per chunk of
-    /// every interval.
-    fn prefill_catalog_costs(&self, request: &LiveRequest) -> Vec<PrefillCatalogCost> {
+    /// every interval. Checkpoint budgeting lets an unmeasured ordinary or terminal graph
+    /// take the cost of its measured sibling of the same capacity; `exact` leaves it unknown.
+    fn prefill_catalog_costs(&self, request: &LiveRequest, exact: bool) -> Vec<PrefillCatalogCost> {
         let catalog = if request.prompt_logprobs {
             &self.scored_prefill_catalog
         } else {
@@ -191,11 +200,11 @@ impl RequestScheduler {
                 let terminal = if has_terminal {
                     self.costs
                         .prefill_predictor(GraphKind::TerminalPrefill, capacity)
-                        .or(prefill)
+                        .or(prefill.filter(|_| !exact))
                 } else {
                     prefill
                 };
-                let non_terminal = prefill.or(terminal);
+                let non_terminal = prefill.or(terminal.filter(|_| !exact));
                 PrefillCatalogCost {
                     capacity,
                     has_terminal,
@@ -206,12 +215,38 @@ impl RequestScheduler {
             .collect()
     }
 
+    /// `exact` keeps the estimate to graphs dispatch can run from each position: whole
+    /// strides stop where the remainder fits the largest capacity and may need terminal
+    /// prefill, a chunk ends only at `end`, whose caller splits at the request's window
+    /// ends, and a larger graph that consumes no more than a smaller one is not priced.
     fn interval_prefill_ns(
+        request: &LiveRequest,
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+        start: usize,
+        end: usize,
+        exact: bool,
+    ) -> Option<u64> {
+        let mut deferred = false;
+        Self::interval_prefill_ns_with_deferred(
+            request,
+            catalog,
+            terminal_window,
+            start,
+            end,
+            exact,
+            &mut deferred,
+        )
+    }
+
+    fn interval_prefill_ns_with_deferred(
         request: &LiveRequest,
         catalog: &[PrefillCatalogCost],
         terminal_window: usize,
         mut start: usize,
         end: usize,
+        exact: bool,
+        deferred: &mut bool,
     ) -> Option<u64> {
         let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
         let uniform = terminal_window == 0 && !has_terminal_catalog;
@@ -221,10 +256,10 @@ impl RequestScheduler {
         // span start, terminal window, or capacity crossover collapse to O(1) arithmetic.
         let constant_stride = catalog
             .iter()
-            .try_fold(None, |best, entry| {
+            .try_fold(None, |best: Option<(usize, u64, bool)>, entry| {
                 let nanos = entry.non_terminal?.full_chunk_affine().exact_constant_ns?;
-                Some(if cheaper(entry.capacity, nanos, best) {
-                    Some((entry.capacity, nanos))
+                Some(if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
+                    Some((entry.capacity, nanos, entry.has_terminal))
                 } else {
                     best
                 })
@@ -235,15 +270,19 @@ impl RequestScheduler {
             && catalog.iter().all(|entry| entry.non_terminal.is_some());
         let mut total = 0u64;
         while start < end {
-            let limit = request
-                .checkpoints
-                .window_ends
-                .iter()
-                .copied()
-                .filter(|&limit| start < limit)
-                .min()
-                .unwrap_or(end)
-                .min(end);
+            let limit = if exact {
+                end
+            } else {
+                request
+                    .checkpoints
+                    .window_ends
+                    .iter()
+                    .copied()
+                    .filter(|&limit| start < limit)
+                    .min()
+                    .unwrap_or(end)
+                    .min(end)
+            };
             if (constant_stride.is_some() || all_affine)
                 && !request
                     .prefill_spans
@@ -261,26 +300,33 @@ impl RequestScheduler {
                     // SWA tail protection window so those chunks price with `terminal_ns`.
                     bound = bound.min(end.saturating_sub(terminal_window + 1));
                 }
-                if let Some((capacity, nanos)) = constant_stride {
+                if exact && has_terminal_catalog {
+                    let largest = catalog.last().map_or(0, |entry| entry.capacity);
+                    bound = bound.min(end.saturating_sub(largest + 1));
+                }
+                if let Some((capacity, nanos, has_terminal)) = constant_stride {
                     let chunks = bound.saturating_sub(start) / capacity;
                     if chunks > 0 {
                         #[cfg(test)]
                         tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
                         total = total.checked_add(nanos.checked_mul(chunks as u64)?)?;
                         start += chunks * capacity;
+                        if exact && has_terminal {
+                            *deferred = true;
+                        }
                         continue;
                     }
                 } else if all_affine && start < bound {
-                    let mut best: Option<(usize, u64, cost::FullChunkAffine)> = None;
+                    let mut best: Option<(usize, u64, cost::FullChunkAffine, bool)> = None;
                     for entry in catalog {
                         let pred = entry.non_terminal.unwrap();
                         let aff = pred.full_chunk_affine();
                         let nanos = pred.predict(entry.capacity, start as u64);
-                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
-                            best = Some((entry.capacity, nanos, aff));
+                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _, _)| (w, n))) {
+                            best = Some((entry.capacity, nanos, aff, entry.has_terminal));
                         }
                     }
-                    if let Some((win_cap, _, win_aff)) = best {
+                    if let Some((win_cap, _, win_aff, win_has_terminal)) = best {
                         let win_inv_cap = 1.0 / win_cap as f64;
                         let win_intercept = win_aff.intercept_ns * win_inv_cap;
                         let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
@@ -325,6 +371,9 @@ impl RequestScheduler {
                             };
                             total = total.checked_add(step_ns)?;
                             start += chunks * win_cap;
+                            if exact && win_has_terminal {
+                                *deferred = true;
+                            }
                             continue;
                         }
                     }
@@ -332,15 +381,44 @@ impl RequestScheduler {
             }
             let remaining = end.saturating_sub(start);
             let step_remaining = limit.saturating_sub(start);
-            let pricing_capacity = catalog
-                .iter()
-                .map(|entry| entry.capacity)
-                .find(|&capacity| capacity >= step_remaining)
-                .or_else(|| catalog.last().map(|entry| entry.capacity));
             let terminal_only = has_terminal_catalog
                 && limit >= end
-                && catalog.last().is_some_and(|last| {
-                    let mut through = start.saturating_add(last.capacity).min(limit);
+                && if exact && *deferred {
+                    catalog
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.has_terminal)
+                        .is_some_and(|last_term| {
+                            let mut through = start.saturating_add(last_term.capacity).min(limit);
+                            if let Some(span) = request
+                                .prefill_spans
+                                .iter()
+                                .find(|span| span.start < through && through < span.end)
+                            {
+                                through = span.start;
+                            }
+                            through >= end
+                        })
+                } else {
+                    catalog.last().is_some_and(|last| {
+                        let mut through = start.saturating_add(last.capacity).min(limit);
+                        if let Some(span) = request
+                            .prefill_spans
+                            .iter()
+                            .find(|span| span.start < through && through < span.end)
+                        {
+                            through = span.start;
+                        }
+                        through >= end && remaining <= last.capacity
+                    }) && catalog
+                        .iter()
+                        .find(|entry| entry.capacity >= remaining)
+                        .is_some_and(|entry| entry.has_terminal)
+                };
+            let pricing_capacity = if exact {
+                let mut best_cap: Option<(usize, usize)> = None;
+                for entry in catalog {
+                    let mut through = start.saturating_add(entry.capacity).min(limit);
                     if let Some(span) = request
                         .prefill_spans
                         .iter()
@@ -348,13 +426,32 @@ impl RequestScheduler {
                     {
                         through = span.start;
                     }
-                    through >= end && remaining <= last.capacity
-                })
-                && catalog
+                    let work = through.saturating_sub(start);
+                    if work == 0 {
+                        continue;
+                    }
+                    let needs_terminal = through >= end
+                        || (terminal_window > 0 && end.saturating_sub(through) <= terminal_window);
+                    if !entry.has_terminal && *deferred && needs_terminal {
+                        continue;
+                    }
+                    let is_terminal = entry.has_terminal && needs_terminal;
+                    if terminal_only && !is_terminal {
+                        continue;
+                    }
+                    if best_cap.is_none_or(|(_, best_work)| work > best_work) {
+                        best_cap = Some((entry.capacity, work));
+                    }
+                }
+                best_cap.map(|(capacity, _)| capacity)
+            } else {
+                catalog
                     .iter()
-                    .find(|entry| entry.capacity >= remaining)
-                    .is_some_and(|entry| entry.has_terminal);
-            let mut best: Option<(usize, u64)> = None;
+                    .map(|entry| entry.capacity)
+                    .find(|&capacity| capacity >= step_remaining)
+                    .or_else(|| catalog.last().map(|entry| entry.capacity))
+            };
+            let mut best: Option<(usize, u64, bool, bool)> = None;
             let mut max_work = 0usize;
             for entry in catalog {
                 let mut through = start.saturating_add(entry.capacity).min(limit);
@@ -369,13 +466,22 @@ impl RequestScheduler {
                 if work == 0 {
                     continue;
                 }
-                let is_terminal = entry.has_terminal
-                    && (through >= end
-                        || (terminal_window > 0 && end.saturating_sub(through) <= terminal_window));
+                let needs_terminal = through >= end
+                    || (terminal_window > 0 && end.saturating_sub(through) <= terminal_window);
+                if exact && !entry.has_terminal && *deferred && needs_terminal {
+                    // With deferred continuation state, dispatch resolves this chunk to
+                    // TerminalPrefill, which is absent at this capacity.
+                    continue;
+                }
+                let is_terminal = entry.has_terminal && needs_terminal;
                 if terminal_only && !is_terminal {
                     continue;
                 }
                 let adds_work = work > max_work;
+                if exact && !adds_work {
+                    // Selection drops a larger graph whose extra capacity is padding.
+                    continue;
+                }
                 max_work = max_work.max(work);
                 let predictor = if is_terminal {
                     entry.terminal
@@ -392,11 +498,18 @@ impl RequestScheduler {
                     return None;
                 };
                 let nanos = predictor.predict(work, start as u64);
-                if cheaper(work, nanos, best) {
-                    best = Some((work, nanos));
+                if cheaper(work, nanos, best.map(|(w, n, _, _)| (w, n))) {
+                    best = Some((work, nanos, is_terminal, entry.has_terminal));
                 }
             }
-            let (work, nanos) = best?;
+            let (work, nanos, is_terminal, has_terminal) = best?;
+            if exact {
+                if is_terminal {
+                    *deferred = false;
+                } else if has_terminal {
+                    *deferred = true;
+                }
+            }
             start += work;
             total = total.checked_add(nanos)?;
         }
@@ -416,15 +529,132 @@ impl RequestScheduler {
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.get(&(request.handle, quote_storage)))
+            .and_then(|cache| cache.selections.get(&(request.handle, quote_storage)))
         {
             return value.clone();
         }
         let selection = self.checkpoint_selection_uncached(request, quote_storage);
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
-            cache.insert((request.handle, quote_storage), selection.clone());
+            cache
+                .selections
+                .insert((request.handle, quote_storage), selection.clone());
         }
         selection
+    }
+
+    /// Estimated exclusive time to consume the prompt from `through` to its end: the
+    /// prefill chunks between the estimated checkpoint cuts and one snapshot copy for
+    /// each cut before the prompt end. `cut_at_through` counts the snapshot of a cut
+    /// at `through`, which a prefill chunk ending there leaves to run. Only measured
+    /// durations contribute; `None` means a needed prefill or snapshot graph is
+    /// unmeasured.
+    pub(super) fn remaining_prompt_ns(
+        &self,
+        request: &LiveRequest,
+        through: usize,
+        cut_at_through: bool,
+        initial_deferred: bool,
+    ) -> Option<u64> {
+        let key = (request.handle, through, cut_at_through, initial_deferred);
+        if let Some(value) = self
+            .checkpoint_selections
+            .borrow()
+            .as_ref()
+            .and_then(|cache| cache.remaining_prompt_ns.get(&key))
+        {
+            return *value;
+        }
+        let remaining =
+            self.remaining_prompt_ns_uncached(request, through, cut_at_through, initial_deferred);
+        if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
+            cache.remaining_prompt_ns.insert(key, remaining);
+        }
+        remaining
+    }
+
+    fn remaining_prompt_ns_uncached(
+        &self,
+        request: &LiveRequest,
+        through: usize,
+        cut_at_through: bool,
+        initial_deferred: bool,
+    ) -> Option<u64> {
+        let end = request.prompt_tokens;
+        if through >= end {
+            return Some(0);
+        }
+        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+        // Exact costs: a chunk that needs an unmeasured graph has no known duration.
+        let catalog = self.prefill_catalog_costs(request, true);
+        let terminal_window = if request.prompt_logprobs {
+            0
+        } else {
+            self.terminal_prefill_window()
+        };
+        // Dispatch ends a chunk at each checkpoint cut and at the end of each of the
+        // request's conditioned windows, and resolves the chunk that reaches either
+        // as terminal. Only a cut is followed by a snapshot here; a window's
+        // snapshot is its caller's to count.
+        let mut stops: Vec<(usize, bool)> = accounting
+            .cuts
+            .iter()
+            .map(|cut| cut.endpoint)
+            .filter(|&cut| cut < end && (cut > through || (cut_at_through && cut == through)))
+            .map(|cut| (cut, true))
+            .chain(
+                request
+                    .conditioned_windows
+                    .iter()
+                    .map(|window| window.prefill_end)
+                    .filter(|&window| through < window && window < end)
+                    .map(|window| (window, false)),
+            )
+            .collect();
+        stops.sort_unstable();
+        let mut total = 0u64;
+        let mut snapshots = 0u64;
+        let mut start = through;
+        let mut deferred = initial_deferred;
+        for (stop, snapshot) in stops {
+            snapshots += u64::from(snapshot);
+            if stop > start {
+                total = total.checked_add(Self::interval_prefill_ns_with_deferred(
+                    request,
+                    &catalog,
+                    terminal_window,
+                    start,
+                    stop,
+                    true,
+                    &mut deferred,
+                )?)?;
+                start = stop;
+            }
+        }
+        total = total.checked_add(Self::interval_prefill_ns_with_deferred(
+            request,
+            &catalog,
+            terminal_window,
+            start,
+            end,
+            true,
+            &mut deferred,
+        )?)?;
+        if snapshots > 0 {
+            let copy_ns = self.measured_batch_duration(GraphKind::Snapshot)?;
+            total = total.checked_add(copy_ns.checked_mul(snapshots)?)?;
+        }
+        Some(total)
+    }
+
+    /// Shortest measured duration of a state operation across its batch capacities.
+    pub(super) fn measured_batch_duration(&self, kind: GraphKind) -> Option<u64> {
+        self.costs
+            .batches(kind)
+            .iter()
+            .copied()
+            .filter_map(|batch| self.costs.duration(kind, batch, 1))
+            .filter(|nanos| *nanos > 0)
+            .min()
     }
 
     fn anchor_split_is_zero_cost(
@@ -435,16 +665,18 @@ impl RequestScheduler {
         end: usize,
         anchor: usize,
     ) -> bool {
-        let Some(whole) = Self::interval_prefill_ns(request, catalog, terminal_window, start, end)
+        let Some(whole) =
+            Self::interval_prefill_ns(request, catalog, terminal_window, start, end, false)
         else {
             return false;
         };
         let Some(before) =
-            Self::interval_prefill_ns(request, catalog, terminal_window, start, anchor)
+            Self::interval_prefill_ns(request, catalog, terminal_window, start, anchor, false)
         else {
             return false;
         };
-        let Some(after) = Self::interval_prefill_ns(request, catalog, terminal_window, anchor, end)
+        let Some(after) =
+            Self::interval_prefill_ns(request, catalog, terminal_window, anchor, end, false)
         else {
             return false;
         };
@@ -504,7 +736,7 @@ impl RequestScheduler {
         } else {
             return Some(raw_anchor);
         };
-        let catalog = self.prefill_catalog_costs(request);
+        let catalog = self.prefill_catalog_costs(request, false);
         let terminal_window = if request.prompt_logprobs {
             0
         } else {
@@ -555,7 +787,7 @@ impl RequestScheduler {
             request.admission_reused_tokens as usize,
             request.prompt_tokens,
         ));
-        let catalog = self.prefill_catalog_costs(request);
+        let catalog = self.prefill_catalog_costs(request, false);
         let terminal_window = if request.prompt_logprobs {
             0
         } else {
@@ -568,6 +800,7 @@ impl RequestScheduler {
                 terminal_window,
                 baseline_start,
                 baseline_end,
+                false,
             );
         }
         // Under a zero extra-work budget, an interior message boundary is kept
@@ -667,6 +900,7 @@ impl RequestScheduler {
                             terminal_window,
                             left,
                             right,
+                            false,
                         );
                         between = Some(((left, right), nanos));
                         nanos
@@ -679,6 +913,7 @@ impl RequestScheduler {
                         terminal_window,
                         left,
                         endpoint,
+                        false,
                     )?;
                     let after = Self::interval_prefill_ns(
                         request,
@@ -686,6 +921,7 @@ impl RequestScheduler {
                         terminal_window,
                         endpoint,
                         right,
+                        false,
                     )?;
                     Some(before.saturating_add(after).saturating_sub(whole))
                 })
@@ -1302,7 +1538,7 @@ mod tests {
                 scheduler.request_mut(handle).unwrap().checkpoints.window_ends = windows.clone();
                 let request = scheduler.request(handle).unwrap();
                 assert_eq!(request.prefill_kind(), kind);
-                let catalog = scheduler.prefill_catalog_costs(request);
+                let catalog = scheduler.prefill_catalog_costs(request, false);
                 STRIDE_RUNS.set(0);
                 let mut unknown = 0;
                 for &(start, end) in &intervals {
@@ -1312,6 +1548,7 @@ mod tests {
                         0,
                         start,
                         end,
+                        false,
                     );
                     assert_eq!(
                         walked,
@@ -1519,7 +1756,7 @@ mod tests {
 
         // Verify exact chunk-aligned anchor split remains zero-cost under positive context slope.
         let request = scheduler.request(handles[0]).unwrap();
-        let catalog = scheduler.prefill_catalog_costs(request);
+        let catalog = scheduler.prefill_catalog_costs(request, false);
         let max_cap = *scheduler.prefill_catalog.last().unwrap();
         assert!(RequestScheduler::anchor_split_is_zero_cost(
             request,
@@ -2546,9 +2783,9 @@ mod tests {
         let handle = scheduler.admit(super::super::tests::spec(700, 3)).unwrap();
         scheduler.set_prefill_spans(handle, &[200..600]).unwrap();
         let request = scheduler.request(handle).unwrap();
-        let catalog = scheduler.prefill_catalog_costs(request);
+        let catalog = scheduler.prefill_catalog_costs(request, false);
         assert_eq!(
-            RequestScheduler::interval_prefill_ns(request, &catalog, 0, 0, 700),
+            RequestScheduler::interval_prefill_ns(request, &catalog, 0, 0, 700, false),
             Some(400_000)
         );
     }

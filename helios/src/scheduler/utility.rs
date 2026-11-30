@@ -85,9 +85,29 @@ pub(super) struct LaneValue {
     pub age_price: f64,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
+    /// Price, reference interval, and age of the wait for first output. The price
+    /// is zero unless the request has an unfinished prompt beside a decoding stream.
+    pub first_output_age_price: f64,
+    pub first_output_reference_ms: f64,
+    pub first_output_age_ms: f64,
 }
 
 impl LaneValue {
+    /// Age value of a graph of `duration_ms` that leaves `remaining_ms` of exclusive
+    /// work before the request's first output: its wait plus service over the
+    /// service it still needs. A graph of unknown duration earns none.
+    pub fn first_output(&self, duration_ms: f64, remaining_ms: f64) -> f64 {
+        debug_assert!(duration_ms >= 0.0 && remaining_ms >= 0.0);
+        if self.first_output_age_price == 0.0 || duration_ms == 0.0 {
+            return 0.0;
+        }
+        self.first_output_age_price
+            * self.first_output_reference_ms
+            * (self.first_output_age_ms + duration_ms)
+            * duration_ms
+            / (duration_ms + remaining_ms)
+    }
+
     pub fn prefill(&self, consumed: usize, first_output: bool) -> f64 {
         self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output)
     }
@@ -333,6 +353,24 @@ mod tests {
             value.decode(8.0, 30.0) - value.decode(1.0, 30.0),
             7.0 * 64.0
         );
+    }
+
+    #[test]
+    fn first_output_age_value_scales_with_wait_and_the_share_of_remaining_work() {
+        let value = LaneValue {
+            first_output_age_price: 0.5,
+            first_output_reference_ms: 30.0,
+            first_output_age_ms: 200.0,
+            ..Default::default()
+        };
+        assert_eq!(value.first_output(40.0, 0.0), 0.5 * 30.0 * 240.0);
+        assert_eq!(value.first_output(40.0, 120.0), 0.5 * 30.0 * 240.0 / 4.0);
+        assert_eq!(value.first_output(0.0, 120.0), 0.0);
+        assert_eq!(LaneValue::default().first_output(40.0, 0.0), 0.0);
+        // The rate per millisecond is wait plus service over remaining service, so a
+        // short return outranks a long prompt of the same age.
+        let rate = |duration, remaining| value.first_output(duration, remaining) / duration;
+        assert!(rate(40.0, 0.0) > rate(600.0, 5400.0));
     }
 
     #[test]

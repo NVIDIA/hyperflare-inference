@@ -160,6 +160,71 @@ impl RequestScheduler {
         references
     }
 
+    /// Delivery reference `request`, which waits for its first output, would have if
+    /// it were decoding: `clocked` streams hold a clock, and `family` of them would
+    /// share the generation graphs. The fastest measured generation graph per served
+    /// stream that can carry the request's next round sets it, so it does not depend
+    /// on the request's prompt. `None` without such a measured graph.
+    pub(super) fn first_output_reference_ms(
+        &self,
+        request: &LiveRequest,
+        clocked: usize,
+        family: usize,
+    ) -> Option<f64> {
+        let mut per_delivery_ms = f64::INFINITY;
+        let mut consider = |nanos: u64, batch: usize| {
+            if nanos > 0 {
+                per_delivery_ms =
+                    per_delivery_ms.min(nanos as f64 / 1e6 / batch.min(family) as f64);
+            }
+        };
+        if self.speculative_widths.is_empty() {
+            for &batch in self.costs.batches(GraphKind::Decode) {
+                if let Some(ns) = self.costs.duration(GraphKind::Decode, batch, 1) {
+                    consider(ns, batch);
+                }
+            }
+        } else if self.speculative_fixed_width.is_none() {
+            for &(batch, ref widths) in &self.speculative_catalog {
+                for &width in widths {
+                    if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                        consider(ns, batch);
+                    }
+                }
+            }
+        } else {
+            // Fixed-width ragged rounds allocate `length` target positions per lane,
+            // so at most `min(batch, tokens / length)` lanes of that length fit.
+            for &(batch, ref widths) in &self.speculative_catalog {
+                for &width in widths {
+                    let length = self.first_round_tokens(request, width);
+                    for shape in self.costs.packed_round_shapes().filter(|shape| {
+                        shape.batch == batch
+                            && shape.width == width
+                            && shape.drafts + 1 >= length
+                            && shape.tokens >= length
+                    }) {
+                        let feasible_batch = shape.batch.min(shape.tokens / length);
+                        if feasible_batch > 0 {
+                            consider(shape.nanos, feasible_batch);
+                        }
+                    }
+                }
+            }
+        }
+        for &(batch, width, prefill) in &self.mixed_catalog {
+            if let Some(ns) = self
+                .costs
+                .shape_duration(GraphKind::Mixed, batch, width, prefill)
+            {
+                consider(ns, batch);
+            }
+        }
+        per_delivery_ms
+            .is_finite()
+            .then(|| clocked as f64 * per_delivery_ms)
+    }
+
     /// Individually feasible service rates, in tokens and deliveries per millisecond.
     /// Unknown or expired graph times contribute no normalization evidence.
     pub(super) fn service_rates(&self, request: &LiveRequest) -> (Option<f64>, Option<f64>) {

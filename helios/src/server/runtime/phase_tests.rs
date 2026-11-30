@@ -244,6 +244,7 @@ impl Fixture {
                 observation: Some(false),
                 host_lookup: true,
                 readmitted: false,
+                last_output_ns: None,
                 prompt_score_end: 0,
                 prompt_scored: 0,
                 blocked: None,
@@ -599,6 +600,71 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
         budget_events(&mut generation),
         (vec![1, 1, 5, 4, 2, 2], vec![(1, 6, "length")], vec![])
     );
+}
+
+#[test]
+fn forced_reasoning_close_carries_its_publication_time_into_readmission() {
+    // A token stop of [1, 2] holds a final 1 as a possible stop prefix. The forced
+    // close ends that prefix, so the host publishes the held token with the close
+    // and no graph completion reports the publication. Before the 1, a 3 is
+    // published when its graph completes.
+    for samples in [vec![1], vec![3, 1]] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], samples.len() as u32);
+        incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+        incoming.prompt.stop_sequences = vec![vec![1, 2]];
+        sender.send(vec![incoming]).unwrap();
+        let mut worker = fixture.worker(receiver);
+        let _ = worker.admit().unwrap();
+        let handle = worker.active[0].as_ref().unwrap().request;
+        let mut sequence = 0;
+        let mut pending = samples.iter().copied();
+        let mut graph_published;
+        let before_close = loop {
+            let step = worker.plan().unwrap().0.expect("budget pass must progress");
+            sequence += 1;
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+            let lane = &step.lanes[0];
+            let live = worker.scheduler.request(lane.request).unwrap();
+            let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind == GraphKind::Prefill
+                    && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+            let token = generates.then(|| pending.next().expect("unexpected generation"));
+            let frame = completion(&worker, &step, sequence, token);
+            worker.complete(step.kind, frame).unwrap();
+            graph_published = worker
+                .scheduler
+                .request(handle)
+                .unwrap()
+                .accounting()
+                .last_output_ns;
+            let before = super::super::observation::monotonic_ns();
+            worker.publish().unwrap();
+            if !worker.parked.is_empty() {
+                break before;
+            }
+            assert!(sequence < 40, "the budget pass did not park the request");
+        };
+        assert_eq!(graph_published.is_some(), samples.len() == 2);
+        let (tokens, finished, _) = budget_events(&mut generation);
+        assert_eq!(tokens, [samples.clone(), vec![4]].concat());
+        assert!(finished.is_empty());
+        let (incoming, _) = worker.parked.front().unwrap();
+        assert_eq!(incoming.prompt.max_new_tokens, 2);
+        // The continuation does not wait from before the output the close published.
+        assert!(
+            incoming
+                .last_output_ns
+                .is_some_and(|published| published >= before_close),
+            "samples={samples:?} last_output_ns={:?} graph={graph_published:?} close>={before_close}",
+            incoming.last_output_ns,
+        );
+        let _ = worker.admit().unwrap();
+        let readmitted = worker.active[0].as_ref().unwrap().request;
+        let accounting = worker.scheduler.request(readmitted).unwrap().accounting();
+        assert!(accounting.first_output_wait_start_ns() >= before_close);
+    }
 }
 
 #[test]
@@ -3932,6 +3998,11 @@ fn exercise_text_preemption(
     assert!(worker.scheduler.stats().preemptions > 0);
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
+    let arrival_ns = incoming.arrival_ns;
+    let published_ns = incoming
+        .last_output_ns
+        .expect("the parked request published output");
+    assert!(published_ns > arrival_ns);
     assert_eq!(
         incoming
             .prompt
@@ -3995,6 +4066,11 @@ fn exercise_text_preemption(
     assert!(worker.parked.is_empty());
     let resumed = worker.active.iter().flatten().next().unwrap().request;
     let live = worker.scheduler.request(resumed).unwrap();
+    // The readmitted request keeps its arrival time, and its wait for output starts
+    // at the last output it published.
+    assert_eq!(live.accounting().arrival_ns, arrival_ns);
+    assert_eq!(live.accounting().readmitted_output_ns, Some(published_ns));
+    assert_eq!(live.accounting().first_output_wait_start_ns(), published_ns);
     let resumed_accounting = live.checkpoint_accounting();
     assert_eq!(resumed_accounting.demand_epoch, checkpoint_accounting.demand_epoch);
     assert_eq!(resumed_accounting.initial_prefill_ns, checkpoint_accounting.initial_prefill_ns);

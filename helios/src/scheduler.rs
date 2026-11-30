@@ -2667,6 +2667,16 @@ impl RequestScheduler {
         let mut boundaries = Vec::new();
         let mut captures = Vec::new();
         let mut window_snapshots = Vec::new();
+        let max_scored_prefill_capacity = self.scored_prefill_catalog.last().copied().unwrap_or(0) as u64;
+        let max_ordinary_prefill_capacity = if !self.terminal_prefill_catalog.is_empty() {
+            self.terminal_prefill_catalog
+                .last()
+                .copied()
+                .unwrap_or(0)
+                .max(self.terminal_prefill_window())
+        } else {
+            self.prefill_catalog.last().copied().unwrap_or(0)
+        } as u64;
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
             let Ok(request) = self.request_mut(lane.request) else {
@@ -2752,8 +2762,25 @@ impl RequestScheduler {
                 0
             };
             let output = (record.generated_tokens - request.generated_tokens as i64) as u32;
+            let single_step_prefill_capacity = if request.prompt_logprobs {
+                max_scored_prefill_capacity
+            } else {
+                max_ordinary_prefill_capacity
+            };
             if record.status != 3 {
+                let remaining = (request.prompt_tokens as u64)
+                    .saturating_sub(record.consumed_tokens as u64);
+                let preserve_cut_tail = prefill > 0
+                    && remaining > 0
+                    && request.prefill_limit() == request.prompt_tokens
+                    && request
+                        .checkpoint_capture
+                        .is_some_and(|capture| capture.endpoint == record.consumed_tokens as u64)
+                    && prefill.saturating_add(remaining) <= single_step_prefill_capacity;
                 request.accounting.credit(prefill, output, now_ns);
+                if (prefill != 0 || output != 0) && !preserve_cut_tail {
+                    request.accounting.first_output_wait_ns = now_ns;
+                }
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
             }
             if kind == GraphKind::TerminalPrefill && record.status != 3 {

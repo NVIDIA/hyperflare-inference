@@ -585,11 +585,27 @@ impl RequestScheduler {
     }
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
+        self.round_duration(batch, width, self.speculative_tokens(request, width))
+    }
+
+    /// Logical verification length of a prefilling request's first generation
+    /// round after its prompt completes (which emits one token). Independent of
+    /// any queued nonterminal prefill frame.
+    pub(super) fn first_round_tokens(&self, request: &LiveRequest, width: usize) -> usize {
+        let context = self
+            .limits
+            .max_sequence_tokens
+            .saturating_sub(request.prompt_tokens);
+        let output = (request.max_new_tokens - request.generated_tokens).saturating_sub(1) as usize;
+        let proposal = if request.grammar_constrained { 1 } else { width };
+        width.min(context).min(output).min(proposal).max(1)
+    }
+
+    fn round_duration(&self, batch: usize, width: usize, length: usize) -> Option<u64> {
         if self.speculative_fixed_width.is_none() {
             // The full B x W graph is among the rounds this table minimizes over.
             return self.costs.packed_round_duration(batch, width);
         }
-        let length = self.speculative_tokens(request, width);
         self.costs.packed_round_shapes().filter(|shape| shape.batch == batch && shape.width == width
             && shape.drafts + 1 >= length && shape.tokens >= length)
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))

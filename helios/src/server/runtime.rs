@@ -196,6 +196,8 @@ struct Incoming {
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
+    /// When the response last published output before the request was parked.
+    last_output_ns: Option<u64>,
     prompt_score_end: usize,
     prompt_scored: usize,
     /// Retry capacity admission only after the scheduler's resources change.
@@ -969,6 +971,7 @@ impl ModelRuntime {
                 observation,
                 host_lookup: true,
                 readmitted: false,
+                last_output_ns: None,
                 blocked: None,
                 pool_lookup: None,
                 pool_lookup_started: None,
@@ -1563,7 +1566,7 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
-            self.scheduler.set_arrival(handle, incoming.arrival_ns)?;
+            self.scheduler.set_arrival(handle, incoming.arrival_ns, incoming.last_output_ns)?;
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
@@ -2238,6 +2241,7 @@ impl<'a> Worker<'a> {
                                 );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
+                            let published = request.incoming.publications.get();
                             let mut injected = Vec::new();
                             let mut abandon = false;
                             if forced {
@@ -2258,6 +2262,14 @@ impl<'a> Worker<'a> {
                                         }
                                     }
                                 }
+                            }
+                            if request.incoming.publications.get() != published {
+                                // The close published from the host: the close itself and
+                                // any tokens a stop matcher held. No graph completion carries
+                                // that publication, so the scheduler's delivery accounting is
+                                // unchanged and only a readmission sees its time.
+                                request.incoming.last_output_ns =
+                                    Some(super::observation::monotonic_ns());
                             }
                             if forced && !abandon {
                                 self.metrics
@@ -2442,6 +2454,7 @@ impl<'a> Worker<'a> {
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
+        let last_output_ns = live.accounting().last_output_ns;
         if publish_terminal {
             self.scheduler.finish(handle)?;
         } else {
@@ -2452,6 +2465,9 @@ impl<'a> Worker<'a> {
             active.reasoning = None;
         }
         let mut incoming = active.incoming;
+        // The later of this admission's last graph publication and a host publication
+        // or earlier admission's time already recorded on the response.
+        incoming.last_output_ns = last_output_ns.max(incoming.last_output_ns);
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
@@ -3566,6 +3582,7 @@ mod tests {
             observation: None,
             host_lookup: true,
             readmitted: false,
+            last_output_ns: None,
             prompt_score_end: 0,
             prompt_scored: 0,
             blocked: None,
