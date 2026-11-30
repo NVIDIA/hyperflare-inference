@@ -6429,3 +6429,171 @@ fn expensive_stale_shape_does_not_starve_smaller_stale_shapes_under_credit_refil
     // Bound P <= (0.002 / 0.998) * O + D uses the most recent refresh episode duration D.
     assert!(refresh_ns as f64 <= ordinary_ns as f64 * 0.002 / 0.998 + last_refresh_ns as f64);
 }
+
+#[test]
+fn gpu_confidence_calibration_ceiling_scales_per_step_across_depth() {
+    let mut forecasts = rounds::Forecasts::new(6);
+    let mut clamped = rounds::Forecasts::new(6);
+    for _ in 0..256 {
+        // Depth 0 ceiling is 2.0 * 1.75^0 = 2.0: 0.99 / 0.10 = 9.9 clamps to 2.0.
+        forecasts.observe_calibration(0, 0.99, 0.10);
+        // Depth 3 ceiling is 2.0 * 1.75^3 = 10.71875: 0.99 / 0.01 = 99.0 clamps to 10.71875.
+        forecasts.observe_calibration(3, 0.99, 0.01);
+        // Depth 4 ceiling is 2.0 * 1.75^4 = 18.7578125: 0.75 / 0.05 = 15.0 passes unclamped.
+        forecasts.observe_calibration(4, 0.75, 0.05);
+        // Depth 4 ceiling is 2.0 * 1.75^4 = 18.7578125: 0.99 / 0.01 = 99.0 clamps to 18.7578125.
+        clamped.observe_calibration(4, 0.99, 0.01);
+    }
+    assert!((forecasts.calibration_factor(0) - 2.0).abs() < 1e-6);
+    assert!((forecasts.calibration_factor(3) - 10.71875).abs() < 1e-6);
+    assert!((forecasts.calibration_factor(4) - 15.0).abs() < 0.25);
+    assert!((clamped.calibration_factor(4) - 18.7578125).abs() < 1e-6);
+}
+
+fn single_lane_packed_calibration_engine() -> RequestScheduler {
+    let mut s = engine(1, false);
+    s.configure_policy(PolicyConfig {
+        adaptive_verification_alpha: 0.75,
+        token_fairness: 0.0,
+        delivery_fairness: 0.0,
+        decode_age_price: 0.0,
+        ..PolicyConfig::default()
+    })
+    .unwrap();
+    let mut graphs: Vec<_> = super::tests::duration_graphs(1)
+        .into_iter()
+        .filter(|g| g.kind != GraphKind::Speculative)
+        .collect();
+    for g in &mut graphs {
+        g.estimated_duration_ns = MS;
+    }
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "speculative-b1-d0-w1".into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        handle: 100,
+        batch_capacity: 1,
+        draft_tokens: 0,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 28 * MS,
+        confidence_width: 0,
+        tuned_bindings: vec![],
+        input_bindings: vec![],
+    });
+    for (packed, nanos) in [
+        (2usize, 29_500_000u64),
+        (3, 31_200_000),
+        (4, 35_000_000),
+        (5, 37_000_000),
+        (6, 38_800_000),
+    ] {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("speculative-b1-d5-w6-p{packed}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle: 100 + packed,
+            batch_capacity: 1,
+            draft_tokens: 5,
+            token_capacity: 6,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: nanos,
+            confidence_width: 5,
+            tuned_bindings: vec![],
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 6]).unwrap();
+    s.capabilities.speculative_allocations = [2, 3, 4, 5, 6]
+        .into_iter()
+        .map(|packed| (1, 5, 6, packed, crate::execution::PrefixAllocation::Gpu))
+        .collect();
+    s
+}
+
+fn observe_single_lane_packed_round(
+    s: &mut RequestScheduler,
+    handle: RequestHandle,
+    plan: &ScheduledPlan,
+    conf_per_step: f32,
+    realized: &[f32; 5],
+) {
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(plan, fence).unwrap();
+    let mut records = completion_records(s, plan, fence, 0);
+    let remaining = plan.packed_token_capacity.saturating_sub(plan.lanes.len());
+    let offered = plan.lanes[0].tokens.saturating_sub(1).min(remaining).min(5);
+    let vec = records[handle.slot as usize].vector.as_mut().unwrap();
+    vec.verification_width = plan.token_capacity as i64;
+    vec.offered_drafts = offered as i64;
+    let slots = s.limits.request_capacity();
+    let mut surv = vec![vec![-1.0f32; 15]; slots];
+    for d in 0..offered {
+        surv[handle.slot as usize][d] = realized[d];
+    }
+    let confidence = vec![vec![conf_per_step; 15]; plan.batch_capacity];
+    let duration = plan.estimated_duration_ns().max(MS);
+    s.advance_to(s.now_ns + duration).unwrap();
+    s.complete_packed_round_with_survival(fence, &records, gpu_time(duration), &confidence, Some(&surv))
+        .unwrap();
+}
+
+#[test]
+fn gpu_confidence_multi_step_calibration_escapes_packed_three_trap_and_respects_low_depth_two_survival() {
+    // (b) High per-step acceptance (realized = [0.95..0.75]) with low per-step confidence (0.55)
+    //     calibrates deep prefix products across all 5 steps and selects Ordinary packed = 6.
+    let mut s = single_lane_packed_calibration_engine();
+    let handle = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[handle]);
+    s.refresh.acceptance_credit_ns = 0.0;
+    s.refresh.credit_ns = 0.0;
+
+    let initial = s.plan().unwrap();
+    assert_eq!(initial.origin, PlanOrigin::Ordinary);
+    assert_eq!(initial.packed_token_capacity, 3);
+    let high_realized = [0.95f32, 0.90, 0.85, 0.80, 0.75];
+    observe_single_lane_packed_round(&mut s, handle, &initial, 0.55, &high_realized);
+
+    for _ in 0..48 {
+        s.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+        let plan = s.plan().unwrap();
+        observe_single_lane_packed_round(&mut s, handle, &plan, 0.55, &high_realized);
+    }
+
+    assert!(
+        s.forecasts.request_calibration_factor(handle, 4) > 8.0,
+        "depth 4 calibration factor must exceed the depth-0 2.0 ceiling: {}",
+        s.forecasts.request_calibration_factor(handle, 4)
+    );
+    let req = s.request(handle).unwrap();
+    let curve = s.speculative_curve(req, false);
+    for (depth, &expected) in high_realized.iter().enumerate() {
+        assert!(
+            (curve[depth] - f64::from(expected)).abs() < 0.05,
+            "depth {depth} should calibrate near {expected}, got {:?}",
+            &curve[..5]
+        );
+    }
+    s.refresh.acceptance_credit_ns = 0.0;
+    let selected = s.plan().unwrap();
+    assert_eq!(selected.origin, PlanOrigin::Ordinary);
+    assert_eq!(selected.packed_token_capacity, 6);
+
+    // (c) Low realized survival at depth >= 2 continues to select Ordinary packed = 3.
+    let mut s_low = single_lane_packed_calibration_engine();
+    let handle_low = add(&mut s_low, 1, 64, 1024);
+    ready(&mut s_low, &[handle_low]);
+    let low_realized = [0.95f32, 0.90, 0.05, 0.0, 0.0];
+    for _ in 0..24 {
+        s_low.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
+        let plan = s_low.plan().unwrap();
+        observe_single_lane_packed_round(&mut s_low, handle_low, &plan, 0.55, &low_realized);
+    }
+    s_low.refresh.acceptance_credit_ns = 0.0;
+    let selected_low = s_low.plan().unwrap();
+    assert_eq!(selected_low.origin, PlanOrigin::Ordinary);
+    assert_eq!(selected_low.packed_token_capacity, 3);
+}

@@ -447,8 +447,9 @@ outcomes. When pricing GPU-confidence shapes, stored per-depth forecasts are
 scaled by a request-local aged per-depth verification calibration ratio (seeded
 scale-invariantly with prior weight `2` from a once-per-round population prior
 capped at weight `64`, 128-token half-life, request EWMA cap `32`, clamped to
-`[0, 2]`), and crowded GPU-allocated packed shapes (`B >= 2`, `P < B * W`,
-`depth >= 1`) additionally apply a bounded empirical cross-lane order-statistic
+`[0, 2 * 1.75^depth]` with `depth` capped at `30`), and crowded GPU-allocated
+packed shapes (`B >= 2`, `P < B * W`, `depth >= 1`) additionally apply a bounded
+empirical cross-lane order-statistic
 surplus (from dual 256-entry rolling windows—one for `depth >= 2` curves and a
 dedicated depth-1 ring for `W=2`—with conservative `eff_depth <= depth`
 fallback, excess scaled by `(1 - 1/b) * min(alpha, 1)` and capped at 100% draft

@@ -111,28 +111,45 @@ confidence forecast is adjusted by two online corrections derived solely from
 completed rounds:
 
 1. **Hierarchical per-request, per-depth drafter calibration (`RequestCalibration`
-   + `DepthCalibration`):** A slow round-level global prior `DepthCalibration`
-   (`clamp(realized / predicted, 0.0, 2.0)`, defaulting to `1.0` when
-   `predicted <= 1e-6`, initialized at `realized == predicted == 0.5^d` with
-   prior weight `4.0`, updated **once per completed round** from the mean
-   realized and predicted survival across contributing lanes with EWMA cap
-   `64.0`) provides instant model-wide protection for brand-new requests (e.g.,
-   if a drafter breaks globally) while preventing a single correlated
-   large-batch dip from overwriting the prior in one step. Each live request
-   maintains its own aged per-depth `RequestCalibration` (seeded
+   + `DepthCalibration`):** Both calibration levels clamp `realized / predicted`
+   to `[0.0, calibration_factor_max(depth)]` (defaulting to `1.0` when
+   `predicted <= 1e-6`), where `calibration_factor_max(depth) = 2.0 * 1.75^depth`
+   with `depth` capped at `CALIBRATION_MAX_DEPTH = 30` (`CALIBRATION_FACTOR_MAX = 2.0`
+   at `depth = 0`, scaled by `CALIBRATION_STEP_FACTOR_MAX = 1.75` per additional
+   draft step). Per the model-agnostic sidecar contract in
+   [helios/model-contract.md](../helios/model-contract.md),
+   `proposal_confidence[frame, row, d]` carries per-step conditional confidence
+   values, which the host multiplies into cumulative prefix survival
+   (`prefix *= confidence[row][depth]`) across `depth + 1` draft steps. When a
+   drafter signal—for example, per-step Rényi-2 collision probability
+   `sum_i q_{j,i}^2`—underpredicts realized verification acceptance on each
+   step, that underprediction compounds multiplicatively across the cumulative
+   product. Compounding the ceiling across `depth` additional steps as
+   `2.0 * 1.75^depth` preserves a conservative per-step shrinkage margin against
+   noise (`0.5 * 1.75 = 0.875 < 1` relative to doubling per step) while
+   allowing sustained multi-step survival to calibrate past shallow packed
+   widths (such as `packed_token_capacity = 3`).
+   A slow round-level global prior `DepthCalibration` (initialized at
+   `realized == predicted == 0.5^d` with prior weight `4.0`, updated **once per
+   completed round** from the mean realized and predicted survival across
+   contributing lanes with EWMA cap `64.0`) provides instant model-wide
+   protection for brand-new requests (e.g., if a drafter breaks globally) while
+   preventing a single correlated large-batch dip from overwriting the prior in
+   one step. Each live request maintains its own aged per-depth `RequestCalibration` (seeded
    scale-invariantly at `anchor = max(predicted, 0.05)` with prior weight `2.0`
    from the live global factor on its first observation at that depth, EWMA cap
-   `32.0`, 128-token half-life aging matching `PrefixEstimate`) so sequential
-   workloads, context lengths, and heterogeneous concurrent lanes do not bleed
-   calibration across requests, and censored unobserved depths decay their prior
-   weight so a single funded acceptance probe can escape stale priors. Updates
-   use the exact offered, determined prefix outcomes computed once in
-   `complete_inner` (Rao-Blackwellized with `completion_speculative_survival`
-   when reported, else binary acceptance/rejection). Pricing multiplies each
-   depth's stored mean by the request's calibration factor, adds the Hoeffding
-   optimistic margin using the minimum aged weight of the confidence forecast
-   and verification calibration during funded acceptance learning, clamps to
-   `[0, 1]`, and enforces nonincreasing prefix survival across depths.
+   `32.0`, 128-token half-life aging matching `PrefixEstimate`, and clamped to
+   `calibration_factor_max(depth)`) so sequential workloads, context lengths, and
+   heterogeneous concurrent lanes do not bleed calibration across requests, and
+   censored unobserved depths decay their prior weight so a single funded
+   acceptance probe can escape stale priors. Updates use the exact offered,
+   determined prefix outcomes computed once in `complete_inner` (Rao-Blackwellized
+   with `completion_speculative_survival` when reported, else binary
+   acceptance/rejection). Pricing multiplies each depth's stored mean by the
+   request's calibration factor, adds the Hoeffding optimistic margin using the
+   minimum aged weight of the confidence forecast and verification calibration
+   during funded acceptance learning, clamps to `[0, 1]`, and enforces
+   nonincreasing prefix survival across depths.
 2. **Cross-lane order-statistic allocation surplus (`SurplusHistory`):** Inside
    a packed GPU-allocated round (`B >= 2`, `P < B * W`, `depth >= 1`), the
    device allocator observes fresh per-step confidences across all active lanes

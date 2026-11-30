@@ -11,6 +11,8 @@ const POPULATION_WEIGHT: f32 = 1.0 / 64.0;
 const CALIBRATION_PRIOR_WEIGHT: f64 = 4.0;
 const POPULATION_CALIBRATION_MAX_WEIGHT: f64 = 64.0;
 const CALIBRATION_FACTOR_MAX: f64 = 2.0;
+const CALIBRATION_STEP_FACTOR_MAX: f64 = 1.75;
+const CALIBRATION_MAX_DEPTH: usize = 30;
 const REQUEST_CALIBRATION_PRIOR_WEIGHT: f64 = 2.0;
 const REQUEST_CALIBRATION_MAX_WEIGHT: f64 = 32.0;
 const REQUEST_CALIBRATION_HALF_LIFE: f64 = 128.0;
@@ -18,6 +20,18 @@ const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
 const SURPLUS_HISTORY_CAPACITY: usize = 256;
 const SURPLUS_MIN_SAMPLES: usize = 4;
 const SURPLUS_FACTOR_MAX: f64 = 2.0;
+
+fn calibration_factor_max(depth: usize) -> f64 {
+    CALIBRATION_FACTOR_MAX * CALIBRATION_STEP_FACTOR_MAX.powi(depth.min(CALIBRATION_MAX_DEPTH) as i32)
+}
+
+fn calibration_ratio(realized: f64, predicted: f64, depth: usize) -> f64 {
+    if predicted > 1e-6 {
+        (realized / predicted).clamp(0.0, calibration_factor_max(depth))
+    } else {
+        1.0
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DepthCalibration {
@@ -39,12 +53,8 @@ impl DepthCalibration {
         self.predicted += (predicted - self.predicted) / self.weight;
     }
 
-    fn factor(self) -> f64 {
-        if self.predicted > 1e-6 {
-            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
-        } else {
-            1.0
-        }
+    fn factor(self, depth: usize) -> f64 {
+        calibration_ratio(self.realized, self.predicted, depth)
     }
 }
 
@@ -75,23 +85,21 @@ impl RequestCalibration {
         base * Self::decay(generated, self.observed_at)
     }
 
-    fn factor(self, global: DepthCalibration) -> f64 {
+    fn factor(self, depth: usize, global: DepthCalibration) -> f64 {
         if self.weight == 0.0 {
-            global.factor()
-        } else if self.predicted > 1e-6 {
-            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
+            global.factor(depth)
         } else {
-            1.0
+            calibration_ratio(self.realized, self.predicted, depth)
         }
     }
 
-    fn observe(&mut self, realized: f64, predicted: f64, generated: u32, global: DepthCalibration) {
+    fn observe(&mut self, depth: usize, realized: f64, predicted: f64, generated: u32, global: DepthCalibration) {
         debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
         debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
         let aged = if self.weight == 0.0 {
             let anchor = predicted.max(REQUEST_CALIBRATION_ANCHOR_FLOOR);
             self.predicted = anchor;
-            self.realized = (anchor * global.factor()).clamp(0.0, 1.0);
+            self.realized = (anchor * global.factor(depth)).clamp(0.0, 1.0);
             REQUEST_CALIBRATION_PRIOR_WEIGHT * Self::decay(generated, self.observed_at)
         } else {
             self.weight_at(generated)
@@ -277,7 +285,7 @@ impl Forecast {
 
     fn calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
         let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-        self.calibration.get(depth).map_or_else(|| global_entry.factor(), |entry| entry.factor(global_entry))
+        self.calibration.get(depth).map_or_else(|| global_entry.factor(depth), |entry| entry.factor(depth, global_entry))
     }
 
     fn calibration_information(&self, depth: usize, generated: u32) -> f64 {
@@ -287,7 +295,7 @@ impl Forecast {
     fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, generated: u32, global: &[DepthCalibration]) {
         if let Some(entry) = self.calibration.get_mut(depth) {
             let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-            entry.observe(realized, predicted, generated, global_entry);
+            entry.observe(depth, realized, predicted, generated, global_entry);
         }
     }
 }
@@ -327,7 +335,7 @@ impl Forecasts {
 
     #[cfg(test)]
     pub(super) fn calibration_factor(&self, depth: usize) -> f64 {
-        self.calibration.get(depth).map_or(1.0, |entry| entry.factor())
+        self.calibration.get(depth).map_or(1.0, |entry| entry.factor(depth))
     }
 
     #[cfg(test)]
