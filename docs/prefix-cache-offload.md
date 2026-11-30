@@ -130,7 +130,10 @@ retains source windows through the last rank's copy fence.
   as a checkpoint are never offloaded.
 - Every model contract is covered through the core's runtime-sized
   allocation groups. The offload path contains no model-specific code.
-- Offload work never blocks the model worker thread or the model stream.
+- Offload work never blocks the model stream, and never blocks the model worker
+  thread except for the bounded Copy Engine drain before launching a graph that
+  contains in-graph peer-to-peer Copy Engine nodes (`Node::Copy` with a
+  `Memory::Peer` endpoint). Single-GPU and non-peer-copy models stay ungated.
   Section 2.10 states the isolation mechanisms and section 4 the measurements
   that gate derived defaults.
 
@@ -911,8 +914,15 @@ Offload limits interference through bounded work and explicit ownership:
   offload streams are created at the least stream priority. Every other Helios
   stream uses the default priority, which CUDA defines as the least priority
   as well, so stream priority does not separate offload work from model work.
-  Creating the model and copy streams at a greater priority requires the
-  section 4 measurements to show a benefit. Measure delays to
+  When a loaded model contains CUDA graphs with in-graph peer-to-peer Copy Engine
+  nodes (`Node::Copy` referencing `Memory::Peer`), Helios coordinates offload
+  batches against those graphs through a per-model `CopyEngineGate`: new offload
+  batches pause between 16 MiB windows while a peer-copy graph executes, waiting
+  peer-copy graphs bound their drain wait at 120 seconds, and continuous pipelined
+  peer-copy execution yields bounded fairness turns to waiting offload workers.
+  Models without peer-copy graphs omit the gate and keep one synchronization per
+  transfer window. Creating the model and copy streams at a greater priority
+  requires the section 4 measurements to show a benefit. Measure delays to
   input uploads, completion downloads, and Engram row copies on shared copy
   engines through per-token latency. Batch size and stream priority alone do
   not bound those delays.
@@ -1012,9 +1022,11 @@ Offload limits interference through bounded work and explicit ownership:
 - In the composite, memory contents are a subset of disk contents, counting
   writes in flight, and memory evicts only durable records.
 - Slab allocation never blocks; an unsatisfiable request fails its job.
-- The model worker thread never waits for offload work, and the model stream
-  never waits on an offload stream. A peer connection that stops accepting
-  frames fails the job; it never delays the worker.
+- The model stream never waits on an offload stream, and the model worker
+  thread waits on offload only for a bounded in-flight 16 MiB batch drain
+  before launching a graph that contains in-graph peer-to-peer Copy Engine
+  nodes. A peer connection that stops accepting frames fails the job; it never
+  delays the worker.
 - A transfer whose completion can no longer be reported stops the store and the
   worker, so its ids and pins are neither reused nor released.
 - Offload copies are bounded per issue, and offload threads run below the

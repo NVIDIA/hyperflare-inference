@@ -443,11 +443,6 @@ pub struct ExecutionManifest {
 }
 
 impl ExecutionManifest {
-    /// Whether graph `index` executes in-graph peer-to-peer Copy Engine nodes.
-    pub fn has_peer_copies(&self, index: usize) -> bool {
-        self.peer_copy_graphs.get(index).copied().unwrap_or(false)
-    }
-
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
             return Err(Error::execution(
@@ -840,6 +835,12 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "peer_copy_graphs length must match graphs when populated",
+            ));
+        }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
         for graph in &self.graphs {

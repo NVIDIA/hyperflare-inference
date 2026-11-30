@@ -6,17 +6,10 @@
 
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, TensorParallelExecutor, Upload,
 };
-use crate::{
-    Result, Shutdown,
-    cache::Fence,
-    offload::{CopyEngineGate, PeerGraphGuard},
-};
+use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
 pub enum RankPeers {
     Processes(Vec<RankStream>),
@@ -29,11 +22,83 @@ enum RankExecutorInner {
     Parallel(Box<TensorParallelExecutor>),
 }
 
+impl RankExecutorInner {
+    fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        match self {
+            Self::Local(executor) => executor.submit(graph, uploads, grammar),
+            Self::Parallel(executor) => executor.submit(graph, uploads, grammar),
+            Self::Threaded(executor) => executor.submit(graph, uploads, grammar),
+        }
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        match self {
+            Self::Local(executor) => executor.poll(),
+            Self::Parallel(executor) => executor.poll(),
+            Self::Threaded(executor) => executor.poll(),
+        }
+    }
+
+    fn park(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.park(),
+            Self::Parallel(executor) => executor.park(),
+            Self::Threaded(_) => false,
+        }
+    }
+
+    fn outstanding(&self) -> usize {
+        match self {
+            Self::Local(executor) => executor.outstanding(),
+            Self::Parallel(executor) => executor.outstanding(),
+            Self::Threaded(executor) => executor.outstanding(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn manifest(&self) -> &ExecutionManifest {
+        match self {
+            Self::Local(executor) => executor.manifest(),
+            Self::Parallel(executor) => executor.manifest(),
+            Self::Threaded(executor) => executor.manifest(),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_submit(&self, grammar: bool) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_submit(grammar),
+            Self::Parallel(executor) => executor.can_submit(grammar),
+            Self::Threaded(executor) => executor.can_submit(grammar),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn next_fence(&self) -> Result<Fence> {
+        match self {
+            Self::Local(executor) => executor.next_fence(),
+            Self::Parallel(executor) => executor.next_fence(),
+            Self::Threaded(executor) => executor.next_fence(),
+        }
+    }
+
+    fn close(&mut self) -> Shutdown {
+        match self {
+            Self::Local(executor) => executor.close(),
+            Self::Parallel(executor) => executor.close(),
+            Self::Threaded(executor) => executor.close(),
+        }
+    }
+}
+
 pub(crate) struct RankExecutor {
     inner: RankExecutorInner,
-    copy_gate: Option<Arc<CopyEngineGate>>,
-    peer_copy_graphs: Vec<bool>,
-    peer_guards: VecDeque<(Fence, PeerGraphGuard)>,
+    leases: PeerGraphLeases,
 }
 
 fn merge_peer_copy_graphs(manifest: &ExecutionManifest, peers: Option<&RankPeers>) -> Vec<bool> {
@@ -59,7 +124,7 @@ impl RankExecutor {
         manifest: ExecutionManifest,
         peers: Option<RankPeers>,
     ) -> Result<Self> {
-        let copy_gate = manifest.offload.as_ref().map(|b| b.copy_gate());
+        let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
         let peer_copy_graphs = merge_peer_copy_graphs(&manifest, peers.as_ref());
         let inner = match peers {
             Some(RankPeers::Threads(ranks)) => {
@@ -75,9 +140,7 @@ impl RankExecutor {
         };
         Ok(Self {
             inner,
-            copy_gate,
-            peer_copy_graphs,
-            peer_guards: VecDeque::new(),
+            leases: PeerGraphLeases::new(copy_gate, peer_copy_graphs),
         })
     }
 
@@ -87,95 +150,47 @@ impl RankExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        let guard = if self.peer_copy_graphs.get(graph).copied().unwrap_or(false) {
-            self.copy_gate
-                .as_ref()
-                .map(CopyEngineGate::enter_peer_graph)
-        } else {
-            None
-        };
-        let submitted = match &mut self.inner {
-            RankExecutorInner::Local(executor) => executor.submit(graph, uploads, grammar),
-            RankExecutorInner::Parallel(executor) => executor.submit(graph, uploads, grammar),
-            RankExecutorInner::Threaded(executor) => executor.submit(graph, uploads, grammar),
-        }?;
-        if let (Some(fence), Some(guard)) = (submitted, guard) {
-            self.peer_guards.push_back((fence, guard));
-        }
+        let guard = self.leases.enter(graph)?;
+        let submitted = self.inner.submit(graph, uploads, grammar)?;
+        self.leases.track(submitted, guard);
         Ok(submitted)
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        let completion = match &mut self.inner {
-            RankExecutorInner::Local(executor) => executor.poll(),
-            RankExecutorInner::Parallel(executor) => executor.poll(),
-            RankExecutorInner::Threaded(executor) => executor.poll(),
-        }?;
+        let completion = self.inner.poll()?;
         if let Some(ref frame) = completion {
-            while self
-                .peer_guards
-                .front()
-                .is_some_and(|(fence, _)| *fence <= frame.fence)
-            {
-                self.peer_guards.pop_front();
-            }
+            self.leases.release_through(frame.fence);
         }
         Ok(completion)
     }
 
     /// Wait briefly for this rank's running frame; false when the caller should keep polling.
     pub(crate) fn park(&self) -> bool {
-        match &self.inner {
-            RankExecutorInner::Local(executor) => executor.park(),
-            RankExecutorInner::Parallel(executor) => executor.park(),
-            RankExecutorInner::Threaded(_) => false,
-        }
+        self.inner.park()
     }
 
     pub(crate) fn outstanding(&self) -> usize {
-        match &self.inner {
-            RankExecutorInner::Local(executor) => executor.outstanding(),
-            RankExecutorInner::Parallel(executor) => executor.outstanding(),
-            RankExecutorInner::Threaded(executor) => executor.outstanding(),
-        }
+        self.inner.outstanding()
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn manifest(&self) -> &ExecutionManifest {
-        match &self.inner {
-            RankExecutorInner::Local(executor) => executor.manifest(),
-            RankExecutorInner::Parallel(executor) => executor.manifest(),
-            RankExecutorInner::Threaded(executor) => executor.manifest(),
-        }
+        self.inner.manifest()
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn can_submit(&self, grammar: bool) -> bool {
-        match &self.inner {
-            RankExecutorInner::Local(executor) => executor.can_submit(grammar),
-            RankExecutorInner::Parallel(executor) => executor.can_submit(grammar),
-            RankExecutorInner::Threaded(executor) => executor.can_submit(grammar),
-        }
+        !self.leases.should_drain_for_offload() && self.inner.can_submit(grammar)
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn next_fence(&self) -> Result<Fence> {
-        match &self.inner {
-            RankExecutorInner::Local(executor) => executor.next_fence(),
-            RankExecutorInner::Parallel(executor) => executor.next_fence(),
-            RankExecutorInner::Threaded(executor) => executor.next_fence(),
-        }
+        self.inner.next_fence()
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {
-        let shutdown = match &mut self.inner {
-            RankExecutorInner::Local(executor) => executor.close(),
-            RankExecutorInner::Parallel(executor) => executor.close(),
-            RankExecutorInner::Threaded(executor) => executor.close(),
-        };
-        // Release any uncompleted peer-copy leases after drain (or error teardown)
-        // so host-store close cannot block waiting on paused offload threads.
-        self.peer_guards.clear();
+        let shutdown = self.inner.close();
+        self.leases.clear();
         shutdown
     }
 }
@@ -195,8 +210,18 @@ mod tests {
 
         let merged = merge_peer_copy_graphs(&root, Some(&peers));
         assert_eq!(merged, vec![true, true, true]);
-        assert!(!manifest().has_peer_copies(0));
-        assert!(root.has_peer_copies(1));
-        assert!(!root.has_peer_copies(99));
+    }
+
+    #[test]
+    fn manifest_rejects_mismatched_peer_copy_graphs_length() {
+        let mut bad = manifest();
+        bad.peer_copy_graphs = vec![true, false];
+        let err = bad
+            .validate()
+            .expect_err("mismatched peer_copy_graphs length must fail validation");
+        assert!(
+            err.to_string().contains("peer_copy_graphs"),
+            "unexpected validation error: {err}"
+        );
     }
 }

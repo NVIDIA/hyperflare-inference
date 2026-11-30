@@ -560,6 +560,10 @@ pub unsafe fn serve_rank(
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
+    let mut leases = crate::offload::PeerGraphLeases::new(
+        manifest.offload.as_ref().and_then(|b| b.copy_gate()),
+        manifest.peer_copy_graphs.clone(),
+    );
     let mut executor = match unsafe { GraphExecutor::new_unstarted(manifest) } {
         Ok(executor) => executor,
         Err(error) => {
@@ -645,15 +649,18 @@ pub unsafe fn serve_rank(
                             let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                                 buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                             }).collect();
+                            let guard = leases.enter(graph)?;
                             if executor.submit(graph, &uploads, grammar)? != Some(fence) {
                                 return Err(invalid("rank lost its prepared submission"));
                             }
+                            leases.track(Some(fence), guard);
                             started.push_back(Instant::now());
                         }
                         _ => return Err(invalid("unexpected rank command")),
                     }
                 }
                 if let Some(completed) = executor.poll()? {
+                    leases.release_through(completed.fence);
                     started.pop_front();
                     channel.send(COMPLETE, &completion(&completed))?;
                 }
@@ -678,8 +685,10 @@ pub unsafe fn serve_rank(
         }
         result
     })();
-    match result {
+    let shutdown = match result {
         Ok(()) => executor.close(),
         Err(error) => executor.abandon(error),
-    }
+    };
+    leases.clear();
+    shutdown
 }

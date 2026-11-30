@@ -16,7 +16,10 @@
 //! is reported only after the stream has drained, so destination ids are
 //! quiescent when the scheduler frees them. The model stream never waits on
 //! these streams: host-observed completion orders later model work after the
-//! copies.
+//! copies. When a loaded model contains CUDA graphs with in-graph peer-to-peer
+//! Copy Engine nodes, offload batches coordinate with those graphs through
+//! [`super::CopyEngineGate`] so host copies never overlap peer-copy graphs on
+//! the same devices while leaving single-GPU and non-peer-copy models ungated.
 //!
 //! Copies within one batch execute in no defined order, so a job may not name
 //! a page id or a slab address twice: either would be two writes to one range
@@ -30,7 +33,7 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use flare_selene::{
@@ -72,12 +75,14 @@ struct RankReply {
     rank: usize,
     result: Result<()>,
     bytes: u64,
+    gate_wait: Duration,
 }
 
 struct Pending {
     direction: Direction,
     remaining: usize,
     bytes: u64,
+    max_gate_wait: Duration,
     error: Option<Error>,
     started: Instant,
 }
@@ -282,6 +287,57 @@ fn lower_priority() {
     crate::os::lower_priority(NICE);
 }
 
+/// Wait for every copy issued on `stream` so far, sleeping on `event` where it
+/// can be recorded and spinning on the stream otherwise.
+pub(super) fn drain_stream(stream: &Stream, event: &Event) {
+    if stream.record(event).is_err() || event.synchronize().is_err() {
+        let _ = stream.synchronize();
+    }
+}
+
+/// Issue one Copy Engine batch, optionally bounded by `copy_gate`.
+///
+/// When `copy_gate` is `Some`, acquires an offload batch lease, synchronizes the
+/// stream before releasing the lease (including on error), and returns the time
+/// spent waiting on the gate. When `None`, enqueues the batch without syncing so
+/// the caller can synchronize once at window completion.
+///
+/// # Safety
+/// Every `(destination, source, bytes)` entry must point to live, mapped, non-overlapping
+/// ranges valid for the duration of the copy.
+pub(super) unsafe fn copy_batch_gated(
+    stream: &Stream,
+    event: &Event,
+    copy_gate: Option<&super::CopyEngineGate>,
+    destinations: &[u64],
+    sources: &[u64],
+    sizes: &[usize],
+) -> Result<Duration> {
+    if let Some(gate) = copy_gate {
+        struct DrainOnDrop<'a>(&'a Stream, &'a Event);
+        impl Drop for DrainOnDrop<'_> {
+            fn drop(&mut self) {
+                drain_stream(self.0, self.1);
+            }
+        }
+        let (_ce, waited) = gate.enter_offload_batch();
+        // Declared after `_ce` so any error drains the stream before releasing the gate.
+        let drain = DrainOnDrop(stream, event);
+        unsafe {
+            stream.copy_batch(destinations, sources, sizes)?;
+        }
+        stream.record(event)?;
+        event.synchronize()?;
+        std::mem::forget(drain);
+        Ok(waited)
+    } else {
+        unsafe {
+            stream.copy_batch(destinations, sources, sizes)?;
+        }
+        Ok(Duration::ZERO)
+    }
+}
+
 struct RankWorker {
     codec: Option<codec::RankCodec>,
     rank: usize,
@@ -354,8 +410,9 @@ impl RankWorker {
         })
     }
 
-    /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
-    fn run(&mut self, job: &Job) -> Result<u64> {
+    /// Issue every batch of the job, then wait for the last one; returns the bytes copied
+    /// and cumulative time spent waiting on `CopyEngineGate`.
+    fn run(&mut self, job: &Job) -> Result<(u64, Duration)> {
         if let Some(window) = &job.codec {
             return self
                 .codec
@@ -381,6 +438,7 @@ impl RankWorker {
         )?;
         let mut start = 0;
         let mut bytes = 0u64;
+        let mut gate_wait = Duration::ZERO;
         while start < self.descriptors.len() {
             let end = batch_end(&self.descriptors, start);
             if end == start {
@@ -395,63 +453,43 @@ impl RankWorker {
                 self.sizes.push(descriptor.bytes);
                 bytes += descriptor.bytes as u64;
             }
-            if let Some(gate) = self.copy_gate.as_deref() {
-                struct DrainOnDrop<'a>(&'a Stream, &'a Event);
-                impl Drop for DrainOnDrop<'_> {
-                    fn drop(&mut self) {
-                        if self.0.record(self.1).is_err() || self.1.synchronize().is_err() {
-                            let _ = self.0.synchronize();
-                        }
-                    }
-                }
-                let _ce = gate.enter_offload_batch();
-                // Declared after `_ce` so any error drains the stream before releasing the gate.
-                let drain = DrainOnDrop(&self.stream, &self.event);
-                // SAFETY: Device ranges lie inside the rank's cache allocations by
-                // the id checks in `expand`, and the submitting store keeps every
-                // slab mapped, registered, and unchanged until this job's reply.
-                unsafe {
-                    self.stream
-                        .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
-                }
-                self.stream.record(&self.event)?;
-                self.event.synchronize()?;
-                std::mem::forget(drain);
-            } else {
-                // SAFETY: Device ranges lie inside the rank's cache allocations by
-                // the id checks in `expand`, and the submitting store keeps every
-                // slab mapped, registered, and unchanged until this job's reply.
-                unsafe {
-                    self.stream
-                        .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
-                }
-            }
+            // SAFETY: Device ranges lie inside the rank's cache allocations by
+            // the id checks in `expand`, and the submitting store keeps every
+            // slab mapped, registered, and unchanged until this job's reply.
+            gate_wait += unsafe {
+                copy_batch_gated(
+                    &self.stream,
+                    &self.event,
+                    self.copy_gate.as_deref(),
+                    &self.destinations,
+                    &self.sources,
+                    &self.sizes,
+                )?
+            };
             start = end;
         }
         if self.copy_gate.is_none() {
             self.stream.record(&self.event)?;
             self.event.synchronize()?;
         }
-        Ok(bytes)
+        Ok((bytes, gate_wait))
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
     fn drain(&self) {
-        if self.stream.record(&self.event).is_err() || self.event.synchronize().is_err() {
-            let _ = self.stream.synchronize();
-        }
+        drain_stream(&self.stream, &self.event);
     }
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         for job in jobs {
-            let (result, bytes) = match self.run(&job) {
-                Ok(bytes) => (Ok(()), bytes),
+            let (result, bytes, gate_wait) = match self.run(&job) {
+                Ok((bytes, gate_wait)) => (Ok(()), bytes, gate_wait),
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
                     self.drain();
-                    (Err(error), 0)
+                    (Err(error), 0, Duration::ZERO)
                 }
             };
             let reply = RankReply {
@@ -460,6 +498,7 @@ impl RankWorker {
                 rank: self.rank,
                 result,
                 bytes,
+                gate_wait,
             };
             if replies.send(reply).is_err() {
                 break;
@@ -648,6 +687,7 @@ impl PageCopier for Transfers {
             direction: job.direction,
             remaining: self.ranks.len(),
             bytes: 0,
+            max_gate_wait: Duration::ZERO,
             error: None,
             started: Instant::now(),
         };
@@ -737,6 +777,7 @@ impl Transfers {
             return;
         };
         pending.bytes += reply.bytes;
+        pending.max_gate_wait = pending.max_gate_wait.max(reply.gate_wait);
         if let Err(error) = reply.result {
             pending.error.get_or_insert(error);
         }
@@ -751,7 +792,10 @@ impl Transfers {
                 direction: pending.direction,
                 result: pending.error.map_or(Ok(()), Err),
                 bytes: pending.bytes,
-                elapsed: pending.started.elapsed(),
+                elapsed: pending
+                    .started
+                    .elapsed()
+                    .saturating_sub(pending.max_gate_wait),
             });
         }
     }
@@ -1243,6 +1287,7 @@ mod tests {
                     direction: Direction::Out,
                     remaining: 2,
                     bytes: 0,
+                    max_gate_wait: Duration::ZERO,
                     error: None,
                     started,
                 },
@@ -1254,6 +1299,7 @@ mod tests {
             rank,
             result,
             bytes,
+            gate_wait: Duration::ZERO,
         };
         let mut replies = Vec::new();
         sender.send(reply(JobId(1), 0, 1, Ok(()), 100)).unwrap();
@@ -1296,6 +1342,7 @@ mod tests {
                 direction: Direction::In,
                 remaining: 1,
                 bytes: 0,
+                max_gate_wait: Duration::ZERO,
                 error: None,
                 started: Instant::now(),
             },
@@ -1376,6 +1423,7 @@ mod tests {
                 rank: 0,
                 result: Ok(()),
                 bytes: 40,
+                gate_wait: Duration::ZERO,
             })
             .unwrap();
         transfers.poll(&mut replies);
@@ -1961,6 +2009,49 @@ mod tests {
         }
         transfers.close().unwrap();
         drop(transfers);
+
+        // Also exercise the gated transfer path: holding a PeerGraphGuard must defer
+        // offload batches until dropped, and the reported elapsed duration must exclude
+        // the time paused on the gate.
+        let gate = std::sync::Arc::new(crate::offload::CopyEngineGate::new());
+        let mut gated = Copiers::with_gate(Vec::new(), Some(std::sync::Arc::clone(&gate)))
+            .start(&contexts, geometry.clone(), Some(&pool))
+            .unwrap();
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        gated
+            .submit(Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(3),
+                window: 0,
+                direction: Direction::Out,
+                pages: sources
+                    .iter()
+                    .zip(&slabs)
+                    .map(|(id, slab)| (PageId(*id), *slab))
+                    .collect(),
+                row: Some((StateSlotId(1), vec![row_slab])),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let mut early = Vec::new();
+        gated.poll(&mut early);
+        assert!(
+            early.is_empty(),
+            "gated offload transfer completed while PeerGraphGuard was held"
+        );
+        drop(peer_guard);
+        let reply = wait(&mut gated);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        assert_eq!(reply.bytes, unit_bytes);
+        assert!(
+            reply.elapsed < Duration::from_millis(25),
+            "gate wait was not subtracted from transfer elapsed: {:?}",
+            reply.elapsed
+        );
+        gated.close().unwrap();
+        drop(gated);
+
         drop(pool);
         let released = free();
         for rank in 0..2 {
@@ -2074,6 +2165,7 @@ pub(crate) struct Copiers {
 }
 
 impl Copiers {
+    #[cfg(test)]
     pub(crate) fn new(gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>) -> Self {
         Self::with_gate(gpu_cubins, None)
     }

@@ -24,7 +24,7 @@ pub struct NativeModel {
     pub(super) server_config: serde_json::Value,
     engram: Vec<(std::sync::Arc<crate::engram::Shared>, usize)>,
     pub(super) offload: flare_selene::offload::Startup,
-    copy_gate: std::sync::Arc<crate::offload::CopyEngineGate>,
+    copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
@@ -659,7 +659,7 @@ impl NativeModel {
             server_config,
             engram: Vec::new(),
             offload: Default::default(),
-            copy_gate: std::sync::Arc::new(crate::offload::CopyEngineGate::new()),
+            copy_gate: None,
             gpu_codec_cubins,
             cluster,
             roce,
@@ -824,6 +824,11 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, files| {
                 rank.prepare_graphs(files, core, &phase)
             })?;
+            model.copy_gate = model
+                .ranks
+                .iter()
+                .any(NativeResources::has_any_peer_copy_graphs)
+                .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
                 let phase = progress.phase("Prepare embedding tables", None);
@@ -985,9 +990,13 @@ impl NativeModel {
     fn attach_offload(&mut self, prepared: crate::offload::Preparation) -> Result<String> {
         let copiers = crate::offload::transfer::Copiers::with_gate(
             self.gpu_codec_cubins.clone(),
-            Some(std::sync::Arc::clone(&self.copy_gate)),
+            self.copy_gate.clone(),
         );
         Ok(self.offload.attach(prepared, &copiers)?)
+    }
+
+    pub fn copy_gate(&self) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
+        self.copy_gate.clone()
     }
 
     fn parallel<F: super::payload::Files>(
@@ -1033,7 +1042,7 @@ impl NativeModel {
                     crate::offload::Binding::new(
                         b,
                         self.gpu_codec_cubins.clone(),
-                        std::sync::Arc::clone(&self.copy_gate),
+                        self.copy_gate.clone(),
                     )
                 });
                 if let Some((shared, delivery_rank)) = self.engram.get(index) {
@@ -1302,7 +1311,7 @@ mod tests {
             server_config: serde_json::Value::Null,
             engram: Vec::new(),
             offload: Default::default(),
-            copy_gate: std::sync::Arc::new(crate::offload::CopyEngineGate::new()),
+            copy_gate: None,
             cluster: None,
             roce: Vec::new(),
             gpu_codec_cubins: Vec::new(),

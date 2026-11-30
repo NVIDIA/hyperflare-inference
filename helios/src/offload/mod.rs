@@ -23,7 +23,7 @@ mod registrar;
 pub mod shard;
 pub mod transfer;
 
-pub use copy_gate::{CopyEngineGate, OffloadBatchGuard, PeerGraphGuard};
+pub use copy_gate::{CopyEngineGate, PeerGraphGuard, PeerGraphLeases};
 
 pub use flare_selene::pool::{PoolOptions, parse_pool_address};
 use flare_selene::{CacheGeometry, HostStore};
@@ -39,14 +39,14 @@ pub use flare_selene::offload::{
 pub struct Binding {
     inner: flare_selene::offload::Binding,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-    copy_gate: std::sync::Arc<CopyEngineGate>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
 }
 
 impl Binding {
     pub(crate) fn new(
         inner: flare_selene::offload::Binding,
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-        copy_gate: std::sync::Arc<CopyEngineGate>,
+        copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
     ) -> Self {
         Self {
             inner,
@@ -55,8 +55,8 @@ impl Binding {
         }
     }
 
-    pub(crate) fn copy_gate(&self) -> std::sync::Arc<CopyEngineGate> {
-        std::sync::Arc::clone(&self.copy_gate)
+    pub(crate) fn copy_gate(&self) -> Option<std::sync::Arc<CopyEngineGate>> {
+        self.copy_gate.clone()
     }
 
     pub fn inputs(&self) -> Option<flare_selene::input::InputStore> {

@@ -41,10 +41,21 @@ pub fn join_peer(
     rank: usize,
     world: usize,
 ) -> Result<Option<Service>> {
+    join_peer_with_gate(store, gpu_cubins, None, stream, rank, world)
+}
+
+pub fn join_peer_with_gate(
+    store: Option<&Shared>,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    stream: &mut RankStream,
+    rank: usize,
+    world: usize,
+) -> Result<Option<Service>> {
     Ok(flare_selene::offload::sharded::join_peer(
         store,
         rank,
-        &super::transfer::Copiers::new(gpu_cubins),
+        &super::transfer::Copiers::with_gate(gpu_cubins, copy_gate),
         |record| Ok(rendezvous::exchange_record(stream, record, world)?),
     )?)
 }
