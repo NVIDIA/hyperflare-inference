@@ -340,7 +340,7 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
                     id: Some(field(&item, "call_id")?.into()),
                     name: None,
                     content: plain_parts(&item["output"], Protocol::Responses)?,
-                    is_error: false,
+                    is_error: flag(&item, "is_error", false)?,
                 }],
             ),
             "reasoning" => {
@@ -439,6 +439,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
     Ok(Tool {
         name: field(definition, "name")?.into(),
         namespace: namespace.map(str::to_owned),
+        namespace_description: None,
         description: definition
             .get("description")
             .and_then(Value::as_str)
@@ -462,7 +463,49 @@ fn thinking_budget(value: &Value) -> Result<u32> {
     Ok(budget)
 }
 
-fn options(body: &Value, protocol: Protocol) -> Result<Options> {
+fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
+    if !present(body, "text") {
+        return Ok(None);
+    }
+    let text = &body["text"];
+    if !text.is_object() {
+        return Err("text must be a JSON object".into());
+    }
+    if !present(text, "format") {
+        return Ok(None);
+    }
+    let format = &text["format"];
+    if !format.is_object() {
+        return Err("text.format must be a JSON object".into());
+    }
+    match field(format, "type")? {
+        "text" => Ok(Some((None, json!({"type": "text"})))),
+        "json_object" => Ok(Some((
+            Some(Constraint::JsonObject),
+            json!({"type": "json_object"}),
+        ))),
+        "json_schema" => {
+            let schema = format
+                .get("schema")
+                .filter(|schema| schema.is_object() || schema.is_boolean())
+                .ok_or("text.format.schema must be a JSON object or boolean")?;
+            let mut echoed = json!({"type": "json_schema", "schema": schema});
+            if let Some(name) = optional_id(format, "name")? {
+                echoed["name"] = json!(name);
+            }
+            if let Some(description) = optional_id(format, "description")? {
+                echoed["description"] = json!(description);
+            }
+            if present(format, "strict") {
+                echoed["strict"] = json!(flag(format, "strict", false)?);
+            }
+            Ok(Some((Some(Constraint::Json(schema.clone())), echoed)))
+        }
+        _ => Err(unsupported("unsupported output format")),
+    }
+}
+
+fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
     let mut options = Options::default();
     options.sampling = serde_json::from_value(body.clone())
         .map_err(|e| format!("invalid sampling options: {e}"))?;
@@ -506,28 +549,37 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             .extend(ids.into_iter().map(|id| vec![id]));
     }
     options.ignore_eos = flag(body, "ignore_eos", false)?;
-    let format = match protocol {
-        Protocol::Responses => &body["text"]["format"],
-        Protocol::Messages => &body["output_config"]["format"],
-        _ => &body["response_format"],
-    };
-    if !format.is_null() {
-        options.constraint = match field(format, "type")? {
-            "text" => None,
-            "json_object" => Some(Constraint::JsonObject),
-            "json_schema" => Some(Constraint::Json(
-                if protocol == Protocol::Chat {
-                    &format["json_schema"]["schema"]
-                } else {
-                    &format["schema"]
-                }
-                .clone(),
-            )),
-            _ => return Err(unsupported("unsupported output format")),
+    let (has_format, text_format) = if protocol == Protocol::Responses {
+        if let Some((constraint, echoed)) = responses_text_format(body)? {
+            options.constraint = constraint;
+            (true, Some(echoed))
+        } else {
+            (false, None)
+        }
+    } else {
+        let format = match protocol {
+            Protocol::Messages => &body["output_config"]["format"],
+            _ => &body["response_format"],
         };
-    }
-    if present(body, "grammar") {
         if !format.is_null() {
+            options.constraint = match field(format, "type")? {
+                "text" => None,
+                "json_object" => Some(Constraint::JsonObject),
+                "json_schema" => Some(Constraint::Json(
+                    if protocol == Protocol::Chat {
+                        &format["json_schema"]["schema"]
+                    } else {
+                        &format["schema"]
+                    }
+                    .clone(),
+                )),
+                _ => return Err(unsupported("unsupported output format")),
+            };
+        }
+        (!format.is_null(), None)
+    };
+    if present(body, "grammar") {
+        if has_format {
             return Err("grammar and output format are mutually exclusive".into());
         }
         options.constraint = Some(Constraint::Lark(field(body, "grammar")?.into()));
@@ -622,7 +674,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
                 .clone(),
         );
     }
-    Ok(options)
+    Ok((options, text_format))
 }
 fn raw_prompts(value: &Value) -> Result<Vec<RawPrompt>> {
     if let Some(text) = value.as_str() {
@@ -845,14 +897,21 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     }
     let mut tools = vec![];
     if present(&body, "tools") {
+        let mut namespaces = std::collections::HashSet::new();
         for v in array(&body, "tools")? {
             if protocol == Protocol::Responses && v["type"] == "namespace" {
                 let namespace = field(v, "name")?;
+                if !namespaces.insert(namespace) {
+                    return Err(format!("duplicate tool namespace {namespace:?}").into());
+                }
+                let namespace_description = v
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 for nested in array(v, "tools")? {
                     let mut t = tool(nested, protocol, Some(namespace))?;
-                    if let Some(description) = v["description"].as_str() {
-                        t.description = format!("{description}\n{}", t.description);
-                    }
+                    t.namespace_description = namespace_description.clone();
                     tools.push(t);
                 }
             } else {
@@ -860,7 +919,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
         }
     }
-    let mut options = options(&body, protocol)?;
+    let (mut options, text_format) = options(&body, protocol)?;
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
@@ -914,6 +973,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         echo: flag(&body, "echo", false)?,
         observation,
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
+        text_format,
     })
 }
 
@@ -2029,8 +2089,7 @@ mod native_prompt_tests {
         }
     }
 
-    #[test]
-    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+    fn tml_frontend(include_image_pad: bool) -> Frontend {
         let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
             .into_iter()
             .collect();
@@ -2049,32 +2108,34 @@ mod native_prompt_tests {
             tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
         ));
         tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let mut markers: Vec<&str> = crate::output::tml::CONTROL_MARKERS.to_vec();
+        if include_image_pad {
+            markers.push("<|image_pad|>");
+        }
         tokenizer
-            .add_special_tokens(
-                crate::output::tml::CONTROL_MARKERS
-                    .iter()
-                    .map(|&s| AddedToken::from(s, true)),
-            )
+            .add_special_tokens(markers.into_iter().map(|s| AddedToken::from(s, true)))
             .unwrap();
         let eos = tokenizer
             .token_to_id("<|content_model_end_sampling|>")
             .unwrap();
-        let end_message = tokenizer.token_to_id("<|end_message|>").unwrap();
-        let model_tok = tokenizer.token_to_id("<|message_model|>").unwrap();
-        let text_tok = tokenizer.token_to_id("<|content_text|>").unwrap();
         let bytes = tokenizer.to_string(false).unwrap();
         let path = std::env::temp_dir().join(format!(
-            "flare-tml-budget-{}-{:?}.json",
+            "flare-tml-fixture-{}-{:?}-{}.json",
             std::process::id(),
-            std::thread::current().id()
+            std::thread::current().id(),
+            include_image_pad
         ));
         std::fs::write(&path, &bytes).unwrap();
-        let settings: FrontendSettings = serde_json::from_value(json!({
+        let mut settings_json = json!({
             "tokenizer": {},
             "eos_token_ids": [eos],
             "prompt_encoder": i32::from(PromptEncoder::TmlV0),
-        }))
-        .unwrap();
+        });
+        if include_image_pad {
+            settings_json["image_placeholder_token_id"] =
+                json!(tokenizer.token_to_id("<|image_pad|>").unwrap());
+        }
+        let settings: FrontendSettings = serde_json::from_value(settings_json).unwrap();
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
                 tokenizer: Asset {
@@ -2090,6 +2151,25 @@ mod native_prompt_tests {
         )
         .unwrap();
         std::fs::remove_file(path).unwrap();
+        frontend
+    }
+
+    #[test]
+    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+        let frontend = tml_frontend(false);
+        let eos = frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let end_message = frontend.tokenizer().token_to_id("<|end_message|>").unwrap();
+        let model_tok = frontend
+            .tokenizer()
+            .token_to_id("<|message_model|>")
+            .unwrap();
+        let text_tok = frontend
+            .tokenizer()
+            .token_to_id("<|content_text|>")
+            .unwrap();
         let mut config =
             crate::frontend::test_support::model_config(crate::model::testing::metadata());
         config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
@@ -2191,5 +2271,133 @@ mod native_prompt_tests {
         let cut = messages.prompt.reasoning_cut.as_ref().unwrap();
         assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
         assert_eq!(cut.after, 16);
+    }
+
+    #[test]
+    fn responses_tool_result_is_error_matches_chat_and_messages_across_prompt_encoders() {
+        let tml_frontend = tml_frontend(true);
+        let jinja_template = concat!(
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.content is string %}{{ m.content }}{% else %}",
+            "{% for block in m.content %}",
+            "{% if block.type == 'image_url' %}<｜deepseek_image｜>{% else %}{{ block.text }}{% endif %}",
+            "{% if not loop.last %}{{ '\\n\\n' }}{% endif %}{% endfor %}{% endif %}",
+            "</{{ m.role }}>{% mark %}{% endfor %}<assistant>"
+        );
+        let frontends = [
+            (
+                PromptEncoder::Jinja,
+                renderer(PromptEncoder::Jinja, Some(jinja_template), TemplateEncoding::Text).0,
+            ),
+            (PromptEncoder::DeepseekV4, native(PromptEncoder::DeepseekV4).0),
+            (PromptEncoder::DeepseekV41, native(PromptEncoder::DeepseekV41).0),
+            (PromptEncoder::TmlV0, tml_frontend),
+        ];
+        let image_url = "data:image/png;base64,AA==";
+
+        for (encoder, frontend) in &frontends {
+            for multimodal in [false, true] {
+                for is_error in [false, true] {
+                    let chat_content = if multimodal {
+                        json!([
+                            {"type": "text", "text": "disk full"},
+                            {"type": "image_url", "image_url": {"url": image_url}}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+                    let msg_content = if multimodal {
+                        json!([
+                            {"type": "text", "text": "disk full"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+                    let resp_output = if multimodal {
+                        json!([
+                            {"type": "input_text", "text": "disk full"},
+                            {"type": "input_image", "image_url": image_url}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+
+                    let render = |protocol: Protocol, body: Value| {
+                        let decoded = decode(protocol, body, false).unwrap();
+                        let (normalized, _, options) =
+                            crate::server::request::template_inputs(frontend, &decoded.request, 0)
+                                .unwrap();
+                        frontend.render_chat(&normalized, &options).unwrap()
+                    };
+
+                    let chat = render(
+                        Protocol::Chat,
+                        json!({
+                            "messages": [
+                                {"role": "user", "content": "Run"},
+                                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
+                                {"role": "tool", "tool_call_id": "c1", "is_error": is_error, "content": chat_content}
+                            ]
+                        }),
+                    );
+                    let messages = render(
+                        Protocol::Messages,
+                        json!({
+                            "max_tokens": 8,
+                            "messages": [
+                                {"role": "user", "content": "Run"},
+                                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "exec", "input": {}}]},
+                                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": is_error, "content": msg_content}]}
+                            ]
+                        }),
+                    );
+
+                    for kind in ["function_call_output", "custom_tool_call_output"] {
+                        let responses = render(
+                            Protocol::Responses,
+                            json!({
+                                "input": [
+                                    {"role": "user", "content": "Run"},
+                                    {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                                    {"type": kind, "call_id": "c1", "is_error": is_error, "output": resp_output}
+                                ]
+                            }),
+                        );
+                        assert_eq!(
+                            responses.text, chat.text,
+                            "{encoder:?} {kind} multimodal={multimodal} is_error={is_error}"
+                        );
+                        assert_eq!(responses.token_ids, chat.token_ids);
+                        assert_eq!(responses.image_sources, chat.image_sources);
+                        assert_eq!(responses.text, messages.text);
+                        assert_eq!(responses.token_ids, messages.token_ids);
+                        assert_eq!(responses.image_sources, messages.image_sources);
+
+                        if multimodal {
+                            assert_eq!(responses.image_sources, vec![image_url]);
+                        } else {
+                            assert!(responses.image_sources.is_empty());
+                        }
+                        if *encoder == PromptEncoder::TmlV0 {
+                            assert_eq!(
+                                responses.text.contains("<|content_tool_error|>"),
+                                is_error,
+                                "{}",
+                                responses.text
+                            );
+                            assert!(!responses.text.contains("Tool execution failed:"));
+                        } else {
+                            assert_eq!(
+                                responses.text.contains("Tool execution failed:"),
+                                is_error,
+                                "{encoder:?}: {}",
+                                responses.text
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

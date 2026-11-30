@@ -537,9 +537,19 @@ pub(super) fn template_inputs<'a>(
                 _ => true,
             }
         }).map(|tool| {
+            let base = match tool
+                .namespace_description
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{prefix}\n{}", tool.description),
+                None => tool.description.clone(),
+            };
             let description = if let Some(grammar) = &tool.grammar {
-                format!("{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", tool.description, grammar.syntax, grammar.source)
-            } else { tool.description.clone() };
+                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
+            } else {
+                base
+            };
             let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
             // TMLv0 distinguishes absent parameters from an empty object schema.
             if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
@@ -755,6 +765,7 @@ mod tests {
         let tool = |name: &str, parameters: Value| Tool {
             name: name.into(),
             namespace: None,
+            namespace_description: None,
             description: String::new(),
             parameters,
             declared_parameters: true,

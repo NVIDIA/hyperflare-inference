@@ -19,6 +19,62 @@ use sha2::{Digest, Sha256};
 pub(super) fn thinking_signature(text: &str) -> String {
     format!("flare-thinking-v1:{:x}", Sha256::digest(text.as_bytes()))
 }
+
+fn responses_tool_entry(tool: &Tool) -> Value {
+    let mut entry = if tool.custom {
+        let format = match &tool.grammar {
+            Some(grammar) => json!({
+                "type": "grammar",
+                "syntax": grammar.syntax,
+                "definition": grammar.source,
+            }),
+            None => json!({"type": "text"}),
+        };
+        json!({
+            "type": "custom",
+            "name": tool.name,
+            "format": format,
+        })
+    } else {
+        json!({
+            "type": "function",
+            "name": tool.name,
+            "parameters": if tool.declared_parameters {
+                tool.parameters.clone()
+            } else {
+                Value::Null
+            },
+            "strict": tool.strict,
+        })
+    };
+    if !tool.description.is_empty() {
+        entry["description"] = json!(tool.description);
+    }
+    entry
+}
+fn build_responses_tools(tools: &[Tool]) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut namespaces: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for tool in tools {
+        let entry = responses_tool_entry(tool);
+        if let Some(ns) = tool.namespace.as_deref() {
+            if let Some(&index) = namespaces.get(ns) {
+                out[index]["tools"].as_array_mut().unwrap().push(entry);
+            } else {
+                namespaces.insert(ns, out.len());
+                out.push(json!({
+                    "type": "namespace",
+                    "name": ns,
+                    "description": tool.namespace_description.as_deref().unwrap_or(""),
+                    "tools": [entry],
+                }));
+            }
+        } else {
+            out.push(entry);
+        }
+    }
+    Value::Array(out)
+}
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub event: Option<String>,
@@ -97,6 +153,8 @@ pub(crate) struct Encoder {
     stop: Option<String>,
     sequence: u64,
     metadata: Value,
+    responses_tools: Value,
+    text_format: Option<Value>,
     incomplete_item: Option<usize>,
 }
 impl Encoder {
@@ -114,6 +172,11 @@ impl Encoder {
         metadata: Value,
     ) -> Self {
         let choices = prompts.len() * choices_per_prompt;
+        let responses_tools = if protocol == Protocol::Responses {
+            build_responses_tools(&tools)
+        } else {
+            Value::Null
+        };
         Self {
             protocol,
             logprob_format: None,
@@ -150,8 +213,13 @@ impl Encoder {
             stop: None,
             sequence: 0,
             metadata,
+            responses_tools,
+            text_format: None,
             incomplete_item: None,
         }
+    }
+    pub fn set_text_format(&mut self, format: Option<Value>) {
+        self.text_format = format;
     }
     pub fn set_tool_grammars(
         &mut self,
@@ -256,8 +324,8 @@ impl Encoder {
             Protocol::Responses => {
                 let response = self.response();
                 vec![
-                    self.named("response.created", json!({"response":response})),
-                    self.named("response.in_progress", json!({"response":self.response()})),
+                    self.named("response.created", json!({"response": response.clone()})),
+                    self.named("response.in_progress", json!({"response": response})),
                 ]
             }
         }
@@ -753,7 +821,11 @@ impl Encoder {
                         "name": name,
                     }),
                 };
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":[],"text":{"format":{"type":"text"}}})
+                let text_format = self
+                    .text_format
+                    .clone()
+                    .unwrap_or_else(|| json!({"type": "text"}));
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

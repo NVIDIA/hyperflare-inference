@@ -228,8 +228,9 @@ prompt and may publish prefix checkpoints for other requests. Responses and Mess
 ## Transport and admission
 
 Generation uses HTTP JSON or `stream: true` with SSE. WebSockets, background
-execution, and hosted tools are unsupported. Anthropic requests require
-`anthropic-version: 2023-06-01`.
+execution, and hosted tools are unsupported; `GET /v1/responses` (including
+WebSocket upgrade requests) returns HTTP 400 (`invalid_request_error`).
+Anthropic requests require `anthropic-version: 2023-06-01`.
 
 When a serving key is configured, OpenAI routes use `Authorization: Bearer KEY`.
 Anthropic routes also accept `x-api-key: KEY`; supplying both headers requires
@@ -576,7 +577,9 @@ emit a success terminator. Responses also supports text custom tools by presenti
 JSON `{ "input": string }` function to the model and restoring the custom call on
 output. Anthropic's `type: "custom"` uses its ordinary `input_schema` contract.
 Responses namespaces become unique `namespace__name` names in the model template
-and regain their namespace on output; ambiguous names are rejected.
+and regain their namespace on output; ambiguous names and duplicate namespace
+declarations are rejected with HTTP 400, and empty namespace wrappers emit no
+entry in `response.tools`.
 
 Responses custom tools may specify Lark or regex grammars. Helios compiles them
 before admission, includes their contract in the model's tool description, and
@@ -740,6 +743,13 @@ lifecycle events with increasing sequence numbers. Success ends in
 `response.completed`; exhausted output budgets end in `response.incomplete` with
 `max_output_tokens`; generation failures end in `response.failed`. Responses SSE
 does not use an OpenAI Chat `[DONE]` sentinel.
+
+Response objects in buffered responses and SSE lifecycle events echo the
+request's declared `tools` and `text.format` (defaulting to `{"type":"text"}`
+when `text.format` is omitted or `null`). `function_call_output` and
+`custom_tool_call_output` items honor an optional boolean `is_error` flag
+(defaulting to `false` when omitted or `null`), applying the same failed
+tool-result lowering as Chat Completions and Messages.
 
 Readable reasoning is returned as `reasoning_text` content with an empty summary.
 Opaque encrypted-only histories are rejected. Helios does not fabricate hosted

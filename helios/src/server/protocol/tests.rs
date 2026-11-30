@@ -18,6 +18,7 @@ fn tools() -> Vec<inference::Tool> {
     vec![inference::Tool {
         name: "lookup".into(),
         namespace: None,
+        namespace_description: None,
         description: "Find a value".into(),
         parameters: json!({"type":"object"}),
         declared_parameters: true,
@@ -1850,6 +1851,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
                 declared_parameters: true,
@@ -2215,6 +2217,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             let strict_tools = vec![inference::Tool {
                 name: "lookup".into(),
                 namespace: None,
+                namespace_description: None,
                 description: String::new(),
                 parameters: schema.clone(),
                 declared_parameters: true,
@@ -2563,6 +2566,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 vec![inference::Tool {
                     name: "lookup".into(),
                     namespace: None,
+                    namespace_description: None,
                     description: String::new(),
                     parameters: json!({"type":"object","properties":{"query":{"type":"string"}}}),
                     declared_parameters: true,
@@ -2892,6 +2896,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
         let strict_tools = vec![inference::Tool {
             name: "lookup".into(),
             namespace: None,
+            namespace_description: None,
             description: String::new(),
             parameters: schema.clone(),
             declared_parameters: true,
@@ -3114,5 +3119,689 @@ fn synthesized_high_counter_tool_call_ids_round_trip_through_decode_and_template
         assert_eq!(rendered[3]["role"], "tool");
         assert_eq!(rendered[3]["tool_call_id"], id1);
         assert_eq!(rendered[3]["content"], "second_result");
+    }
+}
+
+#[test]
+fn responses_tools_echo_and_round_trip_standalone_custom_and_namespaces() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": false
+    });
+    let declared_tools = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping"
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note"
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL"
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op"}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat"}
+            ]
+        }
+    ]);
+    let expected_echoed = json!([
+        {
+            "type": "function",
+            "name": "search",
+            "description": "Search docs",
+            "parameters": schema,
+            "strict": true
+        },
+        {
+            "type": "function",
+            "name": "ping",
+            "parameters": null,
+            "strict": false
+        },
+        {
+            "type": "custom",
+            "name": "notes",
+            "description": "Freeform note",
+            "format": {"type": "text"}
+        },
+        {
+            "type": "custom",
+            "name": "patch",
+            "description": "Apply patch",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /ok/"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "Database helpers",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "query",
+                    "description": "Run SQL",
+                    "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                    "strict": false
+                },
+                {
+                    "type": "custom",
+                    "name": "raw",
+                    "description": "Raw SQL",
+                    "format": {"type": "text"}
+                },
+                {
+                    "type": "custom",
+                    "name": "regex_sql",
+                    "description": "Matched SQL",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT [a-z]+"}
+                }
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "empty_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "noop", "description": "No-op", "parameters": null, "strict": false}
+            ]
+        },
+        {
+            "type": "namespace",
+            "name": "omitted_desc",
+            "description": "",
+            "tools": [
+                {"type": "function", "name": "stat", "description": "Stat", "parameters": null, "strict": false}
+            ]
+        }
+    ]);
+
+    for (choice, expected_choice) in [
+        (json!("auto"), json!("auto")),
+        (json!("none"), json!("none")),
+        (json!("required"), json!("required")),
+        (
+            json!({"type": "function", "name": "search"}),
+            json!({"type": "function", "name": "search"}),
+        ),
+        (
+            json!({"type": "custom", "name": "patch"}),
+            json!({"type": "custom", "name": "patch"}),
+        ),
+        (
+            json!({"type": "function", "name": "db__query"}),
+            json!({"type": "function", "name": "db__query"}),
+        ),
+    ] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": declared_tools, "tool_choice": choice}),
+            false,
+        )
+        .unwrap();
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_rt".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 5,
+                image_tokens: 0,
+            }],
+            decoded.request.tools.clone(),
+            decoded.request.tool_choice.clone(),
+            decoded.request.parallel_tool_calls,
+            false,
+            json!({}),
+        );
+        let started = enc.start();
+        assert_eq!(started[0].data["response"]["tools"], expected_echoed);
+        assert_eq!(started[1].data["response"]["tools"], expected_echoed);
+        assert_eq!(enc.response()["tools"], expected_echoed);
+        assert_eq!(enc.response()["tool_choice"], expected_choice);
+
+        // Round-trip: decode(encode(decode(x))) == decode(x)
+        let round_tripped = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "tools": enc.response()["tools"],
+                "tool_choice": enc.response()["tool_choice"]
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(round_tripped.request, decoded.request);
+    }
+
+    // Verify template_inputs preserves namespace description ordering before grammar instructions
+    // and adds no spurious leading newline for omitted or empty namespace descriptions.
+    let decoded = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": declared_tools}),
+        false,
+    )
+    .unwrap();
+    let round_tripped = {
+        let enc = Encoder::new(
+            Protocol::Responses,
+            "resp_tpl".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            decoded.request.tools.clone(),
+            ToolChoice::Auto,
+            true,
+            false,
+            json!({}),
+        );
+        decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": enc.response()["tools"]}),
+            false,
+        )
+        .unwrap()
+    };
+    let frontend = {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, TokenizerSettings};
+        use sha2::{Digest, Sha256};
+        let vocabulary: tokenizers::models::bpe::Vocab = [("a".into(), 0u32), ("b".into(), 1u32)]
+            .into_iter()
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocabulary, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("<eos>", true)])
+            .unwrap();
+        let eos = tokenizer.token_to_id("<eos>").unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}";
+        let path = std::env::temp_dir().join(format!(
+            "flare-protocol-tools-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let template_path = path.with_extension("jinja");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&template_path, template).unwrap();
+        let settings: FrontendSettings =
+            serde_json::from_value(json!({"tokenizer": {}, "eos_token_ids": [eos]})).unwrap();
+        let loaded = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(Asset {
+                    path: template_path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(template.as_bytes())),
+                }),
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(template_path).unwrap();
+        loaded
+    };
+    let (m1, r1, o1) =
+        crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+    let (m2, r2, o2) =
+        crate::server::request::template_inputs(&frontend, &round_tripped.request, 0).unwrap();
+    assert_eq!((&m1, &r1, &o1), (&m2, &r2, &o2));
+    let lowered_tools = o1["tools"].as_array().unwrap();
+    let by_name = |name: &str| {
+        lowered_tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(by_name("db__query"), "Database helpers\nRun SQL");
+    assert_eq!(by_name("db__raw"), "Database helpers\nRaw SQL");
+    assert!(by_name("db__regex_sql").starts_with(
+        "Database helpers\nMatched SQL\nPut the complete tool input in the input string. It must match this regex grammar exactly:\nSELECT [a-z]+"
+    ));
+    assert_eq!(by_name("empty_desc__noop"), "No-op");
+    assert_eq!(by_name("omitted_desc__stat"), "Stat");
+
+    // Empty namespace wrapper produces no callable tools and echoes [].
+    let empty_ns = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "tools": [{"type": "namespace", "name": "empty", "description": "Unused", "tools": []}]}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_ns.request.tools.is_empty());
+    let enc = Encoder::new(
+        Protocol::Responses,
+        "resp_empty_ns".into(),
+        "model".into(),
+        1,
+        1,
+        vec![PromptUsage::default()],
+        empty_ns.request.tools,
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    assert_eq!(enc.response()["tools"], json!([]));
+
+    // Duplicate namespace names in one request are rejected.
+    for dup_tools in [
+        json!([
+            {"type": "namespace", "name": "db", "description": "First", "tools": [{"type": "function", "name": "a"}]},
+            {"type": "namespace", "name": "db", "description": "Second", "tools": [{"type": "function", "name": "b"}]}
+        ]),
+        json!([
+            {"type": "namespace", "name": "db", "tools": []},
+            {"type": "namespace", "name": "db", "tools": [{"type": "function", "name": "a"}]}
+        ]),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "tools": dup_tools}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("duplicate tool namespace"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_text_format_validation_echo_and_grammar_exclusion() {
+    use crate::server::inference::Constraint;
+
+    // Default when text or text.format is omitted or null: Decoded leaves text_format as None
+    // and Encoder materializes {"type": "text"}. Explicit {"type": "text"} is preserved as Some.
+    for (body, expected_decoded) in [
+        (json!({"input": "Hello"}), None),
+        (json!({"input": "Hello", "text": null}), None),
+        (json!({"input": "Hello", "text": {}}), None),
+        (json!({"input": "Hello", "text": {"format": null}}), None),
+        (
+            json!({"input": "Hello", "text": {"format": {"type": "text"}}}),
+            Some(json!({"type": "text"})),
+        ),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, expected_decoded);
+        assert_eq!(decoded.request.options.constraint, None);
+        let mut enc = encoder(Protocol::Responses);
+        enc.set_text_format(decoded.text_format);
+        assert_eq!(enc.response()["text"]["format"], json!({"type": "text"}));
+    }
+
+    // json_object echoes {"type": "json_object"} and sets Constraint::JsonObject.
+    let json_obj = decode(
+        Protocol::Responses,
+        json!({"input": "Hello", "text": {"format": {"type": "json_object"}}}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(json_obj.text_format, Some(json!({"type": "json_object"})));
+    assert_eq!(json_obj.request.options.constraint, Some(Constraint::JsonObject));
+
+    // json_schema echoes validated schema + optional metadata, omitting null/absent/extra fields.
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    let full = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "reply",
+                    "description": "Reply payload",
+                    "strict": true,
+                    "schema": schema,
+                    "extra_ignored": 42
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    let expected_full = json!({
+        "type": "json_schema",
+        "name": "reply",
+        "description": "Reply payload",
+        "strict": true,
+        "schema": schema
+    });
+    assert_eq!(full.text_format, Some(expected_full.clone()));
+    assert_eq!(
+        full.request.options.constraint,
+        Some(Constraint::Json(schema.clone()))
+    );
+
+    let minimal_and_nulls = decode(
+        Protocol::Responses,
+        json!({
+            "input": "Hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": null,
+                    "description": null,
+                    "strict": null,
+                    "schema": schema
+                }
+            }
+        }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal_and_nulls.text_format,
+        Some(json!({"type": "json_schema", "schema": schema}))
+    );
+
+    // Boolean schemas match helios/src/grammar.rs and preserve strict: false.
+    for bool_schema in [true, false] {
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Hello",
+                "text": {"format": {"type": "json_schema", "schema": bool_schema, "strict": false}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.text_format,
+            Some(json!({"type": "json_schema", "schema": bool_schema, "strict": false}))
+        );
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Json(json!(bool_schema)))
+        );
+    }
+
+    // Encoder echoes configured text_format in response() and all SSE lifecycle events.
+    let mut enc = encoder(Protocol::Responses);
+    enc.set_text_format(full.text_format.clone());
+    let started = enc.start();
+    assert_eq!(started[0].data["response"]["text"]["format"], expected_full);
+    assert_eq!(started[1].data["response"]["text"]["format"], expected_full);
+    assert_eq!(enc.response()["text"]["format"], expected_full);
+    let failed = enc.failure(&"boom".into());
+    assert_eq!(failed.data["response"]["text"]["format"], expected_full);
+
+    // Invalid text and text.format shapes are rejected with clear errors.
+    for (body, expected_error) in [
+        (json!({"input": "x", "text": "bad"}), "text must be a JSON object"),
+        (json!({"input": "x", "text": 1}), "text must be a JSON object"),
+        (json!({"input": "x", "text": []}), "text must be a JSON object"),
+        (json!({"input": "x", "text": {"format": "text"}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": []}}), "text.format must be a JSON object"),
+        (json!({"input": "x", "text": {"format": {"type": "xml"}}}), "unsupported output format"),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": null}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": 7}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": "obj"}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": []}}}),
+            "text.format.schema must be a JSON object or boolean",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "name": 3}}}),
+            "name must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "description": true}}}),
+            "description must be a string",
+        ),
+        (
+            json!({"input": "x", "text": {"format": {"type": "json_schema", "schema": {}, "strict": "true"}}}),
+            "strict must be boolean",
+        ),
+    ] {
+        let err = decode(Protocol::Responses, body.clone(), false).err().unwrap();
+        assert!(
+            err.to_string().contains(expected_error),
+            "body={body} err={err}"
+        );
+    }
+
+    // grammar succeeds with omitted/null text.format (echoing {"type": "text"}) and rejects explicit text.format.
+    for body in [
+        json!({"input": "x", "grammar": "start: /ok/"}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": null}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {}}),
+        json!({"input": "x", "grammar": "start: /ok/", "text": {"format": null}}),
+    ] {
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert_eq!(decoded.text_format, None);
+        assert_eq!(
+            decoded.request.options.constraint,
+            Some(Constraint::Lark("start: /ok/".into()))
+        );
+    }
+    for format in [
+        json!({"type": "text"}),
+        json!({"type": "json_object"}),
+        json!({"type": "json_schema", "schema": {"type": "object"}}),
+    ] {
+        let err = decode(
+            Protocol::Responses,
+            json!({"input": "x", "grammar": "start: /ok/", "text": {"format": format}}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn responses_tool_outputs_decode_is_error_and_match_chat_and_messages() {
+    let image_url = "data:image/png;base64,AA==";
+    for kind in ["function_call_output", "custom_tool_call_output"] {
+        // Explicit true, false, null, and omitted.
+        for (flag_value, expected) in [
+            (Some(json!(true)), true),
+            (Some(json!(false)), false),
+            (Some(Value::Null), false),
+            (None, false),
+        ] {
+            let mut item = json!({
+                "type": kind,
+                "call_id": "call_1",
+                "output": [
+                    {"type": "input_text", "text": "timeout"},
+                    {"type": "input_image", "image_url": image_url}
+                ]
+            });
+            if let Some(value) = flag_value {
+                item["is_error"] = value;
+            }
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [
+                        {"role": "user", "content": "Go"},
+                        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+                        item
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(messages) = &decoded.request.input else {
+                panic!()
+            };
+            assert_eq!(
+                messages[2].parts,
+                vec![Part::ToolResult {
+                    id: Some("call_1".into()),
+                    name: None,
+                    content: vec![
+                        Part::Text("timeout".into()),
+                        Part::Image(image_url.into()),
+                    ],
+                    is_error: expected,
+                }]
+            );
+
+            // Parity with Chat Completions and Anthropic Messages.
+            let chat = request(
+                Protocol::Chat,
+                json!({
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "is_error": expected,
+                            "content": [
+                                {"type": "text", "text": "timeout"},
+                                {"type": "image_url", "image_url": {"url": image_url}}
+                            ]
+                        }
+                    ]
+                }),
+            );
+            let anthropic = request(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 8,
+                    "messages": [
+                        {"role": "user", "content": "Go"},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": "{}"}]},
+                        {
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": "call_1",
+                                "is_error": expected,
+                                "content": [
+                                    {"type": "text", "text": "timeout"},
+                                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                                ]
+                            }]
+                        }
+                    ]
+                }),
+            );
+            let Input::Conversation(chat_msgs) = &chat.input else { panic!() };
+            let Input::Conversation(anth_msgs) = &anthropic.input else { panic!() };
+            for failure_text in [false, true] {
+                let resp_lowered =
+                    template_messages(messages, ToolChoice::Auto, &[], failure_text).unwrap();
+                let chat_lowered =
+                    template_messages(chat_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                let anth_lowered =
+                    template_messages(anth_msgs, ToolChoice::Auto, &[], failure_text).unwrap();
+                assert_eq!(resp_lowered, chat_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered, anth_lowered, "{kind} failure_text={failure_text}");
+                assert_eq!(resp_lowered[2]["is_error"], expected);
+                if expected && failure_text {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "Tool execution failed:");
+                    assert_eq!(resp_lowered[2]["content"][1]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][2]["image_url"]["url"], image_url);
+                } else {
+                    assert_eq!(resp_lowered[2]["content"][0]["text"], "timeout");
+                    assert_eq!(resp_lowered[2]["content"][1]["image_url"]["url"], image_url);
+                }
+            }
+        }
+
+        // Non-boolean is_error is rejected.
+        for bad in [json!("true"), json!(1), json!([]), json!({})] {
+            let err = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [{"type": kind, "call_id": "call_1", "output": "err", "is_error": bad}]
+                }),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("is_error must be boolean"),
+                "{kind} {bad}: {err}"
+            );
+        }
     }
 }

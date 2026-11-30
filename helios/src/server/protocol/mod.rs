@@ -64,6 +64,7 @@ pub(super) struct Decoded {
     pub echo: bool,
     pub observation: ObservationOptions,
     pub metadata: Value,
+    pub text_format: Option<Value>,
 }
 
 #[cfg(test)]

@@ -4700,6 +4700,248 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
 }
 
 #[tokio::test]
+async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    let json_schema_format = json!({
+        "type": "json_schema",
+        "name": "answer",
+        "description": "Structured answer",
+        "strict": true,
+        "schema": {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a"],
+            "additionalProperties": false
+        }
+    });
+    let declared_tools = json!([
+        {
+            "type": "function",
+            "name": "lookup",
+            "description": "Find record",
+            "parameters": {"type": "object", "properties": {"a": {"type": "string"}}},
+            "strict": false
+        },
+        {
+            "type": "custom",
+            "name": "note",
+            "description": "Write note",
+            "format": {"type": "text"}
+        },
+        {
+            "type": "namespace",
+            "name": "db",
+            "description": "DB tools",
+            "tools": [
+                {"type": "function", "name": "get", "parameters": null, "strict": false}
+            ]
+        }
+    ]);
+    let make_state = || {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+        let mut fixture = Fixture::with_template(
+            b"a{% mark %}a",
+            &["<eos>"],
+            &["{", "}", "\"", ":", "1"],
+        );
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        for graph in &mut fixture.config.contract.graphs {
+            graph.inputs.retain(|binding| {
+                !matches!(
+                    binding.source,
+                    crate::model::contract::ValueSource::ImageFeatureIndex
+                        | crate::model::contract::ValueSource::ImageFeatureSlot
+                )
+            });
+        }
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        (state, receiver)
+    };
+    let send = |state: Arc<super::super::HttpState>, body: Value| async move {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        super::super::http::generate(State(state), Extension(ingress), request).await
+    };
+
+    // Invalid text.format returns HTTP 400 without admitting work to the model queue.
+    {
+        let (state, receiver) = make_state();
+        let response = send(
+            state,
+            json!({
+                "input": "a",
+                "tools": declared_tools,
+                "text": {"format": {"type": "json_schema", "schema": 123}}
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // Completed (json_object and json_schema), incomplete (max_output_tokens), and failed (unsatisfied required tool_choice).
+    for (label, text_format, tool_choice, termination, expected_terminal_event) in [
+        (
+            "completed_json_object",
+            json!({"type": "json_object"}),
+            json!("auto"),
+            crate::output::Termination::Eos,
+            "response.completed",
+        ),
+        (
+            "completed_json_schema",
+            json_schema_format.clone(),
+            json!("auto"),
+            crate::output::Termination::Eos,
+            "response.completed",
+        ),
+        (
+            "incomplete_json_schema",
+            json_schema_format.clone(),
+            json!("auto"),
+            crate::output::Termination::OutputLimit,
+            "response.incomplete",
+        ),
+        (
+            "failed_required_tool_choice",
+            json!({"type": "json_object"}),
+            json!("required"),
+            crate::output::Termination::Eos,
+            "response.failed",
+        ),
+    ] {
+        for stream in [false, true] {
+            let (state, receiver) = make_state();
+            let open_tok = state.frontend.tokenizer().token_to_id("{").unwrap();
+            let full_tokens: Vec<u32> = ["{", "\"", "a", "\"", ":", "1", "}"]
+                .into_iter()
+                .map(|text| state.frontend.tokenizer().token_to_id(text).unwrap())
+                .collect();
+            let body = json!({
+                "input": "a",
+                "stream": stream,
+                "max_output_tokens": if termination == crate::output::Termination::OutputLimit { 1 } else { 16 },
+                "tools": declared_tools,
+                "tool_choice": tool_choice,
+                "text": {"format": text_format}
+            });
+            let handle = tokio::spawn(send(state, body));
+            let incoming = match tokio::task::spawn_blocking(move || {
+                receiver.recv_timeout(std::time::Duration::from_secs(5))
+            })
+            .await
+            .unwrap()
+            {
+                Ok(incoming) => incoming,
+                Err(err) => {
+                    let response = handle.await.unwrap();
+                    let status = response.status();
+                    let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    panic!(
+                        "{label} stream={stream}: queue recv failed ({err}): status={status} body={}",
+                        String::from_utf8_lossy(&bytes)
+                    );
+                }
+            };
+            incoming[0].notify_admission(Ok(()));
+            if termination == crate::output::Termination::OutputLimit {
+                incoming[0].emit_token(open_tok);
+                incoming[0].emit(GenerationEvent::Finished {
+                    prompt_tokens: incoming[0].prompt.tokens.len(),
+                    generated_tokens: 1,
+                    reused_prompt_tokens: 0,
+                    reason: "length",
+                    stop_sequence: None,
+                    termination,
+                });
+            } else {
+                for tok in full_tokens {
+                    incoming[0].emit_token(tok);
+                }
+                incoming[0].emit(GenerationEvent::Finished {
+                    prompt_tokens: incoming[0].prompt.tokens.len(),
+                    generated_tokens: 7,
+                    reused_prompt_tokens: 0,
+                    reason: "stop",
+                    stop_sequence: None,
+                    termination,
+                });
+            }
+            drop(incoming);
+
+            let response = handle.await.unwrap();
+            let is_failed = expected_terminal_event == "response.failed";
+            if !stream && is_failed {
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "{label}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let err: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    err["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("did not produce a completed tool call")
+                );
+                continue;
+            }
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{label}");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            if stream {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let events: Vec<Value> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect();
+                assert_eq!(events[0]["type"], "response.created", "{label}");
+                assert_eq!(events[1]["type"], "response.in_progress", "{label}");
+                let last = events.last().unwrap();
+                assert_eq!(last["type"], expected_terminal_event, "{label}");
+                for event in [&events[0], &events[1], last] {
+                    assert_eq!(event["response"]["tools"], declared_tools, "{label}");
+                    assert_eq!(event["response"]["tool_choice"], tool_choice, "{label}");
+                    assert_eq!(event["response"]["text"]["format"], text_format, "{label}");
+                }
+            } else {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["status"],
+                    if termination == crate::output::Termination::OutputLimit {
+                        "incomplete"
+                    } else {
+                        "completed"
+                    },
+                    "{label}"
+                );
+                assert_eq!(body["tools"], declared_tools, "{label}");
+                assert_eq!(body["tool_choice"], tool_choice, "{label}");
+                assert_eq!(body["text"]["format"], text_format, "{label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() {
     use axum::{Extension, extract::State};
     use futures_util::StreamExt;

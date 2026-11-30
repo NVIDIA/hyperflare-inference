@@ -58,6 +58,7 @@ pub enum Part {
 pub struct Tool {
     pub name: String,
     pub namespace: Option<String>,
+    pub namespace_description: Option<String>,
     pub description: String,
     pub parameters: Value,
     /// Whether the client declared `parameters`; `parameters` holds an empty

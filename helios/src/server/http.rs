@@ -20,7 +20,7 @@ pub(super) async fn no_websocket() -> Response {
     error(
         Protocol::Responses,
         StatusCode::BAD_REQUEST,
-        "WebSockets are not supported; use POST /v1/responses with HTTP/SSE",
+        "GET /v1/responses and WebSocket transport are not supported; use POST /v1/responses with HTTP JSON or SSE",
     )
 }
 fn rejection(
@@ -368,6 +368,7 @@ pub(super) async fn generate(
         observation.include_usage,
         decoded.metadata,
     );
+    encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
         state.frontend.clone(),
@@ -699,6 +700,25 @@ mod tests {
         assert_eq!(
             decode_body(b"{", "identity", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn get_responses_returns_bad_request_with_http_json_and_sse_guidance() {
+        let response = no_websocket().await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "GET /v1/responses and WebSocket transport are not supported; use POST /v1/responses with HTTP JSON or SSE",
+                    "param": null,
+                    "code": "invalid_request_error"
+                }
+            })
         );
     }
 }
