@@ -1602,6 +1602,37 @@ impl RequestScheduler {
                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart);
             }
         }
+        if self.refresh.force_wide_due() {
+            let target = self.refresh.width1_target_width();
+            let mut choices: Vec<_> = candidates[..ordinary_count]
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    candidate.kind == GraphKind::Speculative
+                        && candidate.draft_tokens > 0
+                        && self.costs.duration_key(candidate.cost_key()).is_some_and(|duration| duration > 0)
+                        && candidate.batch == ordinary.batch
+                        && candidate.mask == ordinary.mask
+                })
+                .collect();
+            choices.sort_by_key(|candidate| (candidate.capacity, candidate.packed_token_capacity));
+            let forced = choices
+                .iter()
+                .copied()
+                .find(|candidate| candidate.capacity >= target)
+                .or_else(|| choices.last().copied());
+            if let Some(candidate) = forced {
+                if let Some(plan) = self.available_plan(
+                    candidate,
+                    &values,
+                    age_price,
+                    log_scale,
+                    PlanOrigin::WidthOneProbe,
+                ) {
+                    return Some(plan);
+                }
+            }
+        }
         self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Ordinary)
     }
 

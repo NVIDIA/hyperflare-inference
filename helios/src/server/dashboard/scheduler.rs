@@ -265,6 +265,7 @@ impl SchedulerView {
                 .map_or_else(|| "acceptance".to_owned(), |id| format!("acceptance #{id}")),
             TimingOrigin::Refresh => sample.selection.refresh_episode
                 .map_or_else(|| "refresh".to_owned(), |id| format!("refresh #{id}")),
+            TimingOrigin::WidthOneProbe => "width-one probe".to_owned(),
         };
         let estimate = if sample.selection.retained_ns == 0 {
             "?".to_owned()

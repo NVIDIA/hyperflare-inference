@@ -93,8 +93,8 @@ pub(in crate::server) struct SchedulerMetrics {
     enabled: AtomicBool,
     pub detail_requested: AtomicBool,
     pub dropped: AtomicU64,
-    pub execution_ns: [AtomicU64; 4],
-    pub executions: [AtomicU64; 4],
+    pub execution_ns: [AtomicU64; 5],
+    pub executions: [AtomicU64; 5],
 }
 
 impl SchedulerMetrics {
@@ -175,6 +175,7 @@ impl SchedulerMetrics {
         let reason = match selection.origin {
             TimingOrigin::Ordinary => 0, TimingOrigin::Discovery => 1,
             TimingOrigin::Refresh => 2, TimingOrigin::Acceptance => 3,
+            TimingOrigin::WidthOneProbe => 4,
         };
         let duration = crate::scheduler::observed_duration_ns(timing)
             .unwrap_or(if timing.queued { 0 } else { timing.wall_ns });
@@ -302,7 +303,8 @@ mod tests {
         let metrics = SchedulerMetrics::default();
         let step = step();
         for (index, origin) in [TimingOrigin::Ordinary, TimingOrigin::Discovery,
-            TimingOrigin::Refresh, TimingOrigin::Acceptance].into_iter().enumerate() {
+            TimingOrigin::Refresh, TimingOrigin::Acceptance,
+            TimingOrigin::WidthOneProbe].into_iter().enumerate() {
             let mut timing = ExecutionTiming { wall_ns: 100, ..Default::default() };
             timing.gpu_ns[0] = Some(60);
             metrics.completed(0, Fence(1), 0, &step, timing, SubmittedTiming { origin, ..Default::default() }, 0.);

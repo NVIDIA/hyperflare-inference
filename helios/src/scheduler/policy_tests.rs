@@ -49,6 +49,72 @@ fn faster_padded_estimates_do_not_displace_equivalent_unpadded_work() {
 }
 
 #[test]
+fn two_ordinary_width_one_plans_force_a_wide_round() {
+    let mut s = engine(1, true);
+    let handle = add(&mut s, 1, 64, 64);
+    let request = s.request_mut(handle).unwrap();
+    request.phase = RequestPhase::Decode;
+    request.consumed_tokens = 64;
+    request.scheduled_consumed = 64;
+    request.generated_tokens = 1;
+
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 100 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 10 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 8, 100 * MS);
+
+    let first = step(&mut s, 0);
+    assert_eq!(
+        (first.kind, first.draft_tokens, first.token_capacity),
+        (GraphKind::Speculative, 0, 1)
+    );
+
+    let second = step(&mut s, 0);
+    assert_eq!(
+        (second.kind, second.draft_tokens, second.token_capacity),
+        (GraphKind::Speculative, 0, 1)
+    );
+
+    let forced = s.plan().expect("the fallback must plan");
+    assert_eq!(
+        (forced.kind, forced.draft_tokens, forced.token_capacity),
+        (GraphKind::Speculative, 1, 2)
+    );
+}
+
+#[test]
+fn width_one_probe_backs_off_after_each_attempt() {
+    let width1 = ScheduledStep {
+        draft_tokens: 0,
+        packed_token_capacity: 1,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 1,
+        mixed: None,
+        lanes: Vec::new(),
+        requires_feedback: false,
+    };
+    let probe = ScheduledStep {
+        draft_tokens: 1,
+        packed_token_capacity: 2,
+        token_capacity: 2,
+        ..width1.clone()
+    };
+    let mut state = refresh::RefreshState::default();
+    let mut streak = 0;
+    let mut force_at = vec![];
+    for _ in 0..12 {
+        if state.force_wide_due() {
+            force_at.push(streak);
+            state.commit(PlanOrigin::WidthOneProbe, Fence(1), &probe);
+        }
+        state.commit(PlanOrigin::Ordinary, Fence(1), &width1);
+        streak += 1;
+    }
+    assert_eq!(force_at, [2, 4, 8]);
+}
+
+#[test]
 fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pruned() {
     let mut s = engine(4, true);
     let handles = (0..2).map(|id| add(&mut s, id, 64, 128)).collect::<Vec<_>>();
@@ -202,7 +268,7 @@ fn completion_records(
             tokens[..count].fill(99);
             record.vector = Some(TokenVector {
                 emitted_count: count as i64,
-                offered_drafts: (plan.token_capacity - 1) as i64,
+                offered_drafts: (lane.tokens - 1) as i64,
                 accepted_drafts: (count - 1) as i64,
                 verification_width: plan.token_capacity as i64,
                 draft_cache_consumed: -1,
