@@ -433,6 +433,7 @@ mod tests {
     fn peer_records_require_one_native_ring_protocol() {
         // SAFETY: This query has no arguments, device access, or allocation.
         let size = unsafe { roce_blob_bytes() } as usize;
+        assert_eq!(size, 1176);
         let record = |abi: u32, value: u8| {
             let mut bytes = abi.to_le_bytes().to_vec();
             bytes.extend(vec![value; size]);
@@ -442,6 +443,9 @@ mod tests {
         let expected = [vec![0x12; size], vec![0x34; size]].concat();
         assert_eq!(peer_blobs(&records, 2).unwrap(), expected);
         assert!(peer_blobs(&records, 3).is_err());
+        let mut legacy = records.clone();
+        legacy[1].truncate(4 + 1168);
+        assert!(peer_blobs(&legacy, 2).is_err());
         let mut foreign = records.clone();
         foreign[1] = record(9, 0x34);
         assert!(peer_blobs(&foreign, 2).is_err());
