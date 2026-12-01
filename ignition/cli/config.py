@@ -21,7 +21,7 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "thinking_token_budget": int,
+    "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str},
@@ -35,6 +35,7 @@ _MODEL_KEYS = {"max_concurrency": int}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
+    "server.advertise": True,
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "memory.reserve": "0",

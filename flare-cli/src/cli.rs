@@ -532,6 +532,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             rendezvous: None,
@@ -635,6 +636,11 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
+    /// advertised unless rank zero's server.advertise is false.
+    #[arg(long, help_heading = "Serving options")]
+    pub no_advertise: bool,
+
     /// Favor throughput or output cadence [default: saved group or balanced].
     #[arg(long, value_name = "MODE",
         value_parser = ["balanced", "throughput"], help_heading = "Serving options")]
@@ -687,6 +693,9 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        if self.no_advertise {
+            options.push("--no-advertise".into());
+        }
         if let Some(policy) = &self.scheduler_policy {
             options.extend(["--scheduler-policy".into(), policy.clone()]);
         }
@@ -712,6 +721,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             rendezvous: None,
@@ -778,6 +788,11 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
+    /// unless server.advertise is false.
+    #[arg(long, help_heading = "Serving options")]
+    pub no_advertise: bool,
 
     /// Experimental ring in rank order: only neighbor RoCE QPs connect;
     /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
@@ -1998,6 +2013,42 @@ mod tests {
             let mut arguments = vec!["flare", "run", "model.safetensors"];
             arguments.extend(flags);
             assert_eq!(run(&arguments).bind_address().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn no_advertise_reaches_rank_zero_alone_and_survives_a_saved_repeat() {
+        use clap::{CommandFactory, FromArgMatches};
+        assert!(!run(&["flare", "run", "model.safetensors"]).no_advertise);
+        assert!(run(&["flare", "run", "model.safetensors", "--no-advertise"]).no_advertise);
+        for disabled in [false, true] {
+            let mut arguments = vec!["flare", "orbit", "run", "model.safetensors"];
+            if disabled {
+                arguments.push("--no-advertise");
+            }
+            let matches = Cli::command().try_get_matches_from(arguments).unwrap();
+            let Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Run(orbit),
+                ..
+            }) = Cli::from_arg_matches(&matches).unwrap().command
+            else {
+                panic!("expected orbit run");
+            };
+            let run_matches = matches
+                .subcommand_matches("orbit")
+                .unwrap()
+                .subcommand_matches("run")
+                .unwrap();
+            let rank_zero = orbit.rank_zero_options();
+            assert_eq!(rank_zero.contains(&"--no-advertise".to_owned()), disabled);
+            assert!(!orbit.rank_options(run_matches).contains(&"--no-advertise".to_owned()));
+            assert_eq!(orbit.run_args().no_advertise, disabled);
+            // A saved group's rank-zero options precede the ones a later launch repeats.
+            let mut rank = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+            rank.extend(rank_zero.iter().cloned());
+            rank.extend(rank_zero);
+            let rank: Vec<_> = rank.iter().map(String::as_str).collect();
+            assert_eq!(run(&rank).no_advertise, disabled);
         }
     }
 

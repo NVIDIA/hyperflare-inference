@@ -83,6 +83,7 @@ A multi-host instance can use a Selene prefix cache pool (see
 | Host prefix record service | Rank zero, reachable from every peer | Dynamically allocated TCP listener per launch; peers connect during startup when a disk prefix cache is configured |
 | Prefix pool and record links | Rank zero, reachable from every peer | Dynamically allocated TCP listener per launch, on the rendezvous interface |
 | HTTP API | Rank zero, reachable from clients | TCP 8000 in this guide |
+| mDNS advertisement of the HTTP API | Rank zero's links, multicast groups `224.0.0.251` and `ff02::fb` | UDP 5353 |
 | Ignition preparation rendezvous | Preparation rank zero | The selected port; examples use TCP 29630 |
 | Ignition preparation coordination | Preparation hosts | Additional dynamically allocated TCPStore and Gloo ports |
 | Ignition checkpoint and export payloads | Preparation hosts' CX7 interfaces | Dynamically allocated TCP listener per rank |
@@ -448,6 +449,13 @@ The example binds all interfaces on Maxwell:
 ```sh
 curl -fsS http://maxwell:8000/health
 ```
+
+Rank zero advertises that endpoint over mDNS as one `_ai-gateway._tcp.local.`
+instance, because its listener is not bound to a loopback address. In every
+launch mode a group has at most one advertisement: peer ranks, agents, and the
+controller advertise nothing. `--no-advertise` on `flare orbit run`, or on rank
+zero's `flare run`, disables it, as does `[server] advertise = false` in rank
+zero's host configuration. See [mDNS advertisement](api.md#mdns-advertisement).
 
 `--prefix-cache-disk DIR --prefix-cache-disk-limit SIZE --prefix-cache-memory 0`
 keep published prefix checkpoints on every host's disk. Each rank writes its

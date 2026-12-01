@@ -1124,6 +1124,8 @@ struct ActiveSession {
     runtime: RuntimeIdentity,
     model_names: Vec<String>,
     session: ServingSession,
+    /// mDNS advertisement of the session's endpoint, withdrawn before the session closes.
+    advertisement: Mutex<Option<crate::mdns::Advertisement>>,
     lease: Mutex<LeaseGuard>,
     id: String,
     name: String,
@@ -1131,6 +1133,9 @@ struct ActiveSession {
 }
 impl ActiveSession {
     fn close(&self) -> flare_helios::Shutdown {
+        // Taken out first so the withdrawal, which waits on the mDNS thread, runs unlocked.
+        let advertisement = self.advertisement.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(advertisement);
         let shutdown = self.session.close();
         self.lease.lock().unwrap_or_else(|e| e.into_inner()).drained = shutdown.drained;
         shutdown
@@ -2906,10 +2911,20 @@ impl Worker {
             }
         };
         phase.finish(format!("http://{}", session.server().address()));
+        // A failed advertisement leaves the session serving; the Ready detail reports it.
+        let (advertisement, advertisement_error) = match self.settings.advertise {
+            true => match crate::mdns::Advertisement::start(session.server()) {
+                Ok(advertisement) => (advertisement, None),
+                Err(error) => (None, Some(error)),
+            },
+            false => (None, None),
+        };
+        let advertised = advertisement.is_some();
         let active = Arc::new(ActiveSession {
             runtime,
             model_names,
             session,
+            advertisement: Mutex::new(advertisement),
             lease: Mutex::new(lease),
             id,
             name,
@@ -2937,7 +2952,14 @@ impl Worker {
                 }
             }
         } else {
-            self.state(SessionState::Ready, "Serving local requests");
+            self.state(
+                SessionState::Ready,
+                match advertisement_error {
+                    Some(error) => format!("Serving requests; mDNS advertisement failed: {error}"),
+                    None if advertised => "Serving requests; advertised over mDNS".into(),
+                    None => "Serving local requests".into(),
+                },
+            );
         }
         Ok(())
     }

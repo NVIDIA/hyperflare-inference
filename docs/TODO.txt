@@ -80,7 +80,12 @@
     reclamation under growable admission. Large output limits alone do not
     reserve their full page extent; the resident-prompts case exercises pressure.
 
-[ ] Orbit: mDNS discovery, the fabric check with a ring-order proposal,
+[ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
+    with a loaded core on Linux, and through `flare run` and the desktop
+    application on Windows, where flare/src/mdns.rs is type-checked only. See
+    api.md#mdns-advertisement.
+
+[ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
     reconciliation (`flare orbit apply`). See orbit-proposals.md.
 

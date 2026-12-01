@@ -176,7 +176,7 @@ All launch modes use the same native distribution and serving bootstrap.
 defaulting to `~/.config/flare/orbit.toml` and
 `~/.config/flare/orbit/controller.key`. `flare orbit run` takes the serving
 flags of `flare run` and applies them to every rank; `--host`, `--port`,
-`--served-model-name`, `--scheduler-policy`, `--scheduler-terminal-value`,
+`--served-model-name`, `--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
 `--scheduler-terminal-age-price`, and `--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
 not upload it. Core inputs are Hugging Face repositories
 `ORG/NAME[@REVISION]`, controller-local files, or `NODE:/absolute/path` on a
@@ -737,6 +737,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--port N` | Listener port | `[server] port`, otherwise `8000` |
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
+| `--no-advertise` | Do not advertise the HTTP endpoint over mDNS | `[server] advertise`, otherwise a non-loopback listener is advertised |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
@@ -826,6 +827,15 @@ aliases; the canonical model ID remains accepted and appears as the model
 card's `root`. The override does not modify the core or change its identity.
 `flare run` accepts numeric IPv4 and IPv6 addresses through `--host`; use an
 unbracketed IPv6 address such as `--host ::1 --port 8001`.
+
+A listener on a non-loopback address is advertised over mDNS/DNS-SD as an
+instance of `_ai-gateway._tcp.local.`; a loopback listener, including the
+default `127.0.0.1`, never is. `--no-advertise` disables the advertisement, as
+does `[server] advertise = false`. The flag only disables: no flag advertises
+an endpoint that the configuration file excludes. A peer rank accepts
+`--no-advertise` and advertises nothing either way. The
+[API reference](api.md#mdns-advertisement) specifies the advertised record and
+its lifetime.
 
 Selected concurrency and draft depth cannot exceed prepared capacity.
 Concurrency three requires the batch-four bucket. Fixed host allocation selects
@@ -1332,7 +1342,7 @@ Ignition and native Flare read this file; `--config PATH` selects another file.
 An absent default file supplies no overrides; an explicitly selected missing
 file or an invalid runtime setting is an error. Help does not read the file.
 
-Native `flare run` applies `[server] host`, `port`, `api_key`, `thinking_token_budget`,
+Native `flare run` applies `[server] host`, `port`, `api_key`, `advertise`, `thinking_token_budget`,
 and `scheduler_checkpoint_extra_work_fraction`,
 `[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
@@ -1362,6 +1372,8 @@ settings. `flare run --hosts` forwards resolved runtime options to its peer rank
 host = "127.0.0.1"
 port = 8000
 api_key = ""                      # Empty: no authentication.
+# advertise = false               # flare run: do not advertise a non-loopback listener over mDNS.
+                                  # The desktop application advertises only when this is true.
 # thinking_token_budget = 1536    # Optional default reasoning-token cap.
 # scheduler_checkpoint_extra_work_fraction = 0.05  # Fraction of productive work for extra captures.
 
@@ -1449,6 +1461,7 @@ Configuration assigns each decision to one owner:
 | Concurrent requests | `--max-concurrency` |
 | Active image requests and feature slots | `--image-concurrency`, otherwise `min(4, max_concurrency)` for vision recipes |
 | Listener | Ignition and native Flare `--host` and `--port` |
+| mDNS advertisement of the listener | On for a non-loopback native `flare run` listener; `[server] advertise = false` or native `--no-advertise` disables it. Off for the desktop application unless `[server] advertise = true` |
 | Context limit | Checkpoint maximum; admission still requires sufficient shared cache capacity |
 | KV pages and GPU prefix-cache rows | Derived from available memory, graph cost, and concurrency |
 | KV history ceiling | Runtime `--kv-cache-limit` |
@@ -1538,6 +1551,10 @@ SIGINT and SIGTERM end preparation immediately. Preparation exit codes are
 Display the static Hyperflare banner once on a terminal. Validate the core,
 initialize GPUs, allocate model memory, load weights and compiled kernels,
 instantiate graphs, allocate caches, load frontend assets, and start HTTP.
+Once HTTP has started, advertise a non-loopback listener over
+[mDNS](api.md#mdns-advertisement) unless it is disabled, and withdraw the
+advertisement before closing the listener. A failed advertisement prints one
+`Could not advertise over mDNS` line and does not stop serving.
 On Linux, when starting a single-process tensor-parallel core with more than one
 local GPU, `flare run` runs the basic PCIe `TP > 1` checks
 (`/proc/driver/nvidia/params` and Linux IOMMU mode; PCIe ACS is not checked

@@ -22,6 +22,8 @@ pub struct Settings {
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
+    pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
     pub hub: HubOptions,
@@ -69,6 +71,15 @@ mod tests {
             let configuration = Configuration::parse(&text).unwrap();
             let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
             assert_eq!(settings.scheduler_checkpoint_extra_work_fraction, fraction);
+        }
+    }
+
+    #[test]
+    fn mdns_advertisement_follows_the_server_configuration() {
+        for (text, expected) in [("", false), ("[server]\nadvertise=true", true), ("[server]\nadvertise=false", false)] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.advertise, expected);
         }
     }
 
@@ -200,6 +211,8 @@ impl Settings {
                 port,
             ),
             api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            // Settings has no control for the advertisement, so only the file enables it.
+            advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
             hub,

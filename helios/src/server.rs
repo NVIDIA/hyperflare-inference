@@ -448,6 +448,10 @@ impl Server {
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+    /// Whether the authenticated routes require the serving key.
+    pub fn requires_api_key(&self) -> bool {
+        self.state.api_key.is_some()
+    }
     /// Both the HTTP serving loop and the native model worker remain live.
     pub fn healthy(&self) -> bool {
         self.http_alive.load(Ordering::Acquire) && self.model.healthy()

@@ -9,6 +9,7 @@ pub mod hardware;
 pub(crate) mod http_client;
 pub mod hub;
 pub mod identity;
+pub mod mdns;
 pub mod options;
 pub mod preview;
 pub mod settings;
