@@ -682,14 +682,23 @@ the natural-fit exploration limits in [Duration estimates](#duration-estimates),
 and an atomic span can make the natural fit smaller than the pricing capacity.
 An unmeasured pricing capacity that consumes additional tokens leaves the
 prefill cost unknown, applying the unknown-cost anchor and extra-cut rules in
-[exact endpoint capture](core-design.md#exact-endpoint-capture). Productive
+[exact endpoint capture](core-design.md#exact-endpoint-capture). Both prefill
+and snapshot-copy predictions retain measured costs after expiry (using the
+smallest measured snapshot batch until the smallest declared batch is observed,
+and resetting the rolling window on the next execution). Unknown prefill costs
+or unmeasured snapshot-copy costs disable prefill extras while preserving the
+selected anchor; when the fraction is positive and no snapshot-copy cost has
+been measured yet, terminal capture allows at most one in-flight discovery
+capture (priced at zero) so requests whose anchor is already cached can observe
+the snapshot cost. Productive
 completed decode earns the same fraction of measured time for a distinct
 terminal capture. There is no fixed capture count or concurrency-based snapshot
 share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
-If its cost expires after dispatch, its copy can be skipped after the split has
-already executed. A row guarded for the later anchor protects it from earlier
+If its work allowance is exceeded by the time prefill completes, its copy can be
+skipped after the split has already executed. A row guarded for the later anchor
+protects it from earlier
 optional captures; mandatory execution
 may revoke an unused guard. Armed destinations and in-flight copies retain their
 rows through GPU completion and cancellation. The alias-aware global allocator
