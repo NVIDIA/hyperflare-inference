@@ -84,9 +84,15 @@ rejections retry on restart; fatal CUDA errors require fresh processes.
 `--compile-workers N` (overriding `[preparation] compile_workers`) budgets
 per-host CPU compiler processes shared across local ranks; automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
-single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
-2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB
-growth reserve, bounded by cgroup-v2 limits). Integrated GPUs split kernel
+single-worker floor when one active SKU subgroup is compiling; Linux `<= 16 GiB`
+integrated SoCs use a 128 MiB OS floor, 2 GiB/forward worker with 256 MiB floor,
+and 1 GiB/tuning worker with 128 MiB growth reserve, bounded by cgroup-v2
+limits). On mixed-SKU hosts with multiple distinct GPU product names compiling
+simultaneously, `allocate_workers` seeds at least one worker per active
+`(host, gpu_name)` subgroup, requires `N >= len(active_groups)` (and full
+32 GiB/worker plus host reserve per active subgroup without the 2 GiB
+single-group floor), and caps surplus workers per subgroup at its missing
+forward count. Integrated GPUs split kernel
 tuning into memory-bounded jobs. See
 [CLI flags](cli-design.md#31-ignition-command-line-flags) for
 `--autotune-effort`, `--lock-gpu-clocks`, `--tuning-gpus`, `--gpus`, and

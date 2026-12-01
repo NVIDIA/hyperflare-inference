@@ -238,21 +238,26 @@ still join completion and failure relays). `ReplicaPreparation` scopes
 exchanges within each serving TP replica while sharding independent candidates
 across corresponding ranks of replicas.
 
-Pass the preparation coordinator to `capture_forwards` so each variant compiles
-once across ranks (borrowing idle host workers before closing compiler pools and
-exchanging missing artifacts across hosts). While any rank compiles or closes
-its compiler pool, all ranks exchange compact heartbeat status tokens on the
-Gloo control group well below its timeout so multi-forward compilations do not
-expire waiting peers while preserving stall bounds, failure propagation, and
-dead-peer detection. All ranks bind local tensors and
+Pass the preparation coordinator to `capture_forwards` so each
+`(compilation_variant, GPU product name)` compiles once across matching-SKU
+ranks (rejecting cross-architecture rank groups and same-SKU mismatched cache
+roots before compilation, acquiring `publication.lock` per distinct
+`(host, resolved_root)` in deterministic sorted order, restricting host-local
+worker lending to `(host, gpu_name)` peers, and scoping cross-host artifact
+exchange by cache root name with un-suffixed artifact filenames). While any
+rank compiles or closes its compiler pool, all ranks exchange compact heartbeat
+status tokens on the Gloo control group well below its timeout so multi-forward
+compilations do not expire waiting peers while preserving stall bounds, failure
+propagation, and dead-peer detection. All ranks bind local tensors and
 handles and warm/capture in the agreed descending order. At each
-complete-forward boundary, ranks adopt the first canonical Inductor selection
-per generated source and candidate contract (normalizing only CUDA ordinal).
-When a bound forward or stage is unfrozen or reconciled selections change on
-any rank, a second warmup verifies frozen selections and persists the frozen
-artifact; matching frozen cache hits skip replay and rewrites. Keep shard
-offsets and native handles in runtime bindings, use `compilation_variant` for
-distinct rank behavior, and never retrace on a binding mismatch.
+complete-forward boundary, ranks reconcile canonical Inductor selections per
+`(gpu_name, kernel_identity)` (normalizing only CUDA ordinal) and validate
+warmed inventories per `(compilation_variant, gpu_name)`. When a bound forward
+or stage is unfrozen or reconciled selections change on any rank, a second
+warmup verifies frozen selections and persists the frozen artifact; matching
+frozen cache hits skip replay and rewrites. Keep shard offsets and native
+handles in runtime bindings, use `compilation_variant` for distinct rank
+behavior, and never retrace on a binding mismatch.
 
 Warm, freeze, and save one forward at a time, then drop portable compiler
 state, generated source, and bundled tuning metadata while retaining canonical

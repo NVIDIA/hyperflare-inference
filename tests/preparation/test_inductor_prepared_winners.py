@@ -689,7 +689,7 @@ def test_register_and_relocate_reject_aliased_triton_literal_without_partial_mut
 
     selections = InductorSelections("cuda:0")
     identity = CompiledTritonKernels.key(kernel_source)
-    selections.winners[identity] = pickle.dumps(other_result)
+    selections.winners[(selections._gpu_name, identity)] = pickle.dumps(other_result)
     bound = _bound(graph)
 
     with pytest.raises(ValueError, match=r"compiled forward has unbound static Inductor kernels: kernel_x \(aliased-unbound-key\)"):
@@ -820,7 +820,7 @@ def test_register_preserves_distinct_tuners_sharing_source_key(monkeypatch):
 
     selections = InductorSelections("cuda:0")
     identity = CompiledTritonKernels.key(kernel_source)
-    selections.winners[identity] = pickle.dumps(winner_result)
+    selections.winners[(selections._gpu_name, identity)] = pickle.dumps(winner_result)
     bound = _bound(graph)
     selections.register(bound)
 
@@ -986,7 +986,7 @@ def test_register_install_failure_does_not_poison_instances_on_retry(monkeypatch
 
     selections = InductorSelections("cuda:0")
     identity = CompiledTritonKernels.key(kernel_source)
-    selections.winners[identity] = pickle.dumps(winner_result)
+    selections.winners[(selections._gpu_name, identity)] = pickle.dumps(winner_result)
     bound = _bound(graph)
 
     real_install = inductor_tuning._install

@@ -91,36 +91,70 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
 
 
-def allocate_workers(resources, counts, hosts):
-    """Admit forward compiler workers once per host, including zero-worker owners."""
+def allocate_workers(resources, counts, hosts, groups=None):
+    """Admit forward compiler workers once per host, seeding every active subgroup."""
+    groups = hosts if groups is None else groups
+    if not (len(resources) == len(counts) == len(hosts) == len(groups)):
+        raise ValueError("compiler resources, counts, hosts, and groups must match rank count")
     workers = [0] * len(resources)
     for host in dict.fromkeys(hosts):
         members = [rank for rank, name in enumerate(hosts) if name == host]
         jobs = sum(counts[rank] for rank in members)
         if not jobs:
             continue
+        active_groups = []
+        for group in dict.fromkeys(groups[rank] for rank in members):
+            subgroup = [rank for rank in members if groups[rank] == group]
+            if any(counts[rank] for rank in subgroup):
+                active_groups.append(subgroup)
         available = min(resources[rank].available for rank in members)
         headroom = max(resources[rank].headroom for rank in members)
         limit = min(jobs, min(resources[rank].limit for rank in members))
+        if limit < len(active_groups):
+            raise ValueError(
+                f"host {host!r} has {len(active_groups)} active compiler groups but worker limit {limit}"
+            )
         remaining = available - headroom
-        for _ in range(limit):
-            able = [rank for rank in members if workers[rank] < resources[rank].capacity
+
+        def admit(candidates):
+            nonlocal remaining
+            able = [rank for rank in candidates if workers[rank] < resources[rank].capacity
                     and resources[rank].worker_bytes <= remaining]
             if not able:
-                break
+                return False
             rank = min(able, key=lambda rank: (workers[rank], rank))
             workers[rank] += 1
             remaining -= resources[rank].worker_bytes
-        if not any(workers[rank] for rank in members):
-            # Small forwards can fit below the concurrency estimate. Preserve one worker per host
-            # under the minimum allowance without multiplying that allowance by the rank count.
-            able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].min_worker_bytes <= remaining]
-            if able:
-                workers[able[0]] = 1
-            else:
-                raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
-                                  f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
+            return True
+
+        # Seed one worker per active group so no active SKU on a mixed host is starved.
+        for subgroup in active_groups:
+            if not admit(subgroup) and len(active_groups) == 1:
+                # Small forwards can fit below the concurrency estimate. Preserve one worker on
+                # a host with a single active group under the minimum allowance.
+                able = [rank for rank in subgroup if resources[rank].capacity
+                        and resources[rank].min_worker_bytes <= remaining]
+                if able:
+                    rank = able[0]
+                    workers[rank] += 1
+                    remaining -= resources[rank].min_worker_bytes
+        active_members = [rank for subgroup in active_groups for rank in subgroup]
+        if any(not any(workers[rank] for rank in subgroup) for subgroup in active_groups):
+            worker_mib = min(resources[rank].worker_bytes for rank in active_members) >> 20
+            raise MemoryError(
+                f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
+                f"({len(active_groups)} active groups, {worker_mib} MiB/worker, "
+                f"{available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)"
+            )
+        for _ in range(limit - len(active_groups)):
+            surplus = [
+                rank
+                for subgroup in active_groups
+                if sum(workers[r] for r in subgroup) < sum(counts[r] for r in subgroup)
+                for rank in subgroup
+            ]
+            if not surplus or not admit(surplus):
+                break
     return workers
 
 

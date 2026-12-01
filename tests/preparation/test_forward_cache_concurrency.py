@@ -50,12 +50,20 @@ def test_a_hosts_first_rank_holds_its_cache_lock_for_every_rank_there(tmp_path, 
 
     cache = object.__new__(ForwardCache)
     cache.root = tmp_path
+    resolved = str(tmp_path.resolve())
     barriers = []
+    gathered_keys = []
     monkeypatch.setattr(dist, 'get_rank', lambda: 1)
     monkeypatch.setattr(dist, 'barrier', lambda group: barriers.append(group))
+    monkeypatch.setattr(
+        dist,
+        'all_gather_object',
+        lambda output, obj, group: output.__setitem__(slice(None), list(gathered_keys)),
+    )
     monkeypatch.setattr(ForwardCache, '_prepare_many', lambda *args, **kwargs: 'bound')
     # Rank one shares rank zero's host and cache, so rank zero's lock covers it.
     local = SimpleNamespace(ranks=(0, 1), hosts=('a', 'a'), group='ranks')
+    gathered_keys[:] = [(('a', resolved),), (('a', resolved),)]
     with cache._publication_lock():
         assert cache.prepare_many({}, {}, coordinator=local) == 'bound'
     # Ranks hold every host's lock before compiling and until every rank has bound.
@@ -63,6 +71,7 @@ def test_a_hosts_first_rank_holds_its_cache_lock_for_every_rank_there(tmp_path, 
     # Alone on its host, rank one holds that host's lock itself, after host a's turn to lock.
     barriers.clear()
     remote = SimpleNamespace(ranks=(0, 1), hosts=('a', 'b'), group='ranks')
+    gathered_keys[:] = [(('a', resolved),), (('b', resolved),)]
     with ThreadPoolExecutor(1) as pool:
         with cache._publication_lock():
             binding = pool.submit(cache.prepare_many, {}, {}, coordinator=remote)

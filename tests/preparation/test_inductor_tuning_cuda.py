@@ -121,17 +121,18 @@ def test_cooperative_vision_validation_freezes_and_restores(tmp_path, monkeypatc
             assert all(not tuner.triton_meta.get('launch_pdl', False) for tuner in cooperative)
             super().register(bound)
 
-        def freeze(self, bound):
-            super().freeze(bound)
+        def freeze(self, bound, *, update_serialized=True):
+            super().freeze(bound, update_serialized=update_serialized)
             results = {}
             for identity, _, tuner in self.forwards[id(bound)][2].values():
                 result = inductor_tuning._selected(tuner)
                 results[identity] = result._flare_config_state, result.kernel.cubin_raw
             assert results, 'the vision validation must retain a nonempty kernel inventory'
             if coordinator is not None:
+                gpu_name, _ = inductor_tuning.cuda_device_identity(device)
                 peers = [None] * dist.get_world_size()
-                dist.all_gather_object(peers, results)
-                assert all(peer == results for peer in peers)
+                dist.all_gather_object(peers, (gpu_name, results))
+                assert all(peer_results == results for peer_gpu, peer_results in peers if peer_gpu == gpu_name)
             inventories.append(results)
 
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
@@ -599,15 +600,17 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
 
         def _reconcile_identities(self, bindings):
             local = {key: tuner for key, _, tuner in bindings.values()}
-            choices = self._gather({key: vars(inductor_tuning._selected(tuner).config)
-                                   for key, tuner in local.items()})
-            if rank == 1 and not self.winners:
-                for key in sorted(local.keys() & choices[0].keys()):
+            choices = self._gather((self._gpu_name, {key: vars(inductor_tuning._selected(tuner).config)
+                                                     for key, tuner in local.items()}))
+            same_sku = [index for index, (peer_gpu, _) in enumerate(choices) if peer_gpu == self._gpu_name]
+            if len(same_sku) >= 2 and rank == same_sku[1] and not self.winners:
+                owner_choices = choices[same_sku[0]][1]
+                for key in sorted(local.keys() & owner_choices.keys()):
                     alternatives = [data for data in self.candidates[key]
-                                    if vars(pickle.loads(data).config) != choices[0][key]]
+                                    if vars(pickle.loads(data).config) != owner_choices[key]]
                     if alternatives:
                         # Seed a conflicting valid compiled cache choice; the production
-                        # boundary must replace it with the canonical rank's measured winner.
+                        # boundary must replace it with the canonical same-SKU rank's measured winner.
                         inductor_tuning._install(local[key], alternatives[0])
                         self.injected += 1
                         break
