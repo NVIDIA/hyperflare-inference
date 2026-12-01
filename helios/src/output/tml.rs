@@ -19,7 +19,8 @@ use super::{
     tagged::{OutputConfig, OutputStart},
 };
 use crate::Result;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, value::RawValue};
 use std::collections::VecDeque;
 
 const MODEL: &str = "<|message_model|>";
@@ -339,16 +340,22 @@ impl TmlOutput {
     }
 
     fn call(&mut self, body: &str) -> Option<Vec<Event>> {
-        let value: Value = serde_json::from_str(body).ok()?;
-        let object = value.as_object()?;
-        let name = object.get("name")?.as_str()?;
-        let args = object.get("args").filter(|v| v.is_object())?;
-        if object.len() != 2
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawCall<'a> {
+            name: String,
+            #[serde(borrow)]
+            args: &'a RawValue,
+        }
+
+        let parsed: RawCall<'_> = serde_json::from_str(body).ok()?;
+        let args = parsed.args.get().trim();
+        if !args.starts_with('{')
             || !self
                 .tools
                 .iter()
-                .any(|tool| tool["function"]["name"] == name)
-            || self.name.as_ref().is_some_and(|header| header != name)
+                .any(|tool| tool["function"]["name"] == parsed.name)
+            || self.name.as_ref().is_some_and(|header| header != &parsed.name)
         {
             return None;
         }
@@ -357,12 +364,12 @@ impl TmlOutput {
         Some(vec![
             Event::ToolBegin {
                 index,
-                name: name.to_owned(),
+                name: parsed.name,
                 id: None,
             },
             Event::ToolArguments {
                 index,
-                text: args.to_string(),
+                text: args.to_owned(),
             },
             Event::ToolEnd { index },
         ])
@@ -608,5 +615,29 @@ mod tests {
             .err()
             .expect("oversized TML header must fail");
         assert!(error.to_string().contains("1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn call_preserves_raw_json_arguments_including_arbitrary_precision_integers() {
+        let big = "123456789012345678901234567890";
+        let args = format!(r#"{{"z":{big},"a":-999999999999999999999999999999,"nested":{{"id":{big}}}}}"#);
+        let payload = format!(r#"{{"args":{args},"name":"lookup"}}"#);
+        let parsed = run(
+            OutputStart::RecipientFrame,
+            &[MODEL, "lookup", JSON_CALL, &payload, END],
+            Termination::Eos,
+        );
+        assert_eq!(parsed.2, vec![("lookup".into(), args)]);
+
+        let duplicate = r#"{"name":"lookup","name":"lookup","args":{}}"#;
+        assert_eq!(
+            run(
+                OutputStart::RecipientFrame,
+                &[MODEL, "lookup", JSON_CALL, duplicate, END],
+                Termination::Eos,
+            )
+            .1,
+            duplicate
+        );
     }
 }

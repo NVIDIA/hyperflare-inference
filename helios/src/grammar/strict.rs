@@ -3817,6 +3817,111 @@ mod tests {
     }
 
     #[test]
+    fn tml_strict_parser_preserves_30_digit_integers() {
+        let tokenizer = byte_tokenizer_with(&CONTROL_MARKERS);
+        let controls: Vec<_> = CONTROL_MARKERS
+            .iter()
+            .map(|marker| (tokenizer.token_to_id(marker).unwrap(), (*marker).to_owned()))
+            .collect();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &controls).unwrap();
+        let big = "123456789012345678901234567890";
+        let big_schema = json!({
+            "type": "object",
+            "$defs": {"BigInt": {"type": "integer"}},
+            "properties": {
+                "top": {"type": "integer"},
+                "via_any": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "via_ref": {"$ref": "#/$defs/BigInt"},
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "arr": {"type": "array", "items": {"type": "integer"}}
+                    },
+                    "required": ["id", "arr"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["top", "via_any", "via_ref", "nested"],
+            "additionalProperties": false
+        });
+        let validator = validate_strict_tool_schema(&compiler, "audit", &big_schema).unwrap();
+        let mut syn = crate::model::testing::metadata().frontend;
+        syn.reasoning = None;
+        syn.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+        });
+        let mut cfg = OutputConfig {
+            syntax: syn,
+            control_tokens: controls.clone(),
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::RecipientHeader,
+                tools: vec![json!({
+                    "type": "function",
+                    "function": {"name": "audit", "strict": true, "parameters": big_schema}
+                })],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "audit".into(),
+                strict_schema: Some(&big_schema),
+            }],
+            syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let mut grammar = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, Some(&mut cfg.content))
+            .unwrap();
+        let invoke_id = tokenizer.token_to_id("<|content_invoke_tool_json|>").unwrap();
+        let end_id = tokenizer.token_to_id("<|end_message|>").unwrap();
+        let payload = format!(
+            r#"{{"name":"audit","args":{{"top":{big},"via_any":{big},"via_ref":{big},"nested":{{"id":{big},"arr":[{big}]}}}}}}"#
+        );
+        for token in b"audit"
+            .iter()
+            .copied()
+            .map(u32::from)
+            .chain([invoke_id])
+            .chain(payload.bytes().map(u32::from))
+            .chain([end_id, 256])
+        {
+            grammar.advance(token).unwrap();
+        }
+        assert!(grammar.is_stopped());
+
+        let mut pipe = OutputPipeline::new(cfg);
+        let mut evs = pipe.push(Input::Text("audit")).unwrap();
+        evs.extend(pipe.push(Input::Token(invoke_id)).unwrap());
+        evs.extend(pipe.push(Input::Text("<|content_invoke_tool_json|>")).unwrap());
+        evs.extend(pipe.push(Input::Text(&payload)).unwrap());
+        evs.extend(pipe.push(Input::Token(end_id)).unwrap());
+        evs.extend(pipe.push(Input::Text("<|end_message|>")).unwrap());
+        evs.extend(pipe.finish(Termination::Eos).unwrap());
+
+        let raw_args = evs
+            .into_iter()
+            .find_map(|ev| match ev {
+                Event::ToolArguments { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("expected TML strict tool arguments");
+        validator.validate(&raw_args).unwrap();
+        assert_eq!(
+            raw_args.matches(big).count(),
+            5,
+            "TmlJson lost 30-digit precision: {raw_args}"
+        );
+    }
+
+    #[test]
     fn glm_required_parallel_grammar_rejects_prose_and_accepts_multiple_calls() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let zero_schema =

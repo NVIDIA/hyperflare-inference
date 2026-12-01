@@ -118,6 +118,97 @@ def test_tml_tool_call_and_result(service):
     assert "21" in answer(result)
 
 
+def test_strict_tml_tool_calls_and_truncation(service):
+    url = os.environ["FLARE_INKLING2_TEST_URL"].rstrip("/")
+    model_id = json.load(urllib.request.urlopen(url + "/v1/models", timeout=10))["data"][0]["id"]
+    big = "123456789012345678901234567890"
+    schema = dict(
+        type="object",
+        properties=dict(big_id=dict(type="integer"), city=dict(type="string", minLength=2)),
+        required=["big_id", "city"],
+        additionalProperties=False,
+    )
+    chat_tools = [dict(type="function", function=dict(
+        name="record_city", description="Record an audit ID and city.", strict=True, parameters=schema))]
+    prompt = f"Call record_city with big_id={big} and city='Paris'."
+
+    # Chat Completions buffered: preserves 30-digit integer verbatim and property order.
+    buffered = service(prompt, tools=chat_tools, tool_choice="required")
+    call, = buffered["choices"][0]["message"]["tool_calls"]
+    assert call["function"]["name"] == "record_city"
+    assert big in call["function"]["arguments"]
+    parsed = json.loads(call["function"]["arguments"])
+    assert list(parsed.keys()) == ["big_id", "city"] and parsed["city"] == "Paris"
+
+    # Chat Completions streamed: buffers strict arguments into one validated delta.
+    events = service(prompt, tools=chat_tools, tool_choice="required", stream=True)
+    arg_chunks = [
+        tc["function"]["arguments"]
+        for event in events
+        for choice in event.get("choices", [])
+        for tc in choice.get("delta", {}).get("tool_calls") or []
+        if tc.get("function", {}).get("arguments")
+    ]
+    assert len(arg_chunks) == 1 and big in arg_chunks[0], arg_chunks
+
+    # Chat Completions max_tokens truncation omits unfinished strict calls cleanly.
+    trunc_req = urllib.request.Request(
+        url + "/v1/chat/completions",
+        json.dumps(dict(
+            model=model_id,
+            messages=[dict(role="user", content=prompt)],
+            tools=chat_tools,
+            tool_choice="auto",
+            reasoning_effort="none",
+            max_tokens=10,
+            seed=1234,
+        )).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(trunc_req, timeout=120) as resp:
+        trunc = json.load(resp)
+    assert trunc["choices"][0]["finish_reason"] == "length"
+    assert not trunc["choices"][0]["message"].get("tool_calls")
+
+    # Responses buffered + max_output_tokens truncation.
+    resp_tools = [dict(type="function", name="record_city", description="Record an audit ID and city.",
+                       strict=True, parameters=schema)]
+    resp_req = urllib.request.Request(
+        url + "/v1/responses",
+        json.dumps(dict(
+            model=model_id,
+            input=prompt,
+            tools=resp_tools,
+            tool_choice="required",
+            reasoning=dict(effort="none"),
+            max_output_tokens=256,
+        )).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(resp_req, timeout=120) as resp:
+        resp_body = json.load(resp)
+    assert resp_body["status"] == "completed"
+    fcalls = [item for item in resp_body["output"] if item["type"] == "function_call"]
+    assert len(fcalls) == 1 and big in fcalls[0]["arguments"]
+
+    resp_trunc_req = urllib.request.Request(
+        url + "/v1/responses",
+        json.dumps(dict(
+            model=model_id,
+            input=prompt,
+            tools=resp_tools,
+            tool_choice="auto",
+            reasoning=dict(effort="none"),
+            max_output_tokens=10,
+        )).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(resp_trunc_req, timeout=120) as resp:
+        resp_trunc = json.load(resp)
+    assert resp_trunc["status"] == "incomplete"
+    assert not [item for item in resp_trunc["output"] if item["type"] == "function_call"]
+
+
 def test_structured_response(service):
     schema = dict(type="object", properties=dict(result=dict(type="integer")), required=["result"],
                   additionalProperties=False)
