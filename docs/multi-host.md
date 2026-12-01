@@ -122,7 +122,12 @@ does not cross a switch, so switch ports need configured subnets. Among equally
 verified links, a peer's two rails use devices behind different PCIe links: a
 DGX Spark's two ConnectX-7 functions behind one PCIe x4 link share its
 bandwidth, so a two-rank group on a cabled pair uses one function behind each
-link. Core distribution
+link. When every rank connects multiple physical ports to the switch, the
+planner also records each network device's physical port identifier
+(`phys_switch_id:phys_port_name` from sysfs) and prefers placing the two rails
+across distinct physical ports after LLDP adjacency and subnet breadth, so a
+dual-rail switched fabric spreads traffic across both wires and both PCIe links
+instead of saturating one port. Core distribution
 and Orbit prestaging connect each pair of ranks over the same devices as its RDMA
 rails.
 
