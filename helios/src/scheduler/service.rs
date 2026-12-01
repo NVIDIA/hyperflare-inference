@@ -60,6 +60,16 @@ impl RequestScheduler {
         &self,
         rates: &[Option<f64>; REQUEST_LANES],
     ) -> [Option<DeliveryReference>; REQUEST_LANES] {
+        self.delivery_references_and_decode_batch(rates).0
+    }
+
+    /// Computes batch-feasible delivery references for all delivery-eligible slots
+    /// together with the incumbent decode cohort's fastest round work-time
+    /// `b_served * T_dec` (in stream-ms, or `0.0` when no measured decoder is active).
+    pub(super) fn delivery_references_and_decode_batch(
+        &self,
+        rates: &[Option<f64>; REQUEST_LANES],
+    ) -> ([Option<DeliveryReference>; REQUEST_LANES], f64) {
         let count = rates.iter().flatten().count() as f64;
         let mut references = rates.map(|r| {
             r.map(|r| DeliveryReference {
@@ -67,6 +77,7 @@ impl RequestScheduler {
                 served_share: (1.0 / count).min(1.0),
             })
         });
+        let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
         let family = |r: &LiveRequest| match r.phase {
             RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
             RequestPhase::Decode => Some(GraphKind::Speculative),
@@ -97,42 +108,123 @@ impl RequestScheduler {
                 continue;
             }
             let mut best = [(f64::INFINITY, 0.0f64); REQUEST_LANES];
-            let mut consider = |nanos: u64, batch: usize, eligible: u64| {
-                if nanos == 0 || eligible == 0 {
+            let update_slot = |best: &mut [(f64, f64); REQUEST_LANES],
+                               slot: usize,
+                               nanos: u64,
+                               served: usize| {
+                if nanos == 0 || served == 0 {
                     return;
                 }
-                let served = batch.min(eligible.count_ones() as usize) as f64;
+                let served = served as f64;
                 let cost = nanos as f64 / 1e6 / served;
+                if cost < best[slot].0 || (cost == best[slot].0 && served > best[slot].1) {
+                    best[slot] = (cost, served);
+                }
+            };
+            let mut consider_decode = |nanos: u64, served: usize| {
+                if !matches!(kind, GraphKind::Decode | GraphKind::Speculative)
+                    || nanos == 0
+                    || served == 0
+                {
+                    return;
+                }
+                let served = served as f64;
+                let cost = nanos as f64 / 1e6 / served;
+                if cost < best_decode.0 || (cost == best_decode.0 && served > best_decode.1) {
+                    best_decode = (cost, served, nanos);
+                }
+            };
+            let consider = |best: &mut [(f64, f64); REQUEST_LANES],
+                            nanos: u64,
+                            batch: usize,
+                            eligible: u64| {
+                let served = batch.min(eligible.count_ones() as usize);
+                if nanos == 0 || served == 0 {
+                    return;
+                }
                 for slot in policy::bits(eligible) {
-                    if cost < best[slot].0 || (cost == best[slot].0 && served > best[slot].1) {
-                        best[slot] = (cost, served);
-                    }
+                    update_slot(best, slot, nanos, served);
                 }
             };
             if matches!(kind, GraphKind::Speculative) {
-                for &(batch, ref widths) in &self.speculative_catalog {
-                    for &width in widths {
-                        let mut eligible = 0;
-                        let mut nanos = None;
+                if self.speculative_fixed_width.is_some() {
+                    let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
+                    let mut sorted_lengths = [0usize; REQUEST_LANES];
+                    for shape in self.costs.packed_round_shapes() {
+                        if shape.nanos == 0 {
+                            continue;
+                        }
+                        let ns = shape.nanos;
+                        let mut n = 0usize;
+                        let mut total_tokens = 0usize;
                         for slot in policy::bits(mask) {
-                            if let Some(ns) = self.speculative_duration(
+                            let length = self.speculative_tokens(
                                 self.slots[slot].request.as_ref().unwrap(),
-                                batch,
-                                width,
-                            ) {
-                                eligible |= 1 << slot;
-                                nanos = Some(ns);
+                                shape.width,
+                            );
+                            if shape.drafts + 1 >= length && shape.tokens >= length {
+                                eligible_lanes[n] = (slot, length);
+                                sorted_lengths[n] = length;
+                                total_tokens += length;
+                                n += 1;
                             }
                         }
-                        if let Some(ns) = nanos {
-                            consider(ns, batch, eligible);
+                        if n == 0 {
+                            continue;
+                        }
+                        if total_tokens <= shape.tokens {
+                            let served = shape.batch.min(n);
+                            consider_decode(ns, served);
+                            for &(slot, _) in &eligible_lanes[..n] {
+                                update_slot(&mut best, slot, ns, served);
+                            }
+                        } else {
+                            let lengths = &mut sorted_lengths[..n];
+                            lengths.sort_unstable();
+                            let (mut max_served, mut used) = (0usize, 0usize);
+                            for &length in lengths.iter() {
+                                if max_served < shape.batch && used + length <= shape.tokens {
+                                    used += length;
+                                    max_served += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            consider_decode(ns, max_served);
+                            for &(slot, lane_len) in &eligible_lanes[..n] {
+                                let (mut served, mut used, mut skipped_self) =
+                                    (1usize, lane_len, false);
+                                for &length in lengths.iter() {
+                                    if !skipped_self && length == lane_len {
+                                        skipped_self = true;
+                                        continue;
+                                    }
+                                    if served < shape.batch && used + length <= shape.tokens {
+                                        used += length;
+                                        served += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                update_slot(&mut best, slot, ns, served);
+                            }
+                        }
+                    }
+                } else {
+                    for &(batch, ref widths) in &self.speculative_catalog {
+                        for &width in widths {
+                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                                consider(&mut best, ns, batch, mask);
+                                consider_decode(ns, batch.min(streams));
+                            }
                         }
                     }
                 }
             } else {
                 for &batch in self.costs.batches(kind) {
                     if let Some(ns) = self.costs.duration(kind, batch, 1) {
-                        consider(ns, batch, mask);
+                        consider(&mut best, ns, batch, mask);
+                        consider_decode(ns, batch.min(streams));
                     }
                 }
             }
@@ -143,7 +235,7 @@ impl RequestScheduler {
                         .shape_duration(GraphKind::Mixed, batch, width, prefill)
                         .filter(|ns| *ns > 0)
                     {
-                        consider(ns, batch, mask);
+                        consider(&mut best, ns, batch, mask);
                     }
                 }
             }
@@ -157,7 +249,12 @@ impl RequestScheduler {
                 }
             }
         }
-        references
+        let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
+            best_decode.1 * (best_decode.2 as f64 / 1e6)
+        } else {
+            0.0
+        };
+        (references, incumbent_decode_batch_ms)
     }
 
     /// Individually feasible service rates, in tokens and deliveries per millisecond.

@@ -847,8 +847,11 @@ or authorize retuning on heldout seeds.
 The ongoing policy uses separate intrinsic output value, token fairness,
 delivery fairness, and decode-age coefficients. Their concrete defaults and
 units are specified in the [native design](scheduling-runtime-design.md).
-First-token waiting has no independent age penalty: prompt work competes by
-its useful progress and token-service price. A burst earns its accepted token
+Waiting prompts with remaining output budget do not carry a delivery coordinate
+or join the common `-T/2 * sum c_j` waiting penalty; when `decode_age_price > 0`
+and active decoders are present, they instead receive a first-output waiting-age
+credit scaled by the incumbent decode round work-time `b_served * T_dec` (see
+[scheduling-utility.md](scheduling-utility.md)). A burst earns its accepted token
 volume and one delivery. The delivery reference accounts for feasible batching;
 changing a rate normalizer preserves marginal service prices across phases.
 Helios adds a value and an age price for terminal retirement, which the

@@ -348,6 +348,11 @@ impl LiveRequest {
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
     }
+    pub(super) fn initial_prefill_tokens(&self) -> usize {
+        self.prompt_tokens
+            .saturating_sub(self.admission_reused_tokens as usize)
+            .max(1)
+    }
     pub fn snapshot_destination(&self) -> SnapshotId {
         self.boundary_capture
             .map(|c| c.snapshot)
@@ -2669,10 +2674,7 @@ impl RequestScheduler {
         let mut window_snapshots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
-            let Ok(request) = self.request_mut(lane.request) else {
-                continue;
-            };
-            request.pending -= 1;
+            let record = &records[lane.request.slot as usize];
             if matches!(
                 kind,
                 GraphKind::Init
@@ -2680,7 +2682,10 @@ impl RequestScheduler {
                     | GraphKind::Snapshot
                     | GraphKind::Vision
             ) {
-                let record = &records[lane.request.slot as usize];
+                let Ok(request) = self.request_mut(lane.request) else {
+                    continue;
+                };
+                request.pending -= 1;
                 if record.status == 3 {
                     request.error_code = Some(record.error_code);
                     request.terminal_snapshot_ready = false;
@@ -2708,10 +2713,29 @@ impl RequestScheduler {
                 }
                 continue;
             }
-            let record = &records[lane.request.slot as usize];
-            let finished =
-                record.status == 3 || ((record.status >= 2 || record.generated_tokens == request.max_new_tokens as i64)
-                    && record.consumed_tokens >= request.prompt_tokens as i64);
+            let (finished, prefill, output, preserve_first_output_wait) =
+                match self.request(lane.request) {
+                    Ok(request) => {
+                        let finished = record.status == 3
+                            || ((record.status >= 2
+                                || record.generated_tokens == request.max_new_tokens as i64)
+                                && record.consumed_tokens >= request.prompt_tokens as i64);
+                        let prefill = if kind.is_prefill() {
+                            record.consumed_tokens as u64 - request.consumed_tokens
+                        } else {
+                            0
+                        };
+                        let output =
+                            (record.generated_tokens - request.generated_tokens as i64) as u32;
+                        let preserve = self.preserves_first_output_wait(
+                            kind, request, record, finished, prefill, output,
+                        );
+                        (finished, prefill, output, preserve)
+                    }
+                    Err(_) => continue,
+                };
+            let request = self.request_mut(lane.request).unwrap();
+            request.pending -= 1;
             if matches!(kind, GraphKind::Speculative)
                 && record.status != 3
             {
@@ -2750,14 +2774,10 @@ impl RequestScheduler {
             if record.status == 3 {
                 request.error_code = Some(record.error_code);
             }
-            let prefill = if kind.is_prefill() {
-                record.consumed_tokens as u64 - request.consumed_tokens
-            } else {
-                0
-            };
-            let output = (record.generated_tokens - request.generated_tokens as i64) as u32;
             if record.status != 3 {
-                request.accounting.credit(prefill, output, now_ns);
+                request
+                    .accounting
+                    .credit(prefill, output, now_ns, preserve_first_output_wait);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
             }
             if kind == GraphKind::TerminalPrefill && record.status != 3 {

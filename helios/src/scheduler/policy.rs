@@ -56,6 +56,7 @@ impl PolicyConfig {
 pub struct RequestAccounting {
     pub arrival_ns: u64,
     pub last_progress_ns: u64,
+    pub first_output_wait_ns: u64,
     pub last_output_ns: Option<u64>,
     pub terminal_since_ns: Option<u64>,
     pub last_output_fence: Option<Fence>,
@@ -67,11 +68,20 @@ pub struct RequestAccounting {
 }
 
 impl RequestAccounting {
-    pub(super) fn credit(&mut self, prefill: u64, output: u32, now: u64) {
+    pub(super) fn credit(
+        &mut self,
+        prefill: u64,
+        output: u32,
+        now: u64,
+        preserve_first_output_wait: bool,
+    ) {
         self.committed_prefill_tokens += prefill;
         self.committed_output_tokens += u64::from(output);
         if prefill != 0 || output != 0 {
             self.last_progress_ns = now;
+            if !preserve_first_output_wait {
+                self.first_output_wait_ns = now;
+            }
         }
     }
 }
@@ -246,14 +256,24 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub fn set_arrival(&mut self, handle: RequestHandle, arrival_ns: u64) -> Result<()> {
+    pub fn set_arrival(
+        &mut self,
+        handle: RequestHandle,
+        arrival_ns: u64,
+        readmitted_output_ns: Option<u64>,
+    ) -> Result<()> {
         let request = self.request(handle)?;
-        if arrival_ns > self.now_ns || request.last_use != Fence(0) {
+        if arrival_ns > self.now_ns
+            || readmitted_output_ns.is_some_and(|wait_ns| wait_ns > self.now_ns)
+            || request.last_use != Fence(0)
+        {
             return Err("arrival must precede admission and be assigned before dispatch".into());
         }
         let request = self.slots[handle.slot as usize].request.as_mut().unwrap();
         request.accounting.arrival_ns = arrival_ns;
         request.accounting.last_progress_ns = arrival_ns;
+        request.accounting.first_output_wait_ns =
+            readmitted_output_ns.map_or(arrival_ns, |wait_ns| wait_ns.max(arrival_ns));
         Ok(())
     }
 
@@ -284,6 +304,7 @@ impl RequestScheduler {
         RequestAccounting {
             arrival_ns: self.now_ns,
             last_progress_ns: self.now_ns,
+            first_output_wait_ns: self.now_ns,
             ..Default::default()
         }
     }
@@ -413,6 +434,66 @@ impl RequestScheduler {
         best.map(|(capacity, _)| capacity)
     }
 
+    /// Whether `[start, request.prompt_tokens)` fits in a single eligible prefill
+    /// graph when no checkpoint cut is imposed.
+    pub(super) fn fits_single_prefill_from(&self, request: &LiveRequest, start: usize) -> bool {
+        if request.prefill_limit() != request.prompt_tokens || start >= request.prompt_tokens {
+            return false;
+        }
+        let remaining = request.prompt_tokens - start;
+        let terminal_only = self.prefill_requires_terminal_completion_from(request, start, None);
+        let catalog = self.prefill_catalog(if request.prompt_logprobs {
+            GraphKind::ScoredPrefill
+        } else if terminal_only {
+            GraphKind::TerminalPrefill
+        } else {
+            GraphKind::Prefill
+        });
+        catalog.iter().copied().any(|capacity| {
+            let work = self.prefill_work_from(request, start, capacity, None);
+            if work != remaining {
+                return false;
+            }
+            let resolved = self.resolve_prefill_kind_from(request, start, capacity, work, None);
+            !(terminal_only && resolved == GraphKind::Prefill)
+                && self.costs.prefill_entry(resolved, capacity).is_some()
+        })
+    }
+
+    /// Whether a completed prefill stopped at an armed interior `RetentionRole::Anchor`
+    /// cut on a prompt that otherwise fit in one eligible prefill graph, so the wait
+    /// clock should carry across the forced split and boundary snapshot.
+    ///
+    /// We intentionally do not require `prefill < step.token_capacity`: once an anchor
+    /// caps work across every larger capacity, the scheduler always chooses the smallest
+    /// covering bucket, so `prefill == step.token_capacity` is expected whenever an
+    /// anchor coincides with a catalog capacity. When a `TerminalPrefill` chunk clears
+    /// `deferred_prefill` while landing on an interior anchor, `fits_single_prefill_from`
+    /// runs against the pre-completion `deferred_prefill` state so it checks the
+    /// terminal prefill catalog.
+    pub(super) fn preserves_first_output_wait(
+        &self,
+        kind: GraphKind,
+        request: &LiveRequest,
+        record: &CompletionRecord,
+        finished: bool,
+        prefill: u64,
+        output: u32,
+    ) -> bool {
+        kind.is_prefill()
+            && record.status != 3
+            && !finished
+            && prefill > 0
+            && output == 0
+            && !(request.deferred_prefill && kind != GraphKind::TerminalPrefill)
+            && (record.consumed_tokens as usize) < request.prompt_tokens
+            && request.checkpoint_capture.is_some_and(|capture| {
+                capture.role == RetentionRole::Anchor
+                    && capture.endpoint == record.consumed_tokens as u64
+            })
+            && self.fits_single_prefill_from(request, request.consumed_tokens as usize)
+    }
+
     pub fn submission_window_available(&self, duration_ns: u64) -> bool {
         self.submissions.len() < 2
             && !self.submissions.values().any(|s| s.requires_feedback)
@@ -473,10 +554,7 @@ impl RequestScheduler {
                     }
                 }
             } else if !r.prompt_logprobs && r.scheduled_consumed < r.prompt_tokens as u64 {
-                let initial_prefill = r
-                    .prompt_tokens
-                    .saturating_sub(r.admission_reused_tokens as usize)
-                    .max(1);
+                let initial_prefill = r.initial_prefill_tokens();
                 let post_prefill = (r.max_new_tokens as usize)
                     .min(self.limits.max_sequence_tokens.saturating_sub(r.prompt_tokens))
                     .saturating_sub(1);
@@ -624,7 +702,8 @@ impl RequestScheduler {
                 .map(|r| self.service_rates(r))
                 .unwrap_or_default()
         });
-        let references = self.delivery_references(&rates.map(|(_, d)| d));
+        let (references, incumbent_decode_batch_ms) =
+            self.delivery_references_and_decode_batch(&rates.map(|(_, d)| d));
         let mut scale = 0.0f64
             .max(self.policy.output_token_value.ln())
             .max(self.policy.decode_age_price.ln())
@@ -678,6 +757,32 @@ impl RequestScheduler {
                     .unwrap_or_else(|| r.accounting.last_output_ns.unwrap_or(r.accounting.last_progress_ns));
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns)
                     .saturating_sub(last_delivery) as f64 / 1e6;
+            } else if r.consumed_tokens < r.prompt_tokens as u64
+                && r.max_new_tokens > 0
+                && self.policy.decode_age_price > 0.0
+                && incumbent_decode_batch_ms > 0.0
+            {
+                let wait_start = self
+                    .submissions
+                    .values()
+                    .filter(|submission| {
+                        submission.lanes.iter().enumerate().any(|(row, lane)| {
+                            lane.request == r.handle && submission.lane_kind(row).is_prefill()
+                        })
+                    })
+                    .map(|submission| submission.expected_finish_ns)
+                    .max()
+                    .unwrap_or(r.accounting.first_output_wait_ns);
+                let age_ms = self
+                    .now_ns
+                    .saturating_add(window_ns)
+                    .saturating_sub(wait_start) as f64
+                    / 1e6;
+                values[slot].first_output_value = if age_ms > 0.0 {
+                    incumbent_decode_batch_ms * age_ms
+                } else {
+                    0.0
+                };
             }
             scale = scale
                 .max(token_log[slot])
@@ -685,6 +790,7 @@ impl RequestScheduler {
                 .max(coalesce_log[slot]);
         }
         let unit = (-scale).exp();
+        let scaled_decode_age_price = self.policy.decode_age_price * unit;
         let mut age_price = 0.0;
         for (slot, value) in values.iter_mut().enumerate() {
             value.prefill_token =
@@ -694,6 +800,9 @@ impl RequestScheduler {
             value.delivery = (delivery_log[slot] - scale).exp();
             value.terminal *= unit;
             value.age_price *= unit;
+            if value.first_output_value > 0.0 {
+                value.first_output_value *= scaled_decode_age_price;
+            }
             age_price += value.age_price;
         }
         (values, age_price, scale)
@@ -731,8 +840,9 @@ impl RequestScheduler {
                     }
                     consider(
                         ns,
-                        value.prefill(
+                        value.prefill_within(
                             work,
+                            r.initial_prefill_tokens(),
                             r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
                         ),
                     );
@@ -783,8 +893,9 @@ impl RequestScheduler {
                 if work > 0 {
                     consider(
                         ns,
-                        value.prefill(
+                        value.prefill_within(
                             work,
+                            r.initial_prefill_tokens(),
                             r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
                         ),
                     );
@@ -1220,10 +1331,12 @@ impl RequestScheduler {
         value: LaneValue,
     ) -> f64 {
         match kind {
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => value.prefill(
-                tokens,
-                r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
-            ),
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => value
+                .prefill_within(
+                    tokens,
+                    r.initial_prefill_tokens(),
+                    r.scheduled_consumed + tokens as u64 == r.prompt_tokens as u64,
+                ),
             GraphKind::Decode | GraphKind::Speculative => value.decode_within(
                 self.expected_speculative_tokens(r, tokens),
                 preceding_ns as f64 / 1e6,

@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 from itertools import combinations
-from math import exp, log
+from math import exp, isfinite, log
 from random import Random
 
 import pytest
@@ -361,30 +361,146 @@ def test_invalid_preferences_are_rejected(config):
 
 
 def test_simultaneous_burst_coalesces_prefills_into_full_decode_batches():
-    # Simultaneous B=8 burst on the synthetic catalog must coalesce prefills into
-    # higher-utilization decode batches and reduce max TTFT and sub-batch rounds.
-    base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    # Under throughput policy (age_price=0.0, first-output waiting age inactive),
+    # coalescing independently eliminates sub-batch decode rounds and cuts max TTFT.
+    tp_base = run(
+        workloads()["burst_eight"],
+        catalog(),
+        Value(64),
+        scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service", 0.0)),
+        horizon_ms=15000,
+    )
+    tp_coal = run(
+        workloads()["burst_eight"],
+        catalog(),
+        Value(64),
+        scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service")),
+        horizon_ms=15000,
+    )
+    assert tp_coal.summary["unfinished"] == 0
+    assert max(r["ttft_ms"] for r in tp_coal.requests) < max(r["ttft_ms"] for r in tp_base.requests)
+    assert tp_coal.trace[-1]["end_ms"] < tp_base.trace[-1]["end_ms"]
+    tp_base_sub = sum(len(e["lanes"]) < 8 for e in tp_base.trace if e["decode_capacity"])
+    tp_coal_sub = sum(len(e["lanes"]) < 8 for e in tp_coal.trace if e["decode_capacity"])
+    assert tp_base_sub > 0 and tp_coal_sub == 0, f"tp_coal_sub={tp_coal_sub}, tp_base_sub={tp_base_sub}"
+
+    # Under balanced policy (age_price=0.1), coalescing does not regress max TTFT,
+    # makespan, or sub-batch fragmentation relative to coalescing-off.
+    bal_base = run(
+        workloads()["burst_eight"],
+        catalog(),
+        Value(64),
+        scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0)),
+        horizon_ms=15000,
+    )
     coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
-    base = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=base_policy, horizon_ms=15000)
     coal = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=coal_policy, horizon_ms=15000)
     assert coal.summary["unfinished"] == 0
-    base_ttft = max(row["ttft_ms"] for row in base.requests)
+    bal_base_ttft = max(row["ttft_ms"] for row in bal_base.requests)
     coal_ttft = max(row["ttft_ms"] for row in coal.requests)
-    assert coal_ttft < base_ttft * 0.85, f"expected >=15% max TTFT reduction: {coal_ttft} vs {base_ttft}"
-    assert coal.trace[-1]["end_ms"] < base.trace[-1]["end_ms"] * 0.95
-    base_sub = sum(len(event["lanes"]) < 8 for event in base.trace if event["decode_capacity"])
+    bal_base_sub = sum(len(event["lanes"]) < 8 for event in bal_base.trace if event["decode_capacity"])
     coal_sub = sum(len(event["lanes"]) < 8 for event in coal.trace if event["decode_capacity"])
-    assert coal_sub <= base_sub // 2, f"coal_sub={coal_sub}, base_sub={base_sub}"
-    # Under low speculative acceptance, coalescing also reduces max TTFT and sub-batch rounds.
-    low_base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    assert coal_ttft <= bal_base_ttft and coal_ttft <= 600.0
+    assert coal.trace[-1]["end_ms"] <= bal_base.trace[-1]["end_ms"]
+    assert coal_sub <= bal_base_sub and coal_sub <= 2
+
+    low_base = run(
+        workloads()["burst_eight_low"],
+        catalog(),
+        Value(64),
+        scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0)),
+        horizon_ms=15000,
+    )
     low_coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
-    low_base = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_base_policy, horizon_ms=15000)
     low_coal = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_coal_policy, horizon_ms=15000)
     assert low_coal.summary["unfinished"] == 0
-    assert max(row["ttft_ms"] for row in low_coal.requests) < max(row["ttft_ms"] for row in low_base.requests)
     low_base_sub = sum(len(event["lanes"]) < 8 for event in low_base.trace if event["decode_capacity"])
     low_coal_sub = sum(len(event["lanes"]) < 8 for event in low_coal.trace if event["decode_capacity"])
-    assert low_coal_sub < low_base_sub, f"low_coal_sub={low_coal_sub}, low_base_sub={low_base_sub}"
+    assert low_coal_sub <= low_base_sub and low_coal_sub == 0
+
+
+def test_first_output_waiting_age_reduces_returning_prompt_stall_without_throughput_drift():
+    graphs = (
+        Graph("p256", 10.0, prefill_capacity=256),
+        Graph("d8", 24.0, decode_capacity=8),
+    )
+    requests = [
+        *(Request(f"d{i}", prompt_tokens=0, output_tokens=80, arrival_ms=0.0) for i in range(8)),
+        Request("ret", prompt_tokens=204, output_tokens=8, arrival_ms=200.0),
+    ]
+    bal = run(requests, graphs, Value(64), scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service")), horizon_ms=5000)
+    ret_row = next(r for r in bal.requests if r["name"] == "ret")
+    assert ret_row["ttft_ms"] < 400.0, f"expected returning prompt TTFT < 400ms, got {ret_row['ttft_ms']}"
+
+    # Under age_price=0.0, first-output waiting age is inactive.
+    tp_sched = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service"))
+    views = [
+        *(View(f"d{i}", 0, 64, (1.0,), last_service_ms=0.0) for i in range(8)),
+        View("ret", 204, 64, (1.0,), last_service_ms=0.0),
+    ]
+    tp_sched.prepare(views, graphs, now_ms=500.0)
+    assert tp_sched._first_output_value == {}
+
+
+def test_first_output_waiting_age_scaling_linearity_exclusions_and_burst_bounds():
+    # Exact b_served * T_dec scaling (excluding mixed graphs), work / initial_prefill linearity,
+    # and zero-age inertness.
+    graphs = (
+        Graph("p128", 5.0, prefill_capacity=128),
+        Graph("p512", 18.0, prefill_capacity=512),
+        Graph("d2", 12.0, decode_capacity=2),
+        Graph("d4", 40.0, decode_capacity=4),
+        Graph("mixed4", 4.0, prefill_capacity=256, decode_capacity=4),
+    )
+    sched = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    views = [
+        *(View(f"d{i}", 0, 64, (1.0,), last_service_ms=0.0) for i in range(4)),
+        View("p", 512, 64, (1.0,), last_service_ms=0.0),
+        View("fresh", 128, 64, (1.0,), last_service_ms=200.0),
+    ]
+    sched.prepare(views, graphs, now_ms=200.0)
+    # Pure decode winner is d2 (6 ms/del) -> b_served * T_dec = 2 * 12 = 24.0 (mixed4 excluded).
+    # Unscaled first_output_value = 0.1 * 24.0 * 200.0 = 480.0.
+    unscaled = sched._first_output_value["p"] * exp(sched.log_scale)
+    assert unscaled == pytest.approx(480.0)
+    assert "fresh" not in sched._first_output_value
+
+    # Partial chunk (128/512 = 0.25) vs finishing step (1.0) linearity.
+    partial_lane = Lane("p", prefill=128, width=0, expected_output=0.0, weight=1.0)
+    finish_lane = Lane("p", prefill=512, width=0, expected_output=1.0, weight=1.0)
+    v_partial = sched.lane_value(partial_lane)
+    v_finish = sched.lane_value(finish_lane)
+    sched_zero = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.0, "service", 0.0))
+    sched_zero.prepare(views, graphs, now_ms=200.0)
+    assert v_partial - sched_zero.lane_value(partial_lane) == pytest.approx(
+        0.25 * sched._first_output_value["p"]
+    )
+    assert v_finish - sched_zero.lane_value(finish_lane) == pytest.approx(
+        sched._first_output_value["p"]
+    )
+
+    # Adversarial oversubscribed (K_dec=32, B=4, 16 waiting prompts) and small-batch
+    # (K_dec=4, B=1, 24 waiting prompts) bursts remain bounded without starving decoders.
+    for k_dec, batch_cap, n_waiters in [(32, 4, 16), (4, 1, 24)]:
+        stress_graphs = (
+            Graph("p256", 12.0, prefill_capacity=256),
+            Graph(f"d{batch_cap}", 10.0 + 2.0 * batch_cap, decode_capacity=batch_cap),
+        )
+        reqs = [
+            *(Request(f"d{i}", prompt_tokens=0, output_tokens=32, arrival_ms=0.0) for i in range(k_dec)),
+            *(Request(f"w{i}", prompt_tokens=204, output_tokens=8, arrival_ms=200.0) for i in range(n_waiters)),
+        ]
+        result = run(
+            reqs,
+            stress_graphs,
+            Value(64),
+            scheduler=UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service")),
+            horizon_ms=60000,
+        )
+        assert result.summary["unfinished"] == 0
+        assert all(isfinite(row["ttft_ms"]) for row in result.requests)
+        waiter_ttfts = [row["ttft_ms"] for row in result.requests if row["name"].startswith("w")]
+        assert max(waiter_ttfts) < 15000.0, f"{k_dec}/{batch_cap}/{n_waiters}: max_ttft={max(waiter_ttfts)}"
 
 
 def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget():

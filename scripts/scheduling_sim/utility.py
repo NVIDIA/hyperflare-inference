@@ -127,6 +127,7 @@ class UtilityScheduler:
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
         self._coalesce_token: dict[str, float] = {}
+        self._first_output_value: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
 
@@ -140,6 +141,7 @@ class UtilityScheduler:
         self._token_normalizers.clear()
         self._delivery_normalizers.clear()
         self._coalesce_token.clear()
+        self._first_output_value.clear()
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
@@ -153,6 +155,18 @@ class UtilityScheduler:
              for graph in measured if decoding and graph.decode_capacity),
             default=None,
         )
+        pure_decode_ref = min(
+            ((graph.duration_ms / min(graph.decode_capacity, decoding),
+              -min(graph.decode_capacity, decoding),
+              graph.duration_ms)
+             for graph in measured
+             if decoding and graph.decode_capacity and not graph.prefill_capacity),
+            default=None,
+        )
+        incumbent_decode_batch_ms = 0.0
+        if pure_decode_ref is not None:
+            _, neg_served, duration_ms = pure_decode_ref
+            incumbent_decode_batch_ms = (-neg_served) * duration_ms
         for view in views:
             actions = candidates([view], catalog, self.value)
             if not actions:
@@ -238,15 +252,29 @@ class UtilityScheduler:
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
+        unit = exp(-self.log_scale)
         if raw_coalesce:
-            unit = exp(-self.log_scale)
             self._coalesce_token = {name: unit * value for name, value in raw_coalesce.items()}
+        if self.config.age_price > 0 and incumbent_decode_batch_ms > 0:
+            for view in views:
+                if view.remaining_prefill > 0 and view.output_budget > 0:
+                    age_ms = now_ms - view.last_service_ms
+                    if age_ms > 0:
+                        self._first_output_value[view.name] = (
+                            unit * self.config.age_price * view.weight
+                            * incumbent_decode_batch_ms * age_ms
+                        )
 
     def lane_value(self, lane: Lane) -> float:
         prices = self.prices[lane.name]
         work = exp(-self.log_scale) * lane.useful_work(self.value)
         if lane.prefill and lane.name in self._coalesce_token:
             work += self._coalesce_token[lane.name] * lane.prefill
+        if lane.prefill and lane.name in self._first_output_value:
+            frac = 1.0 if lane.expected_output > 0 else min(
+                1.0, lane.prefill / max(self._initial_prefill[lane.name], lane.prefill)
+            )
+            work += self._first_output_value[lane.name] * frac
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
         return work

@@ -231,7 +231,9 @@ active decoder waiting age. The surplus is valued at intrinsic
 vanishes when active decode capacity is already saturated or when a queued
 prefiller cannot enter decode (`max_new_tokens == 1`).
 
-Only decoding requests have a delivery coordinate or output-age cost. Normalized
+Only decoding requests have a delivery coordinate or join the common
+`-T/2 * sum c_j` output-age penalty; waiting prompts with remaining output budget
+participate through the first-output waiting-age credit below. Normalized
 service prices follow the entropy-dual update in `scheduling-utility.md`. When a
 prefilling request's maximum feasible token rate changes between chunks (for
 example from a faster intermediate `PREFILL` chunk to a slower
@@ -264,9 +266,19 @@ For a ready inference graph, selection maximizes
 
 ```text
 (sum of expected priced token and delivery service
- + sum over served decoders of c_i*sigma_i*(A_i+T)) / T
+ + sum over served decoders of c_i*sigma_i*(A_i+T)
+ + sum over served waiting prompts of decode_age_price*(b_served*T_dec)*A_first*frac) / T
  - T/2 * sum over active decoders of c_i.
 ```
+
+Here `b_served * T_dec` is the fastest pure incumbent `Decode` or `Speculative`
+round's work-time in stream-milliseconds (excluding `Mixed` graphs, and zero when
+no measured decoder is active); `A_first` is elapsed milliseconds from
+`first_output_wait_ns` and `frac` is `1` on prompt completion or
+`work / initial_prefill` on partial chunks, carried through prerequisite and
+two-stage continuation scoring (`Init`, `Restore`, `Vision`, `Snapshot`). See
+`scheduling-utility.md` for wait-clock preservation across anchor splits,
+readmission anchoring, and inertness conditions.
 
 All values in one decision share a positive scaling factor to keep large prices
 representable. `ScheduledPlan::selection_value_rate()` exposes the scaled score;
@@ -315,8 +327,10 @@ and prompt length also restrict logical work. A graph with 64 useful prompt toke
 earns 64 prompt units and at most one output token, regardless of physical capacity.
 Apart from the natural-fit restriction on unmeasured pure prefill graphs
 described below, candidate scoring has no smallest-fitting-shape filter,
-duration ceiling, forced oldest-request filter, or per-chunk prefill lateness
-cost.
+duration ceiling, forced oldest-request filter, or per-chunk prefill deadline
+or lateness penalty in the common `-T/2 * sum c_j` waiting sum (waiting prompts
+with remaining output budget participate only through the positive first-output
+waiting-age credit above).
 
 When a prepared model registers `TERMINAL_PREFILL` graphs for a subset of
 aligned prefill capacities, Helios infers the tail-protection window as the

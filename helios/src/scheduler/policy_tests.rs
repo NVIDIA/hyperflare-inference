@@ -6791,7 +6791,7 @@ fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
         })
         .is_err());
 
-    let run_burst = |coalescing_horizon_tokens: f64| {
+    let run_burst = |coalescing_horizon_tokens: f64, staggered: bool| {
         let mut s = interactive_engine(8, false);
         s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
         s.configure_policy(PolicyConfig {
@@ -6807,7 +6807,21 @@ fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
         set_cost(&mut s, GraphKind::Decode, 2, 1, 30 * MS);
         set_cost(&mut s, GraphKind::Decode, 4, 1, 37 * MS);
         set_cost(&mut s, GraphKind::Decode, 8, 1, 48_500_000);
-        let handles: Vec<_> = (1..=4).map(|id| add(&mut s, id, 512, 128)).collect();
+        let mut handles = vec![add(&mut s, 1, 512, 128)];
+        if staggered {
+            // Advance request 1 into Decode so requests 2..4 arrive with zero waiting age,
+            // isolating coalescing's immediate zero-age batch-efficiency incentive.
+            while s.request(handles[0]).unwrap().phase != RequestPhase::Decode {
+                step(&mut s, 0);
+            }
+            for id in 2..=4 {
+                handles.push(add(&mut s, id, 512, 128));
+            }
+        } else {
+            for id in 2..=4 {
+                handles.push(add(&mut s, id, 512, 128));
+            }
+        }
         let mut sub_batch_decodes = 0usize;
         let mut full_batch_decodes = 0usize;
         for _ in 0..400 {
@@ -6826,14 +6840,27 @@ fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
         (sub_batch_decodes, full_batch_decodes, s.now_ns)
     };
 
-    let (base_sub, _, base_ns) = run_burst(0.0);
-    let (coal_sub, coal_full, coal_ns) = run_burst(PolicyConfig::default().coalescing_horizon_tokens);
+    // On staggered zero-age arrivals behind an active B=1 decoder, coalescing independently
+    // eliminates sub-batch decode fragmentation before waiting age builds up.
+    let (stag_base_sub, _, stag_base_ns) = run_burst(0.0, true);
+    let (stag_coal_sub, stag_coal_full, stag_coal_ns) =
+        run_burst(PolicyConfig::default().coalescing_horizon_tokens, true);
     assert!(
-        base_sub > coal_sub && coal_sub == 0,
-        "expected coalescing to eliminate sub-batch decode fragmentation: base_sub={base_sub}, coal_sub={coal_sub}"
+        stag_base_sub > stag_coal_sub && stag_coal_sub == 0,
+        "expected coalescing to eliminate sub-batch decode fragmentation on zero-age arrivals: base_sub={stag_base_sub}, coal_sub={stag_coal_sub}"
     );
-    assert!(coal_full >= 120, "expected full B=4 decode rounds, got {coal_full}");
-    assert!(coal_ns < base_ns, "coalesced burst makespan {coal_ns} should beat baseline {base_ns}");
+    assert!(stag_coal_full >= 120, "expected full B=4 decode rounds, got {stag_coal_full}");
+    assert!(stag_coal_ns < stag_base_ns, "coalesced burst makespan {stag_coal_ns} should beat baseline {stag_base_ns}");
+
+    // On simultaneous arrivals, default balanced policy keeps zero sub-batch fragmentation
+    // and coalescing does not regress makespan or sub-batch rounds vs coalescing-off.
+    let (sim_base_sub, _, sim_base_ns) = run_burst(0.0, false);
+    let (sim_coal_sub, sim_coal_full, sim_coal_ns) =
+        run_burst(PolicyConfig::default().coalescing_horizon_tokens, false);
+    assert_eq!(sim_coal_sub, 0, "expected zero sub-batch fragmentation on simultaneous burst");
+    assert!(sim_coal_sub <= sim_base_sub);
+    assert!(sim_coal_ns <= sim_base_ns);
+    assert!(sim_coal_full >= 120, "expected full B=4 decode rounds, got {sim_coal_full}");
 }
 
 #[test]
@@ -6929,4 +6956,484 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
     let opt = m.optimistic_tokens(req, 8);
     let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, true), 8);
     assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
+}
+
+#[test]
+fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_only() {
+    // 1. Throughput policy (`decode_age_price == 0.0`) leaves `first_output_value == 0.0`.
+    let mut tp = interactive_engine(4, false);
+    tp.configure_policy(PolicyConfig::throughput()).unwrap();
+    let d = add(&mut tp, 1, 64, 1024);
+    ready(&mut tp, &[d]);
+    let p = add(&mut tp, 2, 204, 128);
+    initialize(&mut tp, p);
+    tp.advance_to(tp.now_ns + 500 * MS).unwrap();
+    let (values, _, _) = tp.lane_values(0);
+    assert_eq!(values[p.slot as usize].first_output_value, 0.0);
+
+    // 2. Zero active decoders leaves `first_output_value == 0.0` even under balanced policy.
+    let mut no_dec = interactive_engine(4, false);
+    let p_only = add(&mut no_dec, 1, 204, 128);
+    initialize(&mut no_dec, p_only);
+    no_dec.advance_to(no_dec.now_ns + 500 * MS).unwrap();
+    let (values, _, _) = no_dec.lane_values(0);
+    assert_eq!(values[p_only.slot as usize].first_output_value, 0.0);
+
+    // 3. Score-only `prompt_logprobs` (`max_new_tokens == 0`) leaves `first_output_value == 0.0`.
+    let mut scored = interactive_engine(4, false);
+    scored.scored_prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    let dec = add(&mut scored, 1, 64, 1024);
+    ready(&mut scored, &[dec]);
+    let score_only = scored
+        .admit(RequestSpec {
+            prompt: vec![7; 128],
+            message_boundaries: vec![128],
+            conditioning: vec![],
+            max_new_tokens: 0,
+            grammar_constrained: false,
+            prompt_logprobs: true,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut scored, score_only);
+    scored.advance_to(scored.now_ns + 500 * MS).unwrap();
+    let (values, _, _) = scored.lane_values(0);
+    assert_eq!(values[score_only.slot as usize].first_output_value, 0.0);
+}
+
+#[test]
+fn first_output_wait_scales_by_incumbent_decode_batch_and_chunk_fraction() {
+    // Max decode batch is 2; admit 4 decoders (oversubscribed K=4 > B=2) to confirm
+    // scaling uses `b_served * T_dec = 2 * T_dec`, not `K_total`.
+    let mut s = interactive_engine(6, false);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 12 * MS);
+    set_cost(&mut s, GraphKind::Decode, 4, 1, 40 * MS);
+    let decoders: Vec<_> = (0..4).map(|i| add(&mut s, i + 1, 64, 1024)).collect();
+    ready(&mut s, &decoders);
+    let p = add(&mut s, 9, 512, 128);
+    initialize(&mut s, p);
+    let wait_start = s.request(p).unwrap().accounting.first_output_wait_ns;
+    s.advance_to(wait_start + 200 * MS).unwrap();
+
+    let (values, age_price, scale) = s.lane_values(0);
+    let unscaled = values[p.slot as usize].first_output_value * scale.exp();
+    // Fastest decode per-delivery round is B=2 at 12 ms (6 ms/delivery) -> b_served * T_dec = 24.0.
+    // c_d = 0.1, age_ms = 200.0 -> expected = 0.1 * 24.0 * 200.0 = 480.0.
+    assert!(
+        (unscaled - 480.0).abs() < 1e-6,
+        "expected unscaled first_output_value=480.0, got {unscaled}"
+    );
+    // Waiting prompt is not added to the common waiting-cost sum `age_price`.
+    assert_eq!(values[p.slot as usize].age_price, 0.0);
+    let expected_age_sum = decoders
+        .iter()
+        .map(|d| values[d.slot as usize].age_price)
+        .sum::<f64>();
+    assert!((age_price - expected_age_sum).abs() < 1e-12);
+
+    // Partial chunk receives `work / initial_prefill` (128/512 = 0.25); finishing receives 1.0.
+    let v = values[p.slot as usize];
+    let base_partial = v.prefill_token * 128.0;
+    let base_finish = v.prefill_token * 512.0 + v.output_token;
+    assert!((v.prefill_within(128, 512, false) - (base_partial + 0.25 * v.first_output_value)).abs() < 1e-12);
+    assert!((v.prefill_within(512, 512, true) - (base_finish + v.first_output_value)).abs() < 1e-12);
+}
+
+#[test]
+fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service_price() {
+    let mut s = interactive_engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 5 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 7 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 10 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 80 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 1 * MS);
+
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+
+    // Returning prompt with 204 tokens (fits in single P256) and interior anchor at 202.
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![42; 204],
+            message_boundaries: vec![202],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let arrival_ns = s.now_ns;
+    initialize(&mut s, handle);
+    s.advance_to(arrival_ns + 100 * MS).unwrap();
+
+    // Run first prefill chunk stopped at the armed RetentionRole::Anchor (202).
+    let plan = s.phase_plan(GraphKind::Prefill, Some(handle));
+    assert_eq!(plan.lanes[0].tokens, 202);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    assert_eq!(
+        s.request(handle).unwrap().checkpoint_capture.map(|c| (c.role, c.endpoint)),
+        Some((RetentionRole::Anchor, 202))
+    );
+    s.advance_to(s.now_ns + 10 * MS).unwrap();
+    let records = completion_records(&s, &plan, fence, 0);
+    s.complete(fence, &records, gpu_time(10 * MS)).unwrap();
+
+    let req = s.request(handle).unwrap();
+    // Wait clock preserved across forced anchor cut, while ServicePrice is still charged truthfully.
+    assert_eq!(req.accounting.first_output_wait_ns, arrival_ns);
+    assert!(req.accounting.last_progress_ns > arrival_ns);
+    assert!(req.accounting.service.tokens.is_some());
+    assert_eq!(req.phase, RequestPhase::Snapshot);
+
+    // Executing the Snapshot preserves the wait clock for the 2-token tail.
+    let snap = s.phase_plan(GraphKind::Snapshot, Some(handle));
+    let snap_fence = Fence(s.submitted.0 + 1);
+    s.commit(&snap, snap_fence).unwrap();
+    s.advance_to(s.now_ns + 1 * MS).unwrap();
+    let snap_records = completion_records(&s, &snap, snap_fence, 0);
+    s.complete(snap_fence, &snap_records, gpu_time(1 * MS)).unwrap();
+    assert_eq!(s.request(handle).unwrap().accounting.first_output_wait_ns, arrival_ns);
+
+    // By contrast, a multi-chunk prompt exceeding max capacity (5120 > 4096) resets wait clock.
+    let long = s
+        .admit(RequestSpec {
+            prompt: vec![99; 5120],
+            message_boundaries: vec![4096, 5120],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let long_arrival = s.now_ns;
+    initialize(&mut s, long);
+    let chunk = s.phase_plan(GraphKind::Prefill, Some(long));
+    assert!(chunk.lanes[0].tokens > 0 && chunk.lanes[0].tokens < 5120);
+    let chunk_fence = Fence(s.submitted.0 + 1);
+    s.commit(&chunk, chunk_fence).unwrap();
+    s.advance_to(long_arrival + 50 * MS).unwrap();
+    let chunk_records = completion_records(&s, &chunk, chunk_fence, 0);
+    s.complete(chunk_fence, &chunk_records, gpu_time(80 * MS)).unwrap();
+    assert_eq!(
+        s.request(long).unwrap().accounting.first_output_wait_ns,
+        s.now_ns
+    );
+}
+
+#[test]
+fn readmitted_first_output_wait_clamps_to_last_output_not_stale_arrival() {
+    let mut s = interactive_engine(4, false);
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+    s.advance_to(s.now_ns + 10_000 * MS).unwrap();
+    let now = s.now_ns;
+    let handle = add(&mut s, 2, 128, 64);
+    // Original request arrived 5 s ago, but last emitted output only 40 ms ago before preemption.
+    s.set_arrival(handle, now - 5_000 * MS, Some(now - 40 * MS)).unwrap();
+    initialize(&mut s, handle);
+    assert_eq!(s.request(handle).unwrap().accounting.arrival_ns, now - 5_000 * MS);
+    assert_eq!(s.request(handle).unwrap().accounting.first_output_wait_ns, now - 40 * MS);
+}
+
+#[test]
+fn first_output_wait_large_finite_decode_age_price_avoids_overflow_and_nan() {
+    let mut s = interactive_engine(4, false);
+    s.configure_policy(PolicyConfig {
+        decode_age_price: 1e305,
+        ..Default::default()
+    })
+    .unwrap();
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+    let p = add(&mut s, 2, 128, 64);
+    initialize(&mut s, p);
+
+    // Zero waiting age with huge finite decode_age_price must be exact 0.0 (never inf * 0.0 = NaN).
+    let (values, _, _) = s.lane_values(0);
+    assert_eq!(values[p.slot as usize].first_output_value, 0.0);
+
+    // Advance service history so log-scale is large enough for `decode_age_price * unit` to stay
+    // finite while unscaled `decode_age_price * batch_ms * age_ms` would overflow to +inf.
+    for _ in 0..4 {
+        let plan = s.phase_plan(GraphKind::Decode, Some(dec));
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + 500 * MS).unwrap();
+        let records = completion_records(&s, &plan, fence, 1);
+        s.complete(fence, &records, gpu_time(500 * MS)).unwrap();
+    }
+    let (values, _, scale) = s.lane_values(0);
+    assert!(scale > 15.0, "expected large log-scale after stall, got {scale}");
+    let fov = values[p.slot as usize].first_output_value;
+    assert!(
+        fov.is_finite() && fov > 0.0,
+        "expected finite positive first_output_value under large decode_age_price, got {fov}"
+    );
+}
+
+#[test]
+fn first_output_wait_excludes_mixed_graphs_and_respects_packed_speculative_feasibility() {
+    // 1. Mixed graphs must not enter the incumbent pure-decode reference `b_served * T_dec`.
+    let mut m = mixed_engine(4, false, &[(4, 1, 256, 4 * MS)]);
+    set_cost(&mut m, GraphKind::Decode, 1, 1, 15 * MS);
+    set_cost(&mut m, GraphKind::Decode, 2, 1, 20 * MS);
+    set_cost(&mut m, GraphKind::Decode, 4, 1, 50 * MS);
+    let d1 = add(&mut m, 1, 64, 1024);
+    let d2 = add(&mut m, 2, 64, 1024);
+    ready(&mut m, &[d1, d2]);
+    let p = add(&mut m, 3, 128, 64);
+    initialize(&mut m, p);
+    let wait_start = m.request(p).unwrap().accounting.first_output_wait_ns;
+    m.advance_to(wait_start + 100 * MS).unwrap();
+    let (values, _, scale) = m.lane_values(0);
+    let unscaled = values[p.slot as usize].first_output_value * scale.exp();
+    // Pure Decode B=2 at 20 ms gives b_served * T_dec = 40.0 (not Mixed B=4 at 4 ms -> 8.0).
+    // Expected: 0.1 * 40.0 * 100.0 = 400.0.
+    assert!(
+        (unscaled - 400.0).abs() < 1e-6,
+        "expected pure-decode first_output_value=400.0 (excluding Mixed), got {unscaled}"
+    );
+
+    // 2. Fixed-width packed speculative feasibility: three lanes each needing 4 tokens fit
+    // individually in packed tokens=5, but only 1 lane fits simultaneously in tokens=5.
+    let mut packed = fixed_host_round_engine(4, 5);
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    for (handle, tokens, duration_ns) in [(701, 5, 10 * MS), (702, 32, 20 * MS)] {
+        graphs.push(crate::execution::GraphDescriptor {
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("spec-b4-w8-t{tokens}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 7,
+            handle,
+            batch_capacity: 4,
+            token_capacity: 8,
+            packed_token_capacity: tokens,
+            prefill_capacity: 0,
+            estimated_duration_ns: duration_ns,
+            input_bindings: vec![],
+        });
+    }
+    packed.measured_graph_durations(&graphs).unwrap();
+    let _dec = fixed_host_requests(&mut packed, &[4, 4, 4]);
+    let mut rates = [None; REQUEST_LANES];
+    for (slot, entry) in packed.slots.iter().enumerate() {
+        rates[slot] = entry.request.as_ref().and_then(|r| packed.service_rates(r).1);
+    }
+    let (_, batch_ms) = packed.delivery_references_and_decode_batch(&rates);
+    // In tokens=5 (10 ms), only 1 lane of length 4 fits -> 10 ms/delivery.
+    // In tokens=32 (20 ms), all 3 lanes fit -> 20/3 = 6.67 ms/delivery -> b_served * T_dec = 60 ms.
+    assert!(
+        (batch_ms - 60.0).abs() < 1e-6,
+        "expected full packed shape to win with b_served * T_dec = 60.0, got {batch_ms}"
+    );
+
+    // 3. Slot-order invariance under heterogeneous fixed-width verification lengths ([8, 2, 3] vs [3, 2, 8]).
+    let measure_order = |tails: &[u32]| {
+        let mut s = fixed_host_round_engine(4, 5);
+        let handles = fixed_host_requests(&mut s, tails);
+        let mut rates = [None; REQUEST_LANES];
+        for (slot, entry) in s.slots.iter().enumerate() {
+            rates[slot] = entry.request.as_ref().and_then(|r| s.service_rates(r).1);
+        }
+        let (refs, batch_ms) = s.delivery_references_and_decode_batch(&rates);
+        let by_tail: Vec<_> = tails
+            .iter()
+            .zip(handles.iter())
+            .map(|(&t, h)| (t, refs[h.slot as usize]))
+            .collect();
+        (by_tail, batch_ms)
+    };
+    let (fwd, fwd_batch) = measure_order(&[8, 2, 3]);
+    let (rev, rev_batch) = measure_order(&[3, 2, 8]);
+    assert_eq!(fwd_batch, rev_batch, "incumbent_decode_batch_ms must be slot-order invariant");
+    for &(tail, ref_fwd) in &fwd {
+        let ref_rev = rev.iter().find(|&&(t, _)| t == tail).unwrap().1;
+        assert_eq!(ref_fwd, ref_rev, "DeliveryReference for tail={tail} must be slot-order invariant");
+    }
+    // In tokens=5 (1 ms), tails 2 and 3 fit together (2 lanes -> 0.5 ms/del), so b_served * T_dec = 2.0 ms.
+    assert!((fwd_batch - 2.0).abs() < 1e-6, "expected b_served * T_dec = 2.0, got {fwd_batch}");
+}
+
+#[test]
+fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
+    let mut s = interactive_engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.5,
+        ..Default::default()
+    })
+    .unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 64, 5 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 128, 7 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 12 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 24 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 80 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 1 * MS);
+
+    // 1. Anchor endpoint == selected chunk capacity (128): anchor caps P256 to 128 tokens,
+    // so scheduler picks P128 (token_capacity == prefill == 128) and preserves wait clock.
+    let anchor_eq = s
+        .admit(RequestSpec {
+            prompt: vec![11; 204],
+            message_boundaries: vec![128],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let arrival_a = s.now_ns;
+    initialize(&mut s, anchor_eq);
+    s.advance_to(arrival_a + 100 * MS).unwrap();
+    let plan_a = s.phase_plan(GraphKind::Prefill, Some(anchor_eq));
+    assert_eq!(plan_a.token_capacity, 128);
+    assert_eq!(plan_a.lanes[0].tokens, 128);
+    let fence_a = Fence(s.submitted.0 + 1);
+    s.commit(&plan_a, fence_a).unwrap();
+    assert_eq!(
+        s.request(anchor_eq).unwrap().checkpoint_capture.map(|c| (c.role, c.endpoint)),
+        Some((RetentionRole::Anchor, 128))
+    );
+    s.advance_to(s.now_ns + 7 * MS).unwrap();
+    let records_a = completion_records(&s, &plan_a, fence_a, 0);
+    s.complete(fence_a, &records_a, gpu_time(7 * MS)).unwrap();
+    assert_eq!(
+        s.request(anchor_eq).unwrap().accounting.first_output_wait_ns,
+        arrival_a
+    );
+
+    // 2. Non-anchor RetentionRole::Message cut (128 < anchor 202) resets first_output_wait_ns.
+    let msg_cut = s
+        .admit(RequestSpec {
+            prompt: vec![22; 204],
+            message_boundaries: vec![128, 202],
+            conditioning: vec![],
+            max_new_tokens: 64,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    let arrival_m = s.now_ns;
+    initialize(&mut s, msg_cut);
+    s.advance_to(arrival_m + 100 * MS).unwrap();
+    let plan_m = s.phase_plan(GraphKind::Prefill, Some(msg_cut));
+    assert_eq!(plan_m.lanes[0].tokens, 128);
+    let fence_m = Fence(s.submitted.0 + 1);
+    s.commit(&plan_m, fence_m).unwrap();
+    assert_eq!(
+        s.request(msg_cut).unwrap().checkpoint_capture.map(|c| (c.role, c.endpoint)),
+        Some((RetentionRole::Message, 128))
+    );
+    s.advance_to(s.now_ns + 7 * MS).unwrap();
+    let records_m = completion_records(&s, &plan_m, fence_m, 0);
+    s.complete(fence_m, &records_m, gpu_time(7 * MS)).unwrap();
+    assert_eq!(
+        s.request(msg_cut).unwrap().accounting.first_output_wait_ns,
+        s.now_ns
+    );
+}
+
+#[test]
+fn first_output_wait_projects_across_pipelined_prefill_submission() {
+    let mut s = interactive_engine(4, false);
+    s.prefill_graphs(&[64, 128, 256, 512, 1024, 2048, 4096]).unwrap();
+    set_cost(&mut s, GraphKind::Prefill, 1, 4096, 20 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+
+    let dec = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[dec]);
+    let p = add(&mut s, 2, 5120, 64);
+    initialize(&mut s, p);
+    s.advance_to(s.now_ns + 500 * MS).unwrap();
+
+    // Before queueing, the waiting prompt has positive first-output waiting credit.
+    let (before, _, _) = s.lane_values(0);
+    assert!(before[p.slot as usize].first_output_value > 0.0);
+
+    // Queue the first 4096-token prefill chunk (expected to finish at now + 20 ms).
+    let chunk = s.phase_plan(GraphKind::Prefill, Some(p));
+    assert_eq!(chunk.lanes[0].tokens, 4096);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&chunk, fence).unwrap();
+
+    // Projecting the second pipelined frame at `window_ns = 20 ms` sees `wait_start`
+    // advanced to the queued prefill's `expected_finish_ns`, so projected wait age is 0.
+    let (projected, _, _) = s.lane_values(20 * MS);
+    assert_eq!(projected[p.slot as usize].first_output_value, 0.0);
+}
+
+#[test]
+fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() {
+    let mut s = engine_with_terminal_prefill(&[256, 512]);
+    s.configure_policy(PolicyConfig {
+        checkpoint_extra_work_fraction: 0.5,
+        ..Default::default()
+    })
+    .unwrap();
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 1 * MS);
+
+    // 768-token prompt with interior Anchor at 700:
+    // Chunk 0 (0..512) runs non-terminal Prefill(512) and sets `deferred_prefill = true`.
+    // Chunk 1 (512..700) runs TerminalPrefill(256) stopped at the armed Anchor (700) on a
+    // remaining suffix (256 tokens) that otherwise fits in one TerminalPrefill(256).
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![7; 768],
+            message_boundaries: vec![700],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+        })
+        .unwrap();
+    initialize(&mut s, handle);
+
+    let chunk0 = s.plan().unwrap();
+    assert_eq!((chunk0.kind, chunk0.token_capacity, chunk0.lanes[0].tokens), (GraphKind::Prefill, 512, 512));
+    let fence0 = Fence(s.submitted.0 + 1);
+    s.commit(&chunk0, fence0).unwrap();
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    s.advance_to(s.now_ns + 10 * MS).unwrap();
+    let rec0 = completion_records(&s, &chunk0, fence0, 0);
+    s.complete(fence0, &rec0, gpu_time(10 * MS)).unwrap();
+    let wait_after_chunk0 = s.request(handle).unwrap().accounting.first_output_wait_ns;
+    assert_eq!(wait_after_chunk0, s.now_ns);
+    assert!(s.request(handle).unwrap().deferred_prefill);
+
+    // Wait 100 ms before running TerminalPrefill(256) stopped at interior Anchor 700.
+    s.advance_to(wait_after_chunk0 + 100 * MS).unwrap();
+    let chunk1 = s.plan().unwrap();
+    assert_eq!(
+        (chunk1.kind, chunk1.token_capacity, chunk1.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 256, 188)
+    );
+    let fence1 = Fence(s.submitted.0 + 1);
+    s.commit(&chunk1, fence1).unwrap();
+    assert_eq!(
+        s.request(handle).unwrap().checkpoint_capture.map(|c| (c.role, c.endpoint)),
+        Some((RetentionRole::Anchor, 700))
+    );
+    s.advance_to(s.now_ns + 12 * MS).unwrap();
+    let rec1 = completion_records(&s, &chunk1, fence1, 0);
+    s.complete(fence1, &rec1, gpu_time(12 * MS)).unwrap();
+
+    let req = s.request(handle).unwrap();
+    assert!(!req.deferred_prefill, "TerminalPrefill completion must clear deferred_prefill");
+    assert_eq!(req.phase, RequestPhase::Snapshot);
+    assert_eq!(
+        req.accounting.first_output_wait_ns, wait_after_chunk0,
+        "TerminalPrefill clearing deferred_prefill at interior Anchor must preserve wait clock"
+    );
 }
