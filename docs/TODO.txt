@@ -353,3 +353,16 @@
 
 [ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
     in ignition/components/state.py row kernels.
+
+[ ] Qualify --scheduler-first-output-age-price beyond the disk-backed Engram
+    DeepSeek V4.1 Flash GB202 TP4 16-decoder run in
+    docs/scheduling-runtime-design.md: investigate the fixed-work
+    incumbent_gaps_hold failures on single, burst, and sustained and the
+    single-pair incumbent_tokens_hold drop on burst at price 1, and measure
+    RAM-backed Engram serving, additional decoder counts (including full-slot
+    admission), alternative prices, and other model cores and GPU classes.
+
+[ ] Qualify --scheduler-first-output-age-price on non-terminal-prefill cores
+    with cold-discovered partial prefill catalogs. Close when paired returning-
+    agent visits confirm first-output pricing activates when the target prefill
+    bucket is measured and smaller buckets remain unmeasured.

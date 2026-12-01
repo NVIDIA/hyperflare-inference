@@ -202,7 +202,8 @@ c_j * (A_j*T + T*T/2)
 
 and advances to `A_j' = A_j + T`. A selected stream makes active progress during
 the graph, incurs zero waiting cost, and resets `A_i' = 0` at completion.
-Prefill has no decode-age clock.
+Prefill has no decode-age clock; the wait for a prompt's first output has
+[its own price](#pricing-the-wait-for-first-output).
 
 Consider a reference that independently chooses an action each round from a
 fixed distribution with duration `T` and served subset `S`. Let
@@ -283,6 +284,68 @@ candidate: a prefill shrinks its chunk size when decoders wait, and an
 oversubscribed decode batch (`K > b`) trades round duration against the waiting
 cost of its excluded peers. No duration filter, preferred chunk size, or
 request-count branch is involved.
+
+### Pricing the wait for first output
+
+A request whose prompt is not finished has no delivery clock, so its token
+price alone lets a short prompt wait behind many generation rounds. The
+simulator models Helios's first-output age price `e` (`--first-output-age-price`,
+default 0 value/ms²). Let `A` be elapsed time since the request's arrival or
+last consumed chunk. Unlike a decoding stream's excluded-wait reference
+`(K - b) * T / b`, a waiting prompt is excluded from generation rounds even
+when `K <= b`, so `sigma` is the full batch-feasible delivery interval it would
+face if it were decoding: with `K` streams holding a decode or first-output
+clock, the measured generation graph minimizing `T/min(batch_capacity, K)`
+gives `sigma = K * T / min(batch_capacity, K)`. A graph of duration `T` that
+leaves `F` milliseconds of exclusive work before the request's first output
+adds to that lane (scaled by the request's weight `w_i`, which defaults to 1)
+
+```text
+w_i * e * sigma * (A + T) * T / (T + F).
+```
+
+`F` is zero for the graph that completes the prompt, and `T` is the sequence
+horizon after a prerequisite. `F` uses measured durations only: in the
+simulator, each remaining chunk uses the smallest capacity covering the
+remaining tokens (or the largest capacity if larger) as its target capacity;
+if that target capacity has no measured graph, `F` is unknown. Otherwise the
+chunk chooses the measured prefill graph with the least time per consumed
+token, skipping unmeasured non-target capacities. A graph of unknown duration
+earns no first-output credit, and without a measured generation graph no lane
+does. The value
+applies only while a request is decoding; otherwise it is absent from every
+lane and from the decision's common scale. The price does not enter the
+waiting-cost sum `T/2 * sum c_i`, so it adds no common waiting penalty. It can
+still change which capacity wins for a prompt.
+
+Per millisecond the value is `w_i * e * sigma * (A + T) / (T + F)`: wait plus
+service over remaining service. This is an index for ranking prompts, a scheduling
+approximation, and no continuation value is derived for it. The stationary
+allocation and policy-improvement statements above do not cover it. In the
+simulator, the age restarts at each consumed chunk, so a long prompt does not
+accumulate a priority that stalls decoders through whole chunks.
+[The native design](scheduling-runtime-design.md#first-output-age) specifies
+the checkpoint-cut wait preservation, two-frame pipelined projection, vision,
+and readmission details that the simulator does not model; the simulator
+consumes a prompt in prefill graphs alone with no checkpoint cut and no
+snapshot.
+
+`--measured-catalog deepseek-v41-flash-gb202-tp4-return` replaces the synthetic
+graph table with durations of the signed DeepSeek V4.1 Flash GB202 TP4 core on
+four RTX PRO 6000 Blackwell GPUs, taken as medians of the scheduler's estimates
+in the choice traces of the
+[returning-agent benchmark](scheduling-runtime-design.md#returning-agent-qualification).
+It models a return of 204 appended tokens as a 202-token graph of 39.19 ms and
+a 2-token graph of 16.52 ms, which stand for the chunk to the checkpoint cut
+and the tail after it, and a generation round of `B` rows and width `W` as the
+packed graph of batch capacity `B` with `B * W` positions; the catalog's
+docstring in `scripts/scheduling_sim/workloads.py` names the three interpolated
+durations and the rounds that are absent. The workloads `return_beside_8`,
+`return_beside_16`, and `return_beside_31` put one such return beside that many
+generations, each draft accepted with an assumed probability of 0.72. The
+catalog covers that return and its rounds only; it has no long-prompt graph, no
+snapshot, and no admission. Its results order rules within this simulation and
+do not predict a served step rate.
 
 For a fixed physical graph, the excluded-stream cost depends on its duration,
 not cohort membership. Its best cohort therefore contains the largest additive
@@ -400,6 +463,12 @@ the simulator checks for this policy:
   with and without the synthetic mixed catalog. Every request must make
   progress, and every workload except `continuous_decode` must complete within
   the 15,000 ms horizon.
+- First-output tests check the age credit, its dependence on measured graphs,
+  and the absence of credit without a decoder. On the measured returning-step
+  catalog, price 1 reduces simulated time to first output beside 8, 16, and 31
+  streams (724 vs 2248 ms, 1148 vs 4188 ms, and 1744 vs 6434 ms). Generation
+  can run between the prefill chunk and its tail in the simulator because
+  consuming the chunk restarts the wait.
 
 Mixed durations in the synthetic catalog are not GPU measurements.
 
@@ -409,10 +478,12 @@ Run the simulator with every preference supplied explicitly:
 python -m scripts.scheduling_sim --policy utility --decode-values 64 \
   --rate-history service \
   --token-fairness 16 --delivery-fairness 4 --adaptation-ms 100 \
-  --age-price 0.1 --horizon-ms 15000 --output /tmp/flare-utility
+  --age-price 0.1 --first-output-age-price 0 --horizon-ms 15000 \
+  --output /tmp/flare-utility
 python -m pytest tests/test_scheduling_utility.py -q
 ```
 
-Add `--mixed` for the synthetic mixed catalog or `--catalog PATH` for supplied
-complete-graph durations. `summary.csv`, `requests.csv`, and `trace.jsonl` record
+Add `--mixed` for the synthetic mixed catalog, `--catalog PATH` for supplied
+complete-graph durations, or `--measured-catalog NAME` with a `return_beside_N`
+workload for the measured return. `summary.csv`, `requests.csv`, and `trace.jsonl` record
 the preference values needed to interpret each measurement.

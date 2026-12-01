@@ -847,8 +847,16 @@ or authorize retuning on heldout seeds.
 The ongoing policy uses separate intrinsic output value, token fairness,
 delivery fairness, and decode-age coefficients. Their concrete defaults and
 units are specified in the [native design](scheduling-runtime-design.md).
-First-token waiting has no independent age penalty: prompt work competes by
-its useful progress and token-service price. A burst earns its accepted token
+First-token waiting has an age price, `first_output_age_price`, that applies
+while another request is decoding and defaults to zero. At zero, prompt work
+competes by its useful progress, token-service price, and decode-batch
+coalescing bonus. A price of 1 has been measured on DeepSeek V4.1 Flash GB202
+TP4 under disk-backed Engram serving (see the
+[native design](scheduling-runtime-design.md#first-output-age)); fixed-work
+background gap gates did not all pass and broader qualification remains pending
+in `docs/TODO.txt`. The priced term is a scheduling approximation specified in
+the [native design](scheduling-runtime-design.md#first-output-age); the
+stationary allocation results do not cover it. A burst earns its accepted token
 volume and one delivery. The delivery reference accounts for feasible batching;
 changing a rate normalizer preserves marginal service prices across phases.
 Helios adds a value and an age price for terminal retirement, which the

@@ -177,7 +177,8 @@ defaulting to `~/.config/flare/orbit.toml` and
 `~/.config/flare/orbit/controller.key`. `flare orbit run` takes the serving
 flags of `flare run` and applies them to every rank; `--host`, `--port`,
 `--served-model-name`, `--scheduler-policy`, `--scheduler-terminal-value`,
-`--scheduler-terminal-age-price`, and `--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
+`--scheduler-terminal-age-price`, `--scheduler-first-output-age-price`, and
+`--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
 not upload it. Core inputs are Hugging Face repositories
 `ORG/NAME[@REVISION]`, controller-local files, or `NODE:/absolute/path` on a
 paired node. Orbit downloads repository cores on a candidate node and
@@ -692,6 +693,18 @@ coefficients after policy selection. Values must be finite and nonnegative;
 zero disables that term. Terminal age starts when termination is observed and
 includes queued-work drainage. These are scheduling preferences, not deadlines.
 The controls use the core's captured snapshot graphs and require no re-export.
+
+`--scheduler-first-output-age-price PRICE` (default 0 value/ms²) prices the wait
+of a request whose prompt is not yet finished while another request is decoding,
+as [the scheduler design](scheduling-runtime-design.md#first-output-age)
+specifies. It overrides the policy's value after policy selection. The value
+must be finite and nonnegative; zero removes the term, and `throughput` selects
+zero. A price of 1 has been measured on the signed DeepSeek V4.1 Flash GB202
+TP4 core under disk-backed Engram serving, where closed-loop throughput and
+returning-agent latency improved while fixed-work background gap and token
+gates did not all pass; broader qualification across RAM-backed Engram, other
+decoder counts, and other cores remains pending in [`docs/TODO.txt`](TODO.txt),
+so the default remains zero.
 
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
