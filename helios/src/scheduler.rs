@@ -348,6 +348,11 @@ impl LiveRequest {
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
     }
+    pub(super) fn initial_prefill_tokens(&self) -> usize {
+        self.prompt_tokens
+            .saturating_sub(self.admission_reused_tokens as usize)
+            .max(1)
+    }
     pub fn snapshot_destination(&self) -> SnapshotId {
         self.boundary_capture
             .map(|c| c.snapshot)
@@ -2669,6 +2674,32 @@ impl RequestScheduler {
         let mut window_snapshots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
+            // A prefill stopped strictly by an armed anchor cut on a prompt that
+            // otherwise fit in one eligible prefill graph keeps its first-output
+            // wait clock across the forced split so its short tail is not re-queued
+            // behind active decoders at zero waiting age.
+            let preserve_first_output_wait = kind.is_prefill()
+                && self.request(lane.request).is_ok_and(|request| {
+                    let record = &records[lane.request.slot as usize];
+                    let finished = record.status == 3
+                        || ((record.status >= 2
+                            || record.generated_tokens == request.max_new_tokens as i64)
+                            && record.consumed_tokens >= request.prompt_tokens as i64);
+                    let prefill =
+                        (record.consumed_tokens as u64).saturating_sub(request.consumed_tokens);
+                    let output = record.generated_tokens - request.generated_tokens as i64;
+                    record.status != 3
+                        && !finished
+                        && prefill > 0
+                        && output == 0
+                        && !request.deferred_prefill
+                        && (record.consumed_tokens as usize) < request.prompt_tokens
+                        && request.checkpoint_capture.is_some_and(|capture| {
+                            capture.role == RetentionRole::Anchor
+                                && capture.endpoint == record.consumed_tokens as u64
+                        })
+                        && self.fits_single_prefill_from(request, request.consumed_tokens as usize)
+                });
             let Ok(request) = self.request_mut(lane.request) else {
                 continue;
             };
@@ -2757,7 +2788,9 @@ impl RequestScheduler {
             };
             let output = (record.generated_tokens - request.generated_tokens as i64) as u32;
             if record.status != 3 {
-                request.accounting.credit(prefill, output, now_ns);
+                request
+                    .accounting
+                    .credit(prefill, output, now_ns, preserve_first_output_wait);
                 useful_tokens[lane.request.slot as usize] = prefill + u64::from(output);
             }
             if kind == GraphKind::TerminalPrefill && record.status != 3 {

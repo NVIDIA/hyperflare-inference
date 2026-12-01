@@ -60,6 +60,16 @@ impl RequestScheduler {
         &self,
         rates: &[Option<f64>; REQUEST_LANES],
     ) -> [Option<DeliveryReference>; REQUEST_LANES] {
+        self.delivery_references_and_decode_batch(rates).0
+    }
+
+    /// Computes batch-feasible delivery references for all delivery-eligible slots
+    /// together with the incumbent decode cohort's fastest round work-time
+    /// `b_served * T_dec` (in stream-ms, or `0.0` when no measured decoder is active).
+    pub(super) fn delivery_references_and_decode_batch(
+        &self,
+        rates: &[Option<f64>; REQUEST_LANES],
+    ) -> ([Option<DeliveryReference>; REQUEST_LANES], f64) {
         let count = rates.iter().flatten().count() as f64;
         let mut references = rates.map(|r| {
             r.map(|r| DeliveryReference {
@@ -67,6 +77,7 @@ impl RequestScheduler {
                 served_share: (1.0 / count).min(1.0),
             })
         });
+        let mut best_decode = (f64::INFINITY, 0.0f64);
         let family = |r: &LiveRequest| match r.phase {
             RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
             RequestPhase::Decode => Some(GraphKind::Speculative),
@@ -154,10 +165,21 @@ impl RequestScheduler {
                         excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
                         served_share: (served / count).min(1.0),
                     });
+                    if matches!(kind, GraphKind::Decode | GraphKind::Speculative)
+                        && (per_delivery_ms < best_decode.0
+                            || (per_delivery_ms == best_decode.0 && served > best_decode.1))
+                    {
+                        best_decode = (per_delivery_ms, served);
+                    }
                 }
             }
         }
-        references
+        let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
+            best_decode.1 * best_decode.1 * best_decode.0
+        } else {
+            0.0
+        };
+        (references, incumbent_decode_batch_ms)
     }
 
     /// Individually feasible service rates, in tokens and deliveries per millisecond.

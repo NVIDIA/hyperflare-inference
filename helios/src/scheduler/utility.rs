@@ -85,11 +85,28 @@ pub(super) struct LaneValue {
     pub age_price: f64,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
+    /// Scaled first-output waiting credit for a prompt competing against active decoders:
+    /// `unit * decode_age_price * (b_served * T_dec) * age_ms`.
+    pub first_output_value: f64,
 }
 
 impl LaneValue {
     pub fn prefill(&self, consumed: usize, first_output: bool) -> f64 {
-        self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output)
+        self.prefill_within(consumed, consumed.max(1), first_output)
+    }
+
+    pub fn prefill_within(&self, consumed: usize, initial_prefill: usize, first_output: bool) -> f64 {
+        let mut value =
+            self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output);
+        if self.first_output_value > 0.0 && (consumed > 0 || first_output) {
+            let fraction = if first_output {
+                1.0
+            } else {
+                (consumed as f64 / initial_prefill.max(consumed).max(1) as f64).min(1.0)
+            };
+            value += self.first_output_value * fraction;
+        }
+        value
     }
 
     pub fn decode(&self, expected_output: f64, duration_ms: f64) -> f64 {

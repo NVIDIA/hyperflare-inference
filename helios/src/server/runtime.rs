@@ -424,6 +424,9 @@ struct Carried {
     generated_tokens: u32,
     /// The request's own sampling seed, from which each continuation's seed derives.
     seed: Option<u64>,
+    /// Most recent output publication time carried across preemption/readmission so
+    /// readmitted streams do not inherit stale pre-generation arrival age.
+    last_output_ns: Option<u64>,
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -1569,6 +1572,9 @@ impl<'a> Worker<'a> {
             };
             incoming.blocked = None;
             self.scheduler.set_arrival(handle, incoming.arrival_ns)?;
+            if let Some(last_output_ns) = parked.as_ref().and_then(|parked| parked.carried.last_output_ns) {
+                self.scheduler.set_first_output_wait(handle, last_output_ns)?;
+            }
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
@@ -2447,6 +2453,7 @@ impl<'a> Worker<'a> {
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
+        let last_output_ns = live.accounting().last_output_ns.or(active.carried.last_output_ns);
         if publish_terminal {
             self.scheduler.finish(handle)?;
         } else {
@@ -2486,6 +2493,7 @@ impl<'a> Worker<'a> {
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
                 seed: Some(seed),
+                last_output_ns,
             },
         };
         self.parked.push_back((incoming, parked));
