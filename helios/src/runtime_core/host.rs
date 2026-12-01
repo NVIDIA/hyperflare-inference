@@ -3,9 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Host-backed CUDA VMM preserves recorded mailbox addresses on Windows.
+//! Host-backed CUDA VMM preserves recorded mailbox addresses when the device cannot
+//! map registered host memory at the CPU virtual address (Windows WDDM, or Linux
+//! devices with `HOST_REGISTER_SUPPORTED == 0` or `CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM == 0`).
 
 use super::{Result, invalid};
+
+pub fn use_host_vmm(
+    windows: bool,
+    host_register_supported: bool,
+    can_use_host_pointer: bool,
+) -> bool {
+    windows || !host_register_supported || !can_use_host_pointer
+}
 
 fn ranges(
     allocations: impl Iterator<Item = (u64, usize)>,
@@ -39,11 +49,58 @@ fn ranges(
         .collect())
 }
 
-#[cfg(windows)]
+/// Query host-NUMA VMM allocation properties and granularity for `device`.
+/// Returns `Ok(None)` when the driver reports `HOST_NUMA_VMM == 0`.
+///
+/// # Safety
+/// `driver` must be initialized and `device` must be a valid CUDA device ordinal.
+pub unsafe fn host_numa_properties(
+    driver: &super::driver::Driver,
+    device: i32,
+) -> Result<Option<(super::AllocationProperties, usize)>> {
+    use super::driver;
+    unsafe {
+        let mut supported = 0;
+        driver.check(
+            "cuDeviceGetAttribute(HOST_NUMA_VMM)",
+            (driver.device_attribute)(&mut supported, driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, device),
+        )?;
+        if supported == 0 {
+            return Ok(None);
+        }
+        let mut numa = 0;
+        driver.check(
+            "cuDeviceGetAttribute(HOST_NUMA_ID)",
+            (driver.device_attribute)(&mut numa, driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device),
+        )?;
+        let properties = super::AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: super::Location {
+                kind: 3,
+                device: numa.max(0),
+            },
+            windows: std::ptr::null_mut(),
+            flags: [0; 8],
+        };
+        let mut granularity = 0;
+        driver.check(
+            "cuMemGetAllocationGranularity(host)",
+            (driver.granularity)(&mut granularity, &properties, 0),
+        )?;
+        if !granularity.is_power_of_two() {
+            return Err(invalid(format!(
+                "invalid host allocation granularity {granularity:#x}"
+            )));
+        }
+        Ok(Some((properties, granularity)))
+    }
+}
+
 impl super::NativeResources {
     pub(super) unsafe fn allocate_host(&mut self, core: &super::Core) -> Result<()> {
         use super::driver::Access;
-        use super::{AllocationProperties, Location, Memory};
+        use super::{Location, Memory};
 
         if !core
             .allocations
@@ -55,36 +112,8 @@ impl super::NativeResources {
         let driver = &self.driver;
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let mut supported = 0;
-            driver.check(
-                "cuDeviceGetAttribute(HOST_NUMA_VMM)",
-                (driver.device_attribute)(&mut supported, 141, self.device),
-            )?;
-            if supported == 0 {
-                return Err(invalid(
-                    "mapped core storage requires host-backed CUDA VMM on Windows",
-                ));
-            }
-            let mut numa = 0;
-            driver.check(
-                "cuDeviceGetAttribute(HOST_NUMA_ID)",
-                (driver.device_attribute)(&mut numa, 134, self.device),
-            )?;
-            let properties = AllocationProperties {
-                kind: 1,
-                handles: 0,
-                location: Location {
-                    kind: 3,
-                    device: numa.max(0),
-                },
-                windows: std::ptr::null_mut(),
-                flags: [0; 8],
-            };
-            let mut granularity = 0;
-            driver.check(
-                "cuMemGetAllocationGranularity(host)",
-                (driver.granularity)(&mut granularity, &properties, 0),
-            )?;
+            let (properties, granularity) = host_numa_properties(driver, self.device)?
+                .ok_or_else(|| invalid("mapped core storage requires host-backed CUDA VMM"))?;
             let ranges = ranges(
                 core
                     .allocations
@@ -96,8 +125,8 @@ impl super::NativeResources {
             let access = [
                 Access {
                     location: Location {
-                        kind: 3,
-                        device: numa.max(0),
+                        kind: properties.location.kind,
+                        device: properties.location.device,
                     },
                     flags: 3,
                 },
@@ -129,10 +158,11 @@ impl super::NativeResources {
                     "cuMemCreate(host)",
                     (driver.physical_create)(&mut physical, bytes, &properties, 0),
                 )?;
-                let status = (driver.map)(address, bytes, 0, physical, 0);
-                (driver.physical_release)(physical);
-                driver.check("cuMemMap(host)", status)?;
+                let map_status = (driver.map)(address, bytes, 0, physical, 0);
+                let release_status = (driver.physical_release)(physical);
+                driver.check("cuMemMap(host)", map_status)?;
                 self.host_mappings.push((address, bytes));
+                driver.check("cuMemRelease(host)", release_status)?;
                 driver.check(
                     "cuMemSetAccess(host)",
                     (driver.access)(address, bytes, access.as_ptr(), access.len()),
@@ -167,5 +197,25 @@ mod tests {
     fn host_range_rounding_rejects_overflow() {
         assert!(ranges([(u64::MAX - 4095, 4096)].into_iter(), 2 << 20).is_err());
         assert!(ranges([(4096, 4096)].into_iter(), 0).is_err());
+    }
+
+    #[test]
+    fn host_vmm_dispatch_requires_both_host_register_and_host_pointer() {
+        use super::super::driver;
+        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, 91);
+        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, 99);
+        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, 134);
+        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, 141);
+        for windows in [false, true] {
+            for host_reg in [false, true] {
+                for host_ptr in [false, true] {
+                    assert_eq!(
+                        use_host_vmm(windows, host_reg, host_ptr),
+                        windows || !host_reg || !host_ptr,
+                        "windows={windows} host_reg={host_reg} host_ptr={host_ptr}"
+                    );
+                }
+            }
+        }
     }
 }

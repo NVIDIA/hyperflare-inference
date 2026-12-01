@@ -11,6 +11,13 @@ use crate::{CudaError, ExecutionError, Result};
 
 pub type Handle = *mut c_void;
 
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
+pub const CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 99;
+pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED: c_int = 116;
+pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
+pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
+
 #[repr(C)]
 pub struct KernelParams {
     pub function: Handle,

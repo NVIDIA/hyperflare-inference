@@ -78,3 +78,62 @@ def test_windows_host_range_stays_below_stalling_wddm_addresses():
     # RTX Spark's driver stalls on host-address hints at 16 TiB and 32 TiB.
     assert CoreStorage.DEVICE_BASE + CoreStorage.RESERVATION_BYTES <= CoreStorage.HOST_BASE
     assert CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES <= 16 << 40
+
+
+@pytest.mark.parametrize("host_vmm,expected", [(True, "vmm"), (False, "register")])
+def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expected):
+    from ignition.preparation import core_storage
+
+    chosen = []
+    closed = []
+
+    class FakeRegion:
+        def __init__(self, kind, cuda, address, extent, shape, dtype, device, *, lock=False, rounded=None):
+            chosen.append((kind, address, extent, device, lock))
+            self.extent = extent if rounded is None else rounded
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(core_storage, "HostVmmRegion", lambda *a, **k: FakeRegion("vmm", *a, **k))
+    monkeypatch.setattr(core_storage, "HostRegion", lambda *a, **k: FakeRegion("register", *a, **k))
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.cuda = None
+    storage.device = 0
+    storage.integrated = True
+    storage._host_vmm = host_vmm
+    storage.HOST_BASE = 0x0a_0000_0000
+    storage.HOST_RESERVATION_BYTES = 8 << 30
+    storage._host_cursor = storage.HOST_BASE
+    storage.host_regions = []
+    region = storage.host_allocate("mailbox", (64,), torch.int64)
+    assert len(storage.host_regions) == 1
+    assert chosen[0][0] == expected
+    assert (chosen[0][1], chosen[0][3], chosen[0][4]) == (storage.HOST_BASE, 0, True)
+    assert storage._host_cursor == storage.HOST_BASE + region.extent
+
+    if host_vmm:
+        # HostVmmRegion rounding up to host-NUMA granularity past HOST_RESERVATION_BYTES closes and fails.
+        monkeypatch.setattr(
+            core_storage, "HostVmmRegion",
+            lambda *a, **k: FakeRegion("vmm", *a, rounded=2 << 20, **k),
+        )
+        overflow_cursor = storage.HOST_BASE + storage.HOST_RESERVATION_BYTES - (1 << 20)
+        storage._host_cursor = overflow_cursor
+        with pytest.raises(MemoryError, match="host-address range exhausted"):
+            storage.host_allocate("overflow", (64,), torch.int64)
+        assert closed == [True]
+        assert len(storage.host_regions) == 1
+        assert storage._host_cursor == overflow_cursor
+
+
+def test_host_vmm_region_requires_host_numa_vmm():
+    from ignition.preparation.core_storage import HostVmmRegion
+
+    class StubCuda:
+        def call(self, name, out, attr, device):
+            assert name == "cuDeviceGetAttribute" and attr.value == 141 and device.value == 0
+            out._obj.value = 0
+
+    with pytest.raises(RuntimeError, match="host-backed CUDA VMM"):
+        HostVmmRegion(StubCuda(), 0x0a_0000_0000, 4096, (64,), torch.int64, 0)

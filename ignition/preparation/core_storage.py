@@ -64,9 +64,10 @@ class CoreStorage:
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
-            # Jetson Orin (GA10B) exposes a 128 GiB CUDA VMM address window (below 0x20_0000_0000).
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX;
+            # [48 GiB, 96 GiB) fits both while leaving room for host VMM reservations.
             self.EXTERNAL_FLOOR = 0x300000000
-            self.DEVICE_BASE = 0x1200000000
+            self.DEVICE_BASE = 0x0c00000000
             self.RESERVATION_BYTES = 48 << 30
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)
         self._retention_scope = False
@@ -99,6 +100,7 @@ class CoreStorage:
         gpudirect = C.c_int()
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
         self.gpudirect = bool(gpudirect.value) and not self.integrated
+        self._host_vmm = bool(layout["host_vmm"])
         self.HOST_BASE = layout["host_base"]
         self.HOST_RESERVATION_BYTES = layout.get("host_extent", self.HOST_RESERVATION_BYTES)
         self._host_cursor = self.HOST_BASE
@@ -351,7 +353,7 @@ class CoreStorage:
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
         extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
-        region_type = WindowsHostRegion if os.name == "nt" else HostRegion
+        region_type = HostVmmRegion if self._host_vmm else HostRegion
         if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
         region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
@@ -487,16 +489,20 @@ class _Access(C.Structure):
     _fields_ = [("location", _Location), ("flags", C.c_int)]
 
 
-class WindowsHostRegion:
+class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
-        import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
-
         self.cuda, self.address = cuda, address
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
+        supported = C.c_int()
+        cuda.call("cuDeviceGetAttribute", C.byref(supported), C.c_int(141), C.c_int(device))
+        if not supported.value:
+            raise RuntimeError("mapped core storage requires host-backed CUDA VMM")
+        import torch
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+
         numa = C.c_int()
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
         properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
