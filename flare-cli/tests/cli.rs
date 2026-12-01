@@ -126,6 +126,10 @@ fn help_exits_successfully_before_accessing_files() {
             assert!(words.contains("Drain DRAM to local disk or the pool"), "{help}");
             assert!(help.contains("--host"), "{help}");
             assert!(help.contains("--port"), "{help}");
+            assert!(words.contains("[default: server.host, else 127.0.0.1]"), "{help}");
+            assert!(words.contains("[default: server.port, else 8000]"), "{help}");
+            assert!(!words.contains("[default: 127.0.0.1]"), "{help}");
+            assert!(!words.contains("[default: 8000]"), "{help}");
             assert!(help.contains("--served-model-name"), "{help}");
             assert!(help.contains("--scheduler-terminal-value"), "{help}");
             assert!(help.contains("--scheduler-terminal-age-price"), "{help}");

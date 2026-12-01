@@ -760,6 +760,7 @@ pub struct Run {
         long,
         value_name = "ADDR",
         default_value = "127.0.0.1",
+        hide_default_value = true,
         help_heading = "Serving options"
     )]
     pub host: IpAddr,
@@ -769,6 +770,7 @@ pub struct Run {
         long,
         value_name = "N",
         default_value = "8000",
+        hide_default_value = true,
         help_heading = "Serving options"
     )]
     pub port: u16,
