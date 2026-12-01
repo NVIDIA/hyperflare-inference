@@ -33,7 +33,7 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use flare_selene::{
@@ -75,14 +75,12 @@ struct RankReply {
     rank: usize,
     result: Result<()>,
     bytes: u64,
-    gate_wait: Duration,
 }
 
 struct Pending {
     direction: Direction,
     remaining: usize,
     bytes: u64,
-    max_gate_wait: Duration,
     error: Option<Error>,
     started: Instant,
 }
@@ -295,46 +293,81 @@ pub(super) fn drain_stream(stream: &Stream, event: &Event) {
     }
 }
 
-/// Issue one Copy Engine batch, optionally bounded by `copy_gate`.
+/// Sequences one or more batched Copy Engine transfers with optional `CopyEngineGate`
+/// coordination and automatic stream drain on error.
 ///
-/// When `copy_gate` is `Some`, acquires an offload batch lease, synchronizes the
-/// stream before releasing the lease (including on error), and returns the time
-/// spent waiting on the gate. When `None`, enqueues the batch without syncing so
-/// the caller can synchronize once at window completion.
-///
-/// # Safety
-/// Every `(destination, source, bytes)` entry must point to live, mapped, non-overlapping
-/// ranges valid for the duration of the copy.
-pub(super) unsafe fn copy_batch_gated(
-    stream: &Stream,
-    event: &Event,
-    copy_gate: Option<&super::CopyEngineGate>,
-    destinations: &[u64],
-    sources: &[u64],
-    sizes: &[usize],
-) -> Result<Duration> {
-    if let Some(gate) = copy_gate {
-        struct DrainOnDrop<'a>(&'a Stream, &'a Event);
-        impl Drop for DrainOnDrop<'_> {
-            fn drop(&mut self) {
-                drain_stream(self.0, self.1);
+/// When `copy_gate` is `Some`, each [`Self::batch`] call acquires an offload lease and
+/// synchronizes before releasing it (including on error). When `None`, batches enqueue
+/// without intermediate syncs and [`Self::finish`] performs one sync at window end;
+/// dropping before `finish` drains any already-enqueued ungated batches.
+pub(super) struct GatedCopies<'a> {
+    stream: &'a Stream,
+    event: &'a Event,
+    copy_gate: Option<&'a super::CopyEngineGate>,
+    needs_drain: bool,
+}
+
+impl<'a> GatedCopies<'a> {
+    pub(super) fn new(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a super::CopyEngineGate>,
+    ) -> Self {
+        Self {
+            stream,
+            event,
+            copy_gate,
+            needs_drain: false,
+        }
+    }
+
+    /// # Safety
+    /// Every `(destination, source, bytes)` entry must point to live, mapped,
+    /// non-overlapping ranges valid for the duration of the copy.
+    pub(super) unsafe fn batch(
+        &mut self,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        if let Some(gate) = self.copy_gate {
+            let _ce = gate.enter_offload_batch();
+            let result = (|| -> Result<()> {
+                unsafe {
+                    self.stream.copy_batch(destinations, sources, sizes)?;
+                }
+                self.stream.record(self.event)?;
+                self.event.synchronize()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                drain_stream(self.stream, self.event);
             }
+            result
+        } else {
+            self.needs_drain = true;
+            unsafe {
+                self.stream.copy_batch(destinations, sources, sizes)?;
+            }
+            Ok(())
         }
-        let (_ce, waited) = gate.enter_offload_batch();
-        // Declared after `_ce` so any error drains the stream before releasing the gate.
-        let drain = DrainOnDrop(stream, event);
-        unsafe {
-            stream.copy_batch(destinations, sources, sizes)?;
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        if self.copy_gate.is_none() {
+            self.stream.record(self.event)?;
+            self.event.synchronize()?;
         }
-        stream.record(event)?;
-        event.synchronize()?;
-        std::mem::forget(drain);
-        Ok(waited)
-    } else {
-        unsafe {
-            stream.copy_batch(destinations, sources, sizes)?;
+        self.needs_drain = false;
+        Ok(())
+    }
+}
+
+impl Drop for GatedCopies<'_> {
+    fn drop(&mut self) {
+        if self.needs_drain {
+            drain_stream(self.stream, self.event);
         }
-        Ok(Duration::ZERO)
     }
 }
 
@@ -410,9 +443,8 @@ impl RankWorker {
         })
     }
 
-    /// Issue every batch of the job, then wait for the last one; returns the bytes copied
-    /// and cumulative time spent waiting on `CopyEngineGate`.
-    fn run(&mut self, job: &Job) -> Result<(u64, Duration)> {
+    /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
+    fn run(&mut self, job: &Job) -> Result<u64> {
         if let Some(window) = &job.codec {
             return self
                 .codec
@@ -436,9 +468,9 @@ impl RankWorker {
             job,
             &mut self.descriptors,
         )?;
+        let mut copies = GatedCopies::new(&self.stream, &self.event, self.copy_gate.as_deref());
         let mut start = 0;
         let mut bytes = 0u64;
-        let mut gate_wait = Duration::ZERO;
         while start < self.descriptors.len() {
             let end = batch_end(&self.descriptors, start);
             if end == start {
@@ -456,23 +488,13 @@ impl RankWorker {
             // SAFETY: Device ranges lie inside the rank's cache allocations by
             // the id checks in `expand`, and the submitting store keeps every
             // slab mapped, registered, and unchanged until this job's reply.
-            gate_wait += unsafe {
-                copy_batch_gated(
-                    &self.stream,
-                    &self.event,
-                    self.copy_gate.as_deref(),
-                    &self.destinations,
-                    &self.sources,
-                    &self.sizes,
-                )?
-            };
+            unsafe {
+                copies.batch(&self.destinations, &self.sources, &self.sizes)?;
+            }
             start = end;
         }
-        if self.copy_gate.is_none() {
-            self.stream.record(&self.event)?;
-            self.event.synchronize()?;
-        }
-        Ok((bytes, gate_wait))
+        copies.finish()?;
+        Ok(bytes)
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
@@ -483,13 +505,13 @@ impl RankWorker {
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
         for job in jobs {
-            let (result, bytes, gate_wait) = match self.run(&job) {
-                Ok((bytes, gate_wait)) => (Ok(()), bytes, gate_wait),
+            let (result, bytes) = match self.run(&job) {
+                Ok(bytes) => (Ok(()), bytes),
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
                     self.drain();
-                    (Err(error), 0, Duration::ZERO)
+                    (Err(error), 0)
                 }
             };
             let reply = RankReply {
@@ -498,7 +520,6 @@ impl RankWorker {
                 rank: self.rank,
                 result,
                 bytes,
-                gate_wait,
             };
             if replies.send(reply).is_err() {
                 break;
@@ -687,7 +708,6 @@ impl PageCopier for Transfers {
             direction: job.direction,
             remaining: self.ranks.len(),
             bytes: 0,
-            max_gate_wait: Duration::ZERO,
             error: None,
             started: Instant::now(),
         };
@@ -777,7 +797,6 @@ impl Transfers {
             return;
         };
         pending.bytes += reply.bytes;
-        pending.max_gate_wait = pending.max_gate_wait.max(reply.gate_wait);
         if let Err(error) = reply.result {
             pending.error.get_or_insert(error);
         }
@@ -792,10 +811,7 @@ impl Transfers {
                 direction: pending.direction,
                 result: pending.error.map_or(Ok(()), Err),
                 bytes: pending.bytes,
-                elapsed: pending
-                    .started
-                    .elapsed()
-                    .saturating_sub(pending.max_gate_wait),
+                elapsed: pending.started.elapsed(),
             });
         }
     }
@@ -1287,7 +1303,6 @@ mod tests {
                     direction: Direction::Out,
                     remaining: 2,
                     bytes: 0,
-                    max_gate_wait: Duration::ZERO,
                     error: None,
                     started,
                 },
@@ -1299,7 +1314,6 @@ mod tests {
             rank,
             result,
             bytes,
-            gate_wait: Duration::ZERO,
         };
         let mut replies = Vec::new();
         sender.send(reply(JobId(1), 0, 1, Ok(()), 100)).unwrap();
@@ -1342,7 +1356,6 @@ mod tests {
                 direction: Direction::In,
                 remaining: 1,
                 bytes: 0,
-                max_gate_wait: Duration::ZERO,
                 error: None,
                 started: Instant::now(),
             },
@@ -1423,7 +1436,6 @@ mod tests {
                 rank: 0,
                 result: Ok(()),
                 bytes: 40,
-                gate_wait: Duration::ZERO,
             })
             .unwrap();
         transfers.poll(&mut replies);
@@ -2011,8 +2023,7 @@ mod tests {
         drop(transfers);
 
         // Also exercise the gated transfer path: holding a PeerGraphGuard must defer
-        // offload batches until dropped, and the reported elapsed duration must exclude
-        // the time paused on the gate.
+        // offload batches until dropped, and the transfer must complete cleanly once released.
         let gate = std::sync::Arc::new(crate::offload::CopyEngineGate::new());
         let mut gated = Copiers::with_gate(Vec::new(), Some(std::sync::Arc::clone(&gate)))
             .start(&contexts, geometry.clone(), Some(&pool))
@@ -2044,11 +2055,6 @@ mod tests {
         let reply = wait(&mut gated);
         assert!(reply.result.is_ok(), "{:?}", reply.result);
         assert_eq!(reply.bytes, unit_bytes);
-        assert!(
-            reply.elapsed < Duration::from_millis(25),
-            "gate wait was not subtracted from transfer elapsed: {:?}",
-            reply.elapsed
-        );
         gated.close().unwrap();
         drop(gated);
 

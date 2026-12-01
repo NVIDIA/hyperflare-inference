@@ -37,16 +37,6 @@ pub fn join_rank_zero(store: Option<&Shared>, peers: &mut [RankStream]) -> Resul
 pub fn join_peer(
     store: Option<&Shared>,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-    stream: &mut RankStream,
-    rank: usize,
-    world: usize,
-) -> Result<Option<Service>> {
-    join_peer_with_gate(store, gpu_cubins, None, stream, rank, world)
-}
-
-pub fn join_peer_with_gate(
-    store: Option<&Shared>,
-    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: &mut RankStream,
     rank: usize,

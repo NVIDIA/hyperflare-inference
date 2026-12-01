@@ -728,7 +728,7 @@ impl ModelRuntime {
                         if let Some(warning) = prepared.intake_warning() {
                             if log_to_stderr { eprintln!("warning: {warning}"); }
                         }
-                        crate::offload::open_with_gate(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open(prepared, gpu_cubins, copy_gate)
                     })
                     .transpose()
                 {

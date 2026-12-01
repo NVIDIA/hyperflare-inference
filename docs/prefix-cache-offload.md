@@ -1023,10 +1023,10 @@ Offload limits interference through bounded work and explicit ownership:
   writes in flight, and memory evicts only durable records.
 - Slab allocation never blocks; an unsatisfiable request fails its job.
 - The model stream never waits on an offload stream, and the model worker
-  thread waits on offload only for a bounded in-flight 16 MiB batch drain
-  before launching a graph that contains in-graph peer-to-peer Copy Engine
-  nodes. A peer connection that stops accepting frames fails the job; it never
-  delays the worker.
+  thread waits on offload only for a bounded in-flight 16 MiB copy batch or
+  GPU-codec batch/wave drain before launching a graph that contains in-graph
+  peer-to-peer Copy Engine nodes. A peer connection that stops accepting
+  frames fails the job; it never delays the worker.
 - A transfer whose completion can no longer be reported stops the store and the
   worker, so its ids and pins are neither reused nor released.
 - Offload copies are bounded per issue, and offload threads run below the

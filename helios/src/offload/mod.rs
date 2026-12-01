@@ -114,13 +114,6 @@ pub fn prepare_with_inputs_budget(
 pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-) -> Result<Box<dyn HostStore>> {
-    open_with_gate(prepared, gpu_cubins, None)
-}
-
-pub fn open_with_gate(
-    prepared: Prepared,
-    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
 ) -> Result<Box<dyn HostStore>> {
     Ok(flare_selene::offload::open(

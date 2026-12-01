@@ -107,7 +107,7 @@ impl CopyEngineGate {
     }
 
     /// Bounded variant of [`Self::enter_peer_graph`] with an explicit timeout.
-    pub fn enter_peer_graph_timeout(
+    fn enter_peer_graph_timeout(
         self: &Arc<Self>,
         timeout: Duration,
     ) -> Result<PeerGraphGuard> {
@@ -169,25 +169,21 @@ impl CopyEngineGate {
     }
 
     /// Wait until no peer-copy graph is active and this batch is permitted to run,
-    /// returning the active lease together with the time spent waiting on the gate.
-    pub fn enter_offload_batch(&self) -> (OffloadBatchGuard<'_>, Duration) {
+    /// returning the active offload batch lease.
+    pub fn enter_offload_batch(&self) -> OffloadBatchGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let must_wait = |s: &State| {
             s.peer_graphs_active > 0
                 || (s.peer_graphs_waiting > 0
                     && !(s.turn == Turn::Offload && s.offload_wave_remaining > 0))
         };
-        let waited = if must_wait(&state) {
-            let started = Instant::now();
+        if must_wait(&state) {
             state.offload_batches_waiting += 1;
             while must_wait(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             state.offload_batches_waiting = state.offload_batches_waiting.saturating_sub(1);
-            started.elapsed()
-        } else {
-            Duration::ZERO
-        };
+        }
         if state.turn == Turn::Offload && state.offload_wave_remaining > 0 {
             state.offload_wave_remaining -= 1;
             if state.offload_wave_remaining == 0 {
@@ -195,7 +191,7 @@ impl CopyEngineGate {
             }
         }
         state.offload_batches_active += 1;
-        (OffloadBatchGuard { gate: self }, waited)
+        OffloadBatchGuard { gate: self }
     }
 }
 
@@ -322,8 +318,7 @@ mod tests {
                 let gate = Arc::clone(&gate);
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
-                    let (_guard, waited) = gate.enter_offload_batch();
-                    assert_eq!(waited, Duration::ZERO);
+                    let _guard = gate.enter_offload_batch();
                     barrier.wait();
                 })
             })
@@ -346,7 +341,7 @@ mod tests {
         let started = Arc::clone(&offload_started);
         let release = Arc::clone(&release_offload);
         let first_offload = thread::spawn(move || {
-            let (_guard, _) = g1.enter_offload_batch();
+            let _guard = g1.enter_offload_batch();
             started.wait();
             release.wait();
         });
@@ -388,8 +383,7 @@ mod tests {
         let g3 = Arc::clone(&gate);
         let second_entered = Arc::clone(&second_offload_entered);
         let second_offload = thread::spawn(move || {
-            let (_guard, waited) = g3.enter_offload_batch();
-            assert!(waited > Duration::ZERO);
+            let _guard = g3.enter_offload_batch();
             second_entered.store(true, Ordering::Release);
         });
 
@@ -418,7 +412,7 @@ mod tests {
                 let completed = Arc::clone(&completed);
                 thread::spawn(move || {
                     while !stop.load(Ordering::Acquire) {
-                        let (_guard, _) = gate.enter_offload_batch();
+                        let _guard = gate.enter_offload_batch();
                         completed.fetch_add(1, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -480,7 +474,7 @@ mod tests {
                 let completed = Arc::clone(&offload_completed);
                 thread::spawn(move || {
                     for _ in 0..4 {
-                        let (_guard, _) = gate.enter_offload_batch();
+                        let _guard = gate.enter_offload_batch();
                         completed.fetch_add(1, Ordering::Relaxed);
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -504,7 +498,7 @@ mod tests {
     #[test]
     fn enter_peer_graph_times_out_without_stranding_gate() {
         let gate = Arc::new(CopyEngineGate::new());
-        let (_offload, _) = gate.enter_offload_batch();
+        let offload = gate.enter_offload_batch();
         let err = gate
             .enter_peer_graph_timeout(Duration::from_millis(20))
             .expect_err("peer graph must time out while offload holds the gate");
@@ -513,12 +507,12 @@ mod tests {
             "unexpected timeout error: {err}"
         );
         // Releasing the stuck offload batch must leave the gate clean for both sides.
-        drop(_offload);
+        drop(offload);
         let peer = gate
             .enter_peer_graph_timeout(Duration::from_millis(100))
             .unwrap();
         drop(peer);
-        let (_offload2, _) = gate.enter_offload_batch();
+        let _offload2 = gate.enter_offload_batch();
     }
 
     #[test]
@@ -531,12 +525,12 @@ mod tests {
         })
         .join();
         // Subsequent offload batch must acquire immediately.
-        let (_offload, _) = gate.enter_offload_batch();
-        drop(_offload);
+        let offload = gate.enter_offload_batch();
+        drop(offload);
 
         let g = Arc::clone(&gate);
         let _ = thread::spawn(move || {
-            let (_guard, _) = g.enter_offload_batch();
+            let _guard = g.enter_offload_batch();
             panic!("simulated panic holding offload batch guard");
         })
         .join();
@@ -566,7 +560,7 @@ mod tests {
         let g_off = Arc::clone(&gate);
         let ent = Arc::clone(&entered);
         let worker = thread::spawn(move || {
-            let (_guard, _) = g_off.enter_offload_batch();
+            let _guard = g_off.enter_offload_batch();
             ent.store(true, Ordering::Release);
         });
         thread::sleep(Duration::from_millis(15));
@@ -579,5 +573,73 @@ mod tests {
         leases.clear();
         worker.join().unwrap();
         assert!(entered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn peer_deferred_ready_drains_active_frames_for_waiting_offload() {
+        // Exercises the serve_rank PREPARE -> deferred READY -> poll drain -> READY -> COMMIT
+        // protocol when rank 0 pipelines frames while the peer's local gate has waiting offload.
+        let gate = Arc::new(CopyEngineGate::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let offload_completed = Arc::new(AtomicUsize::new(0));
+
+        let gp = Arc::clone(&gate);
+        let sp = Arc::clone(&stop);
+        let peer = thread::spawn(move || {
+            let mut leases = PeerGraphLeases::new(Some(gp), vec![true]);
+            let mut in_flight: VecDeque<Fence> = VecDeque::new();
+            let mut prepared: Option<Fence> = None;
+            let mut ready_pending = false;
+            let mut next_fence = 1u64;
+            while !sp.load(Ordering::Acquire) {
+                // Incoming PREPARE from rank 0 whenever peer has capacity (< 2 in-flight).
+                if prepared.is_none() && in_flight.len() < 2 {
+                    let fence = Fence(next_fence);
+                    next_fence += 1;
+                    prepared = Some(fence);
+                    if leases.should_drain_for_offload() {
+                        ready_pending = true;
+                    } else {
+                        // Immediate READY -> COMMIT -> enter + track.
+                        let fence = prepared.take().unwrap();
+                        let guard = leases.enter(0).unwrap();
+                        leases.track(Some(fence), guard);
+                        in_flight.push_back(fence);
+                    }
+                }
+                thread::sleep(Duration::from_millis(1));
+                if let Some(done) = in_flight.pop_front() {
+                    leases.release_through(done);
+                }
+                if ready_pending && !leases.should_drain_for_offload() {
+                    ready_pending = false;
+                    let fence = prepared.take().unwrap();
+                    let guard = leases.enter(0).unwrap();
+                    leases.track(Some(fence), guard);
+                    in_flight.push_back(fence);
+                }
+            }
+            leases.clear();
+        });
+
+        let g_off = Arc::clone(&gate);
+        let completed = Arc::clone(&offload_completed);
+        let worker = thread::spawn(move || {
+            for _ in 0..4 {
+                let _guard = g_off.enter_offload_batch();
+                completed.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let started = Instant::now();
+        worker.join().unwrap();
+        assert_eq!(offload_completed.load(Ordering::Acquire), 4);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "peer offload starved under deferred-READY pipelining"
+        );
+        stop.store(true, Ordering::Release);
+        peer.join().unwrap();
     }
 }

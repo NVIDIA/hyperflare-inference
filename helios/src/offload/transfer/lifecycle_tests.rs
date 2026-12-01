@@ -289,7 +289,6 @@ fn offload_transfers_match_model() {
                                             Ok(())
                                         },
                                         bytes: if failed { 0 } else { rank as u64 + 1 },
-                                        gate_wait: Duration::ZERO,
                                     };
                                     if index % 2 == 0 {
                                         fixture.replies.send(reply).unwrap();
@@ -410,7 +409,6 @@ fn a_failed_packed_decode_fences_the_other_two_ranks_before_release() {
                     Ok(())
                 },
                 bytes: 0,
-                gate_wait: Duration::ZERO,
             },
             &mut replies,
         );

@@ -146,6 +146,7 @@ fn peer_registration_budget_fails_startup() {
             super::super::shard::join_peer(
                 Some(&shared),
                 Vec::new(),
+                None,
                 &mut RankStream::Tcp(stream),
                 1,
                 2,
