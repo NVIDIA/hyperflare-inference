@@ -351,27 +351,43 @@ ranks without local remainders still join completion and failure relays.
 independent kernel candidates retain corresponding-rank sharding across replicas.
 Preparation-time search ends before graph handoff.
 
-- **Compile tensor-parallel forwards once, sharded across ranks.** Pass the
-  preparation coordinator to `capture_forwards`. Each forward variant compiles
-  once, on a rank that selects it, from that rank's own forward; on one host, a
-  rank without variants left, or without room for a compiler, compiles another
-  rank's variant from that rank's traced forward metadata. Compiler pools are
-  budgeted for their host's ranks and close when their local and borrowed work
-  finishes, before ranks exchange completion results. Ranks on one host share its cache directory;
-  ranks on other hosts receive the artifacts they lack. Every rank loads the same
-  artifacts, binds its tensors and native handles, and participates in ordered
-  warmup and local capture. Inductor's first owner-process warmup may tune the
-  same generated kernel independently on several ranks. At each complete-forward
-  boundary, ranks adopt one measured selection and compiled kernel for each exact
-  generated source and candidate contract, with only the CUDA ordinal normalized.
-  The first canonical selection remains authoritative across the complete catalog.
-  A second warmup verifies the frozen selections before capture; cached artifacts
-  retain those selections on single-rank and tensor-parallel reloads. No selection
-  exchange occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
-  bindings when they do not change the computation. For distinct rank behavior,
-  select a variant key through `compilation_variant` on each rank. Every
-  selected variant must compile before collective warmup; ranks must not retrace
-  or compile on a binding mismatch.
+- **Compile tensor-parallel forwards once per variant and GPU product name,
+  sharded across ranks.** Pass the preparation coordinator to `capture_forwards`.
+  All ranks in a tensor-parallel group must share the same CUDA compute
+  capability; cross-architecture rank groups are rejected before compilation.
+  Cache roots and `publication.lock` acquisitions are partitioned per
+  `(host, resolved_root)` pair in deterministic sorted order, keeping
+  un-suffixed artifact filenames inside each GPU product name's cache root.
+  Each `(compilation_variant, GPU product name)` key compiles once, on a rank
+  that selects it, from that rank's own forward; on one host, a rank without
+  variants left, or without room for a compiler, compiles a same-SKU peer's
+  variant from that peer's traced forward metadata. Compiler pools are budgeted
+  per host across active GPU product-name subgroups (capping surplus workers at
+  each subgroup's missing forward count) and close when their local and
+  borrowed work finishes, before ranks exchange completion results. Ranks
+  sharing a host and GPU product name share that cache directory; ranks on
+  other hosts exchange cache-root-relative POSIX paths scoped by cache root
+  key (`self.root.name`) so hosts with distinct absolute cache directories
+  share matching-SKU artifacts without overwriting foreign-SKU files.
+  Every rank loads the artifacts for its `(compilation_variant, GPU product name)`
+  key, binds its tensors and native handles, and participates in ordered warmup
+  and local capture. During warmup, ranks verify identical Inductor kernel
+  inventories within each `(compilation_variant, GPU product name)` group.
+  Inductor's first owner-process warmup may tune the same generated kernel
+  independently on several ranks. At each complete-forward boundary, ranks
+  sharing a GPU product name adopt one measured selection and compiled kernel
+  per `(GPU product name, generated kernel identity)` contract, with only the
+  CUDA ordinal normalized; the first canonical selection for each GPU product
+  name remains authoritative across the complete catalog without overwriting
+  another SKU's cached winner. A second warmup verifies the frozen selections
+  per `(GPU product name, generated kernel identity)` before capture; cached
+  artifacts retain those selections on single-rank and tensor-parallel reloads.
+  No selection exchange occurs inside a forward or a native collective. Keep
+  shard offsets and native handles in runtime bindings when they do not change
+  the computation. For distinct rank behavior, select a variant key through
+  `compilation_variant` on each rank. Every selected variant must compile
+  before collective warmup; ranks must not retrace or compile on a binding
+  mismatch.
   Load, warm, freeze, and save one forward at a time in descending order of
   largest compiler-planned CUDA allocation (breaking ties by total planned bytes,
   then catalog order, using the maximum request sizes across ranks). Release
