@@ -789,11 +789,14 @@ memory budget. The cache remains fixed in size while serving and warms
 from requests each time the server starts.
 
 `--embedding-table-resident-scales` loads the original scale plane into immutable
-host RAM before KV sizing. Disk-backed tables enable this by default unless any
-selected GPU shares host memory, as on DGX Spark. Explicit enable and disable
-flags override the hardware default on each host. RAM table storage and cores
-without embedding tables do not enable it automatically. It applies to every
-table in the core's embedding catalog, including Qwen PLE and DeepSeek Engram. The loader uses the declared
+host RAM before KV sizing. Disk-backed tables carrying scales enable this by
+default unless any selected GPU shares host memory, as on DGX Spark. Explicit
+enable and disable flags override the hardware default on each host; explicitly
+enabling it fails loading when the core has no embedding tables or when no table
+in the catalog carries a scale plane (such as single-plane `BF16` tables). RAM
+table storage, cores without embedding tables, and single-plane tables do not
+enable it automatically. It applies to every table with a scale plane in the
+core's embedding catalog, including Qwen PLE and DeepSeek Engram. The loader uses the declared
 weight and scale row sizes; it does not select behavior by model identity.
 Weight rows remain on disk, and a row-cache miss reads
 only the weight plane. The resident scale allocation is additional to

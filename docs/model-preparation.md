@@ -480,8 +480,9 @@ check. GPU weights, KV, registered host buffers, resident embedding tables,
 compiler workers, and the OS compete for that memory. Set `[memory] reserve`
 for host activity as well as driver headroom; `reserve = "4G"` leaves four GiB
 outside the model's cache budget. RAM embedding tables load before cache
-sizing. Disk embedding tables use bounded staging and can retain their scale
-planes in RAM with `--embedding-table-resident-scales`. The loader accounts for
+sizing. Disk embedding tables use bounded staging and, for tables carrying a
+scale plane, can retain their scale planes in RAM with
+`--embedding-table-resident-scales`. The loader accounts for
 resident scales and the optional row cache before sizing KV, for both PLE and
 Engram cores. Disk tables default to a 1 GiB host-RAM row cache per Spark;
 `--embedding-table-cache-size` overrides it, and `0` disables it.

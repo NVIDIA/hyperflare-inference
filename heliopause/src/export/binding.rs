@@ -652,6 +652,9 @@ fn append_planes(
 ) -> super::Result<()> {
     for name in ["weights", "scales"] {
         if let Some(parts) = value.get_mut(name) {
+            if parts.is_null() {
+                continue;
+            }
             let sources: Vec<super::FileSource> = serde_json::from_value(parts.clone())?;
             *cursor = align(*cursor)?;
             let start = *cursor;

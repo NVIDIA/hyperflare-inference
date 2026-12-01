@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, Table},
+    engram::{Index, Plane, Planes, Table},
     execution::GraphKind,
 };
 use std::collections::HashSet;
@@ -26,24 +26,39 @@ pub(super) fn spans(
         .map_or(index.ranks.len(), |c| c.world as usize);
     let mut result = Vec::new();
     for table in index.engram.iter().flat_map(|e| &e.tables) {
-        validate_shards(table, world)?;
+        // Legacy pre-encoding `ModelIndex` fixtures leave `encoding == 0` with two planes.
+        let encoding = if table.encoding == wire::engram_table::Encoding::Unspecified as i32 {
+            wire::engram_table::Encoding::Fp8E4m3E8m0 as i32
+        } else {
+            table.encoding
+        };
+        let has_scales = crate::core::schema::engram_encoding_has_scales(encoding)?;
+        validate_shards(table, world, has_scales)?;
         if table.shards.is_empty() {
-            for span in [&table.weights, &table.scales] {
-                result.push((
-                    None,
-                    span.as_ref()
-                        .ok_or_else(|| invalid("missing table plane"))?,
-                ));
+            result.push((
+                None,
+                table
+                    .weights
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing table plane"))?,
+            ));
+            if let Some(scales) = crate::core::schema::engram_scales(encoding, &table.scales)? {
+                result.push((None, scales));
             }
         } else {
             for shard in &table.shards {
                 if selected.is_none_or(|rank| rank == shard.rank as usize) {
-                    for span in [&shard.weights, &shard.scales] {
-                        result.push((
-                            Some(shard.rank as usize),
-                            span.as_ref()
-                                .ok_or_else(|| invalid("missing table partition plane"))?,
-                        ));
+                    result.push((
+                        Some(shard.rank as usize),
+                        shard
+                            .weights
+                            .as_ref()
+                            .ok_or_else(|| invalid("missing table partition plane"))?,
+                    ));
+                    if let Some(scales) =
+                        crate::core::schema::engram_scales(encoding, &shard.scales)?
+                    {
+                        result.push((Some(shard.rank as usize), scales));
                     }
                 }
             }
@@ -52,7 +67,7 @@ pub(super) fn spans(
     Ok(result)
 }
 
-fn validate_shards(table: &wire::EngramTable, world: usize) -> Result<()> {
+fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) -> Result<()> {
     if table.shards.is_empty() {
         return Ok(());
     }
@@ -73,10 +88,16 @@ fn validate_shards(table: &wire::EngramTable, world: usize) -> Result<()> {
         end = end
             .checked_add(shard.rows)
             .ok_or_else(|| invalid("embedding partition overflow"))?;
-        // Sibling partitions absent from a rank-selective copy carry neither plane; the
-        // owning rank still requires both (decode and `spans` reject a missing plane).
-        if shard.weights.is_none() != shard.scales.is_none() {
-            return Err(invalid("missing embedding partition plane"));
+        if has_scales {
+            // Sibling partitions absent from a rank-selective copy carry neither plane; the
+            // owning rank still requires both (decode and `spans` reject a missing plane).
+            if shard.weights.is_none() != shard.scales.is_none() {
+                return Err(invalid("missing embedding partition plane"));
+            }
+        } else if shard.scales.is_some() {
+            return Err(invalid(
+                "single-plane embedding partition cannot carry scales",
+            ));
         }
     }
     if end != table.rows {
@@ -112,44 +133,63 @@ pub(super) fn decode<F: super::payload::Files>(
     let mut events = HashSet::new();
     let mut tables = Vec::new();
     for table in value.tables {
-        validate_shards(&table, world)?;
         let gpu = !table.request_buffer.is_empty();
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
             .map_err(|_| invalid("unknown n-gram encoding"))?;
         let (width, block, row_bytes, scale_bytes) = match encoding {
-            wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256, 8),
+            wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256usize, Some(8usize)),
             wire::engram_table::Encoding::Nvfp4E4m3Global
                 if table.global_scale.is_finite() && table.global_scale > 0.0 =>
             {
-                (160, 16, 80, 10)
+                (160, 16, 80usize, Some(10usize))
+            }
+            wire::engram_table::Encoding::Bf16
+                if table.embedding_width > 0 && table.global_scale.to_bits() == 0 =>
+            {
+                let row_bytes = usize::try_from(table.embedding_width)
+                    .ok()
+                    .and_then(|width| width.checked_mul(2))
+                    .ok_or_else(|| invalid("BF16 embedding row width overflow"))?;
+                (table.embedding_width, 0, row_bytes, None)
             }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
+        let has_scales = scale_bytes.is_some();
+        validate_shards(&table, world, has_scales)?;
         let geometry = table
             .hash
             .as_ref()
             .ok_or_else(|| invalid("n-gram table lacks hash geometry"))?;
-        let order = match wire::engram_hash::Method::try_from(geometry.method) {
-            Ok(wire::engram_hash::Method::XorModulo) if !value.token_map.is_empty() => 4,
-            Ok(wire::engram_hash::Method::EosXorModulo) if gpu && value.token_map.is_empty() => 3,
+        let method = wire::engram_hash::Method::try_from(geometry.method)
+            .map_err(|_| invalid("unsupported n-gram hash method or request source"))?;
+        let (order, heads) = match method {
+            wire::engram_hash::Method::XorModulo if !value.token_map.is_empty() => (Some(4usize), 24usize),
+            wire::engram_hash::Method::EosXorModulo if gpu && value.token_map.is_empty() => {
+                (Some(3usize), 16usize)
+            }
+            wire::engram_hash::Method::Identity if gpu && value.token_map.is_empty() => {
+                (None, 1usize)
+            }
             _ => return Err(invalid("unsupported n-gram hash method or request source")),
         };
-        let heads = (order - 1) * 8;
         if !layers.insert(table.layer)
             || table.rows == 0
             || table.embedding_width != width
             || table.scale_block != block
             || !events.insert(table.ready_event.clone())
             || table.ready_event.is_empty()
-            || [
-                &table.weight_buffer,
-                &table.scale_buffer,
-                &table.hash_buffer,
-            ]
-            .iter()
-            .any(|name| name.is_empty() || !buffers.insert((*name).clone()))
+            || [&table.weight_buffer, &table.hash_buffer]
+                .iter()
+                .any(|name| name.is_empty() || !buffers.insert((*name).clone()))
         {
             return Err(invalid("invalid Engram table encoding or bindings"));
+        }
+        if has_scales {
+            if table.scale_buffer.is_empty() || !buffers.insert(table.scale_buffer.clone()) {
+                return Err(invalid("invalid Engram table encoding or bindings"));
+            }
+        } else if !table.scale_buffer.is_empty() || table.scales.is_some() {
+            return Err(invalid("single-plane Engram table cannot carry scale bindings"));
         }
         if gpu && !buffers.insert(table.request_buffer.clone()) {
             return Err(invalid("n-gram mailbox aliases another binding"));
@@ -166,22 +206,31 @@ pub(super) fn decode<F: super::payload::Files>(
         let geometry = table
             .hash
             .ok_or_else(|| invalid("Engram table lacks hash geometry"))?;
-        if geometry.orders != (2..=order as u32).flat_map(|n| [n; 8]).collect::<Vec<_>>()
-            || geometry.multipliers.len() != order
-            || geometry.primes.len() != heads
-            || geometry.offsets.len() != heads
-            || geometry.multipliers.iter().any(|m| {
-                *m == 0
-                    || m.checked_mul(value.compressed_vocabulary as u64)
-                        .is_none_or(|n| n > i64::MAX as u64)
-            })
-            || geometry.primes.iter().zip(&geometry.offsets).any(|(p, o)| {
-                *p < 2
-                    || o.checked_add(*p)
-                        .is_none_or(|n| n > table.rows || n > i64::MAX as u64)
-            })
+        if let Some(order) = order {
+            if geometry.orders != (2..=order as u32).flat_map(|n| [n; 8]).collect::<Vec<_>>()
+                || geometry.multipliers.len() != order
+                || geometry.primes.len() != heads
+                || geometry.offsets.len() != heads
+                || geometry.multipliers.iter().any(|m| {
+                    *m == 0
+                        || m.checked_mul(value.compressed_vocabulary as u64)
+                            .is_none_or(|n| n > i64::MAX as u64)
+                })
+                || geometry.primes.iter().zip(&geometry.offsets).any(|(p, o)| {
+                    *p < 2
+                        || o.checked_add(*p)
+                            .is_none_or(|n| n > table.rows || n > i64::MAX as u64)
+                })
+            {
+                return Err(invalid("invalid Engram hash geometry"));
+            }
+        } else if !geometry.orders.is_empty()
+            || !geometry.multipliers.is_empty()
+            || !geometry.primes.is_empty()
+            || !geometry.offsets.is_empty()
+            || value.compressed_vocabulary as u64 != table.rows
         {
-            return Err(invalid("invalid Engram hash geometry"));
+            return Err(invalid("invalid identity Engram geometry"));
         }
         let (stored_rows, weights, scales) = if table.shards.is_empty() {
             (table.rows, table.weights.clone(), table.scales.clone())
@@ -205,7 +254,18 @@ pub(super) fn decode<F: super::payload::Files>(
                 row_bytes,
             })
         };
-        let planes = [plane(weights, row_bytes)?, plane(scales, scale_bytes)?];
+        let planes = Planes {
+            weights: plane(weights, row_bytes)?,
+            scales: match scale_bytes {
+                Some(bytes) => Some(plane(scales, bytes)?),
+                None => {
+                    if scales.is_some() {
+                        return Err(invalid("single-plane Engram table cannot carry scales"));
+                    }
+                    None
+                }
+            },
+        };
         let compact_heads = (gpu && !table.shards.is_empty() && world > 1 && heads % world == 0)
             .then_some(heads / world);
         let mut table_heads = heads;
@@ -243,13 +303,16 @@ pub(super) fn decode<F: super::payload::Files>(
                 .checked_mul(core_heads as u64)
                 .ok_or_else(|| invalid("Engram staging row count overflow"))?;
             let validate_buffer = |buffer: &wire::Buffer, dtype: &str, rows: u64, columns: u64| {
+                let [buf_rows, buf_cols] = match buffer.shape.as_slice() {
+                    [r, c] => [*r, *c],
+                    _ => return Err(invalid("invalid Engram buffer layout")),
+                };
                 let expected_nbytes = columns
                     .checked_mul(if dtype == "int64" { 8 } else { 1 })
-                    .and_then(|row_bytes| buffer.shape[0].checked_mul(row_bytes));
+                    .and_then(|row_bytes| buf_rows.checked_mul(row_bytes));
                 if buffer.dtype != dtype
-                    || buffer.shape.len() != 2
-                    || buffer.shape[0] < rows
-                    || buffer.shape[1] != columns
+                    || buf_rows < rows
+                    || buf_cols != columns
                     || buffer.strides != [columns, 1]
                     || expected_nbytes != Some(buffer.nbytes)
                 {
@@ -258,10 +321,11 @@ pub(super) fn decode<F: super::payload::Files>(
                 Ok(())
             };
             validate_buffer(hash_buffer, "int64", tokens, core_heads as u64)?;
-            for (name, dtype, columns) in [
-                (&table.weight_buffer, "uint8", row_bytes as u64),
-                (&table.scale_buffer, "uint8", scale_bytes as u64),
-            ] {
+            let mut required_buffers = vec![(&table.weight_buffer, "uint8", row_bytes as u64)];
+            if let Some(bytes) = scale_bytes {
+                required_buffers.push((&table.scale_buffer, "uint8", bytes as u64));
+            }
+            for (name, dtype, columns) in required_buffers {
                 let buffer = execution
                     .buffers
                     .iter()
@@ -348,9 +412,10 @@ pub(super) fn decode<F: super::payload::Files>(
         }
         tables.push(Table {
             planes,
+            partition: (!table.shards.is_empty()).then_some(rank),
             heads: table_heads,
             weights: table.weight_buffer,
-            scales: table.scale_buffer,
+            scales: has_scales.then_some(table.scale_buffer),
             hashes: table.hash_buffer,
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
@@ -391,8 +456,8 @@ mod tests {
     #[test]
     fn table_partitions_cover_rows_exactly_once() {
         let table = partitioned();
-        assert!(validate_shards(&table, 4).is_ok());
-        assert!(validate_shards(&table, 2).is_err());
+        assert!(validate_shards(&table, 4, true).is_ok());
+        assert!(validate_shards(&table, 2, true).is_err());
         for change in 0..7 {
             let mut invalid = table.clone();
             match change {
@@ -404,7 +469,10 @@ mod tests {
                 5 => invalid.shards[1].scales = None,
                 _ => invalid.request_buffer.clear(),
             }
-            assert!(validate_shards(&invalid, 4).is_err(), "mutation {change}");
+            assert!(
+                validate_shards(&invalid, 4, true).is_err(),
+                "mutation {change}"
+            );
         }
     }
 
@@ -415,13 +483,13 @@ mod tests {
             table.shards[rank].weights = None;
             table.shards[rank].scales = None;
         }
-        assert!(validate_shards(&table, 4).is_ok());
+        assert!(validate_shards(&table, 4, true).is_ok());
         let mut one_plane = table.clone();
         one_plane.shards[0].weights = Some(wire::Span::default());
-        assert!(validate_shards(&one_plane, 4).is_err());
+        assert!(validate_shards(&one_plane, 4, true).is_err());
         let mut gap = table;
         gap.shards[2].first_row += 1;
-        assert!(validate_shards(&gap, 4).is_err());
+        assert!(validate_shards(&gap, 4, true).is_err());
     }
 
     #[test]
@@ -432,7 +500,7 @@ mod tests {
         ];
         let table = wire::EngramTable::decode(bytes.as_slice()).unwrap();
         assert!(table.shards.is_empty());
-        assert!(validate_shards(&table, 4).is_ok());
+        assert!(validate_shards(&table, 4, true).is_ok());
         let index = wire::ModelIndex {
             ranks: vec![wire::BundleIndex::default(); 4],
             engram: Some(wire::Engram {
@@ -787,5 +855,246 @@ mod tests {
             });
         // Fixture buffers are sized for 128 tokens, so adding a 256-token scored_prefill must reject.
         assert!(decode(gpu_cat, &archive, &[gpu_core], 0, 4).is_err());
+    }
+
+    #[test]
+    fn bf16_identity_single_plane_decodes_and_enforces_strict_contract() {
+        let archive = StubFiles::new();
+        let rows = 64u64;
+        let width = 8960u32;
+        let row_bytes = width as u64 * 2;
+        let make = || {
+            let table = wire::EngramTable {
+                layer: 0,
+                rows,
+                embedding_width: width,
+                scale_block: 0,
+                weights: Some(wire::Span {
+                    offset: 0,
+                    nbytes: rows * row_bytes,
+                    ..Default::default()
+                }),
+                scales: None,
+                hash: Some(wire::EngramHash {
+                    method: wire::engram_hash::Method::Identity as i32,
+                    ..Default::default()
+                }),
+                weight_buffer: "ple_weights".into(),
+                scale_buffer: String::new(),
+                hash_buffer: "ple_hashes".into(),
+                request_buffer: "ple_requests".into(),
+                prefetch_buffer: "ple_prefetch".into(),
+                ready_event: "ple_ready".into(),
+                encoding: wire::engram_table::Encoding::Bf16 as i32,
+                global_scale: 0.0,
+                ..Default::default()
+            };
+            let catalog = wire::Engram {
+                token_map: vec![],
+                pad_token_id: 0,
+                compressed_vocabulary: rows as u32,
+                tables: vec![table],
+            };
+            let core = Core {
+                resources: Default::default(),
+                architecture: [12, 0],
+                allocations: vec![
+                    super::super::format::Allocation {
+                        name: "requests_alloc".into(),
+                        nbytes: (128 + 1) * 8,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: Memory::MappedHost,
+                        sizing: None,
+                    },
+                    super::super::format::Allocation {
+                        name: "prefetch_alloc".into(),
+                        nbytes: (128 + 2) * 8,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: Memory::MappedHost,
+                        sizing: None,
+                    },
+                ],
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: Some(wire::Execution {
+                    abi_version: 1,
+                    completion_token_capacity: 8,
+                    max_active: 1,
+                    input_frame_bytes: 64,
+                    buffers: vec![
+                        wire::Buffer {
+                            name: "ple_hashes".into(),
+                            dtype: "int64".into(),
+                            shape: vec![128, 1],
+                            strides: vec![1, 1],
+                            nbytes: 128 * 8,
+                            reference: None,
+                        },
+                        wire::Buffer {
+                            name: "ple_weights".into(),
+                            dtype: "uint8".into(),
+                            shape: vec![128, row_bytes],
+                            strides: vec![row_bytes, 1],
+                            nbytes: 128 * row_bytes,
+                            reference: None,
+                        },
+                        wire::Buffer {
+                            name: "ple_requests".into(),
+                            dtype: "int64".into(),
+                            shape: vec![129],
+                            strides: vec![1],
+                            nbytes: 129 * 8,
+                            reference: Some(wire::Reference {
+                                allocation: "requests_alloc".into(),
+                                offset: 0,
+                            }),
+                        },
+                        wire::Buffer {
+                            name: "ple_prefetch".into(),
+                            dtype: "int64".into(),
+                            shape: vec![130],
+                            strides: vec![1],
+                            nbytes: 130 * 8,
+                            reference: Some(wire::Reference {
+                                allocation: "prefetch_alloc".into(),
+                                offset: 0,
+                            }),
+                        },
+                    ],
+                    graphs: vec![wire::ExecutionGraph {
+                        name: "prefill128".into(),
+                        kind: "prefill".into(),
+                        batch_capacity: 1,
+                        token_capacity: 128,
+                        packed_token_capacity: 128,
+                        ..Default::default()
+                    }],
+                    tuning_graphs: vec![],
+                    persistent_workers: vec![],
+                }),
+                context: Default::default(),
+                events: vec!["ple_ready".into()],
+            };
+            (catalog, core)
+        };
+
+        let (catalog, core) = make();
+        let decoded = decode(catalog.clone(), &archive, &[core], 0, 1).unwrap();
+        assert_eq!(decoded.tables.len(), 1);
+        assert_eq!(decoded.tables[0].heads, 1);
+        assert_eq!(decoded.tables[0].planes.weights.row_bytes, row_bytes as usize);
+        assert!(decoded.tables[0].planes.scales.is_none());
+        assert!(decoded.tables[0].scales.is_none());
+        assert_eq!(
+            decoded.tables[0].prefetch,
+            Some(("ple_prefetch".into(), 128))
+        );
+
+        let index = wire::ModelIndex {
+            ranks: vec![wire::BundleIndex::default()],
+            engram: Some(catalog),
+            ..Default::default()
+        };
+        assert_eq!(spans(&index, Some(0)).unwrap().len(), 1);
+
+        for (bad, needle) in [
+            (0, "invalid Engram table encoding or bindings"),
+            (1, "invalid n-gram encoding or global scale"),
+            (2, "cannot carry scale bindings"),
+            (3, "cannot carry scale bindings"),
+            (4, "invalid identity Engram geometry"),
+            (5, "invalid n-gram encoding or global scale"),
+            (6, "invalid identity Engram geometry"),
+        ] {
+            let (mut cat, core) = make();
+            match bad {
+                0 => cat.tables[0].scale_block = 16,
+                1 => cat.tables[0].global_scale = 1.0,
+                2 => cat.tables[0].scale_buffer = "ple_scales".into(),
+                3 => cat.tables[0].scales = Some(wire::Span { nbytes: 8, ..Default::default() }),
+                4 => cat.tables[0].hash.as_mut().unwrap().primes = vec![61],
+                5 => cat.tables[0].global_scale = -0.0,
+                _ => cat.compressed_vocabulary = 32,
+            }
+            let err = decode(cat, &archive, &[core], 0, 1).unwrap_err().to_string();
+            assert!(err.contains(needle), "bad={bad}: expected {needle:?}, got {err:?}");
+        }
+
+        let (mut pcat, pcore) = make();
+        let half_rows = rows / 2;
+        let half_bytes = half_rows * row_bytes;
+        pcat.tables[0].weights = None;
+        pcat.tables[0].shards = vec![
+            wire::EngramTableShard {
+                rank: 0,
+                first_row: 0,
+                rows: half_rows,
+                weights: Some(wire::Span {
+                    offset: 0,
+                    nbytes: half_bytes,
+                    ..Default::default()
+                }),
+                scales: None,
+            },
+            wire::EngramTableShard {
+                rank: 1,
+                first_row: half_rows,
+                rows: half_rows,
+                weights: Some(wire::Span {
+                    offset: half_bytes,
+                    nbytes: half_bytes,
+                    ..Default::default()
+                }),
+                scales: None,
+            },
+        ];
+        assert!(validate_shards(&pcat.tables[0], 2, false).is_ok());
+        for rank in 0..2 {
+            let decoded = decode(pcat.clone(), &archive, std::slice::from_ref(&pcore), rank, 2).unwrap();
+            assert_eq!(decoded.tables[0].partition, Some(rank));
+            assert_eq!(decoded.tables[0].planes.weights.nbytes, half_bytes as usize);
+            assert!(decoded.tables[0].planes.scales.is_none());
+            let pindex = wire::ModelIndex {
+                ranks: vec![wire::BundleIndex::default(); 2],
+                engram: Some(pcat.clone()),
+                ..Default::default()
+            };
+            let rank_spans = spans(&pindex, Some(rank)).unwrap();
+            assert_eq!(rank_spans.len(), 1);
+            assert_eq!(rank_spans[0].0, Some(rank));
+        }
+
+        // Identical shard spans on two ranks must remain distinct delivery groups.
+        let mut identical = pcat.clone();
+        identical.tables[0].shards[1].weights = identical.tables[0].shards[0].weights.clone();
+        let r0 = decode(identical.clone(), &archive, std::slice::from_ref(&pcore), 0, 2).unwrap();
+        let r1 = decode(identical, &archive, std::slice::from_ref(&pcore), 1, 2).unwrap();
+        assert!(!r0.shares_delivery_with(&r1));
+
+        let mut selective = pcat.clone();
+        selective.tables[0].shards[1].weights = None;
+        assert!(validate_shards(&selective.tables[0], 2, false).is_ok());
+        assert!(decode(selective, &archive, std::slice::from_ref(&pcore), 0, 2).is_ok());
+
+        let mut shard_scales = pcat.clone();
+        shard_scales.tables[0].shards[0].scales = Some(wire::Span { nbytes: 8, ..Default::default() });
+        assert!(validate_shards(&shard_scales.tables[0], 2, false).unwrap_err().to_string().contains("cannot carry scales"));
+        assert!(decode(shard_scales, &archive, std::slice::from_ref(&pcore), 0, 2).unwrap_err().to_string().contains("cannot carry scales"));
+
+        let mut shard_bad_size = pcat;
+        shard_bad_size.tables[0].shards[1].weights.as_mut().unwrap().nbytes -= row_bytes;
+        assert!(decode(shard_bad_size, &archive, &[pcore], 1, 2).unwrap_err().to_string().contains("payload geometry mismatch"));
     }
 }

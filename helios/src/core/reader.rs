@@ -228,14 +228,19 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
         .and_then(|deployment| deployment.engram.as_ref())
     {
         for table in &engram.tables {
+            let has_scales = super::schema::engram_encoding_has_scales(table.encoding)?;
             if table.shards.is_empty() {
                 add(table.weights.as_ref())?;
-                add(table.scales.as_ref())?;
+                if has_scales {
+                    add(table.scales.as_ref())?;
+                }
             } else {
                 for shard in &table.shards {
                     if core.rank(shard.rank).is_some() {
                         add(shard.weights.as_ref())?;
-                        add(shard.scales.as_ref())?;
+                        if has_scales {
+                            add(shard.scales.as_ref())?;
+                        }
                     }
                 }
             }

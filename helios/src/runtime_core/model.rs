@@ -455,7 +455,9 @@ impl NativeModel {
                     rank,
                     world,
                 )?;
-                if let Some((_, ranks)) = engram.iter_mut().find(|(existing, _)| existing == &index)
+                if let Some((_, ranks)) = engram
+                    .iter_mut()
+                    .find(|(existing, _)| existing.shares_delivery_with(&index))
                 {
                     ranks.push(local);
                 } else {
@@ -472,11 +474,11 @@ impl NativeModel {
                 "embedding row cache requires an embedding table catalog",
             ));
         }
-        if options.embedding_table_resident_scales == Some(true) && engram.is_empty() {
-            return Err(invalid(
-                "resident embedding scales require an embedding table catalog",
-            ));
-        }
+        let has_scale_planes = engram
+            .iter()
+            .flat_map(|(index, _)| &index.tables)
+            .any(|table| table.planes.scales.is_some());
+        options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
         let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
         let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
@@ -727,16 +729,17 @@ impl NativeModel {
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
             let embedding_table_resident_scales = options.embedding_resident_scales(
-                !engram.is_empty(),
+                has_scale_planes,
                 model.ranks.iter().any(|rank| rank.integrated),
             );
             let resident_bytes = engram
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
-                .flat_map(|table| table.planes.iter().enumerate())
-                .filter(|(ordinal, _)| {
-                    ram || (embedding_table_resident_scales && *ordinal == 1)
+                .flat_map(|table| {
+                    std::iter::once((false, table.planes.weights))
+                        .chain(table.planes.scales.map(|plane| (true, plane)))
                 })
+                .filter(|(is_scale, _)| ram || (embedding_table_resident_scales && *is_scale))
                 .try_fold(0u64, |bytes, (_, plane)| {
                     bytes
                         .checked_add(plane.resident_bytes()? as u64)
@@ -843,7 +846,7 @@ impl NativeModel {
                 let mut direct_files = Vec::new();
                 for (index, _) in &mut engram {
                     for table in &mut index.tables {
-                        for plane in &mut table.planes {
+                        for plane in table.planes.iter_mut() {
                             let target = match mapped_files.entry(plane.file) {
                                 std::collections::btree_map::Entry::Occupied(entry) => {
                                     *entry.get()

@@ -124,7 +124,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
         if fail_read {
-            let file = tables.tables[0].planes[0].file;
+            let file = tables.tables[0].planes.weights.file;
             std::fs::copy(&weight_source, &failed_source).unwrap();
             // Corrupt the private copy; snapshot payloads themselves remain read-only.
             #[cfg(unix)]

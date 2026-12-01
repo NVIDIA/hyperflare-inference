@@ -17,7 +17,7 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::Plane;
+pub(crate) use reader::{Plane, Planes};
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
@@ -175,10 +175,12 @@ pub enum Storage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
-    pub(crate) planes: [Plane; 2],
+    pub(crate) planes: Planes,
+    /// Owning partition rank (`None` for shared tables); keeps partitioned delivery groups distinct.
+    pub(crate) partition: Option<usize>,
     pub(crate) heads: usize,
     pub(crate) weights: String,
-    pub(crate) scales: String,
+    pub(crate) scales: Option<String>,
     pub(crate) hashes: String,
     pub(crate) event: String,
     pub(crate) request: Option<String>,
@@ -188,6 +190,14 @@ pub(crate) struct Table {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Index {
     pub(crate) tables: Vec<Table>,
+}
+
+impl Index {
+    /// Two ranks share one delivery group only when every table matches in
+    /// planes, bindings, and partition ownership (`Table::partition`).
+    pub(crate) fn shares_delivery_with(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 impl Table {
@@ -412,14 +422,14 @@ fn commit_gathered_misses(
 
 fn run_reader_worker(
     reader: &mut reader::Reader,
-    planes: [Plane; 2],
+    planes: Planes,
     prefetch_cap: usize,
     warm_batch: usize,
     frames: [WorkerFrame<'_>; STAGING_FRAMES],
     receiver: &mpsc::Receiver<Job>,
     stop: &AtomicBool,
 ) {
-    let row_bytes = planes.iter().map(|plane| plane.row_bytes).sum::<usize>();
+    let row_bytes = planes.row_bytes();
     let warm_batch = warm_batch.max(1);
     let mut held: Option<Job> = None;
     let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
@@ -621,14 +631,13 @@ impl Shared {
         let table_bytes: u128 = index
             .tables
             .iter()
-            .flat_map(|table| &table.planes)
-            .map(|plane| plane.nbytes as u128)
+            .map(|table| table.planes.total_nbytes())
             .sum();
         let readers = index
             .tables
             .iter()
             .map(|table| {
-                let bytes: u128 = table.planes.iter().map(|plane| plane.nbytes as u128).sum();
+                let bytes = table.planes.total_nbytes();
                 let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
                     .map_err(|_| "embedding row cache exceeds host address range")?;
                 let rows = max_tokens
@@ -822,7 +831,7 @@ struct Transfer {
     stream: Stream,
     flags: [usize; STAGING_FRAMES],
     weights: usize,
-    scales: usize,
+    scales: Option<usize>,
     event: usize,
     request: Option<(usize, usize)>,
     prefetch: Option<AdvisoryMailbox>,
@@ -903,7 +912,11 @@ impl Transfers {
                 stream,
                 flags,
                 weights: manifest.buffer(&table.weights)?.address,
-                scales: manifest.buffer(&table.scales)?.address,
+                scales: table
+                    .scales
+                    .as_deref()
+                    .map(|name| Ok::<_, Error>(manifest.buffer(name)?.address))
+                    .transpose()?,
                 event: binding.events[i],
                 request,
                 prefetch,
@@ -996,14 +1009,18 @@ impl Transfers {
                     transfer.weights,
                     &staging.data,
                     0,
-                    rows * table.planes[0].row_bytes,
+                    rows * table.planes.weights.row_bytes,
                 )?;
-                transfer.stream.upload(
-                    transfer.scales,
-                    &staging.data,
-                    rows * table.planes[0].row_bytes,
-                    rows * table.planes[1].row_bytes,
-                )?;
+                if let (Some(scales_dst), Some(scales_plane)) =
+                    (transfer.scales, table.planes.scales)
+                {
+                    transfer.stream.upload(
+                        scales_dst,
+                        &staging.data,
+                        rows * table.planes.weights.row_bytes,
+                        rows * scales_plane.row_bytes,
+                    )?;
+                }
                 // The consumer is enqueued before a following submission re-records this event.
                 transfer.stream.record_borrowed(transfer.event)?;
             }
@@ -1046,9 +1063,12 @@ mod tests {
     #[test]
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
-            planes: [Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 },
-                Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 }],
-            heads: 4, weights: "weights".into(), scales: "scales".into(),
+            planes: Planes::two(
+                Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 },
+                Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 },
+            ),
+            partition: None,
+            heads: 4, weights: "weights".into(), scales: Some("scales".into()),
             hashes: "hashes".into(), event: "ready".into(), request: None,
             prefetch: None,
         };
@@ -1227,7 +1247,7 @@ mod tests {
             .map(|i| ((i * 29 + 7) & 0xff) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: 0,
@@ -1240,7 +1260,7 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
         let mut reader = reader::Reader::from_files(
@@ -1369,7 +1389,7 @@ mod tests {
             .map(|i| ((i * 19 + 11) & 0xff) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: 0,
@@ -1382,7 +1402,7 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
         let mut reader = reader::Reader::from_files(
@@ -1470,7 +1490,7 @@ mod tests {
             .map(|i| ((i * 37 + 5) & 0xff) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: 0,
@@ -1483,7 +1503,7 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
 
         // Teardown path: when `stop` is already set after staging, `commit_gathered_misses`

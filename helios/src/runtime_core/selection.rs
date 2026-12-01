@@ -49,8 +49,28 @@ impl LoadOptions {
             .unwrap_or(if cfg!(windows) { 4 } else { 1 })
     }
 
-    pub(super) fn embedding_resident_scales(&self, has_tables: bool, integrated: bool) -> bool {
-        has_tables
+    pub(super) fn validate_embedding_resident_scales(
+        &self,
+        has_tables: bool,
+        has_scale_planes: bool,
+    ) -> Result<()> {
+        if self.embedding_table_resident_scales == Some(true) {
+            if !has_tables {
+                return Err(invalid(
+                    "resident embedding scales require an embedding table catalog",
+                ));
+            }
+            if !has_scale_planes {
+                return Err(invalid(
+                    "resident embedding scales require an embedding table with a scale plane",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
+        has_scale_planes
             && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
@@ -1025,6 +1045,15 @@ mod tests {
                         storage != Some(Storage::Ram) && override_value.unwrap_or(!integrated)
                     );
                 }
+                assert_eq!(
+                    options.validate_embedding_resident_scales(false, false).is_ok(),
+                    override_value != Some(true)
+                );
+                assert_eq!(
+                    options.validate_embedding_resident_scales(true, false).is_ok(),
+                    override_value != Some(true)
+                );
+                assert!(options.validate_embedding_resident_scales(true, true).is_ok());
             }
         }
     }

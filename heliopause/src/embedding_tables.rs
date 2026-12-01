@@ -10,8 +10,8 @@ use crate::engram::Binding;
 #[cfg(unix)]
 use crate::engram::{PlaneSource, PreparedTables, SourceSegment, TableSource};
 #[cfg(unix)]
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
-use pyo3::{exceptions::PyKeyError, prelude::*};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
 #[cfg(unix)]
 use std::{collections::HashMap, path::PathBuf};
 
@@ -38,16 +38,33 @@ fn sources(value: &Bound<'_, PyAny>) -> PyResult<(usize, Vec<TableSource>)> {
                 row_bytes: plane.get_item("row_bytes")?.extract()?,
             });
         }
-        if planes.len() != 2 {
+        if planes.is_empty() || planes.len() > 2 {
             return Err(PyValueError::new_err(
-                "embedding table requires weight and scale planes",
+                "embedding table requires weight plane and optional scale plane",
             ));
         }
+        let weights_plane = planes.remove(0);
+        let scales_plane = (!planes.is_empty()).then(|| planes.remove(0));
+        let scales_name: Option<String> = match table.get_item("scales") {
+            Ok(item) if item.is_none() => None,
+            Ok(item) => Some(item.extract()?),
+            Err(error) if error.is_instance_of::<PyKeyError>(table.py()) => None,
+            Err(error) => return Err(error),
+        };
+        let scales = match (scales_plane, scales_name) {
+            (Some(plane), Some(name)) => Some((plane, name)),
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "embedding table scale plane and scale buffer binding must both be present or both absent",
+                ));
+            }
+        };
         tables.push(TableSource {
-            planes: [planes.remove(0), planes.remove(0)],
+            weights_plane,
             heads: table.get_item("heads")?.extract()?,
             weights: table.get_item("weights")?.extract()?,
-            scales: table.get_item("scales")?.extract()?,
+            scales,
             hashes: table.get_item("hashes")?.extract()?,
             event: table.get_item("event")?.extract()?,
             request: table.get_item("request")?.extract()?,

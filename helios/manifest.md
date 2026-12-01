@@ -454,6 +454,13 @@ The index is limited to 128 MiB. The `ModelIndex` includes:
 
 Native manifests with Engram tables carry a shared host reader and rank-local
 readiness events. Each table has two pinned payload frames and ready flags.
+Single-plane `BF16` tables store raw `embedding_width * 2`-byte rows without a
+scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
+`global_scale == 0`). Tables with `EngramHash.Method.IDENTITY` use one lookup
+head (`heads = 1`), empty `token_map` and hash arrays, `compressed_vocabulary == rows`,
+and GPU request delivery (`request_buffer`): captured code publishes one `int64`
+row ID per token in `[0, stored_rows)` (converting to partition-local indices
+when sharded) or `-1` for inactive slots; out-of-range row IDs fail gathering.
 Each rank queues its readiness wait, compact H2D copies, and event record before
 launching the consumer. Transfer N+1 waits for the compute-stream start event
 following graph N, protecting reusable device scratch. A host frame is reusable

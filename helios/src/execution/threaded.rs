@@ -1454,15 +1454,24 @@ mod tests {
                     Shared::layout_fixture(
                         Index {
                             tables: vec![Table {
-                                planes: [256, 8].map(|row_bytes| Plane {
-                                    file: rank,
-                                    offset: rank as u64 * 4096,
-                                    nbytes: (100 + rank) * row_bytes,
-                                    row_bytes,
-                                }),
+                                planes: crate::engram::Planes::two(
+                                    Plane {
+                                        file: rank,
+                                        offset: rank as u64 * 4096,
+                                        nbytes: (100 + rank) * 256,
+                                        row_bytes: 256,
+                                    },
+                                    Plane {
+                                        file: rank,
+                                        offset: rank as u64 * 4096,
+                                        nbytes: (100 + rank) * 8,
+                                        row_bytes: 8,
+                                    },
+                                ),
+                                partition: partitioned.then_some(rank),
                                 heads: 24,
                                 weights: "weights".into(),
-                                scales: "scales".into(),
+                                scales: Some("scales".into()),
                                 hashes: "hashes".into(),
                                 event: "ready".into(),
                                 request: Some("requests".into()),
@@ -1587,15 +1596,24 @@ mod tests {
                         Shared::layout_fixture(
                             Index {
                                 tables: vec![Table {
-                                    planes: [256, 8].map(|row_bytes| Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * row_bytes,
-                                        row_bytes,
-                                    }),
+                                    planes: crate::engram::Planes::two(
+                                        Plane {
+                                            file: rank,
+                                            offset: rank as u64 * 4096,
+                                            nbytes: (100 + rank) * 256,
+                                            row_bytes: 256,
+                                        },
+                                        Plane {
+                                            file: rank,
+                                            offset: rank as u64 * 4096,
+                                            nbytes: (100 + rank) * 8,
+                                            row_bytes: 8,
+                                        },
+                                    ),
+                                    partition: partitioned.then_some(rank),
                                     heads: 24,
                                     weights: "weights".into(),
-                                    scales: "scales".into(),
+                                    scales: Some("scales".into()),
                                     hashes: "hashes".into(),
                                     event: "ready".into(),
                                     request: Some("requests".into()),

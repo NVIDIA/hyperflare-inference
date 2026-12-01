@@ -207,6 +207,7 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Planes;
 
     #[test]
     fn parallel_gathers_preserve_rows_and_recover_after_truncation() {
@@ -223,7 +224,7 @@ mod tests {
                 .map(|i| (i * 13 + i / 257) as u8)
                 .collect();
             std::fs::write(&path, &bytes).unwrap();
-            let planes = [
+            let planes = Planes::two(
                 Plane {
                     file: 0,
                     offset: first as u64,
@@ -236,7 +237,7 @@ mod tests {
                     nbytes: rows * scale,
                     row_bytes: scale,
                 },
-            ];
+            );
             let ids: Vec<i64> = (0..1025)
                 .map(|i| {
                     if i % 17 == 0 {
@@ -266,7 +267,7 @@ mod tests {
                 drop(file);
                 let check = |reader: &mut Reader, ids: &[i64]| {
                     let mut expected = Vec::new();
-                    for plane in planes {
+                    for plane in planes.iter() {
                         for &id in ids {
                             if id < 0 {
                                 expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -318,12 +319,20 @@ mod tests {
         let rows = 2048;
         let width = 4109;
         let offset = 4093;
-        let planes = std::array::from_fn(|file| Plane {
-            file,
-            offset: offset as u64,
-            nbytes: rows * width,
-            row_bytes: width,
-        });
+        let planes = Planes::two(
+            Plane {
+                file: 0,
+                offset: offset as u64,
+                nbytes: rows * width,
+                row_bytes: width,
+            },
+            Plane {
+                file: 1,
+                offset: offset as u64,
+                nbytes: rows * width,
+                row_bytes: width,
+            },
+        );
         let paths: Vec<_> = (0..2)
             .map(|file| {
                 std::env::temp_dir().join(format!(
@@ -362,7 +371,7 @@ mod tests {
             drop(files);
             let check = |reader: &mut Reader, ids: &[i64]| {
                 let mut expected = Vec::new();
-                for plane in planes {
+                for plane in planes.iter() {
                     for &id in ids {
                         if id < 0 {
                             expected.extend(std::iter::repeat_n(0, width));

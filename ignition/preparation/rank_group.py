@@ -41,6 +41,25 @@ def minimum_across_ranks(value, group):
     return result.item()
 
 
+def _receive_embedding_tables(control, model, catalog, count):
+    from multiprocessing.reduction import recv_handle
+
+    expected = sum(len(table["planes"]) for table in catalog["tables"])
+    if count != expected:
+        raise ValueError("shared embedding descriptor count differs from its catalog")
+    descriptors = []
+    try:
+        for _ in range(count):
+            descriptors.append(recv_handle(control))
+        # Equal catalogs share physical RAM. Disjoint table partitions load their
+        # own checkpoint spans and have independent delivery mailboxes.
+        model.prepare_embedding_tables(descriptors=descriptors if catalog == model.embedding_catalog else None)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+    control.send("embedding_tables_ready")
+
+
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording):
     import flare_heliopause
 
@@ -76,22 +95,8 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         control.send(model.memory_report)
         command = control.recv()
         if isinstance(command, tuple) and command[0] == "embedding_tables":
-            from multiprocessing.reduction import recv_handle
-
             _, catalog, count = command
-            if count != 2 * len(catalog["tables"]):
-                raise ValueError("shared embedding descriptor count differs from its catalog")
-            descriptors = []
-            try:
-                for _ in range(count):
-                    descriptors.append(recv_handle(control))
-                # Equal catalogs share physical RAM. Disjoint table partitions load their
-                # own checkpoint spans and have independent delivery mailboxes.
-                model.prepare_embedding_tables(descriptors=descriptors if catalog == model.embedding_catalog else None)
-            finally:
-                for descriptor in descriptors:
-                    os.close(descriptor)
-            control.send("embedding_tables_ready")
+            _receive_embedding_tables(control, model, catalog, count)
             command = control.recv()
         release_export = False
         if isinstance(command, tuple) and command[0] == "export":

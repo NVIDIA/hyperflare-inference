@@ -57,6 +57,50 @@ pub(crate) struct Plane {
     pub row_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Planes {
+    pub weights: Plane,
+    pub scales: Option<Plane>,
+}
+
+impl Planes {
+    #[cfg(test)]
+    pub(crate) fn single(weights: Plane) -> Self {
+        Self {
+            weights,
+            scales: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn two(weights: Plane, scales: Plane) -> Self {
+        Self {
+            weights,
+            scales: Some(scales),
+        }
+    }
+
+    pub(crate) fn row_bytes(self) -> usize {
+        self.weights.row_bytes + self.scales.map_or(0, |plane| plane.row_bytes)
+    }
+
+    pub(crate) fn scale_row_bytes(self) -> usize {
+        self.scales.map_or(0, |plane| plane.row_bytes)
+    }
+
+    pub(crate) fn total_nbytes(self) -> u128 {
+        self.weights.nbytes as u128 + self.scales.map_or(0, |plane| plane.nbytes as u128)
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = Plane> {
+        std::iter::once(self.weights).chain(self.scales)
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Plane> {
+        std::iter::once(&mut self.weights).chain(self.scales.as_mut())
+    }
+}
+
 impl Plane {
     pub(crate) fn resident_bytes(self) -> Result<usize> {
         ((self.offset % BLOCK as u64) as usize)
@@ -745,7 +789,7 @@ impl DiskReader {
         })
     }
 
-    pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+    pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
             plan: 0,
@@ -923,11 +967,13 @@ fn copy_cached_hits_slice(
                     (output_base + target * weights) as *mut u8,
                     weights,
                 );
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr().add(weights),
-                    (output_base + scale_base + target * scales) as *mut u8,
-                    scales,
-                );
+                if scales > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr().add(weights),
+                        (output_base + scale_base + target * scales) as *mut u8,
+                        scales,
+                    );
+                }
             }
         }
     }
@@ -962,11 +1008,11 @@ fn copy_cached_hits(
 }
 
 impl CachedReader {
-    fn new(disk: DiskReader, planes: &[Plane; 2], budget: usize, max_rows: usize) -> Result<Self> {
+    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
         if max_rows == 0 {
             return Err("embedding row cache requires a nonzero gather capacity".into());
         }
-        let row_bytes = planes.iter().map(|plane| plane.row_bytes).sum::<usize>();
+        let row_bytes = planes.row_bytes();
         let workspace = max_rows
             .checked_mul(
                 size_of::<(i64, usize)>()
@@ -1003,7 +1049,7 @@ impl CachedReader {
         let miss_output = allocated(max_rows * row_bytes, 0u8)?;
         let cache = RowCache::new(
             payload_budget,
-            planes[0].nbytes / planes[0].row_bytes,
+            planes.weights.nbytes / planes.weights.row_bytes,
             row_bytes,
         )?;
         let bytes = cache.bytes() + workspace;
@@ -1036,7 +1082,7 @@ impl CachedReader {
     /// must insert the fetched misses after the caller signals the consumer.
     fn gather_into_output(
         &mut self,
-        planes: &[Plane; 2],
+        planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
     ) -> Result<bool> {
@@ -1044,7 +1090,8 @@ impl CachedReader {
         if ids.len() > self.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
-        let [weights, scales] = planes.map(|plane| plane.row_bytes);
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
         let scale_base = ids.len() * weights;
         self.requests.clear();
         self.miss_groups.clear();
@@ -1052,7 +1099,9 @@ impl CachedReader {
         for (row, &id) in ids.iter().enumerate() {
             if id < 0 {
                 output[row * weights..(row + 1) * weights].fill(0);
-                output[scale_base + row * scales..scale_base + (row + 1) * scales].fill(0);
+                if scales > 0 {
+                    output[scale_base + row * scales..scale_base + (row + 1) * scales].fill(0);
+                }
             } else {
                 self.requests.push((id, row));
             }
@@ -1104,8 +1153,10 @@ impl CachedReader {
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
             for &(_, row) in &self.requests[begin..end] {
                 output[row * weights..(row + 1) * weights].copy_from_slice(w);
-                output[scale_base + row * scales..scale_base + (row + 1) * scales]
-                    .copy_from_slice(s);
+                if scales > 0 {
+                    output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                        .copy_from_slice(s);
+                }
             }
         }
         self.pending_commit = Some([weights, scales]);
@@ -1145,10 +1196,11 @@ impl CachedReader {
             .fetch_add(evicted, Ordering::Relaxed);
     }
 
-    fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
+    fn warm(&mut self, planes: &Planes, ids: &[i64]) -> Result<usize> {
         self.clear_pending_commit();
-        let [weights, scales] = planes.map(|plane| plane.row_bytes);
-        let limit = planes[0].nbytes / weights;
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let limit = planes.weights.nbytes / weights;
         let mut total_loaded = 0usize;
         for chunk in ids.chunks(self.max_rows) {
             self.miss_ids.clear();
@@ -1214,7 +1266,7 @@ impl CachedReader {
 
 enum Data {
     Disk(DiskReader),
-    Ram([Arc<Resident>; 2]),
+    Ram(Arc<Resident>, Option<Arc<Resident>>),
     Cached(Box<CachedReader>),
 }
 
@@ -1264,7 +1316,7 @@ impl Reader {
     #[cfg(test)]
     fn open(
         path: &Path,
-        planes: &[Plane; 2],
+        planes: &Planes,
         resident: bool,
         cache_bytes: usize,
         max_rows: usize,
@@ -1283,7 +1335,7 @@ impl Reader {
     }
     pub fn from_files(
         files: &[Arc<File>],
-        planes: &[Plane; 2],
+        planes: &Planes,
         resident: bool,
         cache_bytes: usize,
         max_rows: usize,
@@ -1298,15 +1350,23 @@ impl Reader {
             return Err("embedding plane references an unknown file".into());
         }
         let data = if resident {
-            Data::Ram([
-                Arc::new(Resident::load(&files[planes[0].file], planes[0])?),
-                Arc::new(Resident::load(&files[planes[1].file], planes[1])?),
-            ])
+            Data::Ram(
+                Arc::new(Resident::load(&files[planes.weights.file], planes.weights)?),
+                planes
+                    .scales
+                    .map(|plane| Resident::load(&files[plane.file], plane).map(Arc::new))
+                    .transpose()?,
+            )
         } else {
             let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
             if resident_scales {
-                disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
-                stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
+                if let Some(scale_plane) = planes.scales {
+                    disk.resident_scales = Some(Resident::load(&files[scale_plane.file], scale_plane)?);
+                    stats.resident_scale_bytes.fetch_add(
+                        scale_plane.resident_bytes()? as u64,
+                        Ordering::Relaxed,
+                    );
+                }
             }
             if cache_bytes != 0 {
                 Data::Cached(Box::new(CachedReader::new(
@@ -1322,14 +1382,18 @@ impl Reader {
         Ok(Self { data, stats })
     }
     #[cfg(unix)]
-    pub(super) fn resident(data: [Arc<Resident>; 2], stats: Arc<Stats>) -> Self {
+    pub(super) fn resident(
+        weights: Arc<Resident>,
+        scales: Option<Arc<Resident>>,
+        stats: Arc<Stats>,
+    ) -> Self {
         Self {
-            data: Data::Ram(data),
+            data: Data::Ram(weights, scales),
             stats,
         }
     }
     #[cfg(test)]
-    pub fn gather(&mut self, planes: &[Plane; 2], ids: &[i64], output: &mut [u8]) -> Result<()> {
+    pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
         if self.gather_into_output(planes, ids, output)? {
             self.commit_misses();
         }
@@ -1341,15 +1405,15 @@ impl Reader {
     /// call [`Self::commit_misses`] after signaling the consumer when this returns `Ok(true)`.
     pub fn gather_into_output(
         &mut self,
-        planes: &[Plane; 2],
+        planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
     ) -> Result<bool> {
         self.clear_pending_commit();
-        if output.len() != ids.len() * planes.iter().map(|p| p.row_bytes).sum::<usize>() {
+        if ids.len().checked_mul(planes.row_bytes()) != Some(output.len()) {
             return Err("Engram staging size differs from row count".into());
         }
-        for plane in planes {
+        for plane in planes.iter() {
             if ids
                 .iter()
                 .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
@@ -1361,11 +1425,14 @@ impl Reader {
         let result = match &mut self.data {
             Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
             Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
-            Data::Ram(data) => {
-                let mut base = 0;
-                for (plane, data) in planes.iter().zip(data) {
+            Data::Ram(weights, scales) => {
+                if planes.scales.is_some() != scales.is_some() {
+                    return Err("Engram scale plane differs from resident storage".into());
+                }
+                let base = ids.len() * planes.weights.row_bytes;
+                gather_resident(weights, planes.weights.row_bytes, ids, &mut output[..base]);
+                if let (Some(plane), Some(data)) = (planes.scales, scales) {
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
-                    base += ids.len() * plane.row_bytes;
                 }
                 Ok(false)
             }
@@ -1379,7 +1446,7 @@ impl Reader {
     }
 
     /// Fetch missing advisory row IDs into the host row cache without staging GPU output.
-    pub fn warm(&mut self, planes: &[Plane; 2], ids: &[i64]) -> Result<usize> {
+    pub fn warm(&mut self, planes: &Planes, ids: &[i64]) -> Result<usize> {
         let Data::Cached(reader) = &mut self.data else {
             return Ok(0);
         };
@@ -1430,10 +1497,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("helios-engram-scales-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let rows = 4097;
-        let planes = [
+        let planes = Planes::two(
             Plane { file: 0, offset: 4093, nbytes: rows * weight_row_bytes, row_bytes: weight_row_bytes },
             Plane { file: 1, offset: 4093, nbytes: rows * scale_row_bytes, row_bytes: scale_row_bytes },
-        ];
+        );
         let row_bytes = weight_row_bytes + scale_row_bytes;
         let data: Vec<Vec<u8>> = planes.iter().map(|plane| {
             (0..plane.offset as usize + plane.nbytes).map(|i| (i * 19 + i / 257) as u8).collect()
@@ -1447,7 +1514,7 @@ mod tests {
             }
             let stats = Arc::new(Stats::default());
             let mut reader = Reader::from_files(&files, &planes, false, cache, 8, stats.clone(), 1, true).unwrap();
-            assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), planes[1].resident_bytes().unwrap() as u64);
+            assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), planes.scales.unwrap().resident_bytes().unwrap() as u64);
             OpenOptions::new().write(true).open(root.join("1")).unwrap().set_len(0).unwrap();
             for ids in [vec![0, 4096, -1, 0], vec![4096, 0, -1, 0], vec![17, -1, 19]] {
                 let mut expected = Vec::new();
@@ -1586,7 +1653,7 @@ mod tests {
             .map(|i| (i * 19 + i / 7) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: 0,
@@ -1599,26 +1666,39 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         let file = open_file(&path).unwrap();
-        let original = planes.map(|plane| Arc::new(Resident::load(&file, plane).unwrap()));
-        let shared = std::array::from_fn(|i| {
+        let original = (
+            Arc::new(Resident::load(&file, planes.weights).unwrap()),
+            Some(Arc::new(
+                Resident::load(&file, planes.scales.unwrap()).unwrap(),
+            )),
+        );
+        let shared = (
             Arc::new(
-                Resident::from_shared(original[i].file.try_clone().unwrap(), planes[i]).unwrap(),
-            )
-        });
+                Resident::from_shared(original.0.file.try_clone().unwrap(), planes.weights)
+                    .unwrap(),
+            ),
+            Some(Arc::new(
+                Resident::from_shared(
+                    original.1.as_ref().unwrap().file.try_clone().unwrap(),
+                    planes.scales.unwrap(),
+                )
+                .unwrap(),
+            )),
+        );
         std::fs::remove_file(path).unwrap();
         let ids: Vec<_> = (0..128).map(|i| ((i * 509 + 17) % rows) as i64).collect();
         let mut output = vec![0; ids.len() * 264];
         let mut expected = Vec::with_capacity(output.len());
-        for plane in &planes {
+        for plane in planes.iter() {
             for &id in &ids {
                 let first = plane.offset as usize + id as usize * plane.row_bytes;
                 expected.extend_from_slice(&bytes[first..first + plane.row_bytes]);
             }
         }
-        for data in [original, shared] {
-            let mut reader = Reader::resident(data, Arc::default());
+        for (weights, scales) in [original, shared] {
+            let mut reader = Reader::resident(weights, scales, Arc::default());
             // Prime the copy code and output storage without touching the selected table pages.
             reader.gather(&planes, &[0], &mut output[..264]).unwrap();
             output.fill(0xA5);
@@ -1689,7 +1769,7 @@ mod tests {
             .map(|i| (i * 13 + i / 257) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -1702,9 +1782,9 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let file = open_file(&path).unwrap();
-        for plane in planes {
+        for plane in planes.iter() {
             let data = Resident::load(&file, plane).unwrap();
             let begin = plane.offset as usize;
             assert_eq!(data.bytes(), &bytes[begin..begin + plane.nbytes]);
@@ -1716,7 +1796,7 @@ mod tests {
             .set_len((first + LOAD_CHUNK + 17) as u64)
             .unwrap();
         assert!(
-            Resident::load(&file, planes[0])
+            Resident::load(&file, planes.weights)
                 .err()
                 .unwrap()
                 .to_string()
@@ -1736,7 +1816,7 @@ mod tests {
             .map(|i| (i * 13 + i / 257) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -1749,13 +1829,13 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let stats = Arc::new(Stats::default());
         let mut reader = Reader::open(&path, &planes, false, 65536, 32, stats.clone()).unwrap();
         assert!(stats.cache_bytes.load(Ordering::Relaxed) <= 65536);
-        fn check(reader: &mut Reader, planes: &[Plane; 2], bytes: &[u8], ids: &[i64]) {
+        fn check(reader: &mut Reader, planes: &Planes, bytes: &[u8], ids: &[i64]) {
             let mut expected = Vec::new();
-            for plane in planes {
+            for plane in planes.iter() {
                 for &id in ids {
                     if id < 0 {
                         expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -1805,7 +1885,7 @@ mod tests {
             .map(|i| (i * 13 + i / 257) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -1818,7 +1898,7 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         let ids: Vec<_> = (0..8192)
             .map(|i| {
                 if i % 19 == 0 {
@@ -1829,7 +1909,7 @@ mod tests {
             })
             .collect();
         let mut expected = Vec::new();
-        for plane in &planes {
+        for plane in planes.iter() {
             for id in &ids {
                 if *id == -1 {
                     expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -1874,7 +1954,7 @@ mod tests {
     fn equal_offsets_in_separate_files_never_coalesce() {
         let root = std::env::temp_dir().join(format!("helios-engram-files-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: 4093,
@@ -1887,7 +1967,7 @@ mod tests {
                 nbytes: 10 * 128,
                 row_bytes: 10,
             },
-        ];
+        );
         let mut files = Vec::new();
         for (i, plane) in planes.iter().enumerate() {
             let path = root.join(i.to_string());
@@ -1929,7 +2009,7 @@ mod tests {
             .map(|i| (i * 31 + i / 127) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -1942,7 +2022,7 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         let ids: Vec<i64> = (0..PARALLEL_GATHER_MIN_ROWS * 3 + 77)
             .map(|i| {
                 if i % 23 == 0 {
@@ -1954,7 +2034,10 @@ mod tests {
             .collect();
         let mut expected = vec![0u8; ids.len() * 264];
         let file = open_file(&path).unwrap();
-        let resident = planes.map(|plane| Arc::new(Resident::load(&file, plane).unwrap()));
+        let resident = [
+            Arc::new(Resident::load(&file, planes.weights).unwrap()),
+            Arc::new(Resident::load(&file, planes.scales.unwrap()).unwrap()),
+        ];
         gather_resident_slice(
             resident[0].bytes(),
             256,
@@ -1987,7 +2070,7 @@ mod tests {
             .map(|i| (i * 17 + i / 131) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -2000,7 +2083,7 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         // Exceed PARALLEL_GATHER_MIN_ROWS unique cached hits with duplicates and -1 padding.
         let ids: Vec<i64> = (0..PARALLEL_GATHER_MIN_ROWS * 2 + 113)
             .map(|i| {
@@ -2012,7 +2095,7 @@ mod tests {
             })
             .collect();
         let mut expected = Vec::with_capacity(ids.len() * 264);
-        for plane in &planes {
+        for plane in planes.iter() {
             for &id in &ids {
                 if id < 0 {
                     expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -2054,7 +2137,7 @@ mod tests {
             .map(|i| (i * 19 + i / 257) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -2067,7 +2150,7 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         // Stride 300 rows = 76.8 KiB (> 64 KiB CHUNK), producing 150+ distinct disk reads (> DEPTH).
         let ids: Vec<i64> = (0..160)
             .flat_map(|i| {
@@ -2080,7 +2163,7 @@ mod tests {
             })
             .collect();
         let mut expected = Vec::with_capacity(ids.len() * 264);
-        for plane in &planes {
+        for plane in planes.iter() {
             for &id in &ids {
                 if id < 0 {
                     expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -2226,7 +2309,7 @@ mod tests {
             .map(|i| (i * 23 + i / 97) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -2239,7 +2322,7 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let stats = Arc::new(Stats::default());
         let mut reader = Reader::open(&path, &planes, false, 65536, 32, stats.clone()).unwrap();
         // Warm deduplicates, ignores out-of-range/negative sentinels, and loads misses into cache.
@@ -2251,7 +2334,7 @@ mod tests {
         // Subsequent real gather hits 100% in RowCache with zero additional disk reads.
         let ids = [42, -1, 5, 19, 5];
         let mut expected = Vec::new();
-        for plane in &planes {
+        for plane in planes.iter() {
             for &id in &ids {
                 if id < 0 {
                     expected.extend(std::iter::repeat_n(0, plane.row_bytes));
@@ -2294,7 +2377,7 @@ mod tests {
             .map(|i| (i * 29 + i / 61) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -2307,7 +2390,7 @@ mod tests {
                 nbytes: rows * 10,
                 row_bytes: 10,
             },
-        ];
+        );
         let stats = Arc::new(Stats::default());
         // Workspace max_rows = 8, but warm receives 24 unique IDs (3 workspace chunks).
         let mut reader = Reader::open(&path, &planes, false, 128 << 10, 8, stats.clone()).unwrap();
@@ -2356,7 +2439,7 @@ mod tests {
             .map(|i| (i * 17 + i / 251) as u8)
             .collect();
         std::fs::write(&path, &bytes).unwrap();
-        let planes = [
+        let planes = Planes::two(
             Plane {
                 file: 0,
                 offset: first as u64,
@@ -2369,13 +2452,13 @@ mod tests {
                 nbytes: rows * 8,
                 row_bytes: 8,
             },
-        ];
+        );
         // Stride 300 rows = 76.8 KiB (> 64 KiB CHUNK). With resident scales, 80 IDs
         // produce 80 reads: above lane_depth = 32 (workers = 4) and 16 (workers = 8),
         // yet <= DEPTH (128).
         let ids: Vec<i64> = (0..80).map(|i| (i * 300) as i64).collect();
         let mut expected = Vec::with_capacity(ids.len() * 264);
-        for plane in &planes {
+        for plane in planes.iter() {
             for &id in &ids {
                 let start = plane.offset as usize + id as usize * plane.row_bytes;
                 expected.extend_from_slice(&bytes[start..start + plane.row_bytes]);
@@ -2447,5 +2530,71 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EACCES)
         );
+    }
+
+    #[test]
+    fn single_plane_bf16_gathers_across_disk_cache_ram_and_warm() {
+        let path =
+            std::env::temp_dir().join(format!("helios-engram-single-{}.bin", std::process::id()));
+        let rows = 32;
+        let row_bytes = 17920; // 8960 BF16 elements
+        let offset = 4093usize;
+        let bytes: Vec<u8> = (0..offset + rows * row_bytes)
+            .map(|i| ((i * 29 + i / 251) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = Planes::single(Plane {
+            file: 0,
+            offset: offset as u64,
+            nbytes: rows * row_bytes,
+            row_bytes,
+        });
+        let ids = [0i64, 31, -1, 7, 31, 0];
+        let mut expected = Vec::with_capacity(ids.len() * row_bytes);
+        for &id in &ids {
+            if id < 0 {
+                expected.extend(std::iter::repeat_n(0u8, row_bytes));
+            } else {
+                let start = offset + id as usize * row_bytes;
+                expected.extend_from_slice(&bytes[start..start + row_bytes]);
+            }
+        }
+
+        let files = [Arc::new(open_file(&path).unwrap())];
+        for resident_scales in [false, true] {
+            let stats = Arc::new(Stats::default());
+            let mut reader =
+                Reader::from_files(&files, &planes, false, 0, 8, stats.clone(), 2, resident_scales)
+                    .unwrap();
+            assert_eq!(stats.resident_scale_bytes.load(Ordering::Relaxed), 0);
+            let mut actual = vec![0xA5u8; expected.len()];
+            reader.gather(&planes, &ids, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            assert!(reader.gather(&planes, &[rows as i64], &mut vec![0; row_bytes]).is_err());
+            assert!(reader.gather(&planes, &[-2], &mut vec![0; row_bytes]).is_err());
+        }
+
+        let stats = Arc::new(Stats::default());
+        let mut cached =
+            Reader::from_files(&files, &planes, false, 2 << 20, 8, stats.clone(), 1, false)
+                .unwrap();
+        assert_eq!(cached.warm(&planes, &[-1, 7, 31, 999]).unwrap(), 2);
+        let mut actual = vec![0xA5u8; expected.len()];
+        cached.gather(&planes, &ids, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 1);
+        let misses_before = stats.misses.load(Ordering::Relaxed);
+        cached.gather(&planes, &ids, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(stats.misses.load(Ordering::Relaxed), misses_before);
+
+        let mut ram =
+            Reader::from_files(&files, &planes, true, 0, 8, Arc::default(), 1, false).unwrap();
+        let mut actual = vec![0xA5u8; expected.len()];
+        ram.gather(&planes, &ids, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+
+        std::fs::remove_file(path).unwrap();
     }
 }

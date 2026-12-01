@@ -657,7 +657,8 @@ message Engram {
   repeated EngramTable tables = 4;
 }
 message EngramTable {
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; }
+  // BF16 stores raw bfloat16 rows of nonzero `embedding_width` with no scale plane (`scale_block == 0`, `global_scale == 0`).
+  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; BF16 = 3; }
   uint32 layer = 1;
   uint64 rows = 2;
   uint32 embedding_width = 3;
@@ -689,11 +690,13 @@ message EngramTableShard {
   Span scales = 5;
 }
 message EngramHash {
-  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; }
+  // IDENTITY selects 1-head direct indexing without token_map: requires `request_buffer`, empty
+  // hash arrays, and `compressed_vocabulary == rows`; mailboxes publish row IDs in `[0, stored_rows)` or `-1`.
+  enum Method { UNSPECIFIED = 0; XOR_MODULO = 1; EOS_XOR_MODULO = 2; IDENTITY = 3; }
   Method method = 1;
-  // One order, modulus, and row offset per lookup head, in output-column order.
+  // One order, modulus, and row offset per lookup head, in output-column order (empty for IDENTITY).
   repeated uint32 orders = 2;
-  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id.
+  // Multipliers by lag: current token first, then preceding tokens. Missing history uses pad_token_id (empty for IDENTITY).
   repeated uint64 multipliers = 3;
   repeated uint64 primes = 4;
   repeated uint64 offsets = 5;
