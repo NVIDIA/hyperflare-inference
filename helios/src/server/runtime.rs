@@ -215,8 +215,9 @@ pub struct Generation {
     // releases them. GPU request slots and cache pages have a separate lifetime.
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     admission: oneshot::Receiver<Result<()>>,
-    /// Completes before stop matching or decoding can hide the first token.
-    first_token: oneshot::Receiver<Result<()>>,
+    /// Completes before stop matching or decoding can hide the first token,
+    /// carrying the request's finalized reused prompt token count.
+    first_token: Option<oneshot::Receiver<Result<u64>>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
     outcome: RequestOutcome,
@@ -270,10 +271,30 @@ impl Generation {
         self.cancel();
     }
 
-    pub(super) async fn wait_for_first_token(&mut self) -> Result<()> {
-        (&mut self.first_token)
-            .await
-            .unwrap_or_else(|_| Err(self.failure()))
+    pub(super) async fn wait_for_first_token(&mut self) -> Result<u64> {
+        match self.first_token.take() {
+            Some(receiver) => receiver.await.unwrap_or_else(|_| Err(self.failure())),
+            None => Ok(0),
+        }
+    }
+
+    pub(super) fn has_pending_first_token(&self) -> bool {
+        self.first_token.is_some()
+    }
+
+    pub(super) fn take_reused_prompt_tokens(&mut self) -> Option<u64> {
+        let receiver = self.first_token.as_mut()?;
+        match receiver.try_recv() {
+            Ok(Ok(reused)) => {
+                self.first_token = None;
+                Some(reused)
+            }
+            Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {
+                self.first_token = None;
+                None
+            }
+            Err(oneshot::error::TryRecvError::Empty) => None,
+        }
     }
 
     pub fn failure(&self) -> Error {
@@ -303,7 +324,7 @@ struct Incoming {
     prompt: Prompt,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
-    first_token: std::cell::Cell<Option<oneshot::Sender<Result<()>>>>,
+    first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
     outcome: RequestOutcome,
@@ -619,9 +640,16 @@ impl Incoming {
     fn emit_token(&self, token: u32) {
         self.emit(GenerationEvent::Token(token));
     }
-    fn observe_token(&self, token: u32) {
+    fn observe_token(&self, token: u32, reused_prompt_tokens: u64) {
+        let _ = self.observe_token_with(token, || Ok(reused_prompt_tokens));
+    }
+    fn observe_token_with(
+        &self,
+        token: u32,
+        reused_prompt_tokens: impl FnOnce() -> Result<u64>,
+    ) -> Result<()> {
         if let Some(sender) = self.first_token.take() {
-            let _ = sender.send(Ok(()));
+            let _ = sender.send(Ok(reused_prompt_tokens()?));
         }
         if let Some(timestamps) = self.observation {
             let timestamp_ns = timestamps.then(super::observation::monotonic_ns);
@@ -630,6 +658,7 @@ impl Incoming {
                 timestamp_ns,
             });
         }
+        Ok(())
     }
     fn emit(&self, event: GenerationEvent) {
         let publishes = matches!(
@@ -751,7 +780,12 @@ struct Parked<'a> {
 }
 
 impl Active<'_> {
-    fn close_reasoning(&mut self, close: u32, eos: &[u32]) -> Result<bool> {
+    fn close_reasoning(
+        &mut self,
+        close: u32,
+        eos: &[u32],
+        reused_prompt_tokens: u64,
+    ) -> Result<bool> {
         if let Some(grammar) = &mut self.incoming.prompt.grammar {
             grammar.advance(close).map_err(|error| {
                 Error::from(ExecutionError::Completion(Failure::caused_by(
@@ -760,7 +794,7 @@ impl Active<'_> {
                 )))
             })?;
         }
-        self.incoming.observe_token(close);
+        self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
         self.emit_output(close, eos, None)
@@ -1271,7 +1305,7 @@ impl ModelRuntime {
                 events: receiver,
                 _capacity: Some(capacity.clone()),
                 admission: admitted,
-                first_token: first_token_ready,
+                first_token: Some(first_token_ready),
                 cancelled,
                 failure,
                 outcome,
@@ -2278,7 +2312,12 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
-                request.incoming.observe_token(token.token);
+                request.incoming.observe_token_with(token.token, || {
+                    Ok(match request.carried.reused_prompt_tokens {
+                        Some(reused) => reused,
+                        None => self.scheduler.request(token.request)?.reused_prompt_tokens(),
+                    })
+                })?;
                 request.last_token = Some(token.token);
                 let was_open = request
                     .reasoning
@@ -2557,8 +2596,14 @@ impl<'a> Worker<'a> {
                             let mut injected = Vec::new();
                             let mut abandon = false;
                             if forced {
+                                let reused_prompt_tokens =
+                                    request.carried.reused_prompt_tokens.unwrap_or(reused);
                                 for token in cut.close {
-                                    match request.close_reasoning(token, &self.config.eos_token_ids)
+                                    match request.close_reasoning(
+                                        token,
+                                        &self.config.eos_token_ids,
+                                        reused_prompt_tokens,
+                                    )
                                     {
                                         Ok(stopped) => {
                                             injected.push(token);
@@ -4100,7 +4145,7 @@ mod tests {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
-                first_token: first_token_ready,
+                first_token: Some(first_token_ready),
                 cancelled,
                 failure,
                 outcome,
@@ -4146,7 +4191,7 @@ mod tests {
     fn only_successful_output_events_count_as_publication() {
         let (mut incoming, mut generation) = stream(2);
         incoming.observation = Some(false);
-        incoming.observe_token(7);
+        incoming.observe_token(7, 0);
         assert_eq!(incoming.publications.get(), 0);
         incoming.emit_token(7);
         assert_eq!(incoming.publications.get(), 1);
@@ -4406,7 +4451,7 @@ mod tests {
         let mut stopped = Vec::new();
         for token in generated {
             let request = active[token.request.slot as usize].as_mut().unwrap();
-            request.incoming.observe_token(token.token);
+            request.incoming.observe_token(token.token, 0);
             let error = request
                 .incoming
                 .prompt
@@ -4577,9 +4622,9 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
         };
-        request.incoming.observe_token(0);
+        request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
-        request.incoming.observe_token(1);
+        request.incoming.observe_token(1, 0);
         assert!(request.emit_output(1, &[248046], None).unwrap());
         assert!(matches!(
             generation.events.try_recv(),
@@ -4637,7 +4682,7 @@ mod tests {
     #[test]
     fn observations_keep_raw_stop_and_eos_ids_without_changing_visible_tokens() {
         let (mut incoming, mut generation) = stream(16);
-        incoming.observe_token(9);
+        incoming.observe_token(9, 0);
         assert!(matches!(
             generation.events.try_recv(),
             Err(async_mpsc::error::TryRecvError::Empty)
@@ -4646,7 +4691,7 @@ mod tests {
         let mut stops =
             super::super::stops::TokenStops::new(vec![vec![10, 248046]], 248320).unwrap();
         for token in [9, 10, 248046] {
-            incoming.observe_token(token);
+            incoming.observe_token(token, 0);
             let (visible, _) = stops.push(token);
             for value in visible {
                 incoming.emit_token(value);
@@ -4689,9 +4734,9 @@ mod tests {
         let (mut incoming, mut generation) = stream(2);
         incoming.observation = Some(true);
         let start = super::super::observation::monotonic_ns();
-        incoming.observe_token(248044);
-        incoming.observe_token(17);
-        incoming.observe_token(18);
+        incoming.observe_token(248044, 0);
+        incoming.observe_token(17, 0);
+        incoming.observe_token(18, 0);
         assert!(incoming.cancelled.load(Ordering::Acquire));
         let mut previous = start;
         for expected in [248044, 17] {
