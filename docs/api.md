@@ -335,6 +335,7 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `replay_readiness_samples` | Completed graphs with prepared readiness timing outputs; zero for cores without them | `flare_replay_readiness_samples_total` |
 | `reused_tokens` | Tokens covered by GPU prefix-cache hits | `flare_cache_reused_tokens_total` |
 | `cached_pages` | KV pages owned by immutable checkpoints | `flare_cached_kv_pages` |
+| `request_pages` | Distinct KV pages held or pinned by active requests, including private, reserved, and shared prefix pages | `flare_request_kv_pages` |
 | `free_pages` | KV pages reusable after completed GPU fences | `flare_free_kv_pages` |
 | `total_pages` | Pages in the per-rank KV pool | `flare_total_kv_pages` |
 | `page_tokens` | Logical history tokens per KV page | `flare_kv_page_tokens` |
@@ -345,6 +346,11 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `host_bytes_out` | Bytes copied from GPU checkpoints to the host store | `flare_host_cache_bytes_out_total` |
 | `host_bytes_in` | Bytes copied from the host store into GPU pages and rows | `flare_host_cache_bytes_in_total` |
 | `learned_drafter` | Boolean: the model has a learned drafter | none |
+
+Prometheus also exports `flare_request_kv_tokens` (`request_pages * page_tokens`)
+and `flare_kv_cache_usage_ratio` (`request_pages / total_pages`, or `0` when
+`total_pages` is zero). Idle cached checkpoints without an active request do not
+contribute to `flare_request_kv_pages` or `flare_kv_cache_usage_ratio`.
 
 GPU checkpoint retention exports `flare_checkpoint_captures_total{role}` with
 `anchor`, `message`, and `endpoint` roles, and

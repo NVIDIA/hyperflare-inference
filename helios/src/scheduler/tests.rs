@@ -3940,3 +3940,113 @@ fn scheduler_enumerates_arbitrary_prepared_batch_capacities_and_preserves_legacy
         }
     }
 }
+
+#[test]
+fn request_pages_counts_shared_prefixes_once_and_excludes_idle_or_copyout_pins() {
+    let mut scheduler = host_scheduler(2, 12, 4);
+    assert_eq!(scheduler.stats().request_pages, 0);
+
+    // Seed a 1-page cached checkpoint; once idle, request_pages must return to 0.
+    let checkpoint = seed_checkpoint(&mut scheduler, 1);
+    assert_eq!(scheduler.stats().cached_pages, 1);
+    assert_eq!(scheduler.stats().request_pages, 0);
+
+    // Background host copy-out pins do not represent an active request.
+    scheduler.pin_checkpoint(checkpoint).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 0);
+    scheduler.unpin_checkpoint(checkpoint).unwrap();
+
+    // Two concurrent requests sharing the same 1-page prefix (64 tokens) plus 2 private/reserved pages each:
+    // total distinct active pages = 1 (shared) + 2 + 2 = 5, not 6.
+    let first = scheduler.admit(spec(130, 2)).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 3);
+    let second = scheduler.admit(spec(130, 2)).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 5);
+
+    // Cancelling the first request keeps the shared prefix counted while the second remains active.
+    scheduler.cancel(first).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 3);
+
+    scheduler.cancel(second).unwrap();
+    assert_eq!(scheduler.stats().cached_pages, 1);
+    assert_eq!(scheduler.stats().request_pages, 0);
+}
+
+#[test]
+fn request_pages_stays_continuous_across_mid_request_boundary_capture() {
+    let (mut scheduler, handle) = prefill_to_publication_boundary(130, 64);
+    let before = scheduler.stats();
+    assert_eq!(before.cached_pages, 0);
+    assert_eq!(before.request_pages, 3);
+
+    // Boundary capture transfers the prompt prefix page into the cache while the request stays active.
+    retain_prompt(&mut scheduler, 3);
+    let after = scheduler.stats();
+    assert_eq!(after.cached_pages, 1);
+    assert_eq!(after.request_pages, 3);
+
+    scheduler.cancel(handle).unwrap();
+    let idle = scheduler.stats();
+    assert_eq!(idle.cached_pages, 1);
+    assert_eq!(idle.request_pages, 0);
+}
+
+#[test]
+fn request_pages_tracks_inbound_host_restore_and_drops_when_waiters_cancel() {
+    let mut scheduler = host_scheduler(2, 12, 4);
+    seed_checkpoint(&mut scheduler, 1);
+    assert_eq!(scheduler.stats().request_pages, 0);
+
+    let req = spec(196, 2);
+    let plan = scheduler.plan_admission(&req).unwrap();
+    assert_eq!(plan.resident_tokens(), 64);
+    let key = plan.history().key_at(128).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: 128,
+        pages: 1,
+    };
+
+    // Admitting with inbound restore holds 1 parent prefix page + 1 inbound ticket page + 2 reserved tail pages = 4.
+    let first = scheduler
+        .admit_planned(req.clone(), plan, Some(inbound.clone()))
+        .unwrap();
+    assert!(first.ticket.is_some());
+    assert_eq!(scheduler.stats().request_pages, 4);
+
+    // A second waiter joining the same in-flight ticket shares the parent + ticket page and adds only its own 2 reserved pages.
+    let plan2 = scheduler.plan_admission(&req).unwrap();
+    let second = scheduler
+        .admit_planned(req, plan2, Some(inbound))
+        .unwrap();
+    assert!(second.ticket.is_none());
+    assert_eq!(scheduler.stats().request_pages, 6);
+
+    // Completing the inbound restore keeps the distinct active page count identical (6).
+    assert!(scheduler.finish_inbound(key, true).unwrap().is_empty());
+    assert_eq!(scheduler.stats().request_pages, 6);
+    assert_eq!(scheduler.stats().cached_pages, 2);
+
+    scheduler.cancel(first.handle).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 4);
+    scheduler.cancel(second.handle).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 0);
+    assert_eq!(scheduler.stats().cached_pages, 2);
+}
+
+#[test]
+fn request_pages_drops_to_zero_when_only_inbound_waiter_cancels_before_restore() {
+    let mut scheduler = host_scheduler(1, 8, 4);
+    let req = spec(130, 2);
+    let plan = scheduler.plan_admission(&req).unwrap();
+    let key = plan.history().key_at(64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    let admitted = scheduler.admit_planned(req, plan, Some(inbound)).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 3);
+    scheduler.cancel(admitted.handle).unwrap();
+    assert_eq!(scheduler.stats().request_pages, 0);
+}

@@ -25,7 +25,7 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -126,6 +126,8 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
+    /// Distinct KV pages held or pinned by active requests, counting each shared prefix page once.
+    pub request_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
@@ -1167,6 +1169,65 @@ impl RequestScheduler {
     pub fn cache(&self) -> &PrefixCheckpointCache {
         &self.cache
     }
+    fn request_pages(&self) -> usize {
+        let mut exclusive = 0usize;
+        let mut shared = 0usize;
+        let mut visited = HashSet::new();
+        let mut visit_chain = |mut current: Option<CheckpointId>| {
+            while let Some(id) = current {
+                if !visited.insert(id) {
+                    break;
+                }
+                if let Ok(node) = self.cache.checkpoint(id) {
+                    shared += node.tail_pages().len();
+                    current = node.parent();
+                } else {
+                    break;
+                }
+            }
+        };
+        for slot in &self.slots {
+            if let Some(request) = slot.request.as_ref() {
+                exclusive += request.private_pages.len() + request.reserved_pages.len();
+                visit_chain(request.prefix);
+            }
+        }
+        for ticket in self.tickets.values() {
+            if !ticket.waiters.is_empty() {
+                exclusive += ticket.pages.len();
+                visit_chain(ticket.parent);
+            }
+        }
+        let total = exclusive + shared;
+        #[cfg(test)]
+        {
+            let mut distinct = HashSet::new();
+            for slot in &self.slots {
+                if let Some(request) = slot.request.as_ref() {
+                    distinct.extend(request.private_pages.iter().copied());
+                    distinct.extend(request.reserved_pages.iter().copied());
+                    distinct.extend(request.shared_pages.iter().copied());
+                }
+            }
+            for ticket in self.tickets.values() {
+                if !ticket.waiters.is_empty() {
+                    distinct.extend(ticket.pages.iter().copied());
+                    if let Some(parent) = ticket.parent
+                        && let Ok(chain) = self.cache.page_chain(parent)
+                    {
+                        distinct.extend(chain);
+                    }
+                }
+            }
+            assert_eq!(
+                total,
+                distinct.len(),
+                "active request KV page count drifted from the distinct page set"
+            );
+        }
+        total
+    }
+
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
         SchedulerStats {
@@ -1183,6 +1244,7 @@ impl RequestScheduler {
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
+            request_pages: self.request_pages(),
             inbound_waiting: if self.tickets.is_empty() {
                 0
             } else {

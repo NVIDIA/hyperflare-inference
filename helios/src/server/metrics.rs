@@ -104,6 +104,8 @@ pub struct Snapshot {
     pub reused_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
+    /// Distinct KV pages held or pinned by active requests.
+    pub request_pages: u64,
     /// KV pages reusable after completed GPU fences.
     pub free_pages: u64,
     /// Pages in the per-rank KV pool.
@@ -261,6 +263,7 @@ pub(super) struct Metrics {
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
     cached_pages: AtomicU64,
+    request_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -370,6 +373,7 @@ impl Metrics {
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
             cached_pages: self.cached_pages.load(Ordering::Relaxed),
+            request_pages: self.request_pages.load(Ordering::Relaxed),
             free_pages: self.free_pages.load(Ordering::Relaxed),
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
@@ -511,6 +515,7 @@ impl Metrics {
             ),
             (&self.cached_checkpoints, stats.cached_checkpoints as u64),
             (&self.cached_pages, stats.cached_pages as u64),
+            (&self.request_pages, stats.request_pages as u64),
         ] {
             target.store(value, Ordering::Relaxed);
         }
@@ -1297,6 +1302,11 @@ impl Metrics {
                 &self.cached_pages,
             ),
             (
+                "request_kv_pages",
+                "Distinct KV pages held or pinned by active requests, including private, reserved, and shared prefix pages.",
+                &self.request_pages,
+            ),
+            (
                 "pending_requests",
                 "Requests waiting inside the model scheduler, excluding its ingress channel.",
                 &self.pending,
@@ -1410,9 +1420,25 @@ impl Metrics {
                     .load(Ordering::Relaxed)
                     .saturating_mul(self.page_tokens),
             ),
+            (
+                "request_kv_tokens",
+                "Logical token capacity of distinct KV pages held or pinned by active requests.",
+                self.request_pages
+                    .load(Ordering::Relaxed)
+                    .saturating_mul(self.page_tokens),
+            ),
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        let usage_ratio = if self.total_pages == 0 {
+            0.0
+        } else {
+            self.request_pages.load(Ordering::Relaxed) as f64 / self.total_pages as f64
+        };
+        let _ = writeln!(
+            text,
+            "# HELP flare_kv_cache_usage_ratio Fraction of total KV pages held or pinned by active requests.\n# TYPE flare_kv_cache_usage_ratio gauge\nflare_kv_cache_usage_ratio {usage_ratio}"
+        );
         text
     }
 }
@@ -1675,6 +1701,7 @@ mod tests {
             active_requests: 2,
             free_pages: 10,
             cached_pages: 3,
+            request_pages: 25,
             ..SchedulerStats::default()
         });
         let snapshot = metrics.snapshot(true);
@@ -1683,6 +1710,7 @@ mod tests {
         assert_eq!(json["verification_drafts"], 5);
         assert_eq!(json["verification_rounds"], 2);
         assert_eq!(json["free_pages"], 10);
+        assert_eq!(json["request_pages"], 25);
         assert_eq!(json["learned_drafter"], true);
         assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snapshot);
         assert_eq!(
@@ -1700,10 +1728,20 @@ mod tests {
             "flare_prefill_tokens_total 40",
             "flare_active_requests 2",
             "flare_free_kv_pages 10",
+            "flare_request_kv_pages 25",
+            "flare_request_kv_tokens 3200",
+            "flare_kv_cache_usage_ratio 0.25",
             "flare_total_kv_pages 100",
         ] {
             assert!(text.lines().any(|value| value == line), "{line}");
         }
+        let zero_pool = Metrics::new(0, 128, 0, 16);
+        assert!(
+            zero_pool
+                .render()
+                .lines()
+                .any(|value| value == "flare_kv_cache_usage_ratio 0")
+        );
     }
 
     #[test]
