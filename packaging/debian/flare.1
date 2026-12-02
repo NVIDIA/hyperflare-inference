@@ -12,13 +12,35 @@ and tensor-parallel size are required for serving.
 .SH COMMANDS
 .TP
 .B run
-Load and serve a prepared model package.
+Serve a local core, or download and serve a prepared core from Hugging Face.
+.TP
+.B download
+Download a prepared core from the hardware's Hugging Face revision.
+.TP
+.B inspect
+Summarize a core's metadata, with optional memory, graph, and frontend details.
+.TP
+.B doctor
+Check Linux host readiness for PCIe and DGX Spark tensor-parallel serving.
 .TP
 .B agent
-Run or install a host agent.
+Run this host's agent, which pairs with controllers and supervises serving ranks,
+or install and manage the agent service.
 .TP
 .B orbit
-Pair hosts and manage multi-host serving groups.
+Control an orbit of agents from this machine, pairing hosts and managing
+multi-host serving groups.
+.TP
+.B trust
+Manage remembered publisher trust.
+.TP
+.B models
+List, inspect, and manage locally prepared models.
+.TP
+.B parallax
+Monitor live expert-movement and persistent-worker telemetry from a serving
+instance. Alias:
+.BR worker .
 .SH OPTIONS
 .TP
 .B \-\-help

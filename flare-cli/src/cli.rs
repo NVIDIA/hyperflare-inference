@@ -2417,6 +2417,43 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn debian_man_page_documents_every_visible_subcommand() {
+        use clap::CommandFactory;
+        use std::path::Path;
+
+        let man_page_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packaging/debian/flare.1");
+        let man_page = std::fs::read_to_string(&man_page_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", man_page_path.display()));
+
+        let mut in_commands = false;
+        let mut documented = Vec::new();
+        for line in man_page.lines() {
+            if line == ".SH COMMANDS" {
+                in_commands = true;
+                continue;
+            }
+            if in_commands && line.starts_with(".SH ") {
+                break;
+            }
+            if in_commands && let Some(command) = line.strip_prefix(".B ") {
+                documented.push(command.trim().to_string());
+            }
+        }
+
+        let visible: Vec<String> = Cli::command()
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+
+        assert_eq!(
+            documented, visible,
+            "packaging/debian/flare.1 .SH COMMANDS must match visible flare subcommands"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

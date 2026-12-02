@@ -2607,7 +2607,7 @@ fn systemd_unit(listen: &str, core_cache: Option<&Path>) -> String {
         .map(|path| format!(" --core-cache {}", systemd_quote(&path.to_string_lossy())))
         .unwrap_or_default();
     format!(
-        "[Unit]\nDescription=Flare agent: runs this host's rank of a orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Flare agent: runs this host's rank of an orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -4885,6 +4885,9 @@ pub mod tests {
     #[test]
     fn systemd_unit_quotes_core_cache_with_spaces_and_percent() {
         let plain = systemd_unit("0.0.0.0:29900", None);
+        assert!(plain.contains(
+            "Description=Flare agent: runs this host's rank of an orbit's serving group\n"
+        ));
         assert!(plain.contains("ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900\n"));
         assert!(!plain.contains("--core-cache"));
 

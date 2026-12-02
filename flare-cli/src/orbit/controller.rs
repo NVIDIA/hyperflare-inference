@@ -201,7 +201,7 @@ pub struct LaunchOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreReference {
     Local(PathBuf),
-    /// A core a orbit node holds at an absolute path.
+    /// A core an orbit node holds at an absolute path.
     Node {
         node: String,
         path: String,
@@ -1160,7 +1160,7 @@ impl Controller {
         match parse_core_reference(reference, |name| self.orbit.node(name).is_some()) {
             CoreReference::Local(path) => {
                 let primary = path.canonicalize().map_err(|e| {
-                    format!("cannot access core {reference}: {e}; a node-held core is NODE:/ABSOLUTE/PATH with NODE a orbit node")
+                    format!("cannot access core {reference}: {e}; a node-held core is NODE:/ABSOLUTE/PATH with NODE an orbit node")
                 })?;
                 run_args.serving.verify_weights = verify_weights;
                 let (authorized, publisher) = verify(&primary, run_args, origin, false)?;
