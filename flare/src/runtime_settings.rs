@@ -13,6 +13,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
+    pub gpu: i32,
     pub memory_limit: String,
     pub kv_cache_limit: String,
     pub host: String,
@@ -33,6 +34,7 @@ pub struct RuntimeSettings {
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            gpu: 0,
             memory_limit: String::new(),
             kv_cache_limit: "context".into(),
             host: "127.0.0.1".into(),
@@ -76,6 +78,9 @@ impl RuntimeSettings {
         mut base: LoadOptions,
         default_disk: PathBuf,
     ) -> Result<LoadOptions, String> {
+        if self.gpu < 0 {
+            return Err("Serving GPU must be a nonnegative visible device index".into());
+        }
         self.bind()?;
         for (name, value) in [
             ("memory limit", &self.memory_limit),
@@ -156,6 +161,7 @@ fn budget(value: &str, name: &str) -> Result<Option<u64>, String> {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RuntimeIdentity {
+    pub(crate) gpu: i32,
     bind: SocketAddr,
     verify_weights: bool,
     kv_cache_limit: KvCacheLimit,
@@ -170,6 +176,7 @@ pub(crate) struct RuntimeIdentity {
 impl RuntimeIdentity {
     pub(crate) fn new(runtime: &RuntimeSettings, options: &LoadOptions) -> Result<Self, String> {
         Ok(Self {
+            gpu: runtime.gpu,
             bind: runtime.bind()?,
             verify_weights: runtime.verify_weights,
             kv_cache_limit: options.kv_cache_limit,
@@ -187,6 +194,18 @@ impl RuntimeIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_selection_defaults_to_zero_and_changes_runtime_identity() {
+        let mut runtime: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(runtime.gpu, 0);
+        let options = LoadOptions::default();
+        let initial = RuntimeIdentity::new(&runtime, &options).unwrap();
+        runtime.gpu = 1;
+        runtime.validate().unwrap();
+        assert_ne!(initial, RuntimeIdentity::new(&runtime, &options).unwrap());
+        runtime.gpu = -1;
+        assert!(runtime.validate().is_err());
+    }
     #[test]
     fn desktop_defaults_apply_one_context_and_disable_disk_and_weight_verification() {
         let runtime = RuntimeSettings::default();

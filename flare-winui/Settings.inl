@@ -4,6 +4,31 @@
     std::wstring runtime_prefix_directory_;
     double runtime_memory_gib_{2},runtime_memory_percent_{80};
     int runtime_memory_mode_{};
+    std::vector<std::pair<int32_t,std::wstring>> runtime_gpus_;
+    int32_t runtime_gpu_value() {
+        int index=control<ComboBox>(L"RuntimeGpu").SelectedIndex();
+        return index>=0&&static_cast<size_t>(index)<runtime_gpus_.size()?runtime_gpus_[index].first:-1;
+    }
+    void runtime_gpu_choices(flare_snapshot const* snapshot,int32_t selected) {
+        std::vector<std::pair<int32_t,std::wstring>> choices;
+        for(size_t i=0;i<flare_snapshot_gpu_count(snapshot);++i) {
+            flare_gpu gpu{};
+            if(!flare_snapshot_gpu(snapshot,i,&gpu)||!gpu.has_visible_ordinal)continue;
+            auto name=L"GPU "+std::to_wstring(gpu.visible_ordinal)+L" · "+wide(gpu.name);
+            if(gpu.has_total_memory)name+=L" · "+bytes(gpu.total_memory_bytes);
+            choices.emplace_back(static_cast<int32_t>(gpu.visible_ordinal),name);
+        }
+        if(std::none_of(choices.begin(),choices.end(),[&](auto const& item){return item.first==selected;}))
+            choices.emplace_back(selected,L"GPU "+std::to_wstring(selected)+L" · Unavailable");
+        std::sort(choices.begin(),choices.end());
+        auto choice=control<ComboBox>(L"RuntimeGpu");
+        if(choices!=runtime_gpus_) {
+            choice.Items().Clear();
+            for(auto const& item:choices)choice.Items().Append(box_value(hstring(item.second)));
+            runtime_gpus_=std::move(choices);
+        }
+        for(size_t i=0;i<runtime_gpus_.size();++i)if(runtime_gpus_[i].first==selected)choice.SelectedIndex(static_cast<int>(i));
+    }
     static std::wstring runtime_decimal(double value) {
         std::wostringstream output;output.imbue(std::locale::classic());
         output<<std::setprecision(15)<<value;return output.str();
@@ -51,7 +76,8 @@
         auto append=[&](std::wstring const& v){result+=std::to_wstring(v.size())+L":"+v;};
         auto choice=[&](wchar_t const* name){append(std::to_wstring(control<ComboBox>(name).SelectedIndex()));};
         auto slider=[&](wchar_t const* name){append(runtime_decimal(control<Slider>(name).Value()));};
-        if(key==L"memory"){choice(L"RuntimeMemoryMode");slider(L"RuntimeMemoryValue");}
+        if(key==L"gpu")append(std::to_wstring(runtime_gpu_value()));
+        else if(key==L"memory"){choice(L"RuntimeMemoryMode");slider(L"RuntimeMemoryValue");}
         else if(key==L"host"){choice(L"RuntimeHostMode");append(std::wstring(control<TextBox>(L"RuntimeHost").Text()));}
         else if(key==L"port")append(runtime_decimal(control<NumberBox>(L"RuntimePort").Value()));
         else if(key==L"kv")choice(L"RuntimeKvLimit");
@@ -71,7 +97,7 @@
     }
     std::wstring runtime_form_signature() {
         std::wstring result;
-        for(auto key:{L"memory",L"host",L"port",L"kv",L"concurrency",L"verify",L"disk_enabled",L"directory",L"ram",L"disk_limit",L"age",L"drain",L"storage",L"embedding",L"drafts",L"adaptive"}){
+        for(auto key:{L"gpu",L"memory",L"host",L"port",L"kv",L"concurrency",L"verify",L"disk_enabled",L"directory",L"ram",L"disk_limit",L"age",L"drain",L"storage",L"embedding",L"drafts",L"adaptive"}){
             auto value=runtime_field_signature(key);result+=std::to_wstring(value.size())+L":"+value;
         }
         return result;
@@ -85,6 +111,7 @@
         return selected==0?L"":selected==1?L"0":runtime_decimal(control<Slider>(slider).Value())+L"GiB";
     }
     void initialize_runtime_settings() {
+        control<ComboBox>(L"RuntimeGpu").SelectionChanged([this](auto const&,auto const&){runtime_settings_changed();});
         clicked(L"RuntimeSettingsSave",[this]{save_runtime_settings();});
         clicked(L"RuntimeSettingsReload",[this]{for(auto const& model:models_)if(!model.catalog()&&(model.flags&FLARE_MODEL_ACTIVE)){activate(model.id,model.name,true);break;}});
         clicked(L"RuntimeSettingsRevert",[this]{runtime_settings_dirty_=false;runtime_settings_initialized_=false;runtime_settings_error_.clear();poll();});
@@ -110,6 +137,7 @@
         control<TextBox>(L"RuntimeHost").Visibility(host==2?Visibility::Visible:Visibility::Collapsed);
         text(L"RuntimeNetworkNote",host==1?L"Available to your network. Windows firewall rules apply.":host==2?L"Use an IPv4 or IPv6 address assigned to this PC.":L"Only applications on this PC can connect.");
         bool editing=runtime_settings_operation_==0;
+        control<ComboBox>(L"RuntimeGpu").IsEnabled(editing);
         for(auto name:{L"RuntimeMemoryMode",L"RuntimeMemoryValue",L"RuntimeHost",L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimeConcurrencyAuto",L"RuntimeVerify",L"RuntimePort",L"RuntimePrefixDiskEnabled",L"RuntimePrefixMemoryMode",L"RuntimePrefixMaxAge",L"RuntimeDraftMode",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})control<Control>(name).IsEnabled(editing);
         bool disk=control<ToggleSwitch>(L"RuntimePrefixDiskEnabled").IsOn();
         for(auto name:{L"RuntimePrefixBrowse",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixDrain"})control<Control>(name).IsEnabled(disk&&editing);
@@ -139,6 +167,9 @@
     }
     void update_runtime_settings(flare_snapshot const* snapshot,flare_status const& status) {
         flare_runtime_settings value{};if(!flare_snapshot_runtime_settings(snapshot,&value))return;
+        if(runtime_settings_initialized_&&runtime_original_[L"gpu"]!=std::to_wstring(value.gpu)) {
+            compatibilities_.clear();catalog_requested_=false;model_fingerprint_.clear();
+        }
         runtime_settings_busy_=status.busy!=0;runtime_reload_pending_=value.pending_reload!=0;
         if(runtime_settings_operation_&&value.last_settings_operation==runtime_settings_operation_) {
             runtime_settings_operation_=0;runtime_settings_error_=wide(value.settings_error);
@@ -147,12 +178,14 @@
         if(!runtime_settings_initialized_||(!runtime_settings_dirty_&&!runtime_settings_operation_)) {
             struct ApplyingReset {bool& value;~ApplyingReset(){value=false;}} applying_reset{runtime_settings_applying_};
             runtime_settings_applying_=true;
+            runtime_gpu_choices(snapshot,value.gpu);
             runtime_original_={{L"memory",wide(value.memory_limit)},{L"host",wide(value.host)},{L"kv",wide(value.kv_cache_limit)},
                 {L"ram",wide(value.prefix_cache_memory)},{L"directory",wide(value.prefix_cache_disk)},{L"disk_limit",wide(value.prefix_cache_disk_limit)},
                 {L"age",wide(value.prefix_cache_max_age)},{L"drain",wide(value.prefix_cache_drain_on_shutdown)},
                 {L"storage",wide(value.embedding_table_storage)},{L"embedding",wide(value.embedding_table_cache_size)},
                 {L"concurrency",value.has_max_concurrency?std::to_wstring(value.max_concurrency):L""},
-                {L"drafts",value.has_mtp_draft_tokens?std::to_wstring(value.mtp_draft_tokens):L""}};
+                {L"drafts",value.has_mtp_draft_tokens?std::to_wstring(value.mtp_draft_tokens):L""},
+                {L"gpu",std::to_wstring(value.gpu)}};
             auto host=runtime_original_[L"host"];
             control<TextBox>(L"RuntimeHost").Text(host);
             control<ComboBox>(L"RuntimeHostMode").SelectedIndex(host==L"127.0.0.1"?0:host==L"0.0.0.0"?1:2);
@@ -200,6 +233,7 @@
             std::vector<std::string> strings;strings.reserve(16);
             auto store=[&](std::wstring raw){strings.push_back(to_string(hstring(raw)));auto const& s=strings.back();return flare_string{s.data(),s.size()};};
             flare_runtime_settings value{};
+            value.gpu=runtime_gpu_value();
             int memory=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
             double amount=control<Slider>(L"RuntimeMemoryValue").Value();
             auto memoryText=memory==0?L"":memory==3?runtime_decimal(amount/100):std::wstring(memory==2?L"-":L"")+runtime_decimal(amount)+L"GiB";

@@ -313,6 +313,12 @@
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
 
+[ ] Qualify WinUI Serving GPU selection on a host with two CUDA GPUs. Load a
+    single-GPU core on GPU 1, save a different selection while serving, reload,
+    and verify that execution and dashboard memory move to the selected GPU.
+    Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
+    to check device numbering, download selection, and compatibility filtering.
+
 [ ] Run .github/workflows/release.yml on GitHub-hosted runners through
     workflow_dispatch; it has never run there. The run must establish that
     ubuntu-24.04-arm provides Docker for the clean-container check, that both

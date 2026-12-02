@@ -25,9 +25,13 @@ fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
 }
 
 pub fn detect(count: usize) -> Result<&'static str> {
-    let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let indices: Vec<_> = (0..count as i32).collect();
-    let visible = crate::environment::visibility(&indices, inherited.as_deref())?;
+    detect_devices(&indices)
+}
+
+pub fn detect_devices(indices: &[i32]) -> Result<&'static str> {
+    let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let visible = crate::environment::visibility(indices, inherited.as_deref())?;
     let nvml = Nvml::load().map_err(|error| {
         format!("cannot detect hardware without NVIDIA NVML: {error}; specify --revision")
     })?;

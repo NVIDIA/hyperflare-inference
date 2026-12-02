@@ -1423,6 +1423,8 @@ mod dashboard_tests {
 
 #[repr(C)]
 pub struct FlareRuntimeSettings {
+    gpu: i32,
+    active_gpu: i32,
     memory_limit: FlareString,
     kv_cache_limit: FlareString,
     host: FlareString,
@@ -1484,6 +1486,7 @@ unsafe fn runtime_input(
         }
     };
     Ok(flare::settings::RuntimeSettings {
+        gpu: s.gpu,
         memory_limit: copy(s.memory_limit)?,
         kv_cache_limit: copy(s.kv_cache_limit)?,
         host: copy(s.host)?,
@@ -1527,6 +1530,8 @@ pub unsafe extern "C" fn flare_snapshot_runtime_settings(
             output(
                 out,
                 FlareRuntimeSettings {
+                    gpu: s.gpu,
+                    active_gpu: view.active_gpu.unwrap_or(-1),
                     memory_limit: text(&s.memory_limit),
                     kv_cache_limit: text(&s.kv_cache_limit),
                     host: text(&s.host),
@@ -1562,6 +1567,7 @@ mod runtime_settings_abi_tests {
     #[test]
     fn runtime_settings_abi_copies_options_and_borrows_only_snapshot_output() {
         let mut view=Snapshot::default();
+        view.runtime_settings.gpu=2;view.active_gpu=Some(1);
         view.runtime_settings.max_concurrency=Some(3);view.runtime_settings.mtp_draft_tokens=Some(0);
         view.runtime_settings.adaptive_verification=Some(true);
         view.runtime_settings.prefix_cache_disk="C:/模型/prefix-cache".into();
@@ -1572,6 +1578,7 @@ mod runtime_settings_abi_tests {
             let mut out=std::mem::MaybeUninit::<FlareRuntimeSettings>::uninit();
             assert_eq!(flare_snapshot_runtime_settings(held,out.as_mut_ptr()),1);
             let mut found=out.assume_init();
+            assert_eq!((found.gpu,found.active_gpu),(2,1));
             assert_eq!((found.has_max_concurrency,found.max_concurrency,found.has_mtp_draft_tokens,found.mtp_draft_tokens),(1,3,1,0));
             assert_eq!((found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(2,1,1,0));
             assert_eq!(found.last_settings_operation,42);

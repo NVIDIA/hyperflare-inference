@@ -201,7 +201,7 @@ paused, and cancelled entries remain, and downloaded data is kept for retries.
 
 Model details inspect signed metadata without granting publisher consent or
 loading the GPU. For this PC hides undownloaded repositories whose published
-platform branches exclude the first visible GPU's platform, and local cores
+platform branches exclude the selected serving GPU's platform, and local cores
 whose inspected requirements are known to be incompatible. Missing build metadata
 or an unknown GPU platform leaves a repository visible. Downloaded cores use
 their inspected requirements even if the repository no longer publishes a
@@ -225,6 +225,7 @@ Reload model finishes accepted requests before releasing and loading the core.
 
 | Setting | Runtime behavior |
 |---|---|
+| Serving GPU | Selects one visible NVIDIA GPU by device index, name, and total memory. Defaults to GPU 0 and respects inherited `CUDA_VISIBLE_DEVICES` numbering. Save applies the selection on the next load or reload; the dashboard continues to measure the active model's GPU until then. The desktop accepts single-GPU cores. |
 | Serving memory limit | `30G` caps occupied memory, `-8G` reserves free memory, and `0.8` selects a total-memory fraction per GPU. Blank inherits the configured/core reserve. KV pages use the remainder after model and runtime allocations. |
 | KV history capacity | One model context by default. Available memory and Context × concurrency are also selectable. The limit applies to KV history shared across requests. |
 | Maximum concurrent requests | Blank inherits model/configuration/core defaults. An override must fit prepared capacity. |
