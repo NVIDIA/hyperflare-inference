@@ -43,14 +43,23 @@ Anthropic Messages, stateless Responses, authentication, and client configuratio
   free during preparation, and `flare run` prints what it allocated. An estimate that
   does not fit fails before any socket opens, with the numbers and the settings
   that would make it fit.
-- **No environment variables.** Flare reads none, with one exception:
-  `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller exposed, which changes
-  the GPU each index names, so Flare inspects it to interpret `--gpus`.
-  Variables that underlying libraries read are set by Flare from its own
-  configuration, and b12x's from the recipe's declared settings, before those
-  libraries are imported.
-- **Two levels of precedence.** Flags override the configuration file, which
-  overrides the recipe. Nothing else exists.
+- **No environment-variable behavior switches.** Flare reads environment
+  variables only for CUDA device selection and non-Windows preparation toolkit
+  dependency setup: `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller
+  exposed, which changes the GPU each index names, so Flare inspects it to
+  interpret `--gpus`; on non-Windows hosts, when `[paths] cuda` is unset,
+  `ignition.cli.environment` preserves a non-empty inherited `CUDA_HOME` before
+  falling back to `/usr/local/cuda` (removing blank `CUDA_HOME` values when no
+  toolkit source exists), and for any resolved toolkit it keeps a pre-set
+  `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH` when not
+  already listed. Other variables that underlying libraries read are set by
+  Flare from its own configuration, and b12x's from the recipe's declared
+  settings, before those libraries are imported.
+- **Two levels of precedence.** For Flare settings, flags override the
+  configuration file, which overrides the recipe; no environment-variable
+  settings layer exists. Host CUDA toolkit discovery on non-Windows hosts falls
+  back through inherited `CUDA_HOME` and `/usr/local/cuda` only when
+  `[paths] cuda` is unset.
 
 ## 2. Commands
 
@@ -1477,7 +1486,7 @@ Configuration assigns each decision to one owner:
 | Compiler workers | Automatic memory-bounded sizing; `[preparation] compile_workers` or `--compile-workers` overrides |
 | Kernel search effort | `--autotune-effort`, then `[preparation] autotune_effort`, otherwise `default` |
 | Local tuning replicas | `--tuning-gpus`; independent of serving TP size |
-| CUDA toolkit | `[paths] cuda`, otherwise native build libraries discover the system toolkit |
+| CUDA toolkit | `[paths] cuda`; otherwise on non-Windows hosts non-empty inherited `CUDA_HOME`, then `/usr/local/cuda` when present; otherwise native build libraries discover the system toolkit (on non-Windows hosts, a resolved toolkit also populates unset `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`) |
 | Served names | Recipe canonical model name as the serving alias, plus the checkpoint repository ID, or a local checkpoint directory's name, as the model ID, exposed through `/v1/models`; native `--served-model-name` replaces the alias |
 | API key | `[server] api_key`, overridden by native `--api-key-file`; excluded from cores |
 | Sampling distribution controls | Recipe defaults and optional model-author ranges; request values clamp to ranges, or to defaults when no range exists |

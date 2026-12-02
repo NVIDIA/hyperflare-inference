@@ -458,15 +458,20 @@ architectural boundary before committing the change.
   specifies. A setting that only experiments need is an advanced flag carried
   through the plan into the recipe's `PreparationConfig`, so the plan, its
   printed report, and its recorded measurements describe what was prepared.
-- `CUDA_VISIBLE_DEVICES` is the only variable Flare interprets: it renumbers the
-  GPUs that `--gpus` indexes. Before starting Helios, Flare narrows that mask to
-  the selected GPUs and passes contiguous local ordinals to the runtime. It
-  sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and `CUDA_DISABLE_JIT=1` as fixed driver
+- The only environment variables Flare inspects belong to its documented CUDA
+  device selection and preparation dependency setup policies.
+  `CUDA_VISIBLE_DEVICES` renumbers the GPUs that `--gpus` indexes; before
+  starting Helios, Flare narrows that mask to the selected GPUs and passes
+  contiguous local ordinals to the runtime. It sets
+  `CUDA_FORCE_PRELOAD_LIBRARIES=0` and `CUDA_DISABLE_JIT=1` as fixed driver
   policy: serving loads compiled cubins without driver compilation.
-  `ignition.cli.environment` sets the variables that
-  PyTorch, b12x, Triton, and the Hugging Face hub read, from Flare's
-  configuration, before importing them. Detecting a terminal's capabilities is
-  not configuration.
+  `ignition.cli.environment` sets the variables that PyTorch, b12x, Triton, and
+  the Hugging Face hub read, from Flare's configuration, before importing them;
+  on non-Windows hosts, it also preserves a non-empty inherited `CUDA_HOME` when
+  `[paths] cuda` is unset (before falling back to `/usr/local/cuda`), keeps a
+  pre-set `TRITON_PTXAS_PATH`, and preserves existing `CPATH` entries, as
+  specified in [the CLI design](docs/cli-design.md). Detecting a terminal's
+  capabilities is not configuration.
 - Tests may read variables that opt into GPU tests and locate their
   checkpoints, such as `FLARE_RUN_CUDA_TESTS`. A test variable must not change
   what the code under test does.
