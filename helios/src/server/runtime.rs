@@ -1434,9 +1434,7 @@ impl<'a> Worker<'a> {
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
         if store.is_some() {
             self.scheduler.enable_publications();
-            if store.as_ref().is_some_and(|store| store.pooled()) {
-                self.scheduler.enable_evictions();
-            }
+            self.scheduler.enable_evictions();
         }
         self.store = store;
     }
@@ -2968,7 +2966,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        for publication in publications {
+        for mut publication in publications {
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
                 if !deferred_copyouts.contains(&publication.id) {
@@ -2979,6 +2977,20 @@ impl<'a> Worker<'a> {
                 continue;
             }
             progress = true;
+            let c = publication.key.consumed_tokens;
+            publication.prefill_saved_ns = estimated_prefill_saved_ns(
+                &self.scheduler,
+                c as usize,
+                0,
+                c,
+                false,
+                &[],
+                &[],
+                self.prefill_rate,
+            );
+            for evicted in self.scheduler.compacted_ancestors(publication.id) {
+                store.compacted(evicted, publication.key);
+            }
             self.scheduler.pin_checkpoint(publication.id)?;
             let outcome = store.store(&publication);
             if self.scheduler.submitted_reoffer(
@@ -3006,18 +3018,22 @@ impl<'a> Worker<'a> {
             if let Ok(outcome) = outcome {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
-                    StoreOutcome::Queued => {},
+                    StoreOutcome::Queued => {}
                     StoreOutcome::Retry(reason) => {
                         if !waiting.iter().any(|(id, _)| *id == publication.id) {
                             waiting.push((publication.id, reason));
                         }
                         continue;
                     }
-                    _ => {}
+                    StoreOutcome::Present
+                    | StoreOutcome::Oversize
+                    | StoreOutcome::Unprofitable => {}
                 }
                 if outcome == StoreOutcome::Oversize {
                     self.metrics.host_retry_abandoned[4].fetch_add(1, Ordering::Relaxed);
-                } else if retry_ids.iter().any(|(id, _)| *id == publication.id) {
+                } else if outcome != StoreOutcome::Unprofitable
+                    && retry_ids.iter().any(|(id, _)| *id == publication.id)
+                {
                     self.metrics
                         .host_retry_success
                         .fetch_add(1, Ordering::Relaxed);
@@ -3323,9 +3339,37 @@ fn admit_with_checkpoint_accounting(
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
-/// Estimated GPU prefill seconds saved by starting at `candidate_tokens` instead of
+/// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
 /// `resident_tokens`. Uses the scheduler's read-only graph-timing model when measured,
 /// falling back to `gained / fallback_prefill_rate` only while prefill costs are cold.
+#[allow(clippy::too_many_arguments)]
+fn estimated_prefill_saved_ns(
+    scheduler: &RequestScheduler,
+    prompt_len: usize,
+    resident_tokens: u64,
+    candidate_tokens: u64,
+    prompt_logprobs: bool,
+    prefill_spans: &[std::ops::Range<usize>],
+    conditioned_inputs: &[crate::scheduler::ConditionedInput],
+    fallback_prefill_rate: f64,
+) -> u64 {
+    scheduler
+        .estimate_prefill_delta_ns(
+            prompt_len,
+            resident_tokens as usize,
+            candidate_tokens as usize,
+            prompt_logprobs,
+            prefill_spans,
+            conditioned_inputs,
+        )
+        .unwrap_or_else(|| {
+            let gained = candidate_tokens.saturating_sub(resident_tokens);
+            ((gained as f64 / fallback_prefill_rate.max(1.0)) * 1e9) as u64
+        })
+}
+
+/// Estimated GPU prefill seconds saved by starting at `candidate_tokens` instead of
+/// `resident_tokens`.
 fn estimated_prefill_saved_seconds(
     scheduler: &RequestScheduler,
     spec: &RequestSpec,
@@ -3335,18 +3379,17 @@ fn estimated_prefill_saved_seconds(
     candidate_tokens: u64,
     fallback_prefill_rate: f64,
 ) -> f64 {
-    if let Some(saved_ns) = scheduler.estimate_prefill_delta_ns(
+    estimated_prefill_saved_ns(
+        scheduler,
         spec.prompt.len(),
-        resident_tokens as usize,
-        candidate_tokens as usize,
+        resident_tokens,
+        candidate_tokens,
         spec.prompt_logprobs,
         prefill_spans,
         conditioned_inputs,
-    ) {
-        return saved_ns as f64 * 1e-9;
-    }
-    let gained = candidate_tokens.saturating_sub(resident_tokens);
-    gained as f64 / fallback_prefill_rate.max(1.0)
+        fallback_prefill_rate,
+    ) as f64
+        * 1e-9
 }
 
 fn conditioned_inputs_from_images(

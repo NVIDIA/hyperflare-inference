@@ -55,6 +55,11 @@ pub trait PoolPort {
     fn export_refused(&mut self, export: ExportId, reason: ExportRefusal);
     /// Whether a put can be accepted now: the session is open and the manager ready.
     fn ready(&self) -> bool;
+    /// True when the manager is on another host (`CopyMode::DataChannel`), so
+    /// pool NVMe spills are priced at `Level::RemoteNvme` rather than `Level::HostNvme`.
+    fn remote_manager(&self) -> bool {
+        false
+    }
     fn close(&mut self) -> Result<()>;
 }
 
@@ -97,6 +102,11 @@ impl PoolPort for PoolClient {
     }
     fn ready(&self) -> bool {
         PoolClient::status(self) == super::shared::PoolStatus::Ready
+    }
+    fn remote_manager(&self) -> bool {
+        self.registered_regions()
+            .iter()
+            .any(|region| region.name == "data-staging")
     }
     fn close(&mut self) -> Result<()> {
         PoolClient::close(self)
@@ -152,6 +162,8 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     pub(super) decode: Option<crate::codec_copy::DecodeCounters>,
     /// Bytes the pool parts copied into the device.
     pool_bytes_in: u64,
+    /// Last pool spill policy pushed to `self.inner`.
+    last_pool_spill_policy: crate::store::PoolSpillPolicy,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -183,10 +195,30 @@ impl<S: crate::store::TierStore> PooledStore<S, PoolClient> {
     }
 }
 
+fn pool_spill_policy_for(remote_manager: bool, rates: &Ranking) -> crate::store::PoolSpillPolicy {
+    let level = if remote_manager {
+        Level::RemoteNvme
+    } else {
+        Level::HostNvme
+    };
+    let levels = rates.rates();
+    let rate_bytes_per_sec = match level {
+        Level::HostNvme => levels[2],
+        Level::RemoteNvme => levels[3],
+        _ => levels[2],
+    };
+    crate::store::PoolSpillPolicy {
+        level,
+        rate_bytes_per_sec,
+    }
+}
+
 impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     pub fn new(mut inner: S, pool: P, identity: Identity, layout: &crate::Layout) -> Self {
         inner.announce_to(pool.announcer());
-        Self {
+        let rates = Ranking::default();
+        let initial_policy = pool_spill_policy_for(pool.remote_manager(), &rates);
+        let mut store = Self {
             inner,
             pool,
             identity,
@@ -195,7 +227,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             row_record_bytes: layout.row_record_bytes,
             plans: HashMap::new(),
             restores: HashMap::new(),
-            rates: Ranking::default(),
+            rates,
             skip: HashMap::new(),
             inner_events: Vec::new(),
             pool_events: Vec::new(),
@@ -207,7 +239,14 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             pool_fetch_failed: 0,
             decode: None,
             pool_bytes_in: 0,
-        }
+            last_pool_spill_policy: initial_policy,
+        };
+        store.inner.set_pool_spill_policy(Some(initial_policy));
+        store
+    }
+
+    fn pool_spill_policy(&self) -> crate::store::PoolSpillPolicy {
+        pool_spill_policy_for(self.pool.remote_manager(), &self.rates)
     }
 
     /// The puts that ended since the last call.
@@ -556,6 +595,11 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
         let now = Instant::now();
         self.skip.retain(|_, until| *until > now);
+        let policy = self.pool_spill_policy();
+        if policy.materially_differs_from(&self.last_pool_spill_policy) {
+            self.last_pool_spill_policy = policy;
+            self.inner.set_pool_spill_policy(Some(policy));
+        }
         let mut inner_events = std::mem::take(&mut self.inner_events);
         let inner = self.inner.poll(&mut inner_events);
         for event in inner_events.drain(..) {
@@ -683,10 +727,16 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     }
 
     fn evictions_lost(&mut self) {
+        self.inner.evictions_lost();
         PoolPort::evictions_lost(&self.pool);
     }
 
+    fn compacted(&mut self, evicted: PrefixKey, heir: PrefixKey) {
+        self.inner.compacted(evicted, heir);
+    }
+
     fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
+        self.inner.evicted(key, heir);
         PoolPort::evicted(
             &self.pool,
             key,

@@ -688,13 +688,25 @@ do not imply disk durability: files commit under pressure or an enabled shutdown
 drain, and SIGKILL loses RAM copies and queued writes. Only records renamed
 into place survive a process restart; partial temporary files are discarded.
 Waiting after restart cannot recover a write the killed process never committed.
-A RAM record reserves a disk-index entry and disk budget, but its
-file is written only under memory pressure or an enabled shutdown drain. The disk-record
-count includes these reservations; it does not count only committed files. An
-idle wait does not flush them. A default clean stop or crash loses these RAM-only records;
-records whose file commits completed remain recoverable.
+A RAM record that passes the disk write-profitability gate attempts to reserve
+a disk-index entry and charges disk budget once that reservation succeeds; if
+disk-budget reservation fails, the profitable capture is parked with an
+uncharged entry only when a metadata-only reservation succeeds. Its file is
+written under memory pressure, an enabled shutdown drain, or an explicit spill
+when a protected recapture replaces a parked page-only record; the
+reserved-disk counters include charged entries, while committed disk counts
+track only renamed files. A RAM record that fails
+the disk write-profitability gate keeps an uncharged disk-index metadata entry
+without reserving disk budget or writing a file unless later promoted by fork
+deduplication. An idle wait does not flush RAM-only records. A default clean stop
+or crash loses them; records whose file commits completed remain recoverable.
+When a checkpoint's estimated prefill savings (`prefill_saved_ns`) is zero—such
+as on unpriced cold paths or on-disk records recovered by directory scan after a
+restart, because the v4 on-disk header format is unchanged—the write-profitability
+gate fails open to unconditional spilling until Helios republishes the key and
+backfills `prefill_saved_ns`.
 
-`--prefix-cache-drain-on-shutdown[=DURATION]` saves DRAM-only records to
+`--prefix-cache-drain-on-shutdown[=DURATION]` saves parked DRAM records to
 local disk for a warm restart, or to the pool when DRAM feeds the manager
 directly. It is off by default because larger DRAM tiers extend stop time.
 A bare flag drains until done. `=90s` limits the drain, and
@@ -887,9 +899,10 @@ outbound results, delivers eviction notices, refreshes checkpoint recency throug
 `reused`, reports publications through `store`, and retries capacity refusals
 after host progress. The worker then
 plans and submits model work. Copy-out pins are taken before the next admission, so a
-checkpoint cannot be evicted between submission and its pin. Only pooled stores
-receive logical eviction notices, including compaction. Any attached store can
-receive completion refreshes. Every store call from the worker returns without waiting.
+checkpoint cannot be evicted between submission and its pin. Any attached store
+receives logical eviction notices (including compaction and compaction lineage
+for unready or deferred heirs) and completion refreshes. Every store call from
+the worker returns without waiting.
 
 Admission consults the store after `plan_admission`: `lookup` runs above the
 GPU hit, admission prices the prefill time saved by starting at the candidate
@@ -1453,14 +1466,23 @@ same completion events the store produces.
   when a GPU checkpoint disappears, labelled with the last retry cause
   (`inflight`, `slabs`, `queue`, `budget`). The same counter reports terminal
   losses under the `oversize` and `io_error` reasons;
-  `flare_host_cache_store_reasons_total{reason}` counts attempts.
+  `flare_host_cache_store_reasons_total{reason}` counts attempts (including
+  `unprofitable` when a disk-only store declines a checkpoint whose standalone
+  restore would not beat half its saved prefill time).
+  `flare_host_cache_spill_skipped_unprofitable_total{tier}` and
+  `flare_host_cache_spill_skipped_unprofitable_bytes_total{tier}` (`nvme` or
+  `pool`) count records and skipped write bytes withheld by the write-side
+  profitability gate.
   `flare_host_cache_pool_inbound_bytes_per_second{level}` reports the pool
   restore rate estimate used for source ranking by source level
   (`neighbour_gpu`, `host_dram`, `host_nvme`, `remote_nvme`).
 - **Publication outcomes.** `Present` requires a committed local copy; a lookup
   hint is not sufficient. `Oversize` includes required ancestor files that
-  cannot coexist within the disk limit even without unrelated records, and
-  `Retry` means that capacity or queue room is temporarily unavailable.
+  cannot coexist within the disk limit even without unrelated records, `Retry`
+  means that capacity or queue room is temporarily unavailable, and
+  `Unprofitable` is a terminal skip (the caller unpins the checkpoint without
+  deferring or retrying it) returned when a disk-only store declines a
+  checkpoint that fails the write-profitability gate.
 - **One source.** The store chooses the longest matching prefix, then the
   closest level. It restores the whole suffix after the GPU-resident prefix,
   including the endpoint row, from that source. A failed pool restore may use

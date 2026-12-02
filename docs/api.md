@@ -385,8 +385,15 @@ process's local disk tier, which other `flare_host_cache_` families label
 that the manager also stored as roots. A `Present` outcome and
 a disk-only store's local writes contribute zero. The gauge
 `flare_host_cache_parked_records` counts complete DRAM copies awaiting disk
-writes. `flare_host_cache_store_skipped_total` includes duplicates and
-retries; it is not a dropped-record counter. Local checkpoint pool capacity is
+writes. `flare_host_cache_store_skipped_total` includes duplicates, retries, and
+unprofitable disk-only rejections; it is not a dropped-record counter, and
+`flare_host_cache_store_reasons_total{reason}` breaks down synchronous non-queued
+store outcomes (`inflight`, `slabs`, `queue`, `budget`, `oversize`, `present`,
+`unprofitable`). Write-side profitability skips across tiers are exported by
+`flare_host_cache_spill_skipped_unprofitable_total{tier}` and
+`flare_host_cache_spill_skipped_unprofitable_bytes_total{tier}` (`tier="nvme"` or
+`"pool"`), counting skipped write bytes (packed stored bytes when already
+compressed in L1 DRAM, otherwise uncompressed tail-plus-row bytes). Local checkpoint pool capacity is
 reported by `flare_host_cache_slots_in_use`, `flare_host_cache_slots_total`
 (including automatic intake when local disk is enabled), and
 `flare_host_cache_intake_slots`. Used slots include pages, row pieces, and
