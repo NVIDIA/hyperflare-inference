@@ -190,6 +190,21 @@ def _watch_until_closed(sockets, finished, reason, *, cleanup=None):
     return thread
 
 
+def _validate_b12x_environment(b12x_environment):
+    """Validate and copy recipe b12x environment settings before sending or applying them."""
+    if not isinstance(b12x_environment, dict):
+        try:
+            items = dict(b12x_environment)
+        except (TypeError, ValueError) as error:
+            raise ValueError("b12x settings name B12X_ variables with string values") from error
+    else:
+        items = dict(b12x_environment)
+    if any(not isinstance(name, str) or not name.startswith("B12X_") or not isinstance(value, str)
+           for name, value in items.items()):
+        raise ValueError("b12x settings name B12X_ variables with string values")
+    return items
+
+
 @dataclass
 class _Peer:
     rank: int
@@ -202,9 +217,10 @@ class HostRendezvous:
     """Rank zero's listener: admits one process per peer rank, each on its own host."""
 
     def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
-                 checkpoint_fabric=None):
+                 checkpoint_fabric=None, b12x_environment=()):
         if world not in (2, 3, 4, 6):
             raise ValueError("multi-host tensor parallelism requires two, three, four, or six ranks")
+        self.b12x_environment = _validate_b12x_environment(b12x_environment)
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
         self.checkpoint_token_file = checkpoint_token_file
@@ -272,7 +288,8 @@ class HostRendezvous:
             if rank in self.peers:
                 reject(f"rank {rank} has already joined")
             self.peers[rank] = _Peer(rank, hello["topology"], sock)
-            send_json(sock, {"accepted": True, "session": self.session})
+            send_json(sock, {"accepted": True, "session": self.session,
+                             "b12x_environment": self.b12x_environment})
             sock.settimeout(None)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if report is not None:
@@ -563,7 +580,11 @@ class HostRankGroup:
 
 
 def knock(address, rank, world, *, identity, topology, timeout=600.0, report=None):
-    """Join rank zero's rendezvous, retrying until it listens; returns the control and executor sockets."""
+    """Join rank zero's rendezvous, retrying until it listens.
+
+    Returns the control socket, executor socket, and validated recipe `b12x_environment`
+    dictionary sent by rank zero during admission.
+    """
     host, port = parse_address(address)
     deadline = time.monotonic() + timeout
 
@@ -587,11 +608,19 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
 
     control, reply = connect({"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
                               "identity": identity, "topology": topology})
-    executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
-                           "session": reply["session"]})
+    try:
+        raw_env = reply.get("b12x_environment", {})
+        if not isinstance(raw_env, dict):
+            raise ValueError("b12x settings name B12X_ variables with string values")
+        b12x_environment = _validate_b12x_environment(raw_env)
+        executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
+                               "session": reply["session"]})
+    except BaseException:
+        control.close()
+        raise
     if report is not None:
         report(f"joined rank zero at {host}:{port} as rank {rank} of {world}")
-    return control, executor
+    return control, executor, b12x_environment
 
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,

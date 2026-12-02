@@ -329,3 +329,150 @@ def test_host_export_without_configured_cache_fails_before_peer_commands(tmp_pat
             group, None, options={}, export_id='export', images=None,
             storage=SimpleNamespace(host_regions=[]), publisher=object())
     assert side_effects == [], f"peer or workspace side effects: {side_effects}"
+
+
+def test_rendezvous_forwards_recipe_b12x_environment_to_every_peer():
+    expected = {"B12X_W4A16_A4_PREFILL": "1", "B12X_W4A16_SMALL_M_HOST_BARRIER_RESET": "0"}
+    owner = HostRendezvous("127.0.0.1:0", 3, identity="same", topology=topology("zero"),
+                           b12x_environment=expected)
+    address = f"127.0.0.1:{owner.listener.getsockname()[1]}"
+    results = []
+    peers = [threading.Thread(target=join, args=(address, rank, 3), kwargs={"results": results})
+             for rank in (1, 2)]
+    for peer in peers:
+        peer.start()
+    owner.accept(timeout=10)
+    for peer in peers:
+        peer.join()
+    assert len(results) == 2
+    for control, executor, received in results:
+        assert received == expected
+        executor.close()
+        control.close()
+    for peer in owner.peers.values():
+        peer.executor.close()
+        peer.control.close()
+
+
+@pytest.mark.parametrize("bad_env", [
+    {"CUDA_VISIBLE_DEVICES": "0"},
+    {"B12X_W4A16_A4_PREFILL": 1},
+    "not-a-mapping",
+])
+def test_rendezvous_rejects_invalid_b12x_environment_before_binding(bad_env, monkeypatch):
+    bound = False
+
+    def fail_if_bound(*args, **kwargs):
+        nonlocal bound
+        bound = True
+        raise AssertionError("socket.create_server should not run for invalid b12x_environment")
+
+    monkeypatch.setattr(host_ranks.socket, "create_server", fail_if_bound)
+    with pytest.raises(ValueError, match="B12X_"):
+        HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                       b12x_environment=bad_env)
+    assert not bound
+
+
+def test_knock_rejects_invalid_b12x_environment_and_closes_control_socket():
+    import socket
+
+    listener = socket.create_server(("127.0.0.1", 0), reuse_port=False)
+    port = listener.getsockname()[1]
+    accepted = []
+
+    def server():
+        sock, _ = listener.accept()
+        accepted.append(sock)
+        host_ranks.receive_json(sock)
+        host_ranks.send_json(sock, {"accepted": True, "session": "bad",
+                                    "b12x_environment": {"PATH": "/unexpected"}})
+        # Peer must close its control socket without opening an executor connection.
+        assert sock.recv(1) == b""
+        sock.close()
+        listener.close()
+
+    thread = threading.Thread(target=server)
+    thread.start()
+    try:
+        with pytest.raises(ValueError, match="B12X_"):
+            knock(f"127.0.0.1:{port}", 1, 2, identity="same", topology=topology("peer1"), timeout=5)
+    finally:
+        thread.join(timeout=5)
+    assert len(accepted) == 1
+
+
+def test_join_applies_received_b12x_environment_before_runtime_patches_and_serve_peer(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from ignition import runtime_patches
+    from ignition.cli import serve
+    from ignition.cli.config import Configuration
+    from ignition.planning import Gpu
+
+    expected = {"B12X_W4A16_A4_PREFILL": "1"}
+    owner = HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment=expected)
+    address = f"127.0.0.1:{owner.listener.getsockname()[1]}"
+    events = []
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("B12X_W4A16_A4_PREFILL", raising=False)
+    monkeypatch.setattr(Configuration, "load", lambda path: Configuration(tmp_path / "config.toml", {}, False))
+    monkeypatch.setattr(serve.Host, "discover", classmethod(lambda cls: SimpleNamespace(
+        gpus=(Gpu(0, "NVIDIA GB10", "GPU-peer1", 1 << 37, 1 << 36, (12, 1)),), restriction=None)))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "same")
+    monkeypatch.setattr(host_ranks, "local_topology", lambda gpu: topology("peer1"))
+    monkeypatch.setattr(runtime_patches, "apply", lambda: events.append(
+        ("runtime_patches", os.environ.get("B12X_W4A16_A4_PREFILL"))))
+
+    def fake_serve_peer(control, executor, rank, world, **kwargs):
+        events.append(("serve_peer", os.environ.get("B12X_W4A16_A4_PREFILL")))
+        executor.close()
+        control.close()
+
+    monkeypatch.setattr(host_ranks, "serve_peer", fake_serve_peer)
+    accept_thread = threading.Thread(target=owner.accept, kwargs={"timeout": 10})
+    accept_thread.start()
+    args = SimpleNamespace(config=None, gpu=0, rendezvous=address, rank=1, ranks=2)
+    try:
+        assert serve.join(args) == 0
+    finally:
+        accept_thread.join(timeout=10)
+        for peer in owner.peers.values():
+            peer.executor.close()
+            peer.control.close()
+    assert events == [("runtime_patches", "1"), ("serve_peer", "1")]
+
+
+def test_join_closes_rendezvous_sockets_when_environment_apply_fails(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ignition.cli import environment, serve
+    from ignition.cli.config import Configuration
+    from ignition.planning import Gpu
+
+    owner = HostRendezvous("127.0.0.1:0", 2, identity="same", topology=topology("zero"),
+                           b12x_environment={"B12X_W4A16_A4_PREFILL": "1"})
+    address = f"127.0.0.1:{owner.listener.getsockname()[1]}"
+    monkeypatch.setattr(Configuration, "load", lambda path: Configuration(tmp_path / "config.toml", {}, False))
+    monkeypatch.setattr(serve.Host, "discover", classmethod(lambda cls: SimpleNamespace(
+        gpus=(Gpu(0, "NVIDIA GB10", "GPU-peer1", 1 << 37, 1 << 36, (12, 1)),), restriction=None)))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "same")
+    monkeypatch.setattr(host_ranks, "local_topology", lambda gpu: topology("peer1"))
+    monkeypatch.setattr(environment, "apply", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
+    accept_thread = threading.Thread(target=owner.accept, kwargs={"timeout": 10})
+    accept_thread.start()
+    args = SimpleNamespace(config=None, gpu=0, rendezvous=address, rank=1, ranks=2)
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            serve.join(args)
+        accept_thread.join(timeout=10)
+        peer = owner.peers[1]
+        peer.control.settimeout(5)
+        peer.executor.settimeout(5)
+        assert peer.control.recv(1) == b""
+        assert peer.executor.recv(1) == b""
+    finally:
+        for peer in owner.peers.values():
+            peer.executor.close()
+            peer.control.close()
+
