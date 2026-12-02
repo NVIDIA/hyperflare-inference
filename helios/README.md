@@ -299,7 +299,9 @@ Speculative descriptors carry actual request/proposal/target geometry B/D/W/P,
 including explicit P for rectangular programs. Exact `QueryLength` inputs select
 host allocation; `SpeculativePrefixLimit` inputs select captured GPU allocation.
 A produced confidence sidecar declares `confidence_width` and uses two FP32
-frames shaped `[2, request_slots, draft_capacity]`. Host dependencies are derived
+frames shaped `[2, request_capacity, draft_capacity]` indexed by submission row
+(sized to `Execution.max_active.next_power_of_two()`) and draft depth
+`1..=completion_token_capacity - 1`. Host dependencies are derived
 per selected program. Planning projects queued expected service and output age
 at submission; observed delivery age changes only when tokens are published.
 

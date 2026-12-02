@@ -827,7 +827,7 @@ impl ExecutionManifest {
             if buffer.dtype != Dtype::Float32 || buffer.shape.len() != 3
                 || buffer.shape[0] != 2 || buffer.shape[1] != self.request_capacity()
                 || !(1..self.completion_token_capacity).contains(&buffer.shape[2]) {
-                return Err("proposal confidence requires two float32 frames indexed by request slot and draft prefix".into());
+                return Err("proposal confidence requires [2, request_capacity, draft_capacity] float32 frames indexed by submission row (sized to max_active.next_power_of_two()) and draft depth 1..=completion_token_capacity - 1".into());
             }
         }
         if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps") {
@@ -868,7 +868,7 @@ impl ExecutionManifest {
                     || confidence.shape[1] != self.request_capacity()
                     || confidence.shape[2] < graph.confidence_width
                     || confidence.shape[2] > self.completion_token_capacity - 1 {
-                    return Err("confidence output requires [2, request_slots, draft_capacity] float32 frames".into());
+                    return Err("confidence output requires a speculative graph whose confidence_width equals draft_tokens and [2, request_capacity, draft_capacity] float32 submission-row frames covering confidence_width within draft depth 1..=completion_token_capacity - 1".into());
                 }
             }
             if graph.name.is_empty() || !names.insert(&graph.name) {

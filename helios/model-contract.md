@@ -226,9 +226,11 @@ and target programs retain their declared RNG reservations.
 
 A program producing confidence declares `confidence_width`, equal to its actual
 D. `proposal_confidence` is contiguous FP32 storage with shape
-`[2, request_slots, draft_capacity]`; the capacity covers every declared output
-width. Frame index selects the completion frame, and submitted rows retain their
-lane order. There is no unframed confidence layout.
+`[2, request_capacity, draft_capacity]`, where
+`request_capacity = Execution.max_active.next_power_of_two()` and
+`draft_capacity` is in draft depth `1..=completion_token_capacity - 1` covering
+every declared output width. Frame index selects the completion frame, and
+submitted rows retain their lane order. There is no unframed confidence layout.
 
 The single terminal completion reports actual offers, accepted drafts, and
 emitted tokens. Helios validates each offer against its reserved lane ceiling

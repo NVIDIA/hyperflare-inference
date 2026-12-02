@@ -79,8 +79,11 @@ prefixes. Termination censors the remaining suffix. Width-one rounds measure
 cost without supplying acceptance observations.
 
 A confidence-producing program declares `confidence_width`, equal to its actual
-D. Its FP32 sidecar has shape `[2, request_slots, draft_capacity]`, covering every
-produced prefix. Only completed rounds update host forecasts. Rank zero's
+D. Its FP32 sidecar (`proposal_confidence`) has shape
+`[2, request_capacity, draft_capacity]`, indexed by completion frame, submission
+row (sized to `request_capacity = Execution.max_active.next_power_of_two()`),
+and draft depth `1..=completion_token_capacity - 1`, covering every produced
+prefix. Only completed rounds update host forecasts. Rank zero's
 confidence drives host decisions; peer estimates must be valid probabilities
 but need not agree bitwise. Exact request identities, consumption, emitted
 prefixes, and committed state agree across ranks.

@@ -1332,6 +1332,72 @@ fn eight_token_completions_accept_shorter_proposal_confidence() {
 }
 
 #[test]
+fn proposal_confidence_validation_describes_submission_row_layout() {
+    let mut value = manifest();
+    value.max_active = 3;
+    assert_eq!(value.request_capacity(), 4);
+    value.graphs[0].kind = GraphKind::Speculative;
+    value.graphs[0].token_capacity = 6;
+    value.graphs[0].draft_tokens = 5;
+    value.graphs[0].packed_token_capacity = 24;
+    value.graphs[0].confidence_width = 5;
+    value.buffers.push(BufferDescriptor {
+        name: "proposal_confidence".into(),
+        address: 0x20000,
+        nbytes: 2 * 4 * 5 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![2, 4, 5],
+        strides: vec![20, 5, 1],
+    });
+    value.validate().unwrap();
+
+    for (shape, strides, nbytes, dtype) in [
+        (vec![2, 3, 5], vec![15, 5, 1], 2 * 3 * 5 * 4, Dtype::Float32),
+        (vec![1, 4, 5], vec![20, 5, 1], 4 * 5 * 4, Dtype::Float32),
+        (vec![2, 4, 16], vec![64, 16, 1], 2 * 4 * 16 * 4, Dtype::Float32),
+        (vec![2, 4, 5], vec![20, 5, 1], 2 * 4 * 5 * 4, Dtype::Int32),
+    ] {
+        let mut invalid = value.clone();
+        let buffer = invalid.buffers.last_mut().unwrap();
+        buffer.shape = shape;
+        buffer.strides = strides;
+        buffer.nbytes = nbytes;
+        buffer.dtype = dtype;
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("submission row"), "{error}");
+        assert!(error.contains("request_capacity"), "{error}");
+        assert!(error.contains("draft depth 1..=completion_token_capacity - 1"), "{error}");
+        assert!(!error.contains("request slot"), "{error}");
+        assert!(!error.contains("request_slots"), "{error}");
+    }
+
+    let mut width_exceeds = value.clone();
+    width_exceeds.graphs[0].confidence_width = 6;
+    width_exceeds.graphs[0].draft_tokens = 6;
+    width_exceeds.graphs[0].token_capacity = 7;
+
+    let mut width_mismatch = value.clone();
+    width_mismatch.graphs[0].confidence_width = 4;
+
+    let mut non_speculative = value.clone();
+    non_speculative.graphs[0].kind = GraphKind::Decode;
+    non_speculative.graphs[0].token_capacity = 1;
+    non_speculative.graphs[0].draft_tokens = 0;
+    non_speculative.graphs[0].packed_token_capacity = 0;
+    non_speculative.graphs[0].confidence_width = 1;
+
+    for invalid in [width_exceeds, width_mismatch, non_speculative] {
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(error.contains("speculative graph whose confidence_width equals draft_tokens"), "{error}");
+        assert!(error.contains("request_capacity"), "{error}");
+        assert!(error.contains("submission-row"), "{error}");
+        assert!(error.contains("draft depth 1..=completion_token_capacity - 1"), "{error}");
+        assert!(!error.contains("request slot"), "{error}");
+        assert!(!error.contains("request_slots"), "{error}");
+    }
+}
+
+#[test]
 fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinality() {
     let mut value = manifest();
     let worker = PersistentWorkerDescriptor {

@@ -694,9 +694,12 @@ maximum prefill chunk; intermediate prefill capacities are optional.
 tokens per completion. Zero or omission resolves to eight; positive values are
 literal. ABI6 records contain 16 metadata fields followed by that many token
 fields. Logprob storage uses the same token capacity. Optional survival storage
-uses one fewer position. Proposal-confidence buffers may have one through T−1
-positions and must cover every graph’s confidence width, where T is the completion
-token capacity. Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
+uses one fewer position. Proposal-confidence buffers (`proposal_confidence`)
+are contiguous FP32 storage with shape `[2, request_capacity, draft_capacity]`,
+indexed by completion frame, submission row (sized to
+`request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
+`1..=completion_token_capacity - 1`, covering every graph’s confidence width.
+Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
 fit this capacity; continuation-state storage has independently declared geometry.
 
 Execution metadata identifies complete speculative programs by B/D/W/P: request
@@ -712,7 +715,10 @@ reads. Graph names do not select semantics.
 inputs bind immutable ceilings and leave actual lengths to a captured GPU causal
 allocator. Fixed prefix selection supports host-allocated ragged programs; GPU
 allocation requires adaptive selection. A confidence output declares
-`confidence_width` and uses FP32 `[2, request_slots, draft_capacity]` frames.
+`confidence_width` and uses FP32 `[2, request_capacity, draft_capacity]`
+submission-row frames (where
+`request_capacity = Execution.max_active.next_power_of_two()` and
+`draft_capacity` is in `1..=completion_token_capacity - 1`).
 
 `flare run` accepts `--max-concurrency`, `--mtp-draft-tokens`, and adaptive/fixed
 selection flags. Unspecified values retain core defaults. A concurrency limit

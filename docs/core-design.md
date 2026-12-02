@@ -1225,7 +1225,10 @@ frames. Exact host `QueryLength` bindings select lengths before proposal draws;
 GPU `SpeculativePrefixLimit` bindings freeze per-lane ceilings while the captured
 program allocates within P. Both paths reserve cache against their full
 submitted lane limits. Confidence producers declare `confidence_width` and write
-FP32 `[2, request_slots, draft_capacity]` completion frames.
+FP32 `[2, request_capacity, draft_capacity]` completion frames indexed by
+completion frame, submission row (sized to
+`request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
+`1..=completion_token_capacity - 1`.
 
 Host pending-token, grammar, history, cost-discovery, and phase-transition
 dependencies serialize the affected program. Prefill, terminal prefill, scored

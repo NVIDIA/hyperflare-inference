@@ -161,8 +161,11 @@ runtime validates graph operations, buffer geometry, and storage dependencies.
 zero value resolves to eight tokens; a positive value is the token capacity T.
 All ranks use the same resolved value. Completion records have 16 metadata fields
 and T token fields. Generation logprobs have T token positions, and optional
-survival outputs have T−1 positions. Proposal-confidence buffers may have
-one through T−1 positions and must cover each graph’s confidence width. Cores
+survival outputs have T−1 positions. Proposal-confidence buffers
+(`proposal_confidence`) are contiguous `float32` storage with shape
+`[2, request_capacity, draft_capacity]`, indexed by completion frame, submission
+row (sized to `request_capacity = Execution.max_active.next_power_of_two()`),
+and draft depth `1..=T−1`, covering each graph’s confidence width. Cores
 with T=1 omit these zero-depth outputs. Graph verification widths cannot exceed T; model
 and operator limits may be smaller. Continuation-state geometry is independent
 of completion token capacity.
