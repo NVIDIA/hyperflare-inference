@@ -17,9 +17,14 @@ _EXTRA_ROOTS: contextvars.ContextVar[tuple[tuple[str, Path], ...]] = contextvars
 _BASE_PREPARED_MODULE_ROOTS = ("ignition", "b12x")
 
 
+def current_source_roots() -> tuple[tuple[str, Path], ...]:
+    """Return the bound external `(label, path)` source roots for this context."""
+    return _EXTRA_ROOTS.get()
+
+
 @contextmanager
 def source_roots(roots=()):
-    """Bind external `(label, path)` source roots for the duration of a CLI invocation."""
+    """Bind external `(label, path)` source roots for the active CLI or spawned worker context."""
     normalized = tuple((str(label), Path(path)) for label, path in roots)
     token = _EXTRA_ROOTS.set(normalized)
     try:

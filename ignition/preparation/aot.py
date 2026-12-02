@@ -899,7 +899,7 @@ class ForwardCache:
         key = hashlib.sha256(pickle.dumps((namespace, options, _b12x_forward_env(), torch_key(),
             runtime_patches.identity(), properties.name, properties.major, properties.minor,
             properties.multi_processor_count)))
-        from .source_identity import _EXTRA_ROOTS, forward_source_identity
+        from .source_identity import current_source_roots, forward_source_identity
 
         ignition_root = Path(__file__).resolve().parents[1]
         excluded_dirs = [ignition_root / entry for entry in _COMMAND_SOURCES if not entry.endswith('.py')]
@@ -913,7 +913,7 @@ class ForwardCache:
             Path(flashinfer.__file__).resolve().parent,
             excluded_directories=excluded_dirs,
             excluded_files=excluded_files,
-            extra_roots=_EXTRA_ROOTS.get(),
+            extra_roots=current_source_roots(),
         )
         key.update(b'\0sources\0' + bytes.fromhex(sources_digest))
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
