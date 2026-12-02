@@ -126,6 +126,11 @@ pub struct SchedulerStats {
     pub snapshot_backing_pages: usize,
     pub cached_checkpoints: usize,
     pub cached_pages: usize,
+    /// Distinct KV pages requests owning a model slot reference: private pages plus their pinned prefix-checkpoint pages.
+    pub request_pages: usize,
+    /// KV pages set aside for those requests' upcoming prefill, decode, and draft
+    /// writes that no request holds a page for yet.
+    pub reserved_pages: usize,
     pub host_lookups: u64,
     pub host_hits: u64,
     pub host_reused_tokens: u64,
@@ -1169,32 +1174,35 @@ impl RequestScheduler {
     }
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
+        let mut active_requests = 0;
+        let mut retiring_slots = 0;
+        let mut checkpoint_anchor_guards = 0;
+        let mut inbound = 0;
+        let mut request_pages = 0;
+        let mut reserved_pages = 0;
+        for slot in &self.slots {
+            retiring_slots += slot.retiring as usize;
+            if let Some(request) = &slot.request {
+                active_requests += 1;
+                checkpoint_anchor_guards += request.anchor_guard.is_some() as usize;
+                inbound += (request.phase == RequestPhase::Inbound) as usize;
+                request_pages += request.private_pages.len();
+                reserved_pages += request.reserved_pages.len();
+            }
+        }
         SchedulerStats {
-            active_requests: self
-                .slots
-                .iter()
-                .filter(|slot| slot.request.is_some())
-                .count(),
+            active_requests,
             free_slots: self.free_slot_count(),
-            retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
+            retiring_slots,
             free_pages: self.free_pages.len(),
             free_snapshots: self.free_snapshots.len(),
-            checkpoint_anchor_guards: self.slots.iter().filter_map(|slot| slot.request.as_ref()).filter(|request| request.anchor_guard.is_some()).count(),
+            checkpoint_anchor_guards,
             snapshot_capacity: self.limits.snapshots as usize,
             cached_checkpoints: cache.published_checkpoints,
             cached_pages: cache.cached_pages,
-            inbound_waiting: if self.tickets.is_empty() {
-                0
-            } else {
-                self.slots
-                    .iter()
-                    .filter(|slot| {
-                        slot.request
-                            .as_ref()
-                            .is_some_and(|request| request.phase == RequestPhase::Inbound)
-                    })
-                    .count()
-            },
+            request_pages: request_pages + cache.request_pinned_pages,
+            reserved_pages,
+            inbound_waiting: if self.tickets.is_empty() { 0 } else { inbound },
             ..self.stats
         }
     }
@@ -1636,8 +1644,9 @@ impl RequestScheduler {
         } else {
             None
         };
+        let request_pin = inbound.is_none();
         if let Some(id) = pinned {
-            self.cache.pin(id)?;
+            if request_pin { self.cache.pin_request(id)? } else { self.cache.pin(id)? }
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1648,7 +1657,7 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1670,7 +1679,7 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                self.cache.unpin(id)?;
+                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
             }
             return Err(error);
         }
@@ -1887,7 +1896,7 @@ impl RequestScheduler {
         let shared_pages = self.cache.page_chain(id)?;
         for handle in ticket.waiters {
             self.request(handle)?;
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             let request = self.request_mut(handle)?;
             request.prefix = Some(id);
             request.prefix_tokens = key.consumed_tokens;
@@ -2963,9 +2972,9 @@ impl RequestScheduler {
                 return Err("completed boundary copy was not GPU-ready".into());
             }
             self.record_publication(id);
-            self.cache.pin(id)?;
+            self.cache.pin_request(id)?;
             if let Some(parent) = self.request(handle)?.prefix {
-                self.cache.unpin(parent)?;
+                self.cache.unpin_request(parent)?;
             }
             let request = self.request_mut(handle)?;
             request
@@ -2983,8 +2992,8 @@ impl RequestScheduler {
             if let PublishResult::Existing { id, ready: true } = result
                 && matches!(capture.resume, RequestPhase::Snapshot | RequestPhase::Finishing)
             {
-                self.cache.pin(id)?;
-                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin(parent)?; }
+                self.cache.pin_request(id)?;
+                if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin_request(parent)?; }
                 let snapshot = self.cache.checkpoint(id)?.snapshot();
                 let shared_pages = self.cache.page_chain(id)?;
                 let request = self.request_mut(handle)?;
@@ -3107,6 +3116,13 @@ impl RequestScheduler {
             && (publish || request.consumed_tokens > request.admission_reused_tokens
                 || request.generated_tokens > 0);
         let prefix = request.prefix;
+        let failed = request.error_code.is_some();
+        // Publication moves the terminal snapshot and tail pages into the cache and
+        // updates recency. Settle the request-pin release first, while a failure
+        // still leaves the request owning everything.
+        if let Some(prefix) = prefix {
+            self.cache.ensure_request_pin(prefix)?;
+        }
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
@@ -3135,6 +3151,14 @@ impl RequestScheduler {
                 self.reused.push(self.cache.checkpoint(id)?.prefix());
             }
         }
+        if let Some(prefix) = prefix {
+            if !publish || failed {
+                self.record_publication(prefix);
+            }
+            // Publication does not touch the prefix's request pin, so the guard
+            // above still holds.
+            self.cache.unpin_request(prefix)?;
+        }
         let mut request = self.slots[handle.slot as usize].request.take().unwrap();
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
         let mut snapshot = request.terminal_snapshot;
@@ -3146,12 +3170,6 @@ impl RequestScheduler {
                 .private_pages
                 .drain(..publication.as_ref().unwrap().tail_pages.len());
             snapshot = None;
-        }
-        if let Some(prefix) = request.prefix {
-            if !publish || request.error_code.is_some() {
-                self.record_publication(prefix);
-            }
-            self.cache.unpin(prefix)?;
         }
         if request.preempted
             && let Some(

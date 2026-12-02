@@ -1017,11 +1017,26 @@ fn branching_requests_own_distinct_tail_pages_and_terminal_snapshots() {
             Default::default(),
         )
         .unwrap();
-    let first = scheduler.request(first).unwrap();
-    let second = scheduler.request(second).unwrap();
-    assert_eq!(first.shared_pages, second.shared_pages);
-    assert_ne!(first.private_pages, second.private_pages);
-    assert!(first.terminal_snapshot.is_none() && second.terminal_snapshot.is_none());
+    let first_request = scheduler.request(first).unwrap();
+    let second_request = scheduler.request(second).unwrap();
+    assert_eq!(first_request.shared_pages, second_request.shared_pages);
+    assert!(!first_request.shared_pages.is_empty());
+    assert_ne!(first_request.private_pages, second_request.private_pages);
+    assert!(first_request.terminal_snapshot.is_none() && second_request.terminal_snapshot.is_none());
+    let stats = scheduler.stats();
+    assert_eq!(
+        stats.request_pages,
+        first_request.shared_pages.len() + first_request.private_pages.len() + second_request.private_pages.len()
+    );
+    assert_eq!(
+        stats.reserved_pages,
+        first_request.reserved_pages.len() + second_request.reserved_pages.len()
+    );
+    scheduler.cancel(first).unwrap();
+    scheduler.cancel(second).unwrap();
+    let stats = scheduler.stats();
+    assert_eq!((stats.request_pages, stats.reserved_pages), (0, 0));
+    assert!(stats.cached_pages > 0);
 }
 
 #[test]
@@ -2588,6 +2603,28 @@ fn disabled_publication_tracking_keeps_gpu_reuse_without_allocating_a_notificati
     );
     assert!(scheduler.tickets.is_empty());
     assert_eq!(scheduler.tickets.capacity(), 0);
+}
+
+#[test]
+fn retire_rejects_a_missing_request_pin_before_recording_the_retired_prefix() {
+    let mut scheduler = host_scheduler(1, 4, 2);
+    let checkpoint = seed_checkpoint(&mut scheduler, 1);
+    scheduler.take_publications();
+    let hit = scheduler.admit(spec(64, 2)).unwrap();
+    assert_eq!(scheduler.request(hit).unwrap().prefix(), Some(checkpoint));
+    // Drop the pin the request took, so the release has nothing to settle.
+    scheduler.cache.unpin_request(checkpoint).unwrap();
+    let before = scheduler.cache().stats();
+    assert!(scheduler.cancel(hit).is_err());
+    assert_eq!(scheduler.cache().stats(), before);
+    assert!(scheduler.take_publications().is_empty());
+    // Restoring the pin lets the same request retire.
+    scheduler.cache.pin_request(checkpoint).unwrap();
+    scheduler.cancel(hit).unwrap();
+    assert_eq!(
+        scheduler.cache().checkpoint(checkpoint).unwrap().pin_count(),
+        0
+    );
 }
 
 #[test]

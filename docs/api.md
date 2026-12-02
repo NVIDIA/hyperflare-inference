@@ -296,6 +296,18 @@ text includes speculative and proposal counters by batch, width, or depth, graph
 launches by kind, embedding row-cache counters, HTTP admission gauges, and
 uptime.
 
+`flare_request_kv_pages` counts the distinct KV pages that requests owning a
+model slot reference: their private pages plus the tail pages of the prefix
+checkpoints they pin, each page counted once even when several requests
+reference it. It is not disjoint from `flare_cached_kv_pages`: a pinned
+checkpoint stays published, so its tail pages count in both gauges.
+`flare_reserved_kv_pages` counts pages set aside for those requests' upcoming
+prefill, decode, and draft writes that no request holds a page for yet, and
+which are not counted in `flare_cached_kv_pages`.
+`(flare_request_kv_pages + flare_reserved_kv_pages)` over
+`flare_total_kv_pages` is the share comparable to vLLM's `kv_cache_usage_perc`;
+idle cached prefixes and snapshot backing pages are outside it.
+
 The route returns one JSON object instead when the query contains `format=json`,
 or when the `Accept` header gives `application/json` a higher quality than
 `text/plain`; at equal quality the earlier media range wins. `format=prometheus`
