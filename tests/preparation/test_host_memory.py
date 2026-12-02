@@ -252,3 +252,78 @@ def test_tuning_races_and_compilers_share_one_ram_budget(monkeypatch, pools, hea
         assert race <= race_budget
     if race_budget == 1 << 20:
         assert race == race_budget
+
+
+@pytest.mark.parametrize("total_gib,pools,available_mib,headroom_mib,expected_scratch_mib,expected_workers", [
+    # 8 GiB unified SoC with ~520 MiB free (e.g. Gemma 4 E4B): positive scratch; 0 extra workers
+    # (TuningSession enforces at least 1 subprocess on integrated GPUs when workers are enabled).
+    (7.37, 1, 520, 128, 264, 0),
+    # 8 GiB unified SoC with ~1980 MiB free (e.g. Gemma 4 E2B): 1 tuning worker at 1 GiB/worker.
+    (7.37, 1, 1980, 128, 1724, 1),
+    # Exact 16 GiB boundary still uses the small-SoC tier (3840 - 960 = 2880 MiB -> 2 workers).
+    (16, 1, 4096, 128, 3840, 2),
+    # Multiple local pools divide available memory after the shared OS floor.
+    (16, 2, 4096, 128, 1856, 1),
+])
+def test_small_integrated_tuning_and_scratch_scale_down(
+    monkeypatch, total_gib, pools, available_mib, headroom_mib, expected_scratch_mib, expected_workers
+):
+    import torch
+
+    available = available_mib << 20
+    total = int(total_gib * (1 << 30))
+    headroom = headroom_mib << 20
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, total))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+    assert host_memory.candidate_scratch_limit(0, pools=pools, headroom_bytes=headroom) == expected_scratch_mib << 20
+    workers, race = host_memory.tuning_limits("cuda:0", 8, pools=pools, headroom_bytes=headroom)
+    assert workers == expected_workers
+    assert race == (expected_scratch_mib << 20) // 4
+
+
+@pytest.mark.parametrize("available_mib,headroom_mib", [
+    # At or below 128 MiB OS floor + 128 MiB tuning growth (usable <= 0).
+    (256, 0),
+    # Explicit reserve/headroom is honored verbatim on small integrated SoCs.
+    (1500, 1400),
+])
+def test_small_integrated_tuning_still_rejects_insufficient_memory_and_honors_explicit_headroom(
+    monkeypatch, available_mib, headroom_mib
+):
+    import torch
+
+    available = available_mib << 20
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, 8 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+    assert host_memory.candidate_scratch_limit(0, headroom_bytes=headroom_mib << 20) == 0
+    with pytest.raises(MemoryError, match="available shared memory"):
+        host_memory.tuning_limits("cuda:0", 6, headroom_bytes=headroom_mib << 20)
+
+
+def test_tuning_boundary_keeps_large_integrated_windows_and_16gib_discrete_unchanged(monkeypatch):
+    import torch
+
+    # > 16 GiB Linux integrated (even 1 byte above) keeps the 8 GiB OS floor and 1 GiB tuning growth.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (8 << 30, (16 << 30) + 1))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 8 << 30)
+    with pytest.raises(MemoryError, match="9216 MiB"):
+        host_memory.tuning_limits("cuda:0", 8)
+
+    # Windows WDDM iGPU reporting <= 16 GiB GPU budget keeps the full 8 GiB OS floor and 1 GiB growth.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (8 << 30, 16 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 8 << 30)
+    with pytest.raises(MemoryError, match="9216 MiB"):
+        host_memory.tuning_limits("cuda:0", 8)
+
+    # 16 GiB discrete GPU keeps the 1 GiB discrete tuning growth unchanged.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (2 << 30, 16 << 30))
+    assert host_memory.candidate_scratch_limit(0, headroom_bytes=512 << 20) == 512 << 20

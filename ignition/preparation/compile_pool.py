@@ -23,6 +23,14 @@ from .host_memory import cpu_workers, device_memory_info
 _WORKER_DEVICE_BYTES = 2 << 30
 # A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+# Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
+# delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
+# require 2 GiB each (total shared DRAM, including device storage); the single-worker floor admits
+# one worker down to 256 MiB free beyond headroom, relying on swap or page reclamation on tight
+# 8 GiB exports such as Gemma 4 E4B (~520 MiB free).
+_SMALL_INTEGRATED_WORKER_DEVICE_BYTES = 256 << 20
+_SMALL_INTEGRATED_FORWARD_WORKER_BYTES = 2 << 30
+_SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES = 256 << 20
 _DEFAULT_MAX_WORKERS = 8
 
 
@@ -33,6 +41,7 @@ class CompilerResources:
     limit: int
     worker_bytes: int
     headroom: int
+    min_worker_bytes: int
 
 
 def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None):
@@ -44,12 +53,20 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     if compile_workers is None:
         limit = min(limit, options['compile_threads'])
     shared = torch.cuda.get_device_properties(device).is_integrated
-    device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
-    worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
-    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+    free, total = device_memory_info(device)
+    small_integrated = shared and host_memory.is_small_integrated_memory(total)
+    if small_integrated:
+        device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
+        worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
+        min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
+        headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
+    else:
+        device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
+        worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
+        headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
-    free = device_memory_info(device)[0]
     if shared:
         available = min(available, free)
     if (available - headroom < max_workers * worker_bytes if shared
@@ -61,7 +78,7 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     capacity = max(0, (free - headroom_bytes) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
-    return CompilerResources(capacity, available, limit, worker_bytes, headroom)
+    return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
 
 
 def allocate_workers(resources, counts, hosts):
@@ -88,8 +105,7 @@ def allocate_workers(resources, counts, hosts):
             # Small forwards can fit below the concurrency estimate. Preserve one worker per host
             # under the minimum allowance without multiplying that allowance by the rank count.
             able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].worker_bytes - host_memory.FORWARD_WORKER_BYTES
-                    + host_memory._WORKER_BYTES <= remaining]
+                    and resources[rank].min_worker_bytes <= remaining]
             if able:
                 workers[able[0]] = 1
             else:

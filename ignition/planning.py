@@ -17,6 +17,7 @@ from pathlib import Path
 from ignition.declaration import Checkpoint, Recipe
 from ignition.errors import CapacityError, UsageError
 from ignition.parameters import ParameterContext, RecipeParameters, SpeculationParameters
+from ignition.preparation.host_memory import is_small_integrated_memory
 from ignition.preparation.selection import BenchmarkSelection
 from ignition.preparation.tuning_replicas import TuningReplica
 
@@ -24,10 +25,13 @@ from ignition.preparation.tuning_replicas import TuningReplica
 # covers the transient working memory of compiled warm-up and graph capture,
 # measured at 0.83 GiB for one Qwen rank with 4096-token prefill chunks. Part of
 # it holds chunk activations, so chunk tokens past 4096 add HEADROOM_CHUNK_TOKEN_BYTES
-# each (8192-token chunks need about 1.3 GiB on GB300). Helios sizes its caches
-# after graph upload with a separate driver margin. Graphs, scratch, and the CUDA
-# context are planned separately.
+# each (8192-token chunks need about 1.3 GiB on GB300). Linux integrated SoCs with
+# <= 16 GiB DRAM use SMALL_INTEGRATED_HEADROOM_BYTES (128 MiB; Gemma 4 E4B measured
+# 68 MiB capture delta across 21 graphs on 8 GiB Jetson Orin Nano). Helios sizes its
+# caches after graph upload with a separate driver margin. Graphs, scratch, and the
+# CUDA context are planned separately.
 HEADROOM_BYTES = 1 << 30
+SMALL_INTEGRATED_HEADROOM_BYTES = 128 << 20
 HEADROOM_CHUNK_TOKENS = 4096
 HEADROOM_CHUNK_TOKEN_BYTES = 128 << 10
 MINIMUM_REQUEST_TOKENS = 8192
@@ -47,10 +51,18 @@ class Gpu:
     total_bytes: int
     free_bytes: int
     capability: tuple[int, int]
+    integrated: bool = False
 
     @property
     def supported(self) -> bool:
         return self.capability in SUPPORTED_CAPABILITIES
+
+
+def base_headroom_bytes(gpus: tuple[Gpu, ...]) -> int:
+    """Base preparation headroom before chunk-size and recipe adjustments."""
+    if gpus and all(gpu.integrated and is_small_integrated_memory(gpu.total_bytes) for gpu in gpus):
+        return SMALL_INTEGRATED_HEADROOM_BYTES
+    return HEADROOM_BYTES
 
 
 def discover_gpus() -> tuple[Gpu, ...]:
@@ -70,6 +82,7 @@ def discover_gpus() -> tuple[Gpu, ...]:
             except nvml.NotSupportedError:
                 # NVML also enumerates non-CUDA devices, including Windows NPUs.
                 continue
+            integrated = False
             try:
                 memory = nvml.device_get_memory_info_v2(handle)
                 total, free = memory.total, memory.free
@@ -77,6 +90,7 @@ def discover_gpus() -> tuple[Gpu, ...]:
                     shared = _integrated_memory(nvml.device_get_pci_info_v3(handle).bus_id, required=False)
                     if shared is not None:
                         total, free = shared
+                        integrated = True
             except nvml.NotSupportedError:
                 # Integrated GPUs (GB10, Jetson Orin) allocate from system memory and may not expose PCI info.
                 try:
@@ -84,8 +98,9 @@ def discover_gpus() -> tuple[Gpu, ...]:
                 except nvml.NotSupportedError:
                     bus_id = None
                 total, free = _integrated_memory(bus_id, index=index)
+                integrated = True
             gpus.append(Gpu(index, nvml.device_get_name(handle), nvml.device_get_uuid(handle), total,
-                            free, capability))
+                            free, capability, integrated=integrated))
         return tuple(gpus)
     finally:
         nvml.shutdown()
@@ -341,7 +356,7 @@ class Plan:
 
     @property
     def headroom_bytes(self) -> int:
-        base = HEADROOM_BYTES + max(0, self.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        base = base_headroom_bytes(self.gpus) + max(0, self.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
         return self.parameters.adjust_headroom_bytes(base, self.parameter_context)
 
     @property

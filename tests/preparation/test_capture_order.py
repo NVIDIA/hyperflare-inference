@@ -264,7 +264,7 @@ def _rank_warmup_order(rank, store, root, output):
 
         inductor_tuning.InductorSelections = Selections
         compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
-            1, 40 << 30, 16, 32 << 30, 8 << 30)
+            1, 40 << 30, 16, 32 << 30, 8 << 30, 2 << 30)
         aot._guard_code_cache = lambda path: nullcontext()
         aot.ForwardCache._restore = lambda self, forward, *, name, signature, deferred=False, before_run=None: (
             make_bound(forward), Path(root) / f"{forward.name}.{forward.compilation_variant}.bin")

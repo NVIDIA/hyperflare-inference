@@ -61,7 +61,7 @@ def devices(monkeypatch):
 def test_discrete_discovery_does_not_initialize_cuda(devices):
     _, _, calls = devices
     gpu, = planning.discover_gpus()
-    assert (gpu.total_bytes, gpu.free_bytes) == (96 * GIB, 80 * GIB)
+    assert (gpu.total_bytes, gpu.free_bytes, gpu.integrated) == (96 * GIB, 80 * GIB, False)
     assert calls == ["init", "shutdown"]
 
 
@@ -101,8 +101,34 @@ def test_integrated_discovery_uses_available_dram_without_swap(devices, monkeypa
         return f"MemFree: 1024 kB\nMemAvailable: {available * (GIB // 1024)} kB\nSwapFree: 999999999 kB\n"
     monkeypatch.setattr(planning.Path, "read_text", meminfo)
     gpu, = planning.discover_gpus()
-    assert (gpu.total_bytes, gpu.free_bytes, gpu.capability) == (121 * GIB, expected * GIB, (12, 1))
+    assert (gpu.total_bytes, gpu.free_bytes, gpu.capability, gpu.integrated) == (121 * GIB, expected * GIB, (12, 1), True)
     assert calls == ["init", "driver_init", "shutdown"]
+
+
+def test_non_pci_integrated_discovery_falls_back_to_cuda_index_and_marks_integrated(devices, monkeypatch):
+    nvml, driver, calls = devices
+    unsupported(nvml, monkeypatch)
+    monkeypatch.setattr(nvml, "device_get_pci_info_v3", lambda handle: (_ for _ in ()).throw(nvml.NotSupportedError()))
+
+    def device_get(index):
+        calls.append(("device_get", index))
+        return 0, 11
+
+    def attribute(attr, device):
+        assert (attr, device) == (18, 11)
+        return 0, 1
+
+    def total_mem(device):
+        assert device == 11
+        return 0, 8 * GIB
+
+    driver.cuDeviceGet = device_get
+    driver.cuDeviceGetAttribute = attribute
+    driver.cuDeviceTotalMem = total_mem
+    monkeypatch.setattr(planning.Path, "read_text", lambda path: f"MemAvailable: {6 * (GIB // 1024)} kB\n")
+    gpu, = planning.discover_gpus()
+    assert (gpu.total_bytes, gpu.free_bytes, gpu.integrated) == (8 * GIB, 6 * GIB, True)
+    assert ("device_get", 0) in calls and calls[-1] == "shutdown"
 
 
 def test_missing_vram_report_requires_an_integrated_device(devices, monkeypatch):
@@ -137,7 +163,7 @@ def test_windows_integrated_budget_includes_shared_memory_and_releases_context(d
             planning.discover_gpus()
     else:
         gpu, = planning.discover_gpus()
-        assert (gpu.total_bytes, gpu.free_bytes) == (110 * GIB, 105 * GIB)
+        assert (gpu.total_bytes, gpu.free_bytes, gpu.integrated) == (110 * GIB, 105 * GIB, True)
     assert calls == ["init", "driver_init", ("retain", 7), ("push", 123), "pop", ("release", 7), "shutdown"]
 
 
@@ -146,5 +172,5 @@ def test_windows_discrete_gpu_uses_nvml_without_creating_context(devices, monkey
     monkeypatch.setattr(planning, "os", SimpleNamespace(name="nt"))
     driver.cuDeviceGetAttribute = lambda attribute, device: (0, 0)
     gpu, = planning.discover_gpus()
-    assert (gpu.total_bytes, gpu.free_bytes) == (96 * GIB, 80 * GIB)
+    assert (gpu.total_bytes, gpu.free_bytes, gpu.integrated) == (96 * GIB, 80 * GIB, False)
     assert calls == ["init", "driver_init", "shutdown"]

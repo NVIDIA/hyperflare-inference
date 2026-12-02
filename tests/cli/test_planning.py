@@ -598,3 +598,84 @@ def test_filter_world_sizes_receives_selected_or_supported_gpus():
     with pytest.raises(CapacityError, match="not an SM"):
         planning.plan(model, ckpt, unsupported_gpus, selected=(0, 1, 2, 3))
 
+
+def test_small_integrated_plan_headroom_scales_without_affecting_discrete_or_large_integrated(monkeypatch):
+    from ignition.parameters import MixedPrefillParameters
+    from ignition.preparation import host_memory
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
+
+    @dataclass(frozen=True)
+    class MixedParams(RecipeParameters):
+        mixed_prefill: MixedPrefillParameters = MixedPrefillParameters()
+
+    small_recipe = replace(
+        _recipe(
+            "small",
+            device_gib=2,
+            ranks=(1, 2),
+            parameters=MixedParams(max_concurrency=4, prefill_chunk=4096, speculation=DRAFTING),
+        ),
+        ranks=MappingProxyType({
+            1: RankCosts(10 * MIB, 1 * MIB, 512 * MIB),
+            2: RankCosts(10 * MIB, 1 * MIB, 512 * MIB),
+        }),
+    )
+    ckpt = small_recipe.checkpoints[0]
+
+    orin_nano = planning.Gpu(0, "Orin", "GPU-0000", 8 * GIB, 7 * GIB, (8, 7), integrated=True)
+    orin_nx = planning.Gpu(0, "Orin", "GPU-0000", 16 * GIB, 14 * GIB, (8, 7), integrated=True)
+    above_boundary = planning.Gpu(0, "Orin", "GPU-0000", (16 * GIB) + 1, 14 * GIB, (8, 7), integrated=True)
+    gb10 = planning.Gpu(0, "GB10", "GPU-0000", 121 * GIB, 110 * GIB, (12, 1), integrated=True)
+    rtx5080 = planning.Gpu(0, "RTX 5080", "GPU-0000", 16 * GIB, 15 * GIB, (12, 0), integrated=False)
+
+    assert planning.base_headroom_bytes(()) == 1 * GIB
+    assert planning.base_headroom_bytes((orin_nano, rtx5080)) == 1 * GIB
+    assert planning.base_headroom_bytes((orin_nano, gb10)) == 1 * GIB
+
+    nano_fit = planning.fit(small_recipe, ckpt, (orin_nano,))
+    assert nano_fit.fits and nano_fit.headroom_bytes == 128 * MIB
+    assert planning.fit(small_recipe, ckpt, (orin_nx,)).headroom_bytes == 128 * MIB
+    assert planning.fit(small_recipe, ckpt, (above_boundary,)).headroom_bytes == 1 * GIB
+    assert planning.fit(small_recipe, ckpt, (gb10,)).headroom_bytes == 1 * GIB
+    assert planning.fit(small_recipe, ckpt, (rtx5080,)).headroom_bytes == 1 * GIB
+
+    # Chunk tokens past 4096 and explicit reserves still apply on top of the 128 MiB base.
+    large_chunk = replace(small_recipe.parameters, prefill_chunk=6144)
+    planned = planning.fit(small_recipe, ckpt, (orin_nano,), parameters=large_chunk, reserve_bytes=512 * MIB)
+    assert planned.fits
+    assert planned.headroom_bytes == 128 * MIB + 2048 * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    assert planned.reserve_bytes == 512 * MIB
+
+    # MixedPrefillParameters adds the nonzero extra-token surcharge on both small-integrated and discrete GPUs.
+    mixed = replace(small_recipe.parameters, mixed_prefill=MixedPrefillParameters(enabled=True))
+    mixed_shapes = mixed.mixed_prefill.shapes(mixed.max_concurrency, mixed.prefill_chunk, mixed.speculation)
+    extra_tokens = max(p + (b - 1) * w for _, b, w, p in mixed_shapes) - planning.HEADROOM_CHUNK_TOKENS
+    assert extra_tokens > 0
+    assert planning.fit(small_recipe, ckpt, (orin_nano,), parameters=mixed).headroom_bytes == (
+        128 * MIB + extra_tokens * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    )
+    assert planning.fit(small_recipe, ckpt, (rtx5080,), parameters=mixed).headroom_bytes == (
+        1 * GIB + extra_tokens * planning.HEADROOM_CHUNK_TOKEN_BYTES
+    )
+
+    # Windows WDDM iGPUs reporting <= 16 GiB keep the 1 GiB planning headroom.
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="nt"))
+    assert planning.fit(small_recipe, ckpt, (orin_nano,)).headroom_bytes == 1 * GIB
+
+
+@pytest.mark.skipif(planning.os.name == "nt", reason="host_ranks uses Unix fcntl")
+def test_multi_host_topology_preserves_integrated_gpu_flag(monkeypatch):
+    from ignition.preparation import host_ranks
+
+    orin_nano = planning.Gpu(0, "Orin", "GPU-0000", 8 * GIB, 7 * GIB, (8, 7), integrated=True)
+    rtx5080 = planning.Gpu(0, "RTX 5080", "GPU-0000", 16 * GIB, 15 * GIB, (12, 0), integrated=False)
+    monkeypatch.setattr(host_ranks, "_rdma_devices", lambda: [])
+    monkeypatch.setattr(host_ranks.Path, "read_text", lambda path: "boot-id\n")
+    for gpu in (orin_nano, rtx5080):
+        restored = host_ranks.topology_gpu(host_ranks.local_topology(gpu), gpu.index)
+        assert restored == gpu
+    legacy = host_ranks.local_topology(orin_nano)
+    del legacy["gpu"]["integrated"]
+    assert host_ranks.topology_gpu(legacy, 0).integrated is False
+

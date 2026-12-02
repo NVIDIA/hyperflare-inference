@@ -128,7 +128,8 @@ def local_topology(gpu):
     return {"host": socket.gethostname(),
             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "gpu": {"name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
-                    "free_bytes": gpu.free_bytes, "capability": list(gpu.capability)},
+                    "free_bytes": gpu.free_bytes, "capability": list(gpu.capability),
+                    "integrated": gpu.integrated},
             "rdma": _rdma_devices()}
 
 
@@ -137,7 +138,7 @@ def topology_gpu(topology, index):
 
     gpu = topology["gpu"]
     return Gpu(index, gpu["name"], gpu["uuid"], gpu["total_bytes"], gpu["free_bytes"],
-               tuple(gpu["capability"]))
+               tuple(gpu["capability"]), integrated=bool(gpu.get("integrated", False)))
 
 
 def interface_of(address):

@@ -16,10 +16,36 @@ FORWARD_WORKER_BYTES = 32 << 30
 _HEADROOM_BYTES = 8 << 30
 # Kernel modules and temporary compiler objects retained by each tuning rank.
 _TUNING_GROWTH_BYTES = 1 << 30
+# Linux unified-memory SoCs with <= 16 GiB DRAM (e.g. 8-16 GiB Jetson Orin) use scaled host
+# budgets; > 16 GiB integrated hosts, Windows WDDM iGPUs, and discrete GPUs use the full budgets
+# above. On 8 GiB Orin Nano (7.37 GiB MemTotal), a spawned PyTorch+CUDA worker used 605 MiB RSS
+# (485 MiB torch import + 120 MiB CUDA context) and 1000 MiB VmHWM (930 MiB MemAvailable delta)
+# on a single-op Inductor compile.
+SMALL_INTEGRATED_MEMORY_BYTES = 16 << 30
+_SMALL_INTEGRATED_HEADROOM_BYTES = 128 << 20
+_SMALL_INTEGRATED_TUNING_GROWTH_BYTES = 128 << 20
+_SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 # Host memory a preparing process holds for each compiled forward it restores to warm and capture:
 # its generated module and kernel launchers. On GB10, both GLM TP2 ranks grew 3.47-3.50 GB (62 MiB
 # per forward) from KV allocation through loading 56 forwards, warmup and capturing 80 graphs.
 COMPILED_FORWARD_BYTES = 80 << 20
+
+
+def is_small_integrated_memory(total_bytes: int) -> bool:
+    """Whether a Linux integrated GPU's total DRAM falls in the <= 16 GiB small-SoC tier."""
+    # Windows WDDM reports ~50% of system RAM as GPU total, so a 32 GiB laptop can report <= 16 GiB.
+    return os.name != "nt" and total_bytes <= SMALL_INTEGRATED_MEMORY_BYTES
+
+
+def _integrated_tuning_budget(total_bytes: int) -> tuple[int, int, int]:
+    """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
+    if is_small_integrated_memory(total_bytes):
+        return (
+            _SMALL_INTEGRATED_HEADROOM_BYTES,
+            _SMALL_INTEGRATED_TUNING_GROWTH_BYTES,
+            _SMALL_INTEGRATED_WORKER_BYTES,
+        )
+    return (_HEADROOM_BYTES, _TUNING_GROWTH_BYTES, _WORKER_BYTES)
 
 
 def cpu_workers(requested=None, *, pools=1):
@@ -151,14 +177,16 @@ def candidate_scratch_limit(device, *, pools=1, headroom_bytes=0, pending_persis
     """Leave physical memory for tuning fixtures, modules, and pending plan storage."""
     import torch
 
-    available = device_memory_info(device)[0]
+    available, total = device_memory_info(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         if os.name == "nt":
             available = min(available, available_bytes())
-        available = (available - max(_HEADROOM_BYTES, headroom_bytes)) // pools
+        os_headroom, growth, _ = _integrated_tuning_budget(total)
+        available = (available - max(os_headroom, headroom_bytes)) // pools
     else:
+        growth = _TUNING_GROWTH_BYTES
         available -= headroom_bytes
-    return max(0, available - _TUNING_GROWTH_BYTES - pending_persistent_bytes)
+    return max(0, available - growth - pending_persistent_bytes)
 
 
 def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=None):
@@ -174,18 +202,19 @@ def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=Non
         if race_budget is not None:
             race = min(race, race_budget)
         return worker_limit(workers, pools=pools) if workers else 0, race
-    available = device_memory_info(device)[0]
+    available, total = device_memory_info(device)
     if os.name == "nt":
         available = min(available, available_bytes())
-    headroom = max(_HEADROOM_BYTES, headroom_bytes)
-    usable = (available - headroom) // pools - _TUNING_GROWTH_BYTES
+    os_headroom, growth, worker_bytes = _integrated_tuning_budget(total)
+    headroom = max(os_headroom, headroom_bytes)
+    usable = (available - headroom) // pools - growth
     if usable <= 0:
-        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * _TUNING_GROWTH_BYTES) >> 20} MiB "
+        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * growth) >> 20} MiB "
                           f"available shared memory; found {available >> 20} MiB")
     race = max(1, usable // 4)
     if race_budget is not None:
         race = min(race, race_budget)
-    return min(workers, (usable - race) // _WORKER_BYTES), race
+    return min(workers, (usable - race) // worker_bytes), race
 
 
 def release_page_cache(paths) -> None:
