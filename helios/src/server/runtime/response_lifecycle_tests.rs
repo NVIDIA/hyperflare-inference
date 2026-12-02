@@ -152,7 +152,7 @@ impl Responses {
                 row.producer
                     .as_ref()
                     .unwrap()
-                    .emit(GenerationEvent::Finished {
+                    .emit_finished(GenerationEvent::Finished {
                         prompt_tokens: 1,
                         generated_tokens: row.sent as u32,
                         reused_prompt_tokens: 0,
@@ -369,7 +369,7 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
             incoming.notify_admission(Ok(()));
             incoming.observe_token(1);
             incoming.emit_token(1);
-            incoming.emit(GenerationEvent::Finished {
+            incoming.emit_finished(GenerationEvent::Finished {
                 prompt_tokens: incoming.prompt.tokens.len(),
                 generated_tokens: 1,
                 reused_prompt_tokens: 0,

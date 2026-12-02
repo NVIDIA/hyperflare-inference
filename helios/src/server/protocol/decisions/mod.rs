@@ -835,17 +835,25 @@ async fn score(
     let mut usage = [0; 3];
     for prompt in prompts {
         let ids = prompt.logprob_token_ids.clone();
-        let mut generation = state.model.generate(prompt)?;
+        let mut generation = state
+            .model
+            .generate_for_output(vec![prompt], None)?
+            .remove(0);
         let mut scores = None;
         loop {
-            match generation
-                .events
-                .recv()
-                .await
-                .ok_or_else(|| generation.failure())?
-            {
+            let Some(event) = generation.events.recv().await else {
+                generation.fail_output();
+                return Err(generation.failure());
+            };
+            match event {
                 GenerationEvent::LogprobToken(value) if scores.is_none() => {
-                    scores = Some(probabilities(&ids, &value)?);
+                    match probabilities(&ids, &value) {
+                        Ok(score) => scores = Some(score),
+                        Err(error) => {
+                            generation.fail_output();
+                            return Err(error);
+                        }
+                    }
                 }
                 GenerationEvent::Finished {
                     prompt_tokens,
@@ -854,11 +862,13 @@ async fn score(
                     ..
                 } => {
                     if generated_tokens != 1 || scores.is_none() {
+                        generation.fail_output();
                         return Err(Error::execution(
                             ExecutionError::Completion,
                             "decision read must return exactly one scored token",
                         ));
                     }
+                    generation.complete_output();
                     usage[0] += prompt_tokens as u64;
                     usage[1] += reused_prompt_tokens;
                     usage[2] += u64::from(generated_tokens);
@@ -866,9 +876,11 @@ async fn score(
                     break;
                 }
                 GenerationEvent::AdmissionRejected(error) | GenerationEvent::Error(error) => {
+                    generation.fail_output();
                     return Err(error);
                 }
                 _ => {
+                    generation.fail_output();
                     return Err(Error::execution(
                         ExecutionError::Completion,
                         "unexpected decision scoring event",

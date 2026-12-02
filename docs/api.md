@@ -330,9 +330,9 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `draft_rounds` | Request rounds that offered at least one draft | `flare_draft_request_rounds_total` |
 | `active` | Model slots with a live request | `flare_active_requests` |
 | `pending` | Requests waiting in the model scheduler | `flare_pending_requests` |
-| `completed` | Requests whose generation completed successfully | `flare_requests_completed_total` |
+| `completed` | Served HTTP and Decisions requests whose generation and output validation completed successfully; direct in-process `ModelRuntime::generate*` callers count model-generation completion | `flare_requests_completed_total` |
 | `reasoning_budget_cuts` | Requests whose reasoning was closed by their hard token budget | `flare_reasoning_budget_cuts_total` |
-| `failed` | Requests failed by admission, execution, grammar, or output processing | `flare_requests_failed_total` |
+| `failed` | Requests failed by admission, execution, grammar, or output processing, including output-decoding rejections and terminal event-budget overflow | `flare_requests_failed_total` |
 | `replay_gpu_ns` | Sum of maximum rank-local CUDA durations of completed graphs, including readiness waits | `flare_replay_gpu_nanoseconds_total` |
 | `replay_readiness_wait_ns` | Exposed embedding readiness delay measured across ranks, for both RAM and disk delivery | `flare_replay_readiness_wait_nanoseconds_total` |
 | `replay_readiness_samples` | Completed graphs with prepared readiness timing outputs; zero for cores without them | `flare_replay_readiness_samples_total` |
@@ -348,6 +348,13 @@ without the `flare_` prefix, such as `input_decoded_images_total`.
 | `host_bytes_out` | Bytes copied from GPU checkpoints to the host store | `flare_host_cache_bytes_out_total` |
 | `host_bytes_in` | Bytes copied from the host store into GPU pages and rows | `flare_host_cache_bytes_in_total` |
 | `learned_drafter` | Boolean: the model has a learned drafter | none |
+
+Prometheus also exports `flare_requests_cancelled_total`, which counts queued,
+active, or unread served HTTP and Decisions requests cancelled or disconnected
+before output validation completes, and direct in-process
+`ModelRuntime::generate*` requests cancelled before model generation completes.
+Each request increments at most one of `flare_requests_completed_total`,
+`flare_requests_cancelled_total`, or `flare_requests_failed_total`.
 
 GPU checkpoint retention exports `flare_checkpoint_captures_total{role}` with
 `anchor`, `message`, and `endpoint` roles, and

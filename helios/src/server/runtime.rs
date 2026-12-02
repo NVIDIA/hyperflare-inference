@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -109,6 +109,106 @@ pub enum GenerationEvent {
     Error(Error),
 }
 
+const OUTCOME_PENDING: u8 = 0;
+const OUTCOME_GENERATED: u8 = 1;
+const OUTCOME_READER_DROPPED: u8 = 2;
+const OUTCOME_COMPLETED: u8 = 3;
+const OUTCOME_CANCELLED: u8 = 4;
+const OUTCOME_FAILED: u8 = 5;
+
+/// Atomic outcome state shared between the model worker (`Incoming`) and the
+/// response consumer (`Generation`). Each request increments at most one of
+/// `completed`, `cancelled`, or `failed` without decrementing counters.
+#[derive(Clone)]
+struct RequestOutcome {
+    state: Arc<AtomicU8>,
+    metrics: Arc<super::metrics::Metrics>,
+    /// When true, normal worker completion parks in `OUTCOME_GENERATED` until
+    /// the response consumer confirms output processing succeeded, rejects
+    /// output as failed, or drops the reader.
+    defer_completion: bool,
+}
+
+impl RequestOutcome {
+    fn new(metrics: Arc<super::metrics::Metrics>, defer_completion: bool) -> Self {
+        Self {
+            state: Arc::new(AtomicU8::new(OUTCOME_PENDING)),
+            metrics,
+            defer_completion,
+        }
+    }
+
+    fn transition<'a>(&'a self, next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>) {
+        let mut current = self.state.load(Ordering::Acquire);
+        while let Some((target, counter)) = next(current) {
+            match self.state.compare_exchange_weak(
+                current,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if let Some(counter) = counter {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn record_generated(&self) {
+        self.transition(|current| match current {
+            OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
+            OUTCOME_PENDING => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
+            OUTCOME_READER_DROPPED if self.defer_completion => {
+                Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
+            }
+            OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
+            _ => None,
+        });
+    }
+
+    fn record_completed(&self) {
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_GENERATED => {
+                Some((OUTCOME_COMPLETED, Some(&self.metrics.completed)))
+            }
+            _ => None,
+        });
+    }
+
+    fn record_cancelled(&self) {
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
+            }
+            _ => None,
+        });
+    }
+
+    fn record_failed(&self) {
+        self.transition(|current| match current {
+            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                Some((OUTCOME_FAILED, Some(&self.metrics.failed)))
+            }
+            _ => None,
+        });
+    }
+
+    fn on_reader_drop(&self) {
+        self.transition(|current| match current {
+            OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
+            // Deferred consumers explicitly call `complete_output()` on validated
+            // delivery; dropping in `OUTCOME_GENERATED` means the response was
+            // aborted or disconnected before validation.
+            OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled))),
+            _ => None,
+        });
+    }
+}
+
 pub struct Generation {
     pub events: async_mpsc::Receiver<GenerationEvent>,
     // Finished responses still consume host admission capacity until their reader
@@ -119,6 +219,7 @@ pub struct Generation {
     first_token: oneshot::Receiver<Result<()>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
+    outcome: RequestOutcome,
     pub(super) enqueue_ns: Option<u64>,
 }
 
@@ -158,6 +259,17 @@ impl Generation {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    pub(super) fn complete_output(&self) {
+        self.outcome.record_completed();
+    }
+
+    pub(super) fn fail_output(&self) {
+        // Record failure before signalling cancellation so the worker cannot
+        // classify the aborted request as cancelled.
+        self.outcome.record_failed();
+        self.cancel();
+    }
+
     pub(super) async fn wait_for_first_token(&mut self) -> Result<()> {
         (&mut self.first_token)
             .await
@@ -179,6 +291,7 @@ impl Generation {
 }
 impl Drop for Generation {
     fn drop(&mut self) {
+        self.outcome.on_reader_drop();
         self.cancel();
     }
 }
@@ -193,6 +306,7 @@ struct Incoming {
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<()>>>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
+    outcome: RequestOutcome,
     metrics: Arc<super::metrics::Metrics>,
     observation: Option<bool>,
     /// Consult the host prefix store at admission; cleared after a failed restore.
@@ -421,6 +535,7 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
             generated_tokens: carried.generated_tokens,
@@ -447,17 +562,57 @@ impl Incoming {
     fn reject_admission(&self, error: Error) {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
+    fn record_cancelled(&self) {
+        self.outcome.record_cancelled();
+    }
+    fn emit_finished(&self, event: GenerationEvent) {
+        if self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        match self.events.try_reserve() {
+            Ok(permit) => {
+                // Record worker completion after reserving the channel slot so
+                // an event-budget overflow fails instead of marking completed,
+                // and before sending so the consumer observes the settled state.
+                self.outcome.record_generated();
+                permit.send(event);
+            }
+            Err(async_mpsc::error::TrySendError::Closed(())) => {
+                self.cancelled.store(true, Ordering::Release);
+                // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
+                // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
+                self.outcome.record_generated();
+            }
+            Err(async_mpsc::error::TrySendError::Full(())) => {
+                self.event_budget_exceeded();
+            }
+        }
+    }
+    fn event_budget_exceeded(&self) {
+        // Admission budgets the complete response, so a full queue is a
+        // producer invariant violation, not a slow or disconnected reader.
+        self.fail(Error::execution(
+            ExecutionError::Completion,
+            "generation exceeded its output event budget",
+        ));
+        self.cancelled.store(true, Ordering::Release);
+    }
     fn finish_error(&self, error: Error, event: fn(Error) -> GenerationEvent) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if failure.is_some() {
             return;
         }
         *failure = Some(error.clone());
+        self.outcome.record_failed();
         self.notify_admission(Err(error.clone()));
         if let Some(sender) = self.first_token.take() {
             let _ = sender.send(Err(error.clone()));
         }
-        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.try_send(event(error));
     }
     #[cfg(test)]
@@ -491,13 +646,7 @@ impl Incoming {
                 self.cancelled.store(true, Ordering::Release);
             }
             Err(async_mpsc::error::TrySendError::Full(_)) => {
-                // Admission budgets the complete response, so a full queue is a
-                // producer invariant violation, not a slow or disconnected reader.
-                self.fail(Error::execution(
-                    ExecutionError::Completion,
-                    "generation exceeded its output event budget",
-                ));
-                self.cancelled.store(true, Ordering::Release);
+                self.event_budget_exceeded();
             }
         }
     }
@@ -995,27 +1144,33 @@ impl ModelRuntime {
         self.enqueue(prompt, None)
     }
 
+    #[cfg(test)]
     pub(super) fn generate_observed(&self, prompt: Prompt, timestamps: bool) -> Result<Generation> {
         self.enqueue(prompt, Some(timestamps))
     }
 
     fn enqueue(&self, prompt: Prompt, observation: Option<bool>) -> Result<Generation> {
-        self.enqueue_many(vec![prompt], observation)
+        self.enqueue_many(vec![prompt], observation, false)
             .map(|mut group| group.remove(0))
     }
 
     pub fn generate_many(&self, prompts: Vec<Prompt>) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, None)
+        self.enqueue_many(prompts, None, false)
     }
 
-    pub(super) fn generate_many_observed(&self, prompts: Vec<Prompt>, timestamps: bool) -> Result<Vec<Generation>> {
-        self.enqueue_many(prompts, Some(timestamps))
+    pub(super) fn generate_for_output(
+        &self,
+        prompts: Vec<Prompt>,
+        observation: Option<bool>,
+    ) -> Result<Vec<Generation>> {
+        self.enqueue_many(prompts, observation, true)
     }
 
     fn enqueue_many(
         &self,
         prompts: Vec<Prompt>,
         observation: Option<bool>,
+        defer_completion: bool,
     ) -> Result<Vec<Generation>> {
         if !self.healthy() {
             return Err(Error::admission(
@@ -1064,6 +1219,7 @@ impl ModelRuntime {
             let (first_token, first_token_ready) = oneshot::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
+            let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -1076,6 +1232,7 @@ impl ModelRuntime {
                 first_token: std::cell::Cell::new(Some(first_token)),
                 cancelled: cancelled.clone(),
                 failure: failure.clone(),
+                outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation,
                 host_lookup: true,
@@ -1100,6 +1257,7 @@ impl ModelRuntime {
                 first_token: first_token_ready,
                 cancelled,
                 failure,
+                outcome,
                 enqueue_ns,
             });
         }
@@ -1507,7 +1665,7 @@ impl<'a> Worker<'a> {
         self.pending.retain(|request| {
             let cancelled = request.cancelled.load(Ordering::Acquire);
             if cancelled {
-                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                request.record_cancelled();
                 progress = true;
             }
             !cancelled
@@ -1528,7 +1686,6 @@ impl<'a> Worker<'a> {
             let cancelled = incoming.cancelled.load(Ordering::Acquire);
             if cancelled {
                 incoming.finish_cancelled(parked.carried);
-                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 progress = true;
             }
             !cancelled
@@ -1547,7 +1704,6 @@ impl<'a> Worker<'a> {
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
-                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 progress = true;
             }
         }
@@ -1597,8 +1753,9 @@ impl<'a> Worker<'a> {
             if incoming.cancelled.load(Ordering::Acquire) {
                 if let Some(parked) = &parked {
                     incoming.finish_cancelled(parked.carried);
+                } else {
+                    incoming.record_cancelled();
                 }
-                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
@@ -2190,12 +2347,11 @@ impl<'a> Worker<'a> {
                         .published_output(token.request, completion.fence)?;
                 }
                 if stop {
-                    self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     request
                         .incoming
-                        .emit(GenerationEvent::Finished {
+                        .emit_finished(GenerationEvent::Finished {
                             prompt_tokens: request
                                 .carried
                                 .prompt_tokens
@@ -2477,7 +2633,6 @@ impl<'a> Worker<'a> {
                         } else {
                             false
                         } || budget_stop;
-                        self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -2493,7 +2648,7 @@ impl<'a> Worker<'a> {
                         let reason = if user_stop || eos { "stop" } else { "length" };
                         request
                             .incoming
-                            .emit(GenerationEvent::Finished {
+                            .emit_finished(GenerationEvent::Finished {
                                 prompt_tokens: request
                                     .carried
                                     .prompt_tokens
@@ -3855,6 +4010,8 @@ mod tests {
         let (first_token, first_token_ready) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+        let outcome = RequestOutcome::new(metrics.clone(), false);
         let incoming = Incoming {
             _capacity: None,
             arrival_ns: super::super::observation::monotonic_ns(),
@@ -3888,7 +4045,8 @@ mod tests {
             first_token: std::cell::Cell::new(Some(first_token)),
             cancelled: cancelled.clone(),
             failure: failure.clone(),
-            metrics: Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16)),
+            outcome: outcome.clone(),
+            metrics,
             observation: None,
             host_lookup: true,
             readmitted: false,
@@ -3912,6 +4070,7 @@ mod tests {
                 first_token: first_token_ready,
                 cancelled,
                 failure,
+                outcome,
                 enqueue_ns: None,
             },
         )
@@ -4517,6 +4676,187 @@ mod tests {
             generation.failure(),
             Error::Execution(ExecutionError::Completion(_))
         ));
+    }
+
+    #[test]
+    fn outcome_terminal_budget_overflow_and_deferred_drop_orderings() {
+        let finished_event = || GenerationEvent::Finished {
+            prompt_tokens: 1,
+            generated_tokens: 2,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        };
+
+        // Event-budget overflow during token emission or terminal `Finished`
+        // emission must record `failed` (never `completed` or `cancelled`) for
+        // both direct (`defer_completion = false`) and deferred (`true`) streams.
+        for defer_completion in [false, true] {
+            // Overflow on the terminal `Finished` event itself.
+            let (mut incoming, mut generation) = stream(2);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), defer_completion);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.emit_token(1);
+            incoming.emit_token(2);
+            incoming.emit_finished(finished_event());
+            assert!(incoming.cancelled.load(Ordering::Acquire));
+            incoming.record_cancelled();
+            assert_eq!(
+                generation.failure().to_string(),
+                "generation exceeded its output event budget"
+            );
+            assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 1);
+            assert_eq!(incoming.metrics.completed.load(Ordering::Relaxed), 0);
+            assert_eq!(incoming.metrics.cancelled.load(Ordering::Relaxed), 0);
+            // Draining buffered tokens and dropping `generation` must not double-count.
+            assert!(matches!(generation.events.try_recv(), Ok(GenerationEvent::Token(1))));
+            assert!(matches!(generation.events.try_recv(), Ok(GenerationEvent::Token(2))));
+            assert!(generation.events.try_recv().is_err());
+            drop(generation);
+            assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 1);
+            assert_eq!(incoming.metrics.completed.load(Ordering::Relaxed), 0);
+            assert_eq!(incoming.metrics.cancelled.load(Ordering::Relaxed), 0);
+
+            // Overflow on a trailing stop token just before `emit_finished` must
+            // suppress the terminal `Finished` event even if space later opens.
+            let (mut incoming, mut generation) = stream(1);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), defer_completion);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.emit_token(1);
+            incoming.emit_token(2);
+            assert!(matches!(generation.events.try_recv(), Ok(GenerationEvent::Token(1))));
+            incoming.emit_finished(finished_event());
+            assert!(generation.events.try_recv().is_err());
+            assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 1);
+            assert_eq!(incoming.metrics.completed.load(Ordering::Relaxed), 0);
+            assert_eq!(incoming.metrics.cancelled.load(Ordering::Relaxed), 0);
+        }
+
+        // Deferred reader drop without output validation settles as `cancelled`
+        // regardless of whether the drop precedes or follows worker completion.
+        for drop_first in [false, true] {
+            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+            let outcome = RequestOutcome::new(metrics.clone(), true);
+            if drop_first {
+                outcome.on_reader_drop();
+                outcome.record_generated();
+            } else {
+                outcome.record_generated();
+                outcome.on_reader_drop();
+            }
+            assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.completed.load(Ordering::Relaxed), 0);
+            assert_eq!(metrics.failed.load(Ordering::Relaxed), 0);
+        }
+
+        // Direct callers (`defer_completion = false`) still count worker
+        // completion as `completed` even if the reader dropped concurrently.
+        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+        let outcome = RequestOutcome::new(metrics.clone(), false);
+        outcome.on_reader_drop();
+        outcome.record_generated();
+        assert_eq!(metrics.completed.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.failed.load(Ordering::Relaxed), 0);
+
+        // Output failure settles as `failed` whether it runs before or after worker
+        // completion, and blocks any subsequent worker cancellation or completion.
+        for generated_first in [false, true] {
+            let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+            let outcome = RequestOutcome::new(metrics.clone(), true);
+            if generated_first {
+                outcome.record_generated();
+            }
+            outcome.record_failed();
+            outcome.record_generated();
+            outcome.record_cancelled();
+            outcome.record_completed();
+            outcome.on_reader_drop();
+            assert_eq!(metrics.failed.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.completed.load(Ordering::Relaxed), 0);
+            assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn outcome_concurrent_worker_and_consumer_transitions_record_exactly_one_metric() {
+        use std::sync::Barrier;
+
+        #[derive(Clone, Copy)]
+        enum WorkerOp {
+            Generated,
+            Cancelled,
+            Failed,
+        }
+        #[derive(Clone, Copy)]
+        enum ConsumerOp {
+            Complete,
+            Fail,
+            Drop,
+        }
+
+        let worker_ops = [WorkerOp::Generated, WorkerOp::Cancelled, WorkerOp::Failed];
+        let consumer_ops = [ConsumerOp::Complete, ConsumerOp::Fail, ConsumerOp::Drop];
+
+        for defer_completion in [false, true] {
+            for &w_op in &worker_ops {
+                for &c_op in &consumer_ops {
+                    for _ in 0..128 {
+                        let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
+                        let outcome = RequestOutcome::new(metrics.clone(), defer_completion);
+                        let barrier = Barrier::new(2);
+                        std::thread::scope(|scope| {
+                            let worker_outcome = outcome.clone();
+                            let b1 = &barrier;
+                            scope.spawn(move || {
+                                b1.wait();
+                                match w_op {
+                                    WorkerOp::Generated => worker_outcome.record_generated(),
+                                    WorkerOp::Cancelled => worker_outcome.record_cancelled(),
+                                    WorkerOp::Failed => worker_outcome.record_failed(),
+                                }
+                            });
+                            let consumer_outcome = outcome.clone();
+                            let b2 = &barrier;
+                            scope.spawn(move || {
+                                b2.wait();
+                                match c_op {
+                                    ConsumerOp::Complete => consumer_outcome.record_completed(),
+                                    ConsumerOp::Fail => consumer_outcome.record_failed(),
+                                    ConsumerOp::Drop => consumer_outcome.on_reader_drop(),
+                                }
+                            });
+                        });
+                        let counts = (
+                            metrics.completed.load(Ordering::Relaxed),
+                            metrics.cancelled.load(Ordering::Relaxed),
+                            metrics.failed.load(Ordering::Relaxed),
+                        );
+                        assert_eq!(
+                            counts.0 + counts.1 + counts.2,
+                            1,
+                            "expected exactly one counter increment for defer={defer_completion}, counts={counts:?}"
+                        );
+                        if defer_completion {
+                            if matches!((w_op, c_op), (WorkerOp::Generated, ConsumerOp::Drop)) {
+                                assert_eq!(counts, (0, 1, 0));
+                            }
+                            if matches!((w_op, c_op), (WorkerOp::Generated, ConsumerOp::Fail)) {
+                                assert_eq!(counts, (0, 0, 1));
+                            }
+                            if matches!((w_op, c_op), (WorkerOp::Generated, ConsumerOp::Complete)) {
+                                assert_eq!(counts, (1, 0, 0));
+                            }
+                        } else if matches!((w_op, c_op), (WorkerOp::Generated, ConsumerOp::Drop)) {
+                            assert_eq!(counts, (1, 0, 0));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

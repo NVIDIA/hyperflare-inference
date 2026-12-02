@@ -88,7 +88,7 @@ pub struct Snapshot {
     pub active: u64,
     /// Requests waiting inside the model scheduler, excluding its ingress channel.
     pub pending: u64,
-    /// Requests whose generation completed successfully.
+    /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
     pub completed: u64,
     /// Requests whose reasoning was closed by their hard token budget.
     pub reasoning_budget_cuts: u64,
@@ -1096,7 +1096,7 @@ impl Metrics {
             ),
             (
                 "requests_completed_total",
-                "Requests whose model generation completed successfully, including explicit token stops.",
+                "Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.",
                 &self.completed,
             ),
             (
@@ -1106,7 +1106,7 @@ impl Metrics {
             ),
             (
                 "requests_cancelled_total",
-                "Queued or active model requests cancelled before completion.",
+                "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
                 &self.cancelled,
             ),
             (

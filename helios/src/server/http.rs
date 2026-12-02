@@ -341,15 +341,10 @@ pub(super) async fn generate(
     );
     let submitted = if prompts.is_empty() {
         Ok(vec![])
-    } else if continuous_usage {
-        state.model.generate_many_observed(prompts, observation.timestamps)
-    } else if observation.token_ids && size == 1 {
-        state
-            .model
-            .generate_observed(prompts.remove(0), observation.timestamps)
-            .map(|g| vec![g])
     } else {
-        state.model.generate_many(prompts)
+        let observation = (continuous_usage || (observation.token_ids && size == 1))
+            .then_some(observation.timestamps);
+        state.model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
         Ok(g) => g,
@@ -421,6 +416,8 @@ pub(super) async fn generate(
             if let Some(generation) = generations[0].as_mut()
                 && let Err(error) = generation.wait_for_first_token().await
             {
+                decoders[0].abort(crate::output::Termination::ExecutionError);
+                generation.fail_output();
                 let frame = encoder.failure(&error);
                 yield Delivery::Failed(error, frame);
                 return;
@@ -441,6 +438,10 @@ pub(super) async fn generate(
                         }
                     }
                     Err(e) => {
+                        decoders[i].abort(crate::output::Termination::ExecutionError);
+                        if let Some(generation) = &generations[i] {
+                            generation.fail_output();
+                        }
                         let frame = encoder.failure(&e);
                         yield Delivery::Failed(e, frame);
                         return;
@@ -456,6 +457,7 @@ pub(super) async fn generate(
                     }
                 }
                 Err(e) => {
+                    decoders[i].abort(crate::output::Termination::ExecutionError);
                     let frame = encoder.failure(&e);
                     yield Delivery::Failed(e, frame);
                     return;
@@ -570,7 +572,12 @@ pub(super) async fn generate(
                             frames.extend(final_frames);
                             Ok(frames)
                         });
-                    generations[index] = None;
+                    if let Some(generation) = generations[index].take() {
+                        match &result {
+                            Ok(_) => generation.complete_output(),
+                            Err(_) => generation.fail_output(),
+                        }
+                    }
                     result
                 }
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
@@ -587,6 +594,10 @@ pub(super) async fn generate(
                     }
                 }
                 Err(e) => {
+                    decoders[index].abort(crate::output::Termination::ExecutionError);
+                    if let Some(generation) = &generations[index] {
+                        generation.fail_output();
+                    }
                     let frame = encoder.failure(&e);
                     yield Delivery::Failed(e, frame);
                     return;
