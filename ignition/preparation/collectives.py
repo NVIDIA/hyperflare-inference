@@ -77,10 +77,23 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
-    # Each host uses the GID index native serving discovers for it.
+    # Each host uses the HCAs and per-device GID indices native serving discovers for it. Pass
+    # aligned `hca_names` and `gid_indices` when the pinned b12x RoCE runtime supports them
+    # (local-inference-lab/flashinfer#209), otherwise fall back to the first device's `gid_index`.
+    import inspect
+
+    gid_kwargs: dict[str, object]
+    if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
+        devices = flare_heliopause.roce_devices()
+        gid_kwargs = {
+            "hca_names": [name for name, _ in devices],
+            "gid_indices": [gid for _, gid in devices],
+        }
+    else:
+        gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
-                             gid_index=flare_heliopause.roce_gid_index(),
+                             **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))
     if core_storage is not None:
