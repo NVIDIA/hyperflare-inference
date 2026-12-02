@@ -7,6 +7,7 @@
 import multiprocessing
 import os
 import tempfile
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,84 @@ _WORKER_DEVICE_BYTES = 2 << 30
 # A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
 _DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
 _DEFAULT_MAX_WORKERS = 8
+_LOGIND_REMOVE_IPC_WARNED = False
+
+
+def _parse_logind_remove_ipc(paths: list[Path]) -> bool:
+    """Return effective systemd-logind RemoveIPC setting (defaults to True when unset)."""
+    remove_ipc = True
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        in_login = False
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_login = line[1:-1].strip().lower() == "login"
+                continue
+            if not in_login or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip().lower() != "removeipc":
+                continue
+            val = value.strip().lower()
+            if val in ("no", "false", "0", "off"):
+                remove_ipc = False
+            elif val in ("yes", "true", "1", "on"):
+                remove_ipc = True
+    return remove_ipc
+
+
+def _systemd_logind_remove_ipc_risk(
+    *,
+    systemd_run_dir: Path = Path("/run/systemd/system"),
+    logind_conf: Path = Path("/etc/systemd/logind.conf"),
+    logind_conf_dir: Path = Path("/etc/systemd/logind.conf.d"),
+    linger_dir: Path = Path("/var/lib/systemd/linger"),
+    euid: int | None = None,
+    username: str | None = None,
+) -> str | None:
+    """Return a warning message if systemd-logind may delete /dev/shm POSIX semaphores on SSH logout."""
+    if os.name != "posix" or not systemd_run_dir.exists():
+        return None
+    uid = os.geteuid() if euid is None else euid
+    if uid < 1000:
+        return None
+    conf_paths = [logind_conf]
+    if logind_conf_dir.is_dir():
+        conf_paths.extend(sorted(logind_conf_dir.glob("*.conf")))
+    if not _parse_logind_remove_ipc(conf_paths):
+        return None
+    if username is None:
+        try:
+            import pwd
+
+            username = pwd.getpwuid(uid).pw_name
+        except Exception:
+            return None
+    if (linger_dir / username).exists():
+        return None
+    return (
+        f"systemd-logind has RemoveIPC=yes and linger disabled for user {username!r}; "
+        f"disconnecting an SSH session during export will remove /dev/shm/sem.mp-* POSIX "
+        f"semaphores and crash compiler workers (SemLock FileNotFoundError). "
+        f"Enable lingering with `sudo loginctl enable-linger {username}` or set "
+        f"`RemoveIPC=no` in /etc/systemd/logind.conf."
+    )
+
+
+def _warn_if_logind_remove_ipc() -> None:
+    global _LOGIND_REMOVE_IPC_WARNED
+    if _LOGIND_REMOVE_IPC_WARNED:
+        return
+    _LOGIND_REMOVE_IPC_WARNED = True
+    message = _systemd_logind_remove_ipc_risk()
+    if message is not None:
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
 
 
 @dataclass(frozen=True)
@@ -153,6 +232,7 @@ class CompilePool:
             if os.name == "nt":
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
+                _warn_if_logind_remove_ipc()
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
                                 torch.get_num_threads(), torch.is_grad_enabled())
