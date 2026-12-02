@@ -664,9 +664,14 @@ parsing. Tagged parameters, as in GLM, retain malformed JSON values as strings.
 DeepSeek retains the original text of a `string="false"` parameter that cannot
 be decoded inside the argument object. Invalid JSON in a whole argument document
 or a typed XTML value fails parsing. Required mode needs at least one declared
-tool, adds an instruction to call a tool to the prompt, and validates that
-generation produced at least one
-completed call to a declared tool. Sampling is unchanged; no calls are fabricated
+tool. Jinja-template and TMLv0 prompt encoders add a system instruction to call
+a tool to the prompt. The native DeepSeek V4 and V4.1 prompt encoders add none:
+in thinking mode they render required mode identically to `"auto"` so reasoning
+starts in `<think>`, and in non-thinking mode their template opens the DSML
+tool-call block at the end of the prompt so generation starts inside the
+tool-call envelope. In all modes, including DeepSeek thinking mode, completion
+validates that generation produced at least one completed call to a declared
+tool. Sampling is unchanged; no calls are fabricated
 and no retries are attempted. Missing calls, including output truncated before a
 complete call, produce HTTP 500 for buffered requests or a terminal error event
 for streams. A required-mode stream may deliver partial text before that error, but does not

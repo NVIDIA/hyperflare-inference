@@ -1724,8 +1724,11 @@ While device grammar masking is active (outside open reasoning, including prose
 and tool calls), the request uses MTP width one and the
 [native replay loop](#native-replay-loop) keeps one step in flight for any
 decode batch containing it.
-`tool_choice=required` adds a prompt instruction and requires a completed call
-to a declared tool. Without a grammar it uses ordinary sampling. Named tool
+`tool_choice=required` requires a completed call to a declared tool;
+Jinja-template and TMLv0 prompt encoders also add a system prompt instruction,
+while native DeepSeek V4 and V4.1 encoders do not (see the
+[API contracts](api.md#conversation-and-tool-semantics)). Without a grammar it
+uses ordinary sampling. Named tool
 selection filters the definitions to that tool; it does not by itself enable a
 grammar. The encoder requires a completed call to the selected tool and rejects
 other tool names. It omits ordinary answer text but preserves reasoning and arguments.
