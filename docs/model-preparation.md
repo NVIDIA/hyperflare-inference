@@ -247,9 +247,9 @@ Linux cgroup-v2 memory limits also constrain the available RAM used for admissio
 On Linux hosts running `systemd-logind` with its default `RemoveIPC=yes` setting,
 enable lingering for the non-root user running unattended or systemd-managed
 exports (`sudo loginctl enable-linger "$USER"`) or configure `RemoveIPC=no` in
-`/etc/systemd/logind.conf`. Otherwise, disconnecting the last interactive SSH
-session for that user deletes `/dev/shm/sem.mp-*` POSIX semaphores while
-`CompilePool` or `b12x` workers are active, failing export mid-run with
+`/etc/systemd/logind.conf`. Otherwise, ending the user's last login session
+(for example, disconnecting SSH) deletes `/dev/shm/sem.mp-*` POSIX semaphores
+while `CompilePool` or `b12x` workers are active, failing export mid-run with
 `FileNotFoundError` inside `SemLock._rebuild`.
 
 On integrated GPUs, kernel tuning is divided into memory-bounded jobs. The
