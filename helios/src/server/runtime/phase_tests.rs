@@ -8434,3 +8434,330 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
     assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
 }
+
+#[tokio::test]
+async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envelopes() {
+    use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    let make_state = |with_images: bool, context_hint: &str| {
+        let mut fixture = Fixture::with_template(
+            b"{% mark %}{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}a{% endif %}{% endfor %}{% endif %}{% endfor %}",
+            &["<eos>"],
+            &[],
+        );
+        fixture.config.limits.max_sequence_tokens = 8;
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.images = with_images.then(|| {
+                Arc::new(
+                    ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default())
+                        .unwrap(),
+                )
+            });
+            s.max_body_bytes = 4096;
+            s.context_hint = context_hint.to_owned();
+        }
+        (state, receiver)
+    };
+
+    async fn send_raw(
+        state: Arc<super::super::HttpState>,
+        path: &str,
+        encoding: Option<&str>,
+        payload: String,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if path.starts_with("/v1/messages") {
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(encoding) = encoding {
+            builder = builder.header("content-encoding", encoding);
+        }
+        let request = builder.body(axum::body::Body::from(payload)).unwrap();
+        let response = super::super::http::generate(
+            axum::extract::State(state),
+            axum::Extension(ingress),
+            request,
+        )
+        .await;
+        let status = response.status();
+        assert!(
+            response.headers().get("x-request-id").is_none(),
+            "{path} preparation failure should not set x-request-id"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    let assert_envelope = |path: &str, body: &Value, expected_type: &str, expected_code: &str| {
+        assert_eq!(body["error"]["type"], expected_type, "{path}: {body}");
+        assert!(
+            body["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{path}: {body}"
+        );
+        if path.starts_with("/v1/messages") {
+            assert_eq!(body["type"], "error", "{path}: {body}");
+            assert!(body["error"].get("code").is_none(), "{path}: {body}");
+            assert!(body["error"].get("param").is_none(), "{path}: {body}");
+        } else {
+            assert_eq!(body["error"]["code"], expected_code, "{path}: {body}");
+            assert_eq!(
+                body["error"].get("param"),
+                Some(&Value::Null),
+                "{path}: {body}"
+            );
+        }
+    };
+
+    // 1. context_length_exceeded across all protocols (including count_tokens and stream=true),
+    // preserving context_hint in the rendered message.
+    for stream in [false, true] {
+        for (path, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/completions",
+                json!({"prompt": "a", "max_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/responses",
+                json!({"input": "a", "max_output_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/messages",
+                json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 32, "stream": stream}),
+            ),
+        ] {
+            let (state, receiver) = make_state(false, "increase --max-context");
+            let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} stream={stream}");
+            assert_envelope(path, &body, "invalid_request_error", "context_length_exceeded");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("increase --max-context"),
+                "{path}: {body}"
+            );
+            assert!(receiver.try_recv().is_err(), "{path}");
+        }
+    }
+    {
+        let (state, receiver) = make_state(false, "increase --max-context");
+        let (status, body) = send_raw(
+            state,
+            "/v1/messages/count_tokens",
+            None,
+            json!({"messages": [{"role": "user", "content": "a a a a a a a a a a"}]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_envelope(
+            "/v1/messages/count_tokens",
+            &body,
+            "invalid_request_error",
+            "context_length_exceeded",
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("increase --max-context"),
+            "{body}"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // 2. unsupported_feature from both protocol::decode and prepare_validated_inference
+    // (image input on a text-only runtime).
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "a"}], "logit_bias": {"0": 1}}),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "a", "suffix": "b"}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": "a", "store": true}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 4, "logprobs": true}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}], "max_tokens": 4}),
+        ),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "unsupported_feature");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 3. invalid_grammar across response/output schema compilation, strict tool schema validation,
+    // and custom tool grammar compilation.
+    let invalid_schema = json!({"type": "not-a-valid-json-schema-type"});
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "bad", "schema": invalid_schema}}
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "prompt": "a",
+                "response_format": {"type": "json_schema", "schema": invalid_schema}
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "input": "a",
+                "text": {"format": {"type": "json_schema", "schema": invalid_schema}}
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 4,
+                "output_config": {"format": {"type": "json_schema", "schema": invalid_schema}}
+            }),
+        ),
+        // compile_strict_validators path (strict tool schema without additionalProperties: false)
+        (
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "tools": [{"type": "function", "function": {"name": "lookup", "strict": true, "parameters": {"type": "object"}}}]
+            }),
+        ),
+        // compile_text path (invalid regex custom tool grammar on Responses)
+        (
+            "/v1/responses",
+            json!({
+                "input": "a",
+                "tools": [{"type": "custom", "name": "sql", "format": {"type": "grammar", "syntax": "regex", "definition": "["}}]
+            }),
+        ),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_grammar");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 4. invalid_image on a vision-enabled runtime (invalid base64 and corrupt PNG bytes).
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,not-valid-base64!!!"}}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}], "max_tokens": 4}),
+        ),
+    ] {
+        let (state, receiver) = make_state(true, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_image");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 4b. General invalid-request 400s (both AdmissionError::Invalid and untyped checks)
+    // emit HTTP 400 with invalid_request_error.
+    for payload in [
+        json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "stop": ["a", "b", "c", "d", "e"]
+        }),
+        json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 0
+        }),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(
+            state,
+            "/v1/chat/completions",
+            None,
+            payload.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_envelope(
+            "/v1/chat/completions",
+            &body,
+            "invalid_request_error",
+            "invalid_request_error",
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // 5. Non-typed HTTP validation errors return their status-derived error codes.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "{".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "{}".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, Some("unknown"), "{}".into()).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "x".repeat(4200)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+        assert_envelope(path, &body, "request_too_large", "request_too_large");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+}

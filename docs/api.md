@@ -254,9 +254,12 @@ over `max_body_bytes` returns 413 (`request_too_large`); an unknown
 `Content-Encoding` returns 415; exhausted HTTP admission slots return 429
 (`rate_limit_error`); and a full model request queue, paused admission, or an
 unavailable runtime return 503. Execution and output-validation failures
-return 500. 5xx errors use `server_error`, or `api_error` on Messages.
-Responses for requests that reach model submission carry an `x-request-id`
-header.
+return 500. 5xx errors use `server_error`, or `api_error` on Messages. On Chat
+Completions, Completions, and Responses, typed HTTP 400 rejections set
+`error.code` to `context_length_exceeded`, `unsupported_feature`,
+`invalid_grammar`, or `invalid_image` while keeping `error.type` as
+`invalid_request_error`. Responses for requests that reach model submission
+carry an `x-request-id` header.
 
 Streaming requests return HTTP 200 and SSE headers after frontend validation and
 bounded enqueue, without waiting for GPU admission or prefill. Admission failures
