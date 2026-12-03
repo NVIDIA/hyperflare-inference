@@ -695,14 +695,13 @@ impl ModelRuntime {
                 let mut executor = match unsafe { RankExecutor::new(manifest, peers) } {
                     Ok(executor) => executor,
                     Err(error) => {
-                        if let Some(mut store) = store {
-                            let _ = store.close();
-                        }
-                        let _ = ready_tx.send(Err(error.clone()));
-                        return Shutdown {
+                        let mut shutdown = Shutdown {
                             drained: true,
-                            error: Some(error),
+                            error: Some(error.clone()),
                         };
+                        let _ = ready_tx.send(Err(error));
+                        close_store(store, &mut shutdown);
+                        return shutdown;
                     }
                 };
                 let mut scheduler = match crate::model::scheduler_capabilities_with_manifest(
@@ -714,13 +713,7 @@ impl ModelRuntime {
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         let mut shutdown = executor.close();
-                        if shutdown.drained {
-                            if let Some(mut store) = store {
-                                let _ = store.close();
-                            }
-                        } else if let Some(store) = store {
-                            std::mem::forget(store);
-                        }
+                        close_store(store, &mut shutdown);
                         shutdown.error = Some(error);
                         return shutdown;
                     }
@@ -784,13 +777,7 @@ impl ModelRuntime {
                 {
                     let _ = ready_tx.send(Err(error.clone()));
                     let mut shutdown = executor.close();
-                    if shutdown.drained {
-                        if let Some(mut store) = store {
-                            let _ = store.close();
-                        }
-                    } else if let Some(store) = store {
-                        std::mem::forget(store);
-                    }
+                    close_store(store, &mut shutdown);
                     shutdown.error = Some(error);
                     return shutdown;
                 }
@@ -1147,6 +1134,28 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
+    let Some(store) = store else {
+        return;
+    };
+    // Retain registered slabs if either drain fails, including an unwind
+    // inside the store's close operation.
+    let mut store = std::mem::ManuallyDrop::new(store);
+    if !shutdown.drained {
+        return;
+    }
+    shutdown.drained = false;
+    match store.close() {
+        Ok(()) => {
+            shutdown.drained = true;
+            drop(std::mem::ManuallyDrop::into_inner(store));
+        }
+        Err(error) => {
+            shutdown.error.get_or_insert(error.into());
+        }
+    }
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1342,25 +1351,7 @@ impl<'a> Worker<'a> {
     }
 
     fn close_store(&mut self, shutdown: &mut Shutdown) {
-        let Some(store) = self.store.take() else {
-            return;
-        };
-        // Retain registered slabs if either drain fails, including an unwind
-        // inside the store's close operation.
-        let mut store = std::mem::ManuallyDrop::new(store);
-        if !shutdown.drained {
-            return;
-        }
-        shutdown.drained = false;
-        match store.close() {
-            Ok(()) => {
-                shutdown.drained = true;
-                drop(std::mem::ManuallyDrop::into_inner(store));
-            }
-            Err(error) => {
-                shutdown.error.get_or_insert(error.into());
-            }
-        }
+        close_store(self.store.take(), shutdown);
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
