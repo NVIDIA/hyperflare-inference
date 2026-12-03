@@ -744,6 +744,7 @@ mod binding_tests {
             }
             assert!(module.hasattr("GraphExecutor").unwrap());
             assert!(module.hasattr("current_context").unwrap());
+            assert!(module.hasattr("roce_devices").unwrap());
             assert_eq!(
                 module.hasattr("Server").unwrap(),
                 cfg!(all(feature = "server", feature = "qualification"))
