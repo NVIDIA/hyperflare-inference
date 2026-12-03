@@ -481,12 +481,28 @@ fn solve_small_spd(a: &[[f64; 3]; 3], b: &[f64; 3], idx: &[usize]) -> Option<[f6
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ObservationState {
+    /// No valid observation in the current freshness epoch.
+    #[default]
+    Unmeasured,
+    /// One observation in the current freshness epoch; eligible for early staleness if a
+    /// confirmed warm sibling in the same batch is substantially faster.
+    SingleSample,
+    /// Single-sample observation marked stale after a warm sibling contradicted it,
+    /// keeping its measured cost for ranking until funded refresh re-measures it.
+    StaleSingleSample,
+    /// Confirmed by repeated fresh observations, a completed recheck, or test setup.
+    Confirmed,
+}
+
 struct Estimate {
     nanos: u64,
     replays: ReplayTimes,
     prefill: Option<PrefillCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
+    state: ObservationState,
 }
 
 #[derive(Default)]
@@ -512,7 +528,9 @@ impl ReplayTimes {
 
 impl Estimate {
     fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
-        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+        self.nanos != 0
+            && self.state != ObservationState::StaleSingleSample
+            && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
     }
 }
 
@@ -577,6 +595,7 @@ impl ActionCosts {
             model.reset_with_full(nanos);
         }
         estimate.observed_at_ns = self.now_ns;
+        estimate.state = ObservationState::Confirmed;
         self.refresh_packed_durations();
         if key.kind.is_prefill() {
             self.refresh_prefill_context_slopes();
@@ -606,6 +625,7 @@ impl ActionCosts {
                     prefill: key.kind.is_prefill().then(|| PrefillCostModel::new(key.tokens)),
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
+                    state: ObservationState::Unmeasured,
                 },
             ));
         }
@@ -943,13 +963,73 @@ impl ActionCosts {
                     .first()
                     .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position));
                 estimate.nanos = model.observe(sample, work, start_position, fresh);
+                estimate.state = ObservationState::Confirmed;
+            } else if key.kind == GraphKind::Speculative {
+                let (keep_window, next_state) = if estimate.state == ObservationState::StaleSingleSample {
+                    (false, ObservationState::Confirmed)
+                } else if !fresh {
+                    (false, ObservationState::SingleSample)
+                } else if estimate.state == ObservationState::SingleSample
+                    && u128::from(sample) * 4 < u128::from(estimate.nanos) * 3
+                {
+                    // Discard an unconfirmed cold-start first replay when the follow-up replay
+                    // is substantially faster so the spike does not bias the two-sample median.
+                    (false, ObservationState::Confirmed)
+                } else {
+                    (true, ObservationState::Confirmed)
+                };
+                estimate.nanos = estimate.replays.observe(sample, keep_window);
+                estimate.state = next_state;
             } else {
                 estimate.nanos = estimate.replays.observe(sample, fresh);
+                estimate.state = ObservationState::Confirmed;
             }
             estimate.observed_at_ns = self.now_ns;
+            let warm_nanos = estimate.nanos;
+            if estimate.state == ObservationState::Confirmed && key.kind == GraphKind::Speculative {
+                self.mark_cold_siblings_stale(key, warm_nanos);
+            }
             self.refresh_packed_durations();
             if key.kind.is_prefill() {
                 self.refresh_prefill_context_slopes();
+            }
+        }
+    }
+
+    /// Marks unconfirmed single-sample speculative siblings in the same batch stale when a
+    /// confirmed warm sibling is substantially faster, and also invalidates confirmed strictly
+    /// narrower siblings that are >10% slower than a confirmed wider sibling in the same batch
+    /// (e.g., after switching from a heavier routing domain), allowing funded refresh to
+    /// re-measure them without waiting for the full freshness TTL.
+    fn mark_cold_siblings_stale(&mut self, warm_key: Key, warm_nanos: u64) {
+        let now_ns = self.now_ns;
+        let ttl_ns = self.ttl_ns;
+        for (other_key, other) in &mut self.entries {
+            if *other_key == warm_key
+                || other_key.kind != GraphKind::Speculative
+                || other_key.batch != warm_key.batch
+                || !other.fresh(now_ns, ttl_ns)
+            {
+                continue;
+            }
+            let strictly_narrower = other_key.tokens <= warm_key.tokens
+                && other_key.packed <= warm_key.packed
+                && (other_key.tokens < warm_key.tokens || other_key.packed < warm_key.packed);
+            let anomalous = match other.state {
+                ObservationState::SingleSample => {
+                    if other_key.tokens <= warm_key.tokens && other_key.packed <= warm_key.packed {
+                        other.nanos > warm_nanos
+                    } else {
+                        u128::from(other.nanos) * 4 > u128::from(warm_nanos) * 5
+                    }
+                }
+                ObservationState::Confirmed if strictly_narrower => {
+                    u128::from(other.nanos) * 10 > u128::from(warm_nanos) * 11
+                }
+                _ => false,
+            };
+            if anomalous {
+                other.state = ObservationState::StaleSingleSample;
             }
         }
     }
@@ -1585,5 +1665,176 @@ mod tests {
             costs.interpolated_prefill_duration(GraphKind::Prefill, 128, 128, 0),
             Some(expected_spec)
         );
+    }
+
+    fn speculative_graph(width: usize) -> GraphDescriptor {
+        GraphDescriptor {
+            name: format!("b1w{width}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: width - 1,
+            draft_tokens: width - 1,
+            handle: width,
+            batch_capacity: 1,
+            token_capacity: width,
+            packed_token_capacity: width,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }
+    }
+
+    fn speculative_step(width: usize) -> ScheduledStep {
+        ScheduledStep {
+            draft_tokens: width - 1,
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            token_capacity: width,
+            packed_token_capacity: width,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        }
+    }
+
+    fn gpu_timing(ns: u64) -> crate::execution::ExecutionTiming {
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(ns);
+        crate::execution::ExecutionTiming { gpu_ns, ..Default::default() }
+    }
+
+    #[test]
+    fn cold_start_spike_on_wider_packed_widths_triggers_early_stale_refresh() {
+        const MS: u64 = 1_000_000;
+        let graphs: Vec<_> = [1, 2, 4, 8].into_iter().map(speculative_graph).collect();
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        let key = |w| super::Key::from_step(&speculative_step(w));
+
+        // Cold discovery: wider widths execute first while caches and clocks are cold.
+        costs.advance_to(85 * MS, ttl);
+        costs.observe(&speculative_step(8), gpu_timing(85 * MS));
+        costs.advance_to(140 * MS, ttl);
+        costs.observe(&speculative_step(4), gpu_timing(55 * MS));
+        costs.advance_to(175 * MS, ttl);
+        costs.observe(&speculative_step(2), gpu_timing(35 * MS));
+        costs.advance_to(206 * MS, ttl);
+        costs.observe(&speculative_step(1), gpu_timing(31 * MS));
+
+        // Second replay confirms warm width-2 duration and marks cold single-sample
+        // wider siblings stale immediately while retaining their costs for ranking.
+        costs.advance_to(239 * MS, ttl);
+        costs.observe(&speculative_step(2), gpu_timing(33 * MS));
+        assert_eq!(costs.get(&speculative_step(2)), Some(34 * MS));
+        assert_eq!(costs.get(&speculative_step(1)), Some(31 * MS));
+        assert_eq!(costs.get(&speculative_step(4)), Some(55 * MS));
+        assert_eq!(costs.get(&speculative_step(8)), Some(85 * MS));
+        assert!(costs.is_fresh(key(1)));
+        assert!(costs.is_fresh(key(2)));
+        assert!(!costs.is_fresh(key(4)));
+        assert!(!costs.is_fresh(key(8)));
+        let stale: Vec<_> = costs.stale_keys().collect();
+        assert!(stale.contains(&key(4)) && stale.contains(&key(8)));
+
+        // Warm refresh replaces the stale cold spikes directly without averaging.
+        costs.advance_to(276 * MS, ttl);
+        costs.observe(&speculative_step(8), gpu_timing(37 * MS));
+        costs.advance_to(310 * MS, ttl);
+        costs.observe(&speculative_step(4), gpu_timing(34 * MS));
+        assert_eq!(costs.get(&speculative_step(8)), Some(37 * MS));
+        assert_eq!(costs.get(&speculative_step(4)), Some(34 * MS));
+        assert!(costs.is_fresh(key(8)));
+        assert!(costs.is_fresh(key(4)));
+        assert_eq!(costs.packed_round_duration(1, 8), Some(37 * MS));
+        assert_eq!(costs.packed_round_duration(1, 4), Some(34 * MS));
+
+        // Direct follow-up on a single-sample cold spike drops the cold sample immediately.
+        let mut single = ActionCosts::prepared(&[speculative_graph(8)], 8).unwrap();
+        single.advance_to(85 * MS, ttl);
+        single.observe(&speculative_step(8), gpu_timing(85 * MS));
+        single.advance_to(122 * MS, ttl);
+        single.observe(&speculative_step(8), gpu_timing(37 * MS));
+        assert_eq!(single.get(&speculative_step(8)), Some(37 * MS));
+    }
+
+    #[test]
+    fn warm_siblings_and_confirmed_slow_widths_stay_stable_without_rechecking() {
+        const MS: u64 = 1_000_000;
+        let graphs: Vec<_> = [1, 2, 4, 8].into_iter().map(speculative_graph).collect();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        let key = |w| super::Key::from_step(&speculative_step(w));
+
+        // Already-warm widths within 1.25x remain fresh without triggering refresh.
+        let mut warm = ActionCosts::prepared(&graphs, 8).unwrap();
+        warm.advance_to(37 * MS, ttl);
+        warm.observe(&speculative_step(8), gpu_timing(37 * MS));
+        warm.advance_to(71 * MS, ttl);
+        warm.observe(&speculative_step(4), gpu_timing(34 * MS));
+        warm.advance_to(104 * MS, ttl);
+        warm.observe(&speculative_step(2), gpu_timing(33 * MS));
+        warm.advance_to(135 * MS, ttl);
+        warm.observe(&speculative_step(1), gpu_timing(31 * MS));
+        warm.advance_to(168 * MS, ttl);
+        warm.observe(&speculative_step(2), gpu_timing(33 * MS));
+        assert!(warm.is_fresh(key(8)));
+        assert!(warm.is_fresh(key(4)));
+        assert_eq!(warm.get(&speculative_step(8)), Some(37 * MS));
+        assert_eq!(warm.get(&speculative_step(4)), Some(34 * MS));
+
+        // A genuinely slow wider width is marked stale at most once per freshness epoch,
+        // then stays fresh and stable under repeated warm replays of narrower widths.
+        let mut slow = ActionCosts::prepared(&graphs, 8).unwrap();
+        slow.advance_to(85 * MS, ttl);
+        slow.observe(&speculative_step(8), gpu_timing(85 * MS));
+        slow.advance_to(120 * MS, ttl);
+        slow.observe(&speculative_step(2), gpu_timing(35 * MS));
+        slow.advance_to(153 * MS, ttl);
+        slow.observe(&speculative_step(2), gpu_timing(33 * MS));
+        assert!(!slow.is_fresh(key(8)));
+        assert_eq!(slow.get(&speculative_step(8)), Some(85 * MS));
+
+        // Refresh confirms 85 ms is genuine; subsequent warm replays keep width 8 fresh.
+        slow.advance_to(238 * MS, ttl);
+        slow.observe(&speculative_step(8), gpu_timing(85 * MS));
+        assert!(slow.is_fresh(key(8)));
+        assert_eq!(slow.get(&speculative_step(8)), Some(85 * MS));
+        for i in 1..=20u64 {
+            slow.advance_to((238 + i * 33) * MS, ttl);
+            slow.observe(&speculative_step(2), gpu_timing(33 * MS));
+            assert!(slow.is_fresh(key(8)));
+            assert_eq!(slow.get(&speculative_step(8)), Some(85 * MS));
+        }
+    }
+
+    #[test]
+    fn confirmed_narrower_sibling_marked_stale_when_wider_sibling_is_substantially_faster() {
+        const MS: u64 = 1_000_000;
+        let graphs: Vec<_> = [1, 2, 4, 8].into_iter().map(speculative_graph).collect();
+        let ttl = super::super::PolicyConfig::default().estimate_ttl_ns;
+        let key = |w| super::Key::from_step(&speculative_step(w));
+
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        // Confirm narrower width 2 at 30 ms on an earlier heavier workload.
+        costs.advance_to(30 * MS, ttl);
+        costs.observe(&speculative_step(2), gpu_timing(30 * MS));
+        costs.advance_to(60 * MS, ttl);
+        costs.observe(&speculative_step(2), gpu_timing(30 * MS));
+        assert!(costs.is_fresh(key(2)));
+        assert_eq!(costs.get(&speculative_step(2)), Some(30 * MS));
+
+        // Wider width 4 confirms at 25 ms (>10% faster than width 2's 30 ms).
+        costs.advance_to(85 * MS, ttl);
+        costs.observe(&speculative_step(4), gpu_timing(25 * MS));
+        costs.advance_to(110 * MS, ttl);
+        costs.observe(&speculative_step(4), gpu_timing(25 * MS));
+        assert!(!costs.is_fresh(key(2)));
+        assert_eq!(costs.get(&speculative_step(2)), Some(30 * MS));
+
+        // Refresh replaces width 2's stale cost with the current 21 ms measurement.
+        costs.advance_to(131 * MS, ttl);
+        costs.observe(&speculative_step(2), gpu_timing(21 * MS));
+        assert!(costs.is_fresh(key(2)));
+        assert_eq!(costs.get(&speculative_step(2)), Some(21 * MS));
     }
 }

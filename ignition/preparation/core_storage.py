@@ -11,6 +11,7 @@ import math
 import json
 import mmap
 import os
+import sys
 
 from .runtime_core import _Cuda
 
@@ -446,6 +447,9 @@ class HostRegion:
         if pointer != address:
             raise OSError(C.get_errno(), f"cannot reserve native core host address {address:#x}")
         try:
+            if sys.platform == "linux":
+                # Best-effort MADV_HUGEPAGE (14) hint before pinning; ignore errors if THP is unavailable.
+                self.libc.madvise(C.c_void_p(address), C.c_size_t(extent), C.c_int(14))
             if lock and self.libc.mlock(C.c_void_p(address), C.c_size_t(extent)):
                 raise OSError(C.get_errno(), f"cannot lock {extent} bytes of mapped host storage; raise RLIMIT_MEMLOCK")
             cuda.call("cuMemHostRegister_v2", C.c_void_p(address), C.c_size_t(extent), C.c_uint(2))

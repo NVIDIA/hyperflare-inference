@@ -167,6 +167,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
+        release_unused()
+        torch.cuda.empty_cache()
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:

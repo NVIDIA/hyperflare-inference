@@ -21,8 +21,8 @@ from .host_memory import cpu_workers, device_memory_info
 
 # Device memory one compiler worker can hold: its CUDA context plus Inductor's constant folding.
 _WORKER_DEVICE_BYTES = 2 << 30
-# A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
-_DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+# A discrete GPU's worker holds only device memory, measured at 672 MiB on GB300.
+_DISCRETE_WORKER_DEVICE_BYTES = 704 << 20
 _DEFAULT_MAX_WORKERS = 8
 
 
@@ -46,19 +46,20 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     shared = torch.cuda.get_device_properties(device).is_integrated
     device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
     worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
-    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+    compile_reserve = min(headroom_bytes, 1024 << 20)
+    headroom = max(host_memory._HEADROOM_BYTES, compile_reserve if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     free = device_memory_info(device)[0]
     if shared:
         available = min(available, free)
     if (available - headroom < max_workers * worker_bytes if shared
-            else free - headroom_bytes < max_workers * device_bytes):
+            else free - compile_reserve < max_workers * device_bytes):
         torch.cuda.empty_cache()
         free = device_memory_info(device)[0]
         if shared:
             available = min(host_memory.available_bytes(), free)
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
+    capacity = max(0, (free - compile_reserve) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
     return CompilerResources(capacity, available, limit, worker_bytes, headroom)
@@ -136,8 +137,11 @@ class CompilePool:
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
         self.workers = workers
-        # Nested Inductor pools would escape the host's admitted process budget.
-        self.options = dict(options, compile_threads=1)
+        # Partition CPU compile threads across workers and force Inductor subprocess workers
+        # because CompilePool runs inside spawned SubprocPool processes.
+        cpu_count = os.cpu_count() if hasattr(os, "cpu_count") else None
+        inner_threads = max(1, min(8, (cpu_count or 1) // max(1, self.workers)))
+        self.options = dict(options, compile_threads=inner_threads, worker_start_method="subprocess")
 
     def submit(self, forward, path):
         from .forward_metadata import dumps

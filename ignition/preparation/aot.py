@@ -909,7 +909,7 @@ class ForwardCache:
         """
         # Compiler workers own parallel compilation; artifact binding needs no second worker pool.
         lock = nullcontext() if _locked else self._publication_lock(coordinator)
-        with lock, torch._inductor.config.patch(compile_threads=1):
+        with lock, torch._inductor.config.patch(compile_threads=min(24, os.cpu_count() or 1)):
             return self._prepare_many(functions, signatures, progress=progress,
                                       coordinator=coordinator, materialize=materialize, warmup=warmup,
                                       before_run=before_run, stream=stream)

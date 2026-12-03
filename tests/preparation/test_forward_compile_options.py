@@ -6,6 +6,7 @@
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from inspect import signature
+import os
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import sys
@@ -278,7 +279,8 @@ def test_partial_compile_options_merge_over_defaults_across_entry_points(caches,
     assert pool.options['reorder_for_peak_memory'] is False
     assert pool.options['memory_planning'] is True
     assert pool.options['memory_pool'] == 'combined'
-    assert pool.options['compile_threads'] == 1
+    assert pool.options['compile_threads'] == max(1, min(8, (os.cpu_count() or 1) // max(1, pool.workers)))
+    assert pool.options['worker_start_method'] == 'subprocess'
 
     observed = []
     original_standalone = torch._inductor.standalone_compile
