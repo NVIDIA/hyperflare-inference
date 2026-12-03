@@ -64,7 +64,11 @@ def test_finish_merge_block_is_bounded_for_large_vocabularies(vocab, expected_bl
     epochs = torch.empty((2,), dtype=torch.int64, device="meta")
     live = torch.empty((1,), dtype=torch.int32, device="meta")
     op = PreparedLogprobs(logits, completion, slots, epochs, live, frame)
-    finish_args = dict(zip(_finish.arg_names, op._preparation[3][1], strict=True))
+    finish_args = dict(zip(
+        _finish.arg_names,
+        next(args for kernel, args, *_ in op._preparation if kernel is _finish),
+        strict=True,
+    ))
     assert finish_args["BLOCK"] == expected_block
 
 

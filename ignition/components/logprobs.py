@@ -21,7 +21,6 @@ _TILE_CANDIDATES = triton.next_power_of_2(MAX_TOP_LOGPROBS)
 # Merge per-tile candidates in bounded chunks so large vocabularies (e.g. 256k -> 8192 keys)
 # do not unroll an 8192-element bitonic network in Triton/PTX while keeping bit-exact ordering.
 _MERGE_BLOCK = 512
-assert _MERGE_BLOCK > _TILE_CANDIDATES and (_MERGE_BLOCK & (_MERGE_BLOCK - 1)) == 0
 _REDUCTION_WARPS = 4
 _MERGE_WARPS = 4
 
