@@ -32,6 +32,7 @@ IMAGE_PROFILES = frozenset({
     "deepseek4",
     "qwen",
     "mimo",
+    "gemma4",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -199,6 +200,40 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
                 raise ValueError(f"unsupported image processor {key}")
             result[key] = [float(v) for v in values]
         return result
+    if profile == "gemma4":
+        expected_keys = {
+            "patch_size",
+            "pooling_kernel_size",
+            "max_soft_tokens",
+            "image_token",
+            "start_token",
+            "end_token",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported gemma4 image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        pooling_kernel_size = payload["pooling_kernel_size"]
+        if type(pooling_kernel_size) is not int or not 1 <= pooling_kernel_size <= 16:
+            raise ValueError("unsupported image processor pooling_kernel_size")
+        max_soft_tokens = payload["max_soft_tokens"]
+        if type(max_soft_tokens) is not int or max_soft_tokens not in (70, 140, 280, 560, 1120):
+            raise ValueError("unsupported image processor max_soft_tokens")
+        tokens = {}
+        for key in ("image_token", "start_token", "end_token"):
+            value = payload[key]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"unsupported image processor {key}")
+            tokens[key] = value
+        if len(set(tokens.values())) != 3:
+            raise ValueError("image envelope tokens must be distinct")
+        return {
+            "patch_size": patch_size,
+            "pooling_kernel_size": pooling_kernel_size,
+            "max_soft_tokens": max_soft_tokens,
+            **tokens,
+        }
     raise ValueError("unsupported image preprocessing profile")
 
 
