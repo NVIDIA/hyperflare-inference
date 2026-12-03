@@ -101,10 +101,12 @@ separate PyTorch pools backed by that arena. Mapped host buffers, including
 n-gram request mailboxes, use fixed addresses from `0x0c00_0000_0000` when
 the device rank ranges fit below it. Larger Linux layouts start host storage
 at `0x2000_0000_0000` to avoid overlap. Each rank has a disjoint 1 TiB host
-range (or a smaller range — 8 GiB on narrow Linux CUDA VMM apertures, or up to
-1 TiB within `1 << bits` on narrow Windows WDDM adapters — adjacent to the
-device windows); the native allocator reports the selected host range and
-backing mode to Ignition. Linux maps and registers host pages when the device
+range (or a smaller range — 8 GiB before the device window at or above the
+restore floor, or after the device windows, when the default host span cannot be
+reserved on non-WDDM host-VMM devices, and up to 1 TiB within `1 << bits` on
+narrow Windows WDDM adapters); on non-WDDM host-VMM devices the native allocator
+holds the probed host reservation for the preparation process and reports the
+selected host range and backing mode to Ignition. Linux maps and registers host pages when the device
 supports identity-addressed host registration (`HOST_REGISTER_SUPPORTED` and
 `CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM`); Windows and Linux devices lacking
 either capability use host-backed CUDA VMM (`HOST_NUMA`).

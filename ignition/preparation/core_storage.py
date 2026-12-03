@@ -92,8 +92,8 @@ class CoreStorage:
         self.library.flare_core_error.restype = C.c_char_p
         self.library.flare_core_snapshot.restype = C.c_void_p
         self.library.flare_core_initialize_window.argtypes = [
-            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64]
-        if self.library.flare_core_initialize_window(rank, world, device, *window):
+            C.c_uint32, C.c_uint32, C.c_int32, C.c_uint64, C.c_uint64, C.c_uint64]
+        if self.library.flare_core_initialize_window(rank, world, device, *window, self.EXTERNAL_FLOOR):
             raise self.error or RuntimeError("cannot initialize native core allocator")
         layout = self._snapshot()
         self.granularity = layout["granularity"]
@@ -101,8 +101,10 @@ class CoreStorage:
         self.cuda.call("cuDeviceGetAttribute", C.byref(gpudirect), C.c_int(116), C.c_int(device))
         self.gpudirect = bool(gpudirect.value) and not self.integrated
         self._host_vmm = bool(layout["host_vmm"])
+        self._host_reserved = bool(layout["host_reserved"])
+        self._host_error = layout["host_error"]
         self.HOST_BASE = layout["host_base"]
-        self.HOST_RESERVATION_BYTES = layout.get("host_extent", self.HOST_RESERVATION_BYTES)
+        self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
         # WDDM retains its low allocation pool; export rejects retained storage below the floor.
@@ -350,14 +352,19 @@ class CoreStorage:
             self._persistent_closed = True
 
     def host_allocate(self, name, shape, dtype):
+        if self._host_error:
+            raise RuntimeError(self._host_error)
         size = math.prod(shape) * dtype.itemsize
         # Host mappings are whole host pages; Grace kernels may use 64 KiB pages.
         extent = -(-size // mmap.PAGESIZE) * mmap.PAGESIZE
-        region_type = HostVmmRegion if self._host_vmm else HostRegion
         if self._host_cursor + extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             raise MemoryError("native core host-address range exhausted")
-        region = region_type(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
-                             lock=self.integrated)
+        if self._host_vmm:
+            region = HostVmmRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                   reserved=self._host_reserved)
+        else:
+            region = HostRegion(self.cuda, self._host_cursor, extent, shape, dtype, self.device,
+                                lock=self.integrated)
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
@@ -492,8 +499,8 @@ class _Access(C.Structure):
 class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
-    def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
-        self.cuda, self.address = cuda, address
+    def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
+        self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
         supported = C.c_int()
@@ -509,9 +516,10 @@ class HostVmmRegion:
         granularity = C.c_size_t()
         cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
         self.extent = -(-extent // granularity.value) * granularity.value
-        pointer = C.c_uint64()
-        cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
-                  C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
+        pointer = C.c_uint64(address)
+        if not self.reserved:
+            cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
+                      C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
         mapped = False
         try:
             if pointer.value != address:
@@ -532,7 +540,8 @@ class HostVmmRegion:
         except BaseException:
             if mapped:
                 cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
-            cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
+            if not self.reserved:
+                cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
             raise
         self.closed = False
 
@@ -540,7 +549,8 @@ class HostVmmRegion:
         if not self.closed:
             self.cuda.call("cuCtxSynchronize")
             self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
-            self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
+            if not self.reserved:
+                self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
             self.closed = True
 
 

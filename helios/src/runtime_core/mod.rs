@@ -361,29 +361,7 @@ impl NativeResources {
                 "cuDeviceGetAttribute(INTEGRATED)",
                 (driver.device_attribute)(&mut integrated, driver::CU_DEVICE_ATTRIBUTE_INTEGRATED, device),
             )?;
-            let mut host_register_supported = 1;
-            driver.check(
-                "cuDeviceGetAttribute(HOST_REGISTER_SUPPORTED)",
-                (driver.device_attribute)(
-                    &mut host_register_supported,
-                    driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
-                    device,
-                ),
-            )?;
-            let mut can_use_host_pointer = 1;
-            driver.check(
-                "cuDeviceGetAttribute(CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)",
-                (driver.device_attribute)(
-                    &mut can_use_host_pointer,
-                    driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
-                    device,
-                ),
-            )?;
-            let host_vmm = host::use_host_vmm(
-                cfg!(windows),
-                host_register_supported != 0,
-                can_use_host_pointer != 0,
-            );
+            let host_vmm = host::use_host_vmm(&driver, device)?;
             if let Some(execution) = core.execution.as_ref()
                 && execution.persistent_workers.len() > 1
             {

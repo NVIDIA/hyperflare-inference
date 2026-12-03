@@ -88,8 +88,8 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     closed = []
 
     class FakeRegion:
-        def __init__(self, kind, cuda, address, extent, shape, dtype, device, *, lock=False, rounded=None):
-            chosen.append((kind, address, extent, device, lock))
+        def __init__(self, kind, cuda, address, extent, shape, dtype, device, *, lock=False, reserved=False, rounded=None):
+            chosen.append((kind, address, extent, device, lock, reserved))
             self.extent = extent if rounded is None else rounded
 
         def close(self):
@@ -102,6 +102,8 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     storage.device = 0
     storage.integrated = True
     storage._host_vmm = host_vmm
+    storage._host_reserved = host_vmm
+    storage._host_error = None
     storage.HOST_BASE = 0x0a_0000_0000
     storage.HOST_RESERVATION_BYTES = 8 << 30
     storage._host_cursor = storage.HOST_BASE
@@ -109,7 +111,9 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     region = storage.host_allocate("mailbox", (64,), torch.int64)
     assert len(storage.host_regions) == 1
     assert chosen[0][0] == expected
-    assert (chosen[0][1], chosen[0][3], chosen[0][4]) == (storage.HOST_BASE, 0, True)
+    assert (chosen[0][1], chosen[0][3], chosen[0][4], chosen[0][5]) == (
+        storage.HOST_BASE, 0, not host_vmm, host_vmm,
+    )
     assert storage._host_cursor == storage.HOST_BASE + region.extent
 
     if host_vmm:
@@ -126,6 +130,11 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
         assert len(storage.host_regions) == 1
         assert storage._host_cursor == overflow_cursor
 
+        # Deferred host VMM probe error surfaces only on host_allocate().
+        storage._host_error = "no reservable CUDA VMM address range (status 2)"
+        with pytest.raises(RuntimeError, match="status 2"):
+            storage.host_allocate("deferred_fail", (64,), torch.int64)
+
 
 def test_host_vmm_region_requires_host_numa_vmm():
     from ignition.preparation.core_storage import HostVmmRegion
@@ -137,3 +146,40 @@ def test_host_vmm_region_requires_host_numa_vmm():
 
     with pytest.raises(RuntimeError, match="host-backed CUDA VMM"):
         HostVmmRegion(StubCuda(), 0x0a_0000_0000, 4096, (64,), torch.int64, 0)
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
+    import sys
+    import types
+    from ignition.preparation.core_storage import HostVmmRegion
+
+    buf = ctypes.create_string_buffer(4096)
+    address = ctypes.addressof(buf)
+    calls = []
+
+    class StubCuda:
+        def call(self, name, *args):
+            calls.append(name)
+            if name == "cuDeviceGetAttribute":
+                out, attr, _device = args
+                out._obj.value = 1 if attr.value == 141 else 0
+            elif name == "cuMemGetAllocationGranularity":
+                args[0]._obj.value = 4096
+            elif name == "cuMemAddressReserve":
+                args[0]._obj.value = args[3].value
+            elif name == "cuMemCreate":
+                args[0]._obj.value = 7
+
+    fake_seq = types.ModuleType("b12x.sequence")
+    fake_seq.tensor_from_pointer = lambda ptr, **kw: (ptr, kw["device"].type)
+    fake_b12x = types.ModuleType("b12x")
+    fake_b12x.sequence = fake_seq
+    monkeypatch.setitem(sys.modules, "b12x", fake_b12x)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", fake_seq)
+
+    region = HostVmmRegion(StubCuda(), address, 4096, (64,), torch.int64, 0, reserved=reserved)
+    region.close()
+    assert ("cuMemAddressReserve" in calls) is (not reserved)
+    assert ("cuMemAddressFree" in calls) is (not reserved)
+    assert "cuMemMap" in calls and "cuMemUnmap" in calls

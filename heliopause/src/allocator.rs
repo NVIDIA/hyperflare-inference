@@ -193,6 +193,8 @@ struct Arena {
     granularity: usize,
     gpudirect: bool,
     host_vmm: bool,
+    host_reserved: bool,
+    host_error: Option<String>,
     host_base: u64,
     host_extent: u64,
     free: Vec<(u64, usize)>,
@@ -358,13 +360,9 @@ fn window_host_layout(
     ))
 }
 
-/// Selects a CUDA-VMM-reservable `(host_base, host_extent)` on non-WDDM platforms
-/// where mapped host storage uses CUDA VMM (`HOST_REGISTER_SUPPORTED == 0` or
-/// `CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM == 0`). Keeps the default host range when
-/// its full span is reservable; otherwise places an 8 GiB per-rank host range
-/// immediately before (at or above `min_host_base`) or after the device windows.
-#[allow(clippy::too_many_arguments)]
-fn vmm_host_window(
+const DEFAULT_EXTERNAL_FLOOR: u64 = 0x40_0000_0000;
+
+struct HostWindowPlan {
     base: u64,
     extent: u64,
     world: u32,
@@ -372,58 +370,88 @@ fn vmm_host_window(
     min_host_base: u64,
     default_base: u64,
     default_extent: u64,
-    mut can_reserve: impl FnMut(u64, u64) -> Result<bool>,
-) -> Result<(u64, u64)> {
-    if !granule.is_power_of_two() {
-        return Err(invalid(format!(
-            "invalid host allocation granularity {granule:#x}"
-        )));
-    }
-    if let Some(default_total) = u64::from(world).checked_mul(default_extent)
-        && default_base.checked_add(default_total).is_some()
-        && default_base % granule == 0
-        && default_extent % granule == 0
-        && can_reserve(default_base, default_total)?
+}
+
+/// Selects and reserves a `(host_base, host_extent)` on non-WDDM platforms where
+/// mapped host storage uses CUDA VMM (`HOST_REGISTER_SUPPORTED == 0` or
+/// `CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM == 0`). `try_reserve(addr, total)`
+/// reserves `[addr, addr + total)` and keeps it held on `Ok(Ok(()))`, returns
+/// `Ok(Err(detail))` when that candidate range is unavailable, or returns `Err`
+/// on an unrecoverable driver cleanup failure.
+fn vmm_host_window(
+    plan: &HostWindowPlan,
+    mut try_reserve: impl FnMut(u64, u64) -> Result<std::result::Result<(), String>>,
+) -> Result<std::result::Result<(u64, u64, u64), String>> {
+    let mut attempts = Vec::new();
+    let mut try_candidate = |addr: u64, per_rank: u64, total: u64| -> Result<Option<(u64, u64, u64)>> {
+        match try_reserve(addr, total)? {
+            Ok(()) => Ok(Some((addr, per_rank, total))),
+            Err(detail) => {
+                attempts.push(format!("{addr:#x}+{total:#x}: {detail}"));
+                Ok(None)
+            }
+        }
+    };
+
+    if let Some(default_total) = u64::from(plan.world).checked_mul(plan.default_extent)
+        && plan.default_base.checked_add(default_total).is_some()
+        && plan.default_base % plan.granule == 0
+        && plan.default_extent % plan.granule == 0
+        && let Some(found) = try_candidate(plan.default_base, plan.default_extent, default_total)?
     {
-        return Ok((default_base, default_extent));
+        return Ok(Ok(found));
     }
     // Align fallback host windows to at least 1 GiB so exported GiB-rounded device
     // reservations can never overlap a mailbox placed adjacent to a custom device window.
-    let window_align = granule.max(1u64 << 30);
-    let per_rank = (8u64 << 30).min(default_extent) & !(window_align - 1);
-    let total = u64::from(world).checked_mul(per_rank).filter(|&n| n > 0);
-    if let (Some(total), Some(device_span)) = (total, u64::from(world).checked_mul(extent)) {
+    let window_align = plan.granule.max(1u64 << 30);
+    let per_rank = (8u64 << 30).min(plan.default_extent) & !(window_align - 1);
+    let total = u64::from(plan.world).checked_mul(per_rank).filter(|&n| n > 0);
+    if let (Some(total), Some(device_span)) = (total, u64::from(plan.world).checked_mul(plan.extent)) {
         // Prefer placing immediately before the device window (at or above the low restore
         // floor) so cores exported on larger-aperture boards (e.g., 64 GiB AGX Orin) keep
         // their host range below smaller sibling ceilings (e.g., 8 GiB Orin Nano).
-        if let Some(before) = base.checked_sub(total).map(|n| n & !(window_align - 1))
-            && before >= min_host_base
-            && can_reserve(before, total)?
+        if let Some(before) = plan.base.checked_sub(total).map(|n| n & !(window_align - 1))
+            && before >= plan.min_host_base
+            && let Some(found) = try_candidate(before, per_rank, total)?
         {
-            return Ok((before, per_rank));
+            return Ok(Ok(found));
         }
-        if let Some(after) = base
+        if let Some(after) = plan
+            .base
             .checked_add(device_span)
             .and_then(|end| end.checked_add(window_align - 1))
             .map(|n| n & !(window_align - 1))
             && after.checked_add(total).is_some()
-            && can_reserve(after, total)?
+            && let Some(found) = try_candidate(after, per_rank, total)?
         {
-            return Ok((after, per_rank));
+            return Ok(Ok(found));
         }
     }
-    Err(invalid(
-        "no reservable CUDA VMM address range for mapped host storage",
-    ))
+    let detail = if attempts.is_empty() {
+        "no candidate range fits within the virtual address space".to_string()
+    } else {
+        attempts.join("; ")
+    };
+    Ok(Err(format!(
+        "no reservable CUDA VMM address range for mapped host storage ({detail})"
+    )))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn flare_core_initialize(rank: u32, world: u32, device: i32) -> i32 {
-    flare_core_initialize_window(rank, world, device, BASE, EXTENT as u64)
+    flare_core_initialize_window(
+        rank,
+        world,
+        device,
+        BASE,
+        EXTENT as u64,
+        DEFAULT_EXTERNAL_FLOOR,
+    )
 }
 
 /// Initializes the allocator with rank `r`'s device window at `base + r * extent`,
-/// `extent` bytes long. `flare_core_initialize` uses this platform's default window.
+/// `extent` bytes long, and `min_host_base` as the lowest address a fallback host
+/// VMM window may occupy. `flare_core_initialize` uses this platform's default window.
 /// `base` and `extent` must be multiples of the allocation granularity (`extent`
 /// of twice it: the lower half serves the pool, the upper half persistent
 /// storage), and the windows must not overlap the host ranges.
@@ -434,6 +462,7 @@ extern "C" fn flare_core_initialize_window(
     device: i32,
     base: u64,
     extent: u64,
+    min_host_base: u64,
 ) -> i32 {
     let initialize = || -> Result<()> {
         let mut arena = ARENA.lock().unwrap_or_else(|e| e.into_inner());
@@ -445,36 +474,13 @@ extern "C" fn flare_core_initialize_window(
         }
         let extent_bytes = extent as usize;
         let driver = Driver::load()?;
-        let (
-            mut address,
-            mut granularity,
-            mut gpudirect,
-            mut integrated,
-            mut host_register,
-            mut can_use_host_pointer,
-        ) = (0, 0, 0, 0, 1, 1);
-        let (host_vmm, host_base, host_extent) = unsafe {
+        let (mut address, mut granularity, mut gpudirect, mut integrated) = (0, 0, 0, 0);
+        let (host_vmm, host_reserved, host_error, host_base, host_extent) = unsafe {
             driver.check(
                 "cuDeviceGetAttribute(INTEGRATED)",
                 (driver.device_attribute)(
                     &mut integrated,
                     driver::CU_DEVICE_ATTRIBUTE_INTEGRATED,
-                    device,
-                ),
-            )?;
-            driver.check(
-                "cuDeviceGetAttribute(HOST_REGISTER_SUPPORTED)",
-                (driver.device_attribute)(
-                    &mut host_register,
-                    driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
-                    device,
-                ),
-            )?;
-            driver.check(
-                "cuDeviceGetAttribute(CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)",
-                (driver.device_attribute)(
-                    &mut can_use_host_pointer,
-                    driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
                     device,
                 ),
             )?;
@@ -508,56 +514,65 @@ extern "C" fn flare_core_initialize_window(
             let bits = address_space::virtual_address_bits(device);
             let (default_host_base, default_host_extent) =
                 window_host_layout(base, extent, world, granule, bits)?;
-            let host_vmm = host::use_host_vmm(
-                cfg!(windows),
-                host_register != 0,
-                can_use_host_pointer != 0,
-            );
+            let host_vmm = host::use_host_vmm(&driver, device)?;
             // Never run speculative cuMemAddressReserve probes on Windows WDDM, where
             // out-of-range fixed addresses can hang even when D3DKMT width lookup fails.
-            let (host_base, host_extent) = if !cfg!(windows) && host_vmm {
-                if let Some((_, host_granularity)) = host::host_numa_properties(&driver, device)? {
-                    let host_granule = granule.max(host_granularity as u64);
-                    let host_align = usize::try_from(host_granule).map_err(|_| {
-                        invalid(format!(
-                            "invalid host CUDA allocation granularity {host_granule:#x}"
-                        ))
-                    })?;
-                    let min_host_base = if integrated != 0 && base < 0x40_0000_0000 {
-                        0x3_0000_0000
-                    } else {
-                        0x40_0000_0000
-                    };
-                    vmm_host_window(
-                        base,
-                        extent,
-                        world,
-                        host_granule,
-                        min_host_base,
-                        default_host_base,
-                        default_host_extent,
-                        |addr, bytes| {
+            let mut held_host: Option<(u64, usize)> = None;
+            let (host_reserved, host_error, host_base, host_extent) = if !cfg!(windows) && host_vmm {
+                match host::host_numa_properties(&driver, device) {
+                    Ok(Some((_, host_granularity))) => {
+                        let host_align = granularity.max(host_granularity);
+                        let plan = HostWindowPlan {
+                            base,
+                            extent,
+                            world,
+                            granule: host_align as u64,
+                            min_host_base,
+                            default_base: default_host_base,
+                            default_extent: default_host_extent,
+                        };
+                        match vmm_host_window(&plan, |addr, bytes| {
                             let Ok(len) = usize::try_from(bytes) else {
-                                return Ok(false);
+                                return Ok(Err("range exceeds host usize".to_string()));
                             };
                             let mut probe = 0;
                             let status = (driver.reserve)(&mut probe, len, host_align, addr, 0);
-                            if status == 0 {
+                            if status == 0 && probe == addr {
+                                Ok(Ok(()))
+                            } else if status == 0 {
                                 driver.check(
                                     "cuMemAddressFree(host probe)",
                                     (driver.release_address)(probe, len),
                                 )?;
-                                Ok(probe == addr)
+                                Ok(Err(format!("CUDA returned {probe:#x}")))
                             } else {
-                                Ok(false)
+                                Ok(Err(format!("cuMemAddressReserve status {status}")))
                             }
-                        },
-                    )?
-                } else {
-                    (default_host_base, default_host_extent)
+                        })? {
+                            Ok((selected_base, selected_extent, total)) => {
+                                held_host = Some((selected_base, total as usize));
+                                (true, None, selected_base, selected_extent)
+                            }
+                            Err(message) => {
+                                (false, Some(message), default_host_base, default_host_extent)
+                            }
+                        }
+                    }
+                    Ok(None) => (
+                        false,
+                        Some("mapped core storage requires host-backed CUDA VMM".to_string()),
+                        default_host_base,
+                        default_host_extent,
+                    ),
+                    Err(error) => (
+                        false,
+                        Some(error.to_string()),
+                        default_host_base,
+                        default_host_extent,
+                    ),
                 }
             } else {
-                (default_host_base, default_host_extent)
+                (false, None, default_host_base, default_host_extent)
             };
             let mut reserved = Vec::new();
             for peer in 0..world {
@@ -570,6 +585,9 @@ extern "C" fn flare_core_initialize_window(
                     for address in reserved {
                         (driver.release_address)(address, extent_bytes);
                     }
+                    if let Some((host_addr, host_len)) = held_host {
+                        (driver.release_address)(host_addr, host_len);
+                    }
                     driver.check("cuMemAddressReserve", status)?;
                     return Err(invalid(format!(
                         "native core device address range {start:#x}+{extent:#x} is unavailable; CUDA returned {address:#x}"
@@ -577,7 +595,7 @@ extern "C" fn flare_core_initialize_window(
                 }
                 reserved.push(address);
             }
-            (host_vmm, host_base, host_extent)
+            (host_vmm, host_reserved, host_error, host_base, host_extent)
         };
         *arena = Some(Arena {
             driver,
@@ -585,6 +603,8 @@ extern "C" fn flare_core_initialize_window(
             granularity,
             gpudirect: gpudirect != 0 && integrated == 0,
             host_vmm,
+            host_reserved,
+            host_error,
             host_base: host_base + u64::from(rank) * host_extent,
             host_extent,
             free: vec![(base + u64::from(rank) * extent, extent_bytes / 2)],
@@ -861,6 +881,8 @@ extern "C" fn flare_core_snapshot() -> *mut c_char {
     let value = serde_json::json!({
         "granularity": a.granularity, "mappings": a.mappings,
         "host_vmm": a.host_vmm,
+        "host_reserved": a.host_reserved,
+        "host_error": a.host_error,
         "host_base": a.host_base, "host_extent": a.host_extent,
         "retained_reference_bytes": a.retained.reference_bytes,
         "retained_handles": a.retained.handles.len(),
@@ -1362,6 +1384,8 @@ mod tests {
                 granularity: 4096,
                 gpudirect: false,
                 host_vmm: false,
+                host_reserved: false,
+                host_error: None,
                 host_base: 0,
                 host_extent: 0,
                 free: Vec::new(),
@@ -1442,6 +1466,8 @@ mod tests {
                 granularity: 4096,
                 gpudirect: false,
                 host_vmm: false,
+                host_reserved: false,
+                host_error: None,
                 host_base: 0,
                 host_extent: 0,
                 free: Vec::new(),
@@ -1487,6 +1513,8 @@ mod tests {
                 granularity: 4096,
                 gpudirect: false,
                 host_vmm: false,
+                host_reserved: false,
+                host_error: None,
                 host_base: 0,
                 host_extent: 0,
                 free: Vec::new(),
@@ -1592,15 +1620,33 @@ mod tests {
         let orin_floor = 0x3_0000_0000u64;
         let orin_nano_cap = 0x18_23c0_0000u64;
         let agx_orin_cap = 0x20_0000_0000u64;
-        let below = |cap: u64| move |addr: u64, len: u64| Ok(addr.checked_add(len).is_some_and(|e| e <= cap));
+        let below = |cap: u64| {
+            move |addr: u64, len: u64| {
+                if addr.checked_add(len).is_some_and(|e| e <= cap) {
+                    Ok(Ok(()))
+                } else {
+                    Ok(Err("cuMemAddressReserve status 1".to_string()))
+                }
+            }
+        };
+        let plan = |base, extent, world, min_host_base| HostWindowPlan {
+            base,
+            extent,
+            world,
+            granule,
+            min_host_base,
+            default_base: HOST_BASE,
+            default_extent: EXTENT as u64,
+        };
 
         // Both 8 GiB Orin Nano and 64 GiB AGX Orin place host VMM at 40..48 GiB so cores
         // exported on AGX remain loadable on Nano.
         for cap in [orin_nano_cap, agx_orin_cap] {
             assert_eq!(
-                vmm_host_window(0x0c_0000_0000, 48 << 30, 1, granule, orin_floor, HOST_BASE, EXTENT as u64, below(cap))
+                vmm_host_window(&plan(0x0c_0000_0000, 48 << 30, 1, orin_floor), below(cap))
+                    .unwrap()
                     .unwrap(),
-                (0x0a_0000_0000, 8 << 30)
+                (0x0a_0000_0000, 8 << 30, 8 << 30)
             );
         }
 
@@ -1608,32 +1654,50 @@ mod tests {
         // would collide with seal_low_window(), so host VMM falls back to post-device
         // rounded up to 1 GiB so exported GiB-aligned device reservations never overlap.
         assert_eq!(
-            vmm_host_window(orin_floor, (48 << 30) + (4 << 20), 1, granule, orin_floor, HOST_BASE, EXTENT as u64, below(orin_nano_cap))
-                .unwrap(),
-            (orin_floor + (49 << 30), 8 << 30)
+            vmm_host_window(
+                &plan(orin_floor, (48 << 30) + (4 << 20), 1, orin_floor),
+                below(orin_nano_cap),
+            )
+            .unwrap()
+            .unwrap(),
+            (orin_floor + (49 << 30), 8 << 30, 8 << 30)
         );
 
         // Multi-rank (world = 2): host span covers both ranks (2 * 8 GiB) and rejects a
         // default window where only rank 0 would fit.
         let partial_default_cap = HOST_BASE + EXTENT as u64;
         assert_eq!(
-            vmm_host_window(0x0c_0000_0000, 32 << 30, 2, granule, orin_floor, HOST_BASE, EXTENT as u64, below(partial_default_cap))
-                .unwrap(),
-            (0x08_0000_0000, 8 << 30)
+            vmm_host_window(
+                &plan(0x0c_0000_0000, 32 << 30, 2, orin_floor),
+                below(partial_default_cap),
+            )
+            .unwrap()
+            .unwrap(),
+            (0x08_0000_0000, 8 << 30, 16 << 30)
         );
 
         // Full 48-bit aperture keeps the default host base unchanged.
         assert_eq!(
-            vmm_host_window(0x0c_0000_0000, 48 << 30, 2, granule, orin_floor, HOST_BASE, EXTENT as u64, |_, _| Ok(true))
+            vmm_host_window(&plan(0x0c_0000_0000, 48 << 30, 2, orin_floor), |_, _| Ok(Ok(())))
+                .unwrap()
                 .unwrap(),
-            (HOST_BASE, EXTENT as u64)
+            (HOST_BASE, EXTENT as u64, 2 * EXTENT as u64)
         );
 
-        // Reject invalid granularity, unreservable apertures, and probe cleanup failures.
-        assert!(vmm_host_window(0x0c_0000_0000, 48 << 30, 1, 0, orin_floor, HOST_BASE, EXTENT as u64, |_, _| Ok(true)).is_err());
-        assert!(vmm_host_window(0x0c_0000_0000, 48 << 30, 1, 3 << 20, orin_floor, HOST_BASE, EXTENT as u64, |_, _| Ok(true)).is_err());
-        assert!(vmm_host_window(0x0c_0000_0000, 48 << 30, 1, granule, orin_floor, HOST_BASE, EXTENT as u64, |_, _| Ok(false)).is_err());
-        assert!(vmm_host_window(0x0c_0000_0000, 48 << 30, 1, granule, orin_floor, HOST_BASE, EXTENT as u64, |_, _| Err(invalid("release failed"))).is_err());
+        // Unreservable apertures return a non-fatal diagnostic preserving CUDA status and ranges,
+        // while cleanup failures still propagate as hard errors.
+        let msg = vmm_host_window(&plan(0x0c_0000_0000, 48 << 30, 1, orin_floor), |_, _| {
+            Ok(Err("cuMemAddressReserve status 2".to_string()))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(msg.contains("status 2") && msg.contains("0xa00000000+0x200000000"));
+        assert!(
+            vmm_host_window(&plan(0x0c_0000_0000, 48 << 30, 1, orin_floor), |_, _| {
+                Err(invalid("release failed"))
+            })
+            .is_err()
+        );
     }
 
     #[test]

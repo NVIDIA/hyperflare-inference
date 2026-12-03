@@ -9,12 +9,37 @@
 
 use super::{Result, invalid};
 
-pub fn use_host_vmm(
-    windows: bool,
-    host_register_supported: bool,
-    can_use_host_pointer: bool,
-) -> bool {
-    windows || !host_register_supported || !can_use_host_pointer
+/// Whether mapped host storage on `device` must use host-backed CUDA VMM
+/// instead of registering host pages at an identical CPU/GPU virtual address.
+///
+/// # Safety
+/// `driver` must be initialized and `device` must be a valid CUDA device ordinal.
+pub unsafe fn use_host_vmm(driver: &super::driver::Driver, device: i32) -> Result<bool> {
+    use super::driver;
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    unsafe {
+        let mut host_register_supported = 1;
+        driver.check(
+            "cuDeviceGetAttribute(HOST_REGISTER_SUPPORTED)",
+            (driver.device_attribute)(
+                &mut host_register_supported,
+                driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED,
+                device,
+            ),
+        )?;
+        let mut can_use_host_pointer = 1;
+        driver.check(
+            "cuDeviceGetAttribute(CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM)",
+            (driver.device_attribute)(
+                &mut can_use_host_pointer,
+                driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM,
+                device,
+            ),
+        )?;
+        Ok(host_register_supported == 0 || can_use_host_pointer == 0)
+    }
 }
 
 fn ranges(
@@ -197,25 +222,5 @@ mod tests {
     fn host_range_rounding_rejects_overflow() {
         assert!(ranges([(u64::MAX - 4095, 4096)].into_iter(), 2 << 20).is_err());
         assert!(ranges([(4096, 4096)].into_iter(), 0).is_err());
-    }
-
-    #[test]
-    fn host_vmm_dispatch_requires_both_host_register_and_host_pointer() {
-        use super::super::driver;
-        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, 91);
-        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, 99);
-        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, 134);
-        assert_eq!(driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, 141);
-        for windows in [false, true] {
-            for host_reg in [false, true] {
-                for host_ptr in [false, true] {
-                    assert_eq!(
-                        use_host_vmm(windows, host_reg, host_ptr),
-                        windows || !host_reg || !host_ptr,
-                        "windows={windows} host_reg={host_reg} host_ptr={host_ptr}"
-                    );
-                }
-            }
-        }
     }
 }
