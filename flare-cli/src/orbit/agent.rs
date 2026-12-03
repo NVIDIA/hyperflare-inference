@@ -2064,7 +2064,9 @@ fn get(session: &mut Session, request: &Value) -> Result<(), Failure> {
     let ranges = [(offset, nbytes)];
     cache::validate_ranges(size, &ranges)?;
     let mut reader = cache::RangeReader::new(&file, &ranges);
-    session.write_frame_from(frame::OK, nbytes, &mut reader)
+    let result = session.write_frame_from(frame::OK, nbytes, &mut reader);
+    flare_helios::release_page_cache_range(&file, offset, nbytes);
+    result
 }
 
 /// A core's primary file size and its companions with their sizes.

@@ -36,7 +36,10 @@ pub mod startup;
 pub mod frontend;
 
 pub use cuda::current_context;
-pub use flare_eos::{raise_open_file_limit, release_page_cache, release_page_cache_range};
+pub use flare_eos::{
+    FileReadAt, allocate_aligned, direct_reopen, free_aligned, raise_open_file_limit,
+    release_page_cache, release_page_cache_range,
+};
 pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};

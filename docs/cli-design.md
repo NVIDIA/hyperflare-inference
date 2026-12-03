@@ -914,7 +914,12 @@ These are startup sizing budgets, not OS-enforced quotas. Pools stay fixed
 during serving; Flare does not resize them as other processes allocate memory.
 Startup reports the requested policies, loaded footprint, per-rank cache
 budgets, allocated KV tokens, and whether memory, the selected KV ceiling, or
-prepared virtual extents limited the pool. TP ranks agree on a capacity each
+prepared virtual extents limited the pool. On Linux integrated GPUs, the `Plan
+cache` summary also appends `MemFree / MemAvailable / Cached` from
+`/proc/meminfo`, emits a stderr warning when KV sizing is limited by memory and
+`MemAvailable - MemFree` exceeds 10 GiB, and attaches those counts (with a
+`drop_caches` hint when the reclaimable gap exceeds 4 GiB) to
+`CUDA_ERROR_OUT_OF_MEMORY` failures during CUDA context creation. TP ranks agree on a capacity each
 can back. Runtime memory flags reuse the same prepared core and do not
 alter preparation or captured graphs. They are absent
 from `ignition export` and the diagnostic `ignition debug-serve` commands.
@@ -1458,8 +1463,11 @@ The request controls the seed.
 `memory.reserve` exists for one case: a process that starts after Flare and
 needs GPU memory. Processes already running when Flare starts need no
 setting, because supply is free memory rather than card size. Preparation records
-it as the core's serving reserve. Native serving uses an explicit host configuration
-value in preference to that recorded reserve.
+it as the core's serving reserve. Native serving (`flare run` and `flare orbit
+run`) uses an explicit host configuration value in preference to that recorded
+reserve; on `orbit run`, the inherited value applies at launch when neither the
+command line nor a saved persistent group sets `--memory-limit`, and is never
+persisted into the group definition.
 
 The GPU prefix cache is derived. It holds model states at instruction,
 prompt, and answer boundaries so that later requests repeating a prefix skip

@@ -177,6 +177,114 @@ pub(super) fn shared_available(meminfo: &str, total: usize) -> Result<usize> {
     Ok(flare_selene::offload::available_memory(meminfo, total)?)
 }
 
+/// Reclaimable page-cache gap (`MemAvailable - MemFree`) above which a memory-limited
+/// integrated-GPU `Plan cache` emits a stderr warning. Kept high (10 GiB) to avoid noisy
+/// startup warnings when ordinary OS caching is present.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PAGE_CACHE_WARN_THRESHOLD: u64 = 10 << 30;
+/// Reclaimable page-cache gap above which a failed integrated-GPU context-creation OOM
+/// attaches a `drop_caches` hint. Lower than [`PAGE_CACHE_WARN_THRESHOLD`] (4 GiB) because
+/// context creation has already failed and even a few GiB of cached pages can block it.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const CTX_OOM_DROP_CACHES_THRESHOLD: u64 = 4 << 30;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LinuxMemInfo {
+    pub(super) free: u64,
+    pub(super) available: u64,
+    pub(super) cached: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxMemInfo {
+    pub(super) fn parse(meminfo: &str) -> Option<Self> {
+        let mut free = None;
+        let mut available = None;
+        let mut cached = None;
+        for line in meminfo.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(key) = fields.next() else {
+                continue;
+            };
+            let target = match key {
+                "MemFree:" => &mut free,
+                "MemAvailable:" => &mut available,
+                "Cached:" => &mut cached,
+                _ => continue,
+            };
+            let kib = fields.next()?.parse::<u64>().ok()?;
+            if fields.next()? != "kB" || fields.next().is_some() {
+                return None;
+            }
+            *target = Some(kib.checked_mul(1024)?);
+        }
+        Some(Self {
+            free: free?,
+            available: available?,
+            cached: cached?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn read() -> Option<Self> {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        Self::parse(&text)
+    }
+
+    pub(super) fn reclaimable_gap(&self) -> u64 {
+        self.available.saturating_sub(self.free)
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        format!(
+            "MemFree {:.2} GiB / MemAvailable {:.2} GiB / Cached {:.2} GiB",
+            gib(self.free),
+            gib(self.available),
+            gib(self.cached),
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn append_integrated_meminfo(
+    summary: &mut String,
+    meminfo: LinuxMemInfo,
+    limited_by_memory: bool,
+) -> Option<String> {
+    summary.push_str(&format!(" · {}", meminfo.summary()));
+    if limited_by_memory && meminfo.reclaimable_gap() > PAGE_CACHE_WARN_THRESHOLD {
+        let gap_gib = meminfo.reclaimable_gap() as f64 / (1u64 << 30) as f64;
+        Some(format!(
+            "warning: integrated GPU KV cache is limited by memory while {gap_gib:.2} GiB is held in reclaimable Linux page cache; CUDA allocations may observe MemFree rather than MemAvailable",
+        ))
+    } else {
+        None
+    }
+}
+
+/// Enrich a CUDA context-creation OOM error on a Linux integrated GPU with `/proc/meminfo`
+/// details when the caller supplies `Some(meminfo)`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn enrich_integrated_ctx_oom(
+    mut error: crate::Error,
+    meminfo: Option<LinuxMemInfo>,
+) -> crate::Error {
+    let Some(info) = meminfo else {
+        return error;
+    };
+    if let crate::Error::Execution(crate::ExecutionError::Driver(ref mut cuda)) = error {
+        cuda.description.push_str(&format!(" ({})", info.summary()));
+        if info.reclaimable_gap() > CTX_OOM_DROP_CACHES_THRESHOLD {
+            cuda.description.push_str(
+                "; reclaimable Linux page cache may be blocking unified-memory context creation (try `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches`)",
+            );
+        }
+    }
+    error
+}
+
 /// Memory this process can commit once every page file reaches its maximum size.
 ///
 /// WDDM charges CUDA allocations on an integrated GPU, including the dedicated carveout,
@@ -1449,7 +1557,19 @@ impl NativeModel {
             None
         };
         summary.push_str(&format!(" · {pages} KV pages · {} shared snapshot slots", rows - execution));
+        #[cfg(target_os = "linux")]
+        let meminfo_warning = if self.ranks.iter().any(|rank| rank.integrated) {
+            LinuxMemInfo::read().and_then(|info| {
+                append_integrated_meminfo(&mut summary, info, limiting == "memory")
+            })
+        } else {
+            None
+        };
         progress.phase("Plan cache", None).finish(summary);
+        #[cfg(target_os = "linux")]
+        if let Some(warning) = meminfo_warning {
+            eprintln!("{warning}");
+        }
         unsafe {
             self.allocate_cache_capacity(
                 cores,
@@ -2736,5 +2856,148 @@ mod tests {
                 .to_string()
                 .contains("different number")
         );
+    }
+
+    #[test]
+    fn linux_meminfo_parses_valid_and_rejects_missing_or_malformed() {
+        let valid = "MemTotal:       131072000 kB
+MemFree:          2097152 kB
+MemAvailable:    98566144 kB
+Buffers:           524288 kB
+Cached:          94371840 kB
+SwapTotal:              0 kB
+";
+        assert_eq!(
+            LinuxMemInfo::parse(valid),
+            Some(LinuxMemInfo {
+                free: 2 << 30,
+                available: 94 << 30,
+                cached: 90 << 30,
+            })
+        );
+
+        let zeros = "MemFree: 0 kB\nMemAvailable: 0 kB\nCached: 0 kB\n";
+        assert_eq!(
+            LinuxMemInfo::parse(zeros),
+            Some(LinuxMemInfo {
+                free: 0,
+                available: 0,
+                cached: 0,
+            })
+        );
+
+        for invalid in [
+            "",
+            "MemFree: 1024 kB\nMemAvailable: 2048 kB\n",
+            "MemFree: 1024 kB\nCached: 2048 kB\n",
+            "MemAvailable: 1024 kB\nCached: 2048 kB\n",
+            "MemFree: -1 kB\nMemAvailable: 2048 kB\nCached: 1024 kB\n",
+            "MemFree: 1024 MB\nMemAvailable: 2048 kB\nCached: 1024 kB\n",
+            "MemFree: 1024 kB extra\nMemAvailable: 2048 kB\nCached: 1024 kB\n",
+            "MemFree: 18446744073709551615 kB\nMemAvailable: 2048 kB\nCached: 1024 kB\n",
+            "MemFree: abc kB\nMemAvailable: 2048 kB\nCached: 1024 kB\n",
+        ] {
+            assert_eq!(LinuxMemInfo::parse(invalid), None, "input={invalid:?}");
+        }
+    }
+
+    #[test]
+    fn integrated_plan_cache_summary_and_page_cache_warning() {
+        let polluted = LinuxMemInfo {
+            free: 2 << 30,
+            available: (12 << 30) + (1 << 20),
+            cached: 11 << 30,
+        };
+        let mut summary = "per GPU: 50.00 GiB loaded · 40.00 GiB cache budget".to_owned();
+        let warning = append_integrated_meminfo(&mut summary, polluted, true)
+            .expect("expected warning when reclaimable gap exceeds 10 GiB and memory-limited");
+        assert!(
+            summary.contains("MemFree 2.00 GiB / MemAvailable 12.00 GiB / Cached 11.00 GiB"),
+            "{summary}"
+        );
+        assert!(
+            warning.contains("reclaimable Linux page cache"),
+            "{warning}"
+        );
+        assert!(warning.contains("10.00 GiB"), "{warning}");
+        assert!(
+            !warning.contains("MemFree 2.00 GiB"),
+            "warning should not duplicate the MemInfo triple already printed in Plan cache: {warning}"
+        );
+
+        // Not memory-limited -> still appends summary, no warning.
+        let mut uncapped_summary = "per GPU: 50.00 GiB loaded".to_owned();
+        assert_eq!(
+            append_integrated_meminfo(&mut uncapped_summary, polluted, false),
+            None
+        );
+        assert!(
+            uncapped_summary
+                .contains("MemFree 2.00 GiB / MemAvailable 12.00 GiB / Cached 11.00 GiB"),
+            "{uncapped_summary}"
+        );
+
+        // Exactly 10 GiB reclaimable gap does not cross the >10 GiB threshold.
+        let at_threshold = LinuxMemInfo {
+            free: 2 << 30,
+            available: 12 << 30,
+            cached: 10 << 30,
+        };
+        let mut threshold_summary = "per GPU: 50.00 GiB loaded".to_owned();
+        assert_eq!(
+            append_integrated_meminfo(&mut threshold_summary, at_threshold, true),
+            None
+        );
+    }
+
+    #[test]
+    fn integrated_ctx_oom_enrichment_and_drop_caches_hint() {
+        let oom = |op: &str| {
+            crate::Error::Execution(crate::ExecutionError::Driver(crate::CudaError {
+                operation: op.into(),
+                code: super::super::driver::CUDA_ERROR_OUT_OF_MEMORY,
+                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                description: "out of memory".into(),
+            }))
+        };
+        let polluted = LinuxMemInfo {
+            free: 1 << 30,
+            available: 16 << 30,
+            cached: 14 << 30,
+        };
+
+        for op in ["cuCtxCreate_v2", "cuDevicePrimaryCtxRetain"] {
+            let enriched = enrich_integrated_ctx_oom(oom(op), Some(polluted));
+            assert!(matches!(
+                &enriched,
+                crate::Error::Execution(crate::ExecutionError::Driver(cuda))
+                    if cuda.code == super::super::driver::CUDA_ERROR_OUT_OF_MEMORY
+            ));
+            let text = enriched.to_string();
+            assert!(text.contains(op), "{text}");
+            assert!(
+                text.contains("MemFree 1.00 GiB / MemAvailable 16.00 GiB / Cached 14.00 GiB"),
+                "{text}"
+            );
+            assert!(text.contains("drop_caches"), "{text}");
+        }
+
+        // Gap <= 4 GiB attaches meminfo without the drop_caches hint.
+        let clean = LinuxMemInfo {
+            free: 4 << 30,
+            available: 8 << 30,
+            cached: 3 << 30,
+        };
+        let enriched_clean = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), Some(clean));
+        let clean_text = enriched_clean.to_string();
+        assert!(
+            clean_text.contains("MemFree 4.00 GiB / MemAvailable 8.00 GiB / Cached 3.00 GiB"),
+            "{clean_text}"
+        );
+        assert!(!clean_text.contains("drop_caches"), "{clean_text}");
+
+        // Missing meminfo (including discrete GPU / non-OOM caller paths) leaves the error unchanged.
+        let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None);
+        assert!(!no_info.to_string().contains("MemFree"), "{no_info}");
     }
 }

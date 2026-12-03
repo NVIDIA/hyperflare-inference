@@ -36,7 +36,7 @@ impl Configuration {
         )?))
     }
     #[cfg(test)]
-    fn parse(text: &str) -> Result<Self, Failure> {
+    pub(crate) fn parse(text: &str) -> Result<Self, Failure> {
         Ok(Self(flare::configuration::Configuration::parse(text)?))
     }
     pub(crate) fn apply(
@@ -169,6 +169,11 @@ impl Configuration {
             },
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
+                    if run.serving.memory_limit.is_none() {
+                        run.config_memory_limit =
+                            size(self.memory.reserve.as_deref(), "memory.reserve")?
+                                .map(MemoryLimit::Reserve);
+                    }
                     run.serving.hub.core_cache.get_or_insert(cache);
                     run.serving.hub.hub_cache = Some(hub_cache.clone());
                 }
@@ -960,5 +965,107 @@ namespace = "publisher"
                 "pool_ram={invalid}"
             );
         }
+    }
+
+    #[test]
+    fn orbit_run_inherits_memory_reserve_unless_explicit_limit_is_set() {
+        let home = Path::new("/home/test-user");
+        let configured = Configuration::parse("[memory]\nreserve = '12 GiB'\n").unwrap();
+
+        let parse_orbit_run =
+            |args: &[&str], cfg: &Configuration| -> (cli::OrbitRun, Vec<String>) {
+                let matches = cli::Cli::command().try_get_matches_from(args).unwrap();
+                let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+                cfg.apply(&mut parsed, &matches, home).unwrap();
+                let cli::Command::Orbit(orbit) = parsed.command else {
+                    panic!("expected orbit command");
+                };
+                let cli::OrbitCommand::Run(run) = orbit.command else {
+                    panic!("expected orbit run");
+                };
+                let run_matches = matches
+                    .subcommand_matches("orbit")
+                    .unwrap()
+                    .subcommand_matches("run")
+                    .unwrap();
+                let options = run.rank_options(run_matches);
+                (*run, options)
+            };
+
+        // Omitted --memory-limit inherits [memory] reserve into config_memory_limit, keeping it
+        // out of rank_options so persistent groups never freeze the config default.
+        let (inherited, options) =
+            parse_orbit_run(&["flare", "orbit", "run", "model.safetensors"], &configured);
+        assert_eq!(inherited.serving.memory_limit, None);
+        assert_eq!(
+            inherited.config_memory_limit,
+            Some(MemoryLimit::Reserve(12 << 30))
+        );
+        assert!(
+            !options.iter().any(|arg| arg.starts_with("--memory-limit")),
+            "{options:?}"
+        );
+
+        // Explicit --memory-limit takes precedence over [memory] reserve and enters rank_options.
+        let (explicit_fraction, options) = parse_orbit_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--memory-limit=0.8",
+            ],
+            &configured,
+        );
+        assert_eq!(
+            explicit_fraction.serving.memory_limit,
+            Some(MemoryLimit::Fraction(0.8))
+        );
+        assert_eq!(explicit_fraction.config_memory_limit, None);
+        assert!(
+            options
+                .iter()
+                .any(|arg| arg == &format!("--memory-limit={}", MemoryLimit::Fraction(0.8))),
+            "{options:?}"
+        );
+
+        let (explicit_reserve, options) = parse_orbit_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--memory-limit=-4G",
+            ],
+            &configured,
+        );
+        assert_eq!(
+            explicit_reserve.serving.memory_limit,
+            Some(MemoryLimit::Reserve(4 << 30))
+        );
+        assert_eq!(explicit_reserve.config_memory_limit, None);
+        assert!(
+            options
+                .iter()
+                .any(|arg| arg == &format!("--memory-limit={}", MemoryLimit::Reserve(4 << 30))),
+            "{options:?}"
+        );
+
+        // Unset config leaves both memory_limit and config_memory_limit None.
+        let empty = Configuration::default();
+        let (unset, options) =
+            parse_orbit_run(&["flare", "orbit", "run", "model.safetensors"], &empty);
+        assert_eq!(unset.serving.memory_limit, None);
+        assert_eq!(unset.config_memory_limit, None);
+        assert!(
+            !options.iter().any(|arg| arg.starts_with("--memory-limit")),
+            "{options:?}"
+        );
+
+        // Invalid [memory] reserve is rejected when loading configuration.
+        let err = Configuration::parse("[memory]\nreserve = 'not-a-size'\n")
+            .err()
+            .expect("invalid memory.reserve should fail");
+        assert!(err.to_string().contains("memory.reserve"), "{err}");
     }
 }

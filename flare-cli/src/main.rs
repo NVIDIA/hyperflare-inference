@@ -517,35 +517,36 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
             push.transfer_streams,
         ),
         cli::OrbitCommand::Cores { cluster } => controller.cores(cluster.as_deref()),
-        cli::OrbitCommand::Run(run) => controller.run(
-            run.core.as_deref(),
-            run.cluster.as_deref(),
-            orbit::controller::RunOptions {
-                name: run.name.clone(),
-                persistent: run.persistent,
-                nodes: run.nodes.clone(),
-                dry_run: run.dry_run,
-                gpus: if matches
-                    .subcommand_matches("run")
-                    .unwrap()
-                    .value_source("gpus")
-                    != Some(clap::parser::ValueSource::CommandLine)
-                {
-                    Vec::new()
-                } else {
-                    run.serving.gpus.iter().map(|&g| g as u32).collect()
+        cli::OrbitCommand::Run(run) => {
+            let run_matches = matches.subcommand_matches("run").unwrap();
+            controller.run(
+                run.core.as_deref(),
+                run.cluster.as_deref(),
+                orbit::controller::RunOptions {
+                    name: run.name.clone(),
+                    persistent: run.persistent,
+                    nodes: run.nodes.clone(),
+                    dry_run: run.dry_run,
+                    gpus: if run_matches.value_source("gpus")
+                        != Some(clap::parser::ValueSource::CommandLine)
+                    {
+                        Vec::new()
+                    } else {
+                        run.serving.gpus.iter().map(|&g| g as u32).collect()
+                    },
+                    serving: run.rank_options(run_matches),
+                    config_memory_limit: run.config_memory_limit,
+                    rank_zero: run.rank_zero_options(),
+                    roce_ring: run.roce_ring,
+                    transfer_streams: run.transfer_streams,
+                    roce_chain: run.roce_chain,
+                    executable: run.executable.clone(),
+                    detach: run.detach,
+                    verify_weights: run.serving.verify_weights,
+                    run_args: run.run_args(),
                 },
-                serving: run.rank_options(matches.subcommand_matches("run").unwrap()),
-                rank_zero: run.rank_zero_options(),
-                roce_ring: run.roce_ring,
-                transfer_streams: run.transfer_streams,
-                roce_chain: run.roce_chain,
-                executable: run.executable.clone(),
-                detach: run.detach,
-                verify_weights: run.serving.verify_weights,
-                run_args: run.run_args(),
-            },
-        ),
+            )
+        }
     }
 }
 

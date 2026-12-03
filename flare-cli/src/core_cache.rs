@@ -501,7 +501,9 @@ fn store_entry(
                     return Err("invalid cached payload blob".into());
                 }
                 let mut digest = Sha256::new();
-                std::io::copy(&mut source, &mut digest)?;
+                let copied = std::io::copy(&mut source, &mut digest);
+                flare_helios::release_page_cache(&source);
+                copied?;
                 if format!("{}.safetensors", hex(&digest.finalize())) != blob {
                     return Err("cached payload digest mismatch".into());
                 }

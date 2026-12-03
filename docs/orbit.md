@@ -395,8 +395,14 @@ Local core, executable, and verification paths are saved as absolute paths.
 The definition is written after placement validation and
 before starting ranks, so a startup failure can be retried. `--dry-run` saves
 nothing. A later run uses the saved configuration; overrides affect that launch
-only unless `--persistent` is passed again. An existing running group with the
-same saved name on the candidate nodes prevents another launch.
+only unless `--persistent` is passed again. When neither the command line nor
+the saved group specifies `--memory-limit`, `orbit run` inherits `[memory]
+reserve` from the controller's Flare configuration at launch without writing
+it into the saved `serving` list, so later `[memory] reserve` edits take effect
+automatically while a saved explicit `--memory-limit` still takes precedence
+over configuration (and a CLI `--memory-limit` overrides both). An existing
+running group with the same saved name on the candidate nodes prevents another
+launch.
 
 `flare orbit ls` keeps saved groups visible when stopped. An unreachable node
 makes an inactive saved group's state unknown. Saved definitions belong to the
@@ -464,8 +470,9 @@ serve. It applies these rules in order:
 The controller prints the placement, one member per line with its node, GPU
 and whether the node already holds its rank, before transferring payloads.
 `--dry-run` stops there after metadata verification and node queries. The planner
-does not set `--memory-limit`; groups on disjoint GPUs retain their own serving
-memory settings. Placement does not check ring adjacency; routing follows the
+does not set `--memory-limit`; groups on disjoint GPUs keep their own explicit
+or saved serving memory settings (inheriting the controller's `[memory] reserve`
+when neither specifies `--memory-limit`). Placement does not check ring adjacency; routing follows the
 selected rank order.
 
 ## Core caching

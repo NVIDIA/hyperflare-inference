@@ -29,7 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flare_helios::core::progress::{self, Rate};
-use flare_helios::runtime_core::{self, AuthorizedCore, Publisher};
+use flare_helios::runtime_core::{self, AuthorizedCore, MemoryLimit, Publisher};
 use flare_helios::startup::StartupProgress;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -164,6 +164,10 @@ pub struct RunOptions {
     pub dry_run: bool,
     /// Serving options every rank loads with.
     pub serving: Vec<String>,
+    /// `[memory] reserve` inherited from host configuration; applied at launch only when
+    /// neither the saved group nor the command line specifies `--memory-limit`, and never
+    /// persisted into a group's saved `serving` options.
+    pub config_memory_limit: Option<MemoryLimit>,
     /// Options for rank zero alone: the HTTP bind and request handling.
     pub rank_zero: Vec<String>,
     pub roce_ring: bool,
@@ -906,6 +910,7 @@ impl Controller {
             );
         }
         let members: Vec<Node> = placements.iter().map(|p| nodes[p.node].clone()).collect();
+        let launch_serving = apply_config_memory_limit(serving, options.config_memory_limit);
         let launch = self.launch(
             &label,
             &members,
@@ -914,7 +919,7 @@ impl Controller {
             &LaunchOptions {
                 name: name.clone(),
                 placements: placements.iter().map(|p| p.gpus.clone()).collect(),
-                serving,
+                serving: launch_serving,
                 rank_zero: rank_zero.clone(),
                 roce_ring,
                 transfer_streams,
@@ -1455,7 +1460,9 @@ impl Controller {
                         path.display(),
                         gib(size)
                     );
-                    put(session, "core", &name, size, &mut source)?;
+                    let result = put(session, "core", &name, size, &mut source);
+                    flare_helios::release_page_cache(&source);
+                    result?;
                 }
                 Ok(())
             })()
@@ -1954,6 +1961,20 @@ fn have(
     }
     let reply = session.request(frame::HAVE, &request)?;
     Ok(reply == [1])
+}
+
+fn apply_config_memory_limit(
+    mut serving: Vec<String>,
+    config_memory_limit: Option<MemoryLimit>,
+) -> Vec<String> {
+    if let Some(limit) = config_memory_limit
+        && !serving
+            .iter()
+            .any(|arg| arg == "--memory-limit" || arg.starts_with("--memory-limit="))
+    {
+        serving.push(format!("--memory-limit={limit}"));
+    }
+    serving
 }
 
 /// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
@@ -3747,6 +3768,181 @@ mod tests {
         assert_eq!(
             serving,
             vec!["--max-concurrency", "8", "--tensor-parallel", "4"]
+        );
+    }
+
+    #[test]
+    fn persistent_group_tracks_config_reserve_edits_and_preserves_explicit_limit() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let dir = tempfile::tempdir().unwrap();
+        let orbit_path = dir.path().join("orbit.toml");
+        let home = Path::new("/home/test-user");
+
+        let parse_run = |args: &[&str], config_toml: &str| -> (Vec<String>, Option<MemoryLimit>) {
+            let cfg = crate::config::Configuration::parse(config_toml).unwrap();
+            let matches = crate::cli::Cli::command()
+                .try_get_matches_from(args)
+                .unwrap();
+            let mut parsed = crate::cli::Cli::from_arg_matches(&matches).unwrap();
+            cfg.apply(&mut parsed, &matches, home).unwrap();
+            let crate::cli::Command::Orbit(orbit) = parsed.command else {
+                panic!("expected orbit command");
+            };
+            let crate::cli::OrbitCommand::Run(run) = orbit.command else {
+                panic!("expected orbit run");
+            };
+            let run_matches = matches
+                .subcommand_matches("orbit")
+                .unwrap()
+                .subcommand_matches("run")
+                .unwrap();
+            (run.rank_options(run_matches), run.config_memory_limit)
+        };
+
+        // 1. Persist a group with [memory] reserve = "12 GiB" and no CLI --memory-limit.
+        let (cli_serving, config_limit) = parse_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "--name",
+                "g",
+                "--persistent",
+                "model.safetensors",
+                "--verify-weights",
+            ],
+            "[memory]\nreserve = '12 GiB'\n",
+        );
+        let mut orbit = Orbit::default();
+        orbit.save_group(GroupSpec {
+            name: "g".into(),
+            core: "/models/model.safetensors".into(),
+            serving: cli_serving.clone(),
+            rank_zero: Vec::new(),
+            nodes: Vec::new(),
+            gpus: Vec::new(),
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            executable: None,
+            publisher_keys: Vec::new(),
+            trust_store: None,
+        });
+        orbit.save(&orbit_path).unwrap();
+        let first_launch = apply_config_memory_limit(cli_serving, config_limit);
+        assert_eq!(
+            first_launch,
+            vec![
+                "--verify-weights".to_owned(),
+                format!("--memory-limit={}", MemoryLimit::Reserve(12 << 30)),
+            ]
+        );
+
+        // 2. Reload after changing [memory] reserve to "7 GiB": saved GroupSpec.serving must not
+        //    contain --memory-limit, so the new 7 GiB reserve takes effect on launch.
+        let reloaded = Orbit::load(&orbit_path).unwrap();
+        let saved = reloaded.group("g").expect("saved group g");
+        assert!(
+            !saved
+                .serving
+                .iter()
+                .any(|arg| arg == "--memory-limit" || arg.starts_with("--memory-limit=")),
+            "config-derived --memory-limit must not be persisted: {:?}",
+            saved.serving
+        );
+        let (cli_serving, config_limit) = parse_run(
+            &["flare", "orbit", "run", "--name", "g"],
+            "[memory]\nreserve = '7 GiB'\n",
+        );
+        let mut merged = saved.serving.clone();
+        merged.extend(cli_serving);
+        let second_launch = apply_config_memory_limit(merged, config_limit);
+        assert_eq!(
+            second_launch,
+            vec![
+                "--verify-weights".to_owned(),
+                format!("--memory-limit={}", MemoryLimit::Reserve(7 << 30)),
+            ]
+        );
+
+        // 3. Persist a group with an explicit CLI --memory-limit: it IS saved and wins over
+        //    subsequent [memory] reserve edits.
+        let (cli_serving, config_limit) = parse_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "--name",
+                "explicit",
+                "--persistent",
+                "model.safetensors",
+                "--memory-limit=0.8",
+            ],
+            "[memory]\nreserve = '12 GiB'\n",
+        );
+        assert_eq!(config_limit, None);
+        let mut orbit = Orbit::load(&orbit_path).unwrap();
+        orbit.save_group(GroupSpec {
+            name: "explicit".into(),
+            core: "/models/model.safetensors".into(),
+            serving: cli_serving,
+            rank_zero: Vec::new(),
+            nodes: Vec::new(),
+            gpus: Vec::new(),
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            executable: None,
+            publisher_keys: Vec::new(),
+            trust_store: None,
+        });
+        orbit.save(&orbit_path).unwrap();
+
+        let reloaded = Orbit::load(&orbit_path).unwrap();
+        let saved = reloaded.group("explicit").expect("saved group explicit");
+        assert_eq!(saved.serving, vec!["--memory-limit=0.8".to_owned()]);
+
+        let (cli_serving, config_limit) = parse_run(
+            &["flare", "orbit", "run", "--name", "explicit"],
+            "[memory]\nreserve = '7 GiB'\n",
+        );
+        let mut merged = saved.serving.clone();
+        merged.extend(cli_serving);
+        assert_eq!(
+            apply_config_memory_limit(merged, config_limit),
+            vec!["--memory-limit=0.8".to_owned()]
+        );
+
+        // Two-token `--memory-limit <val>` form saved in orbit.toml is also respected.
+        assert_eq!(
+            apply_config_memory_limit(
+                vec!["--memory-limit".into(), "0.8".into()],
+                Some(MemoryLimit::Reserve(7 << 30)),
+            ),
+            vec!["--memory-limit".to_owned(), "0.8".to_owned()]
+        );
+
+        // Explicit CLI --memory-limit still overrides a saved group's stored limit.
+        let (cli_serving, config_limit) = parse_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "--name",
+                "explicit",
+                "--memory-limit=-4G",
+            ],
+            "[memory]\nreserve = '7 GiB'\n",
+        );
+        let mut merged = saved.serving.clone();
+        merged.extend(cli_serving);
+        assert_eq!(
+            apply_config_memory_limit(merged, config_limit),
+            vec![
+                "--memory-limit=0.8".to_owned(),
+                format!("--memory-limit={}", MemoryLimit::Reserve(4 << 30)),
+            ]
         );
     }
 }

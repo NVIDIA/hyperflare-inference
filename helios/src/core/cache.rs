@@ -1899,11 +1899,13 @@ impl Root {
         files.dedup();
         for name in &files {
             let path = directory.join(name);
-            // Hash the file by streaming, then store it from a pinned handle so a
-            // companion far larger than memory is never buffered.
-            let digest = hash_file(&path)?;
+            // Hash the file by streaming without evicting the page cache yet so the
+            // immediate copy reads warm pages, then release the source handle afterward.
+            let digest = hash_file(&path, false)?;
             let file = File::open(&path).map_err(failure)?;
-            let object = self.insert_legacy_container(digest, file)?;
+            let inserted = self.insert_legacy_container(digest, &file);
+            crate::os::release_page_cache(&file);
+            let object = inserted?;
             // The primary is stored under the canonical name; signed bytes are unchanged and
             // companions keep their digest basenames.
             let placed = if name == &primary_name {
@@ -4395,6 +4397,7 @@ fn write_stream(path: &Path, mut source: impl Read) -> Result<(PayloadId, u64)> 
         written += count as u64;
     }
     file.sync_all().map_err(failure)?;
+    crate::os::release_page_cache(&file);
     drop(file);
     if written == 0 {
         let _ = fs::remove_file(path);
@@ -4425,19 +4428,7 @@ fn validate_hit(
 
 /// Hash a complete file and compare it with a declared container identity.
 fn verify_file(path: &Path, declared: PayloadId) -> Result<()> {
-    let mut file = File::open(path).map_err(failure)?;
-    let mut context = DigestContext::new(&SHA256);
-    let mut buffer = vec![0; 1 << 20];
-    loop {
-        let count = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(failure(error)),
-        };
-        context.update(&buffer[..count]);
-    }
-    if PayloadId::from_digest(context.finish()) != declared {
+    if hash_file(path, true)? != declared {
         return Err(format!("container {declared} does not match its stored bytes").into());
     }
     Ok(())
@@ -4491,20 +4482,24 @@ fn verify_stream(declared: PayloadId, length: u64, mut source: impl Read) -> Res
     Ok(())
 }
 
-/// Hash one file by streaming it.
-fn hash_file(path: &Path) -> Result<PayloadId> {
+/// Hash one file by streaming it, optionally releasing its page cache afterward.
+fn hash_file(path: &Path, release: bool) -> Result<PayloadId> {
     let mut file = File::open(path).map_err(failure)?;
     let mut context = DigestContext::new(&SHA256);
     let mut buffer = vec![0; 1 << 20];
-    loop {
+    let read = loop {
         let count = match file.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => break Ok(()),
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(failure(error)),
+            Err(error) => break Err(failure(error)),
         };
         context.update(&buffer[..count]);
+    };
+    if release || read.is_err() {
+        crate::os::release_page_cache(&file);
     }
+    read?;
     Ok(PayloadId::from_digest(context.finish()))
 }
 
@@ -4762,7 +4757,13 @@ fn make_immutable(path: &Path) -> Result<()> {
 #[cfg(not(windows))]
 pub(crate) fn copy_file(source: &Path, destination: &Path) -> io::Result<()> {
     fs::copy(source, destination)?;
-    super::container::sync_file(destination)
+    let output = File::open(destination)?;
+    output.sync_all()?;
+    crate::os::release_page_cache(&output);
+    if let Ok(input) = File::open(source) {
+        crate::os::release_page_cache(&input);
+    }
+    Ok(())
 }
 
 /// Copy one file to a new destination with the source's permissions, and flush the copy.

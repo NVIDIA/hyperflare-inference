@@ -1213,12 +1213,124 @@ fn serve_source(
         }
         socket.write_all(&cache::range_bytes(&request.ranges).to_le_bytes())?;
         let file = &files[rank][request.file];
-        let copied = io::copy(&mut cache::RangeReader::new(file, &request.ranges), &mut socket);
-        for &(offset, size) in &request.ranges {
-            flare_helios::release_page_cache_range(file, offset, size);
-        }
-        copied?;
+        copy_source_ranges(file, &request.ranges, &mut socket)?;
     }
+}
+
+#[cfg(unix)]
+const DIRECT_BLOCK: usize = 4096;
+#[cfg(unix)]
+const DIRECT_CHUNK: usize = 4 << 20;
+
+#[cfg(unix)]
+struct AlignedBuffer {
+    address: usize,
+    bytes: usize,
+}
+
+#[cfg(unix)]
+impl AlignedBuffer {
+    fn new(bytes: usize) -> io::Result<Self> {
+        let address = flare_helios::allocate_aligned(bytes)?;
+        // SAFETY: `address` points to `bytes` allocated writable bytes; zeroing initializes them
+        // before exposing `&mut [u8]`.
+        unsafe { std::ptr::write_bytes(address as *mut u8, 0, bytes) };
+        Ok(Self { address, bytes })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `address` owns `bytes` initialized writable bytes until `Drop`.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.bytes) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `address` and `bytes` came from `allocate_aligned`.
+        unsafe { flare_helios::free_aligned(self.address, self.bytes) };
+    }
+}
+
+fn copy_ranges_buffered(
+    file: &File,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    io::copy(&mut cache::RangeReader::new(file, ranges), writer)
+}
+
+#[cfg(unix)]
+fn copy_ranges_direct<R: flare_helios::FileReadAt>(
+    buffered: &File,
+    direct: &R,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+    chunk_bytes: usize,
+) -> io::Result<u64> {
+    debug_assert!(chunk_bytes >= DIRECT_BLOCK && chunk_bytes.is_multiple_of(DIRECT_BLOCK));
+    let mut buffer = AlignedBuffer::new(chunk_bytes)?;
+    let slice = buffer.as_mut_slice();
+    let mut total = 0u64;
+
+    for (index, &(offset, size)) in ranges.iter().enumerate() {
+        let mut position = offset;
+        let mut remaining = size;
+        while remaining > 0 {
+            let skip = (position % DIRECT_BLOCK as u64) as usize;
+            let aligned_offset = position - skip as u64;
+            let take = remaining.min((chunk_bytes - skip) as u64) as usize;
+            let read_len = (skip + take).next_multiple_of(DIRECT_BLOCK);
+            let read = loop {
+                match direct.read_at(&mut slice[..read_len], aligned_offset) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => break result,
+                }
+            };
+            match read {
+                Ok(count) => {
+                    if count <= skip {
+                        return Err(io::Error::other("file ended inside a requested range"));
+                    }
+                    let available = (count - skip).min(take);
+                    writer.write_all(&slice[skip..skip + available])?;
+                    position += available as u64;
+                    remaining -= available as u64;
+                    total += available as u64;
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    let mut rest = Vec::with_capacity(ranges.len() - index);
+                    rest.push((position, remaining));
+                    rest.extend_from_slice(&ranges[index + 1..]);
+                    let copied = copy_ranges_buffered(buffered, &rest, writer)?;
+                    return Ok(total + copied);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn copy_source_ranges(
+    file: &File,
+    ranges: &[(u64, u64)],
+    writer: &mut impl Write,
+) -> io::Result<u64> {
+    if ranges.is_empty() || ranges.iter().all(|&(_, size)| size == 0) {
+        return Ok(0);
+    }
+    #[cfg(unix)]
+    let result = match flare_helios::direct_reopen(file) {
+        Ok(direct) => copy_ranges_direct(file, &direct, ranges, writer, DIRECT_CHUNK),
+        Err(_) => copy_ranges_buffered(file, ranges, writer),
+    };
+    #[cfg(not(unix))]
+    let result = copy_ranges_buffered(file, ranges, writer);
+    for &(offset, size) in ranges {
+        flare_helios::release_page_cache_range(file, offset, size);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1704,6 +1816,134 @@ mod tests {
         // Mutating one companion invalidates the marker.
         fs::write(root.join("weights/a.safetensors"), b"companion-a-mutated").unwrap();
         assert!(!verified_marker_matches(root, &plan, 1));
+    }
+
+    #[test]
+    fn copy_source_ranges_matches_range_reader_across_unaligned_and_multi_range_inputs() {
+        let len: usize = (5 << 20) + 123;
+        let payload: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let ranges: &[(u64, u64)] = &[
+            (0, 1),
+            (13, 4095),
+            (4095, 2),
+            (4096, 8192),
+            (12_345, (4 << 20) + 777),
+            (len as u64 - 5000, 5000),
+        ];
+
+        // Default tempdir exercises `copy_source_ranges` end-to-end (buffered fallback is covered separately below).
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("payload.bin");
+        fs::write(&path, &payload).unwrap();
+        let file = File::open(&path).unwrap();
+
+        let mut expected = Vec::new();
+        let expected_len =
+            io::copy(&mut cache::RangeReader::new(&file, ranges), &mut expected).unwrap();
+
+        let mut actual = Vec::new();
+        let actual_len = copy_source_ranges(&file, ranges, &mut actual).unwrap();
+        assert_eq!(actual_len, expected_len);
+        assert_eq!(actual, expected);
+
+        // Empty and zero-length requests copy zero bytes.
+        let mut empty = Vec::new();
+        assert_eq!(copy_source_ranges(&file, &[], &mut empty).unwrap(), 0);
+        assert_eq!(
+            copy_source_ranges(&file, &[(17, 0), (4096, 0)], &mut empty).unwrap(),
+            0
+        );
+        assert!(empty.is_empty());
+
+        // Real O_DIRECT path when backed by a filesystem that supports O_DIRECT (e.g. /var/tmp).
+        #[cfg(unix)]
+        if let Ok(disk_dir) = tempfile::tempdir_in("/var/tmp") {
+            let disk_path = disk_dir.path().join("direct-payload.bin");
+            fs::write(&disk_path, &payload).unwrap();
+            let disk_file = File::open(&disk_path).unwrap();
+            if let Ok(direct) = flare_helios::direct_reopen(&disk_file) {
+                let mut direct_out = Vec::new();
+                let direct_len =
+                    copy_ranges_direct(&disk_file, &direct, ranges, &mut direct_out, DIRECT_CHUNK)
+                        .unwrap();
+                assert_eq!(direct_len, expected_len);
+                assert_eq!(direct_out, expected);
+
+                // Also test small aligned chunk size (8 KiB) to stress multi-chunk unaligned loops.
+                let mut small_chunk_out = Vec::new();
+                let small_len =
+                    copy_ranges_direct(&disk_file, &direct, ranges, &mut small_chunk_out, 8192)
+                        .unwrap();
+                assert_eq!(small_len, expected_len);
+                assert_eq!(small_chunk_out, expected);
+
+                // Range past EOF fails cleanly just like RangeReader.
+                let mut err_out = Vec::new();
+                let err = copy_ranges_direct(
+                    &disk_file,
+                    &direct,
+                    &[(len as u64 - 16, 32)],
+                    &mut err_out,
+                    8192,
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("file ended inside a requested range"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_ranges_direct_falls_back_cleanly_on_invalid_input() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailAfter {
+            file: File,
+            fail_on_call: usize,
+            calls: AtomicUsize,
+        }
+
+        impl flare_helios::FileReadAt for FailAfter {
+            fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) >= self.fail_on_call {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                self.file.read_at(bytes, offset)
+            }
+        }
+
+        let payload: Vec<u8> = (0..40_000).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fallback.bin");
+        fs::write(&path, &payload).unwrap();
+        let buffered = File::open(&path).unwrap();
+        let ranges: &[(u64, u64)] = &[(3, 12_000), (15_001, 17_777), (39_900, 100)];
+
+        let mut expected = Vec::new();
+        let expected_len = io::copy(
+            &mut cache::RangeReader::new(&buffered, ranges),
+            &mut expected,
+        )
+        .unwrap();
+
+        // Fail immediately (call 0) and mid-stream (call 2): both must be byte-exact.
+        for fail_on_call in [0, 1, 2, 3] {
+            let reader = FailAfter {
+                file: File::open(&path).unwrap(),
+                fail_on_call,
+                calls: AtomicUsize::new(0),
+            };
+            let mut out = Vec::new();
+            let copied = copy_ranges_direct(&buffered, &reader, ranges, &mut out, 8192).unwrap();
+            assert_eq!(copied, expected_len, "fail_on_call={fail_on_call}");
+            assert_eq!(out, expected, "fail_on_call={fail_on_call}");
+        }
     }
 }
 

@@ -665,6 +665,12 @@ pub struct OrbitRun {
 
     #[command(flatten)]
     pub serving: ServingOptions,
+
+    /// `[memory] reserve` inherited from host configuration; kept separate from
+    /// `serving.memory_limit` so it is never persisted into a group's saved options and
+    /// applies at launch only when neither a saved group nor the CLI specifies `--memory-limit`.
+    #[arg(skip)]
+    pub config_memory_limit: Option<MemoryLimit>,
 }
 
 impl OrbitRun {
