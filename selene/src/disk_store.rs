@@ -2708,6 +2708,26 @@ impl DiskStore {
             })
     }
 
+    /// Borrowed record shape for a published checkpoint: a child of its
+    /// selected ancestor when the parent is indexed, otherwise a root record
+    /// holding the whole chain.
+    pub(crate) fn plan_record_slice_excluding<'a>(
+        &self,
+        checkpoint: &'a PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> (Option<PrefixKey>, &'a [PageId]) {
+        if let Some(node) = self.index.node(&checkpoint.key) {
+            let parent = node.parent;
+            let first = parent.map_or(0, |p| p.consumed_tokens / self.layout.page_tokens) as usize;
+            return (parent, &checkpoint.chain_pages[first..]);
+        }
+        let parent = self.select_parent_excluding(checkpoint, excluded);
+        let tail = parent
+            .and_then(|key| checkpoint.tail_below(&key, self.layout.page_tokens))
+            .unwrap_or(&checkpoint.chain_pages);
+        (parent, tail)
+    }
+
     /// The record shape for a published checkpoint: a child of its selected
     /// ancestor when the parent is indexed, otherwise a root record holding the
     /// whole chain. The remnant of a failed write, which has neither a row nor
@@ -2724,18 +2744,19 @@ impl DiskStore {
         checkpoint: &PublishedCheckpoint,
         excluded: Option<&HashSet<PrefixKey>>,
     ) -> (Option<PrefixKey>, Vec<PageId>) {
-        if let Some(node) = self.index.node(&checkpoint.key) {
-            let parent = node.parent;
-            let first = parent.map_or(0, |p| p.consumed_tokens / self.layout.page_tokens) as usize;
-            return (parent, checkpoint.chain_pages[first..].to_vec());
-        }
-        let parent = self.select_parent_excluding(checkpoint, excluded);
-        let tail = match parent.and_then(|key| checkpoint.tail_below(&key, self.layout.page_tokens))
-        {
-            Some(tail) => tail.to_vec(),
-            None => checkpoint.chain_pages.clone(),
-        };
-        (parent, tail)
+        let (parent, tail) = self.plan_record_slice_excluding(checkpoint, excluded);
+        (parent, tail.to_vec())
+    }
+
+    /// Parent and tail page count for a published checkpoint without cloning
+    /// its page list.
+    pub(crate) fn plan_record_meta_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> (Option<PrefixKey>, usize) {
+        let (parent, tail) = self.plan_record_slice_excluding(checkpoint, excluded);
+        (parent, tail.len())
     }
 
     #[cfg(test)]

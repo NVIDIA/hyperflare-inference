@@ -2102,6 +2102,8 @@ struct FakeStore {
         usize,
     )>,
     pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
+    /// Optional set of checkpoint IDs allowed to retry after `StoreReason::Slabs`.
+    retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
 }
 
 impl FakeStore {
@@ -2139,6 +2141,7 @@ impl FakeStore {
             refused_lookups: 0,
             evicted: Vec::new(),
             pool_candidates: Vec::new(),
+            retry_slabs_ready: None,
         }
     }
 }
@@ -2259,6 +2262,11 @@ impl flare_selene::HostStore for FakeStore {
             self.copies.insert(checkpoint.key);
         }
         Ok(outcome)
+    }
+    fn can_retry_slabs(&self, checkpoint: &flare_selene::PublishedCheckpoint) -> bool {
+        self.retry_slabs_ready
+            .as_ref()
+            .is_none_or(|ready| ready.contains(&checkpoint.id))
     }
     fn fetch(
         &mut self,
@@ -11582,4 +11590,192 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         }
         assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], 3);
     }
+}
+
+#[test]
+fn repeated_deferred_store_retry_does_not_report_worker_progress() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([Retry(StoreReason::Slabs), Retry(StoreReason::Slabs), Queued]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // First deferral enters deferred_stores -> genuine state transition.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+
+    // Progress bumps, store still returns Retry(Slabs) -> no state change, must not spin.
+    fake_store(&mut worker).progress += 1;
+    assert!(
+        !worker.service_store().unwrap(),
+        "repeated identical Retry(Slabs) must not report worker progress"
+    );
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+
+    // Progress bumps again, store accepts -> genuine progress and retry success.
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn service_store_skips_unready_slab_retries_without_starving_ready_ones() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Slabs),
+        Queued,
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let large = unpinned_checkpoint(&mut worker, 0, 64);
+    let small = unpinned_checkpoint(&mut worker, 1, 64);
+
+    // First pass defers both with StoreReason::Slabs.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(
+        worker.deferred_stores,
+        [(large, StoreReason::Slabs), (small, StoreReason::Slabs)]
+    );
+
+    // Mark only `small` as fitting in slabs and advance progress:
+    // `large` must NOT be passed to store() (or export_fits()), while `small` succeeds.
+    fake_store(&mut worker).retry_slabs_ready = Some([small].into_iter().collect());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[2].id, small);
+    assert_eq!(worker.deferred_stores, [(large, StoreReason::Slabs)]);
+    assert_eq!(pins(&worker, small), 1);
+
+    // Another progress tick while `large` still does not fit must skip export_fits()
+    // (proven because a huge pending admission does NOT move `large` to deferred_copyouts)
+    // and return Ok(false) so the worker can park instead of spinning.
+    let (incoming, _generation) = fixture.incoming(vec![9; 240], 4);
+    worker.pending.push_back(incoming);
+    fake_store(&mut worker).progress += 1;
+    assert!(!worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(worker.deferred_stores, [(large, StoreReason::Slabs)]);
+
+    // Once slabs free up and headroom returns, `large` wakes up and succeeds.
+    worker.pending.clear();
+    fake_store(&mut worker).retry_slabs_ready = Some([large].into_iter().collect());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 4);
+    assert_eq!(fake_store(&mut worker).stored[3].id, large);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        2
+    );
+}
+
+#[test]
+fn fresh_and_deferred_collision_without_progress_updates_reason_and_clears_waiter() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Inflight),
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // Initial publication defers into `deferred_stores` with `Slabs`.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+    // Same ID re-appears in `take_publications()` while `retry == false` (no progress bump)
+    // and fails with a NEW reason (`Inflight`): must be processed once and replace the old reason.
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Inflight)]);
+
+    // Same ID re-appears in `take_publications()` while `retry == false` and succeeds (`Queued`):
+    // must NOT leave a zombie waiter in `deferred_stores` and MUST credit `host_retry_success`.
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(
+        worker.deferred_stores.is_empty(),
+        "successful fresh attempt for previously deferred ID must not leave a zombie waiter"
+    );
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn fresh_and_deferred_collision_with_progress_processes_once_and_credits_retry_success() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 2;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Retry(StoreReason::Slabs),
+        Retry(StoreReason::Inflight),
+        Queued,
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+
+    // Initial publication defers into `deferred_stores` with `Slabs`.
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+
+    // Mark `can_retry_slabs` false so only a fresh publication may bypass it, then
+    // reoffer `id` AND bump `progress` (`retry == true`): must attempt `store()`
+    // exactly once and update the deferred reason to `Inflight`.
+    fake_store(&mut worker).retry_slabs_ready = Some(std::collections::HashSet::new());
+    fake_store(&mut worker).progress += 1;
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        fake_store(&mut worker).stored.len(),
+        2,
+        "colliding fresh + deferred ID must be submitted at most once"
+    );
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Inflight)]);
+
+    // Reoffer `id` again with `retry == true` and succeed (`Queued`):
+    // must submit once, empty `deferred_stores`, and increment `host_retry_success`.
+    fake_store(&mut worker).progress += 1;
+    worker.scheduler.reoffer_publication(id);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
 }

@@ -148,6 +148,8 @@ pub struct CompositeStore {
     /// In-flight captures started before a lineage reset (`evictions_lost` or
     /// `compacted_parent` trim) whose fork votes are suppressed upon completion.
     suppressed_fork_votes: HashSet<PrefixKey>,
+    #[cfg(test)]
+    test_now: Option<Instant>,
 }
 
 /// The memory store holds the record's whole tail and, when `row`, its row,
@@ -227,6 +229,8 @@ impl CompositeStore {
             compacted_parent: HashMap::new(),
             compacted_order: VecDeque::new(),
             suppressed_fork_votes: HashSet::new(),
+            #[cfg(test)]
+            test_now: None,
         })
     }
 
@@ -236,6 +240,47 @@ impl CompositeStore {
 
     pub fn disk(&self) -> &DiskStore {
         &self.disk
+    }
+
+    /// Current clock instant for `retry_after` backoff checks; overridable in tests.
+    #[inline]
+    fn retry_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    fn backoff_active(&self) -> bool {
+        let now = self.retry_now();
+        self.retry_after.is_some_and(|at| now < at)
+    }
+
+    fn validate_tail(checkpoint: &PublishedCheckpoint) -> Result<()> {
+        if checkpoint.tail_pages > checkpoint.chain_pages.len() {
+            return Err(invalid(format!(
+                "published checkpoint claims {} tail pages of a {}-page chain",
+                checkpoint.tail_pages,
+                checkpoint.chain_pages.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn covered_endpoint(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        !self.disk.is_failed(&checkpoint.key)
+            && self
+                .disk
+                .covered_endpoint_excluding(checkpoint, Some(&self.dram_only), |n| {
+                    n.ready || self.resident(&n.key, n.tail_pages, true)
+                })
+    }
+
+    #[cfg(test)]
+    fn poll_at(&mut self, events: &mut Vec<StoreEvent>, now: Instant) -> Result<()> {
+        self.test_now = Some(now);
+        self.poll(events)
     }
 
     /// Records whose copy-out to disk or memory has not completed.
@@ -1202,18 +1247,22 @@ impl CompositeStore {
     }
 
     /// The disk write of a record whose memory copy is resident has finished.
-    fn disk_stored(&mut self, id: JobId, result: Result<u64>, header: Option<Box<Header>>) {
+    /// Returns whether waiters should reconsider: `false` only when the job id
+    /// does not match an active write or filesystem pressure (`ENOSPC`)
+    /// deferred the write without freeing or committing any record.
+    fn disk_stored(&mut self, id: JobId, result: Result<u64>, header: Option<Box<Header>>) -> bool {
         let Some(DiskJob::Write(key)) = self.jobs.get(&id).copied() else {
-            return;
+            return false;
         };
         self.jobs.remove(&id);
         let Some(outbound) = self.outbound.remove(&key) else {
-            return;
+            self.parked.remove(&key);
+            return true;
         };
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
         if pressure {
             self.stats.held[0] += 1;
-            self.retry_after = Some(Instant::now() + Duration::from_millis(50));
+            self.retry_after = Some(self.retry_now() + Duration::from_millis(50));
         }
         let retry = pressure
             || result.is_err()
@@ -1232,7 +1281,7 @@ impl CompositeStore {
                     ..outbound
                 },
             );
-            return;
+            return !pressure;
         }
         self.parked.remove(&key);
         self.suppressed_fork_votes.remove(&key);
@@ -1265,6 +1314,7 @@ impl CompositeStore {
                 self.stats.store_failed += 1;
             }
         }
+        true
     }
 
     /// Drop the parked records under `key`, whose file will never exist: a
@@ -1310,8 +1360,41 @@ impl CompositeStore {
         }
     }
 
+    /// Number of parked disk writes in flight and the DRAM slots they cover.
+    fn writing_spills(&self) -> (usize, usize) {
+        let mut writing = 0usize;
+        let mut covered = 0usize;
+        for job in self.jobs.values() {
+            if let DiskJob::Write(key) = job {
+                debug_assert!(
+                    self.parked.get(key).is_some_and(|parked| parked.writing),
+                    "DiskJob::Write must correspond to a writing parked record"
+                );
+                writing += 1;
+                covered += self.memory.record(key).map_or(0, |record| record.slots());
+            }
+        }
+        (writing, covered)
+    }
+
+    /// Whether parked and writing records hold at least `need` DRAM slots.
+    fn has_spillable_slots(&self, need: usize) -> bool {
+        debug_assert!(need > 0);
+        let mut sum = 0usize;
+        for key in self.parked.keys() {
+            if let Some(record) = self.memory.record(key) {
+                sum += record.slots();
+                if sum >= need {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Memory slots the parked and writing records give back once their files
     /// commit.
+    #[cfg(test)]
     fn spillable_slots(&self) -> usize {
         self.parked
             .keys()
@@ -1345,12 +1428,13 @@ impl CompositeStore {
                 .is_some_and(|parked| !parked.writing);
             return if idle { self.spill(ancestor) } else { None };
         }
-        if self.retry_after.is_some_and(|at| Instant::now() < at)
-            || self.disk.has_pending_reclaim(key)
-        {
+        if self.backoff_active() || self.disk.has_pending_reclaim(key) {
             return None;
         }
         let parked = self.parked.get(&key)?;
+        if parked.writing {
+            return None;
+        }
         if !parked.reserved {
             let (parent, bucket, tail_pages) = {
                 let outbound = &self.outbound[&key];
@@ -1412,29 +1496,25 @@ impl CompositeStore {
 
     /// Write cold parked records until their slots can cover the demand.
     fn spill_parked(&mut self, need_slots: usize) {
-        if need_slots == 0 {
+        if need_slots == 0 || self.parked.is_empty() {
             return;
         }
-        let waiting = self.waiting_spills();
-        let slots_of = |store: &Self, key: &PrefixKey| {
-            store.memory.record(key).map_or(0, |record| record.slots())
-        };
-        let mut writing = self.parked.values().filter(|parked| parked.writing).count();
-        let mut covered: usize = self
-            .parked
-            .iter()
-            .filter(|(_, parked)| parked.writing)
-            .map(|(key, _)| slots_of(self, key))
-            .sum();
-        for key in waiting {
-            if covered >= need_slots {
-                break;
-            }
-            if writing < MAX_SPILLS
-                && let Some(started) = self.spill(key)
-            {
-                writing += 1;
-                covered += slots_of(self, &started);
+        let (mut writing, mut covered) = self.writing_spills();
+        if covered >= need_slots {
+            return;
+        }
+        if writing < MAX_SPILLS && !self.backoff_active() {
+            for key in self.waiting_spills() {
+                if covered >= need_slots || writing >= MAX_SPILLS {
+                    break;
+                }
+                if let Some(started) = self.spill(key) {
+                    writing += 1;
+                    covered += self
+                        .memory
+                        .record(&started)
+                        .map_or(0, |record| record.slots());
+                }
             }
         }
         if writing == MAX_SPILLS && covered < need_slots {
@@ -1809,21 +1889,12 @@ impl HostStore for CompositeStore {
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.reap_evicted_dram_only();
-        if checkpoint.tail_pages > checkpoint.chain_pages.len() {
+        if let Err(error) = Self::validate_tail(checkpoint) {
             self.stats.store_failed += 1;
-            return Err(invalid(format!(
-                "published checkpoint claims {} tail pages of a {}-page chain",
-                checkpoint.tail_pages,
-                checkpoint.chain_pages.len()
-            )));
+            return Err(error);
         }
         let key = checkpoint.key;
-        let covered = !self.disk.is_failed(&key)
-            && self
-                .disk
-                .covered_endpoint_excluding(checkpoint, Some(&self.dram_only), |n| {
-                    n.ready || self.resident(&n.key, n.tail_pages, true)
-                });
+        let covered = self.covered_endpoint(checkpoint);
         if let Some(outbound) = self.outbound.get(&key) {
             self.stats.store_skipped += 1;
             if self.parked.contains_key(&key) && self.resident(&key, outbound.tail_pages, !covered)
@@ -1909,7 +1980,7 @@ impl HostStore for CompositeStore {
         }
         let (parent, tail) = self
             .disk
-            .plan_record_excluding(checkpoint, Some(&self.dram_only));
+            .plan_record_slice_excluding(checkpoint, Some(&self.dram_only));
         let needed = if covered {
             0
         } else {
@@ -1923,7 +1994,7 @@ impl HostStore for CompositeStore {
         } else {
             0
         };
-        if short > 0 && short > self.spillable_slots() {
+        if short > 0 && !self.has_spillable_slots(short) {
             if let Some(parent) = &parent
                 && (self.outbound.contains_key(parent) || self.unwritten_ancestor(parent).is_some())
             {
@@ -1946,7 +2017,13 @@ impl HostStore for CompositeStore {
         }
         if short > 0 {
             self.stats.store_skipped += 1;
-            self.spill_parked(short);
+            // Skip `spill_parked()` when `MAX_SPILLS` writes are already in
+            // flight: no new spill can start, and calling it per rejected
+            // publication would inflate `held[0]` on every retry while
+            // `poll()` maintenance still accounts for `held[0]` once per tick.
+            if self.writing_spills().0 < MAX_SPILLS {
+                self.spill_parked(short);
+            }
             return Ok(StoreOutcome::Retry(StoreReason::Slabs));
         }
         // The parent stays in the disk index while the memory copy is in
@@ -1960,7 +2037,7 @@ impl HostStore for CompositeStore {
         let accepted = if covered {
             self.memory.store_empty(checkpoint, parent)
         } else {
-            self.memory.store_record(checkpoint, parent, &tail, false)
+            self.memory.store_record(checkpoint, parent, tail, false)
         };
         self.reap_evicted_dram_only();
         match accepted {
@@ -1970,7 +2047,9 @@ impl HostStore for CompositeStore {
                     let _ = self.disk.index_mut().unpin(parent);
                 }
                 self.stats.store_skipped += 1;
-                self.spill_parked(self.memory.shortfall(needed));
+                if self.writing_spills().0 < MAX_SPILLS {
+                    self.spill_parked(self.memory.shortfall(needed));
+                }
                 return Ok(StoreOutcome::Retry(StoreReason::Slabs));
             }
             Err(error) => {
@@ -1995,6 +2074,58 @@ impl HostStore for CompositeStore {
             },
         );
         Ok(StoreOutcome::Queued)
+    }
+
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        if Self::validate_tail(checkpoint).is_err() {
+            return true;
+        }
+        let key = checkpoint.key;
+        if self.outbound.contains_key(&key)
+            || self.dram_only.contains(&key)
+            || self.disk.index().contains(&key)
+            || self.disk.has_pending_reclaim(key)
+            || self.memory.index().contains(&key)
+            || self.covered_endpoint(checkpoint)
+        {
+            return true;
+        }
+        let (_, tail_pages) = self
+            .disk
+            .plan_record_meta_excluding(checkpoint, Some(&self.dram_only));
+        let needed = self.memory.layout().record_slots(tail_pages, true);
+        if needed == 0 || !self.memory.fits(needed) {
+            return true;
+        }
+        let short = self.memory.shortfall(needed);
+        if short == 0 {
+            return true;
+        }
+        let row_slots = self.memory.layout().row_slots();
+        if row_slots > 0 && !self.thinning.is_empty() {
+            let need_rows = short.div_ceil(row_slots);
+            let thinnable_rows = self
+                .thinning
+                .iter()
+                .filter(|key| {
+                    !self.parked.get(key).is_some_and(|p| p.writing)
+                        && self
+                            .memory
+                            .index()
+                            .node(key)
+                            .is_some_and(|n| n.ready && n.row && !n.pinned())
+                })
+                .take(need_rows)
+                .count();
+            if thinnable_rows >= need_rows {
+                return true;
+            }
+        }
+        if !self.has_spillable_slots(short) {
+            return true;
+        }
+        let (writing, covered_slots) = self.writing_spills();
+        writing < MAX_SPILLS && covered_slots < short && !self.backoff_active()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -2158,18 +2289,25 @@ impl HostStore for CompositeStore {
         let mut transport_events = std::mem::take(&mut self.transport_events);
         let polled = self.disk.poll_transport(&mut transport_events);
         for event in transport_events.drain(..) {
-            self.stats.progress += 1;
             match event {
                 TransportEvent::Stored { id, result, header } if self.jobs.contains_key(&id) => {
-                    self.disk_stored(id, result, header)
+                    if self.disk_stored(id, result, header) {
+                        self.stats.progress += 1;
+                    }
                 }
                 TransportEvent::StoreInvalidated { id, error } if self.jobs.contains_key(&id) => {
-                    self.disk_stored(id, Err(error), None)
+                    if self.disk_stored(id, Err(error), None) {
+                        self.stats.progress += 1;
+                    }
                 }
                 TransportEvent::Fetched { id, result } if self.jobs.contains_key(&id) => {
-                    self.disk_read(id, result, events)
+                    self.stats.progress += 1;
+                    self.disk_read(id, result, events);
                 }
-                other => self.streamed_event(other, events),
+                other => {
+                    self.stats.progress += 1;
+                    self.streamed_event(other, events);
+                }
             }
         }
         self.transport_events = transport_events;
@@ -2204,18 +2342,25 @@ impl HostStore for CompositeStore {
             &|key, _| disk.index().node(key).and_then(|node| node.parent),
             &|key| disk.announced_entry(key),
         );
+        let retry = self.retry_after.is_some_and(|at| self.retry_now() >= at);
+        if retry {
+            self.retry_after = None;
+            self.stats.progress += 1;
+        }
         let progress = self.stats().progress;
-        let retry = self.retry_after.is_some_and(|at| Instant::now() >= at);
-        if !self.disk.preserve_committed && (self.maintenance_progress != progress || retry) {
-            if retry {
-                self.retry_after = None;
-            }
+        if !self.disk.preserve_committed && self.maintenance_progress != progress {
             self.maintenance_progress = progress;
+            debug_assert_eq!(
+                self.writing_spills().0,
+                self.parked.values().filter(|parked| parked.writing).count(),
+                "DiskJob::Write count must match parked.writing count"
+            );
+            let need = self
+                .memory
+                .reserve(2 * self.memory.pool().intake_slots() + self.memory.compressing_slots());
             // A spill moves records to disk with their rows; rows are reclaimed
             // only where an allocation needs room.
-            self.spill_parked(self.memory.reserve(
-                2 * self.memory.pool().intake_slots() + self.memory.compressing_slots(),
-            ));
+            self.spill_parked(need);
             self.disk.maintain();
         }
         polled
@@ -3322,7 +3467,10 @@ mod tests {
         let bytes = fs::read(&record.path).unwrap();
         assert_eq!(&bytes[record.header.row_segment as usize..], expected[1]);
         assert_eq!(store.stats().rows_thinned, [1, 0]);
-        store.spill(child.key).unwrap();
+        if !store.parked[&child.key].writing {
+            store.spill(child.key).unwrap();
+        }
+        assert!(store.parked[&child.key].writing);
         poll_until(&mut store, &mut Vec::new(), |s| {
             !s.disk.index()[&parent.key].row
         });
@@ -8406,7 +8554,10 @@ mod tests {
         assert!(!store.dram_only.contains(&b.key));
         assert!(!store.disk.index().contains(&b.key));
         assert!(!store.disk.index().contains(&a.key));
-        assert_eq!(store.spill(x.key), Some(x.key));
+        if !store.parked[&x.key].writing {
+            assert_eq!(store.spill(x.key), Some(x.key));
+        }
+        assert!(store.parked[&x.key].writing);
         poll_until(&mut store, &mut events, |s| {
             !s.outbound.contains_key(&x.key) && s.disk.index().node(&x.key).is_some_and(|n| n.ready)
         });
@@ -8695,7 +8846,10 @@ mod tests {
             assert!(!store.disk.index().contains(key));
         }
         assert!(!store.disk.index().contains(&a.key));
-        assert_eq!(store.spill(x.key), Some(x.key));
+        if !store.parked[&x.key].writing {
+            assert_eq!(store.spill(x.key), Some(x.key));
+        }
+        assert!(store.parked[&x.key].writing);
         poll_until(&mut store, &mut events, |s| {
             !s.outbound.contains_key(&x.key) && s.disk.index().node(&x.key).is_some_and(|n| n.ready)
         });
@@ -9108,5 +9262,344 @@ mod tests {
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn no_space_spill_failure_does_not_advance_progress_while_dram_saturated() {
+        let Some(directory) = test_directory("composite", "enospc-no-progress-storm") else {
+            return;
+        };
+        let flag = directory.join("full");
+        let faults = crate::disk::Faults {
+            disk_full: Some(flag.clone()),
+            ..Default::default()
+        };
+        let mut store = composite_with_intake(&directory, 12, 4, 1 << 30, faults, 8, None);
+        let t0 = Instant::now();
+        store.test_now = Some(t0);
+        fs::write(&flag, []).unwrap();
+        let mut ids = Ids::new();
+        let root = parked_root(&mut store, &mut ids, 1, 640);
+        // Saturate DRAM below the 2*intake spill floor and trigger a failing spill.
+        assert!(
+            store.memory.reserve(2 * store.memory.pool().intake_slots()) > 0,
+            "DRAM must be below the spill floor"
+        );
+        let progress_before_enospc = store.stats().progress;
+        store.spill_parked(store.memory.layout().record_slots(10, true));
+        poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+        let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+        assert_eq!(
+            store.stats().progress,
+            progress_before_enospc,
+            "ENOSPC completion itself must not advance store progress"
+        );
+        // Repeated polls before `retry_after` must never advance `progress`.
+        for ms in [0u64, 1, 25, 49] {
+            store
+                .poll_at(&mut Vec::new(), t0 + Duration::from_millis(ms))
+                .unwrap();
+            assert_eq!(store.stats().progress, progress_before_enospc);
+        }
+        // Expiring `retry_after` edge-triggers `progress += 1` once and probes disk.
+        store.poll_at(&mut Vec::new(), retry_at).unwrap();
+        assert_eq!(store.retry_after, None);
+        assert_eq!(store.stats().progress, progress_before_enospc + 1);
+        // The retried spill fails with ENOSPC again and re-arms `retry_after`
+        // without advancing `progress`.
+        poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+        let retry_at_2 = store
+            .retry_after
+            .expect("second ENOSPC must re-arm retry_after");
+        assert_eq!(
+            store.stats().progress,
+            progress_before_enospc + 1,
+            "second ENOSPC failure must not advance store progress"
+        );
+        // Once disk space returns and the second backoff expires, the spill commits.
+        fs::remove_file(&flag).unwrap();
+        store.poll_at(&mut Vec::new(), retry_at_2).unwrap();
+        poll_until(&mut store, &mut Vec::new(), |s| {
+            s.disk.index().node(&root.key).is_some_and(|n| n.ready)
+        });
+        assert!(store.stats().progress > progress_before_enospc + 1);
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn enospc_retry_after_expiry_wakes_sole_deferred_store_deterministically() {
+        // Cover both DRAM above the 2*intake spill floor (`need == 0`) and
+        // DRAM below the spill floor (`need > 0`).
+        let layout = Layout::new(&geometry()).unwrap();
+        let min_intake = crate::offload::intake_slots(&layout, 1);
+        for (pages_total, intake, expect_need_zero) in
+            [(2 * min_intake + 24, 0, true), (12, 0, false)]
+        {
+            let Some(directory) = test_directory("composite", "enospc-retry-after-wakeup") else {
+                return;
+            };
+            let flag = directory.join("full");
+            let faults = crate::disk::Faults {
+                disk_full: Some(flag.clone()),
+                ..Default::default()
+            };
+            let mut store =
+                composite_with_intake(&directory, pages_total, 4, 1 << 30, faults, intake, None);
+            let t0 = Instant::now();
+            store.test_now = Some(t0);
+            fs::write(&flag, []).unwrap();
+            let mut ids = Ids::new();
+            let root = parked_root(&mut store, &mut ids, 1, 10 * PAGE_TOKENS);
+            let need = store
+                .memory
+                .reserve(2 * store.memory.pool().intake_slots() + store.memory.compressing_slots());
+            if expect_need_zero {
+                assert_eq!(need, 0, "case must exercise need == 0");
+            } else {
+                assert!(need > 0, "case must exercise need > 0");
+            }
+
+            // Build a sole deferred publication whose size exceeds current free
+            // retention slots (so it needs the parked root to spill) while still
+            // fitting in memory once the parked root becomes durable.
+            let free_now = store.memory.free_retention_slots();
+            let row_slots = store.memory.layout().row_slots();
+            let deferred_pages = free_now.saturating_sub(row_slots) + 2;
+            let needed = store.memory.layout().record_slots(deferred_pages, true);
+            assert!(store.memory.fits(needed));
+            assert!(store.memory.shortfall(needed) > 0);
+            assert!(store.has_spillable_slots(store.memory.shortfall(needed)));
+
+            let mut history = PrefixHistory::new(IDENTITY);
+            let tokens: Vec<u32> = (0..(deferred_pages as u64 * PAGE_TOKENS) as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(77))
+                .collect();
+            history.append(&tokens, &[]).unwrap();
+            let deferred = checkpoint(
+                &mut ids,
+                &history,
+                deferred_pages as u64 * PAGE_TOKENS,
+                None,
+                pages(0..deferred_pages as u32),
+                deferred_pages,
+                StateSlotId(77),
+            );
+
+            // Initial store defers with Slabs and starts spilling the parked root.
+            assert_eq!(
+                store.store(&deferred).unwrap(),
+                StoreOutcome::Retry(StoreReason::Slabs)
+            );
+            assert_eq!(store.writing_spills().0, 1);
+
+            // Last in-flight write fails with ENOSPC; retry_after is armed.
+            poll_until(&mut store, &mut Vec::new(), |s| s.retry_after.is_some());
+            assert_eq!(store.writing_spills().0, 0);
+            let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+            let mut seen_progress = store.stats().progress;
+
+            // Free disk space; zero new publications arrive.
+            fs::remove_file(&flag).unwrap();
+
+            // Polls before `retry_after` must do 0 retries and keep progress flat.
+            for ms in [0u64, 1, 25, 49] {
+                store
+                    .poll_at(&mut Vec::new(), t0 + Duration::from_millis(ms))
+                    .unwrap();
+                assert_eq!(store.stats().progress, seen_progress);
+                assert!(!store.can_retry_slabs(&deferred));
+            }
+            assert_eq!(store.writing_spills().0, 0);
+            assert_eq!(store.retry_after, Some(retry_at));
+
+            // First poll at `retry_after` clears the timer and edge-triggers progress += 1.
+            store.poll_at(&mut Vec::new(), retry_at).unwrap();
+            assert_eq!(store.retry_after, None);
+            assert_eq!(
+                store.stats().progress,
+                seen_progress + 1,
+                "first poll after retry_after must edge-trigger progress += 1 once"
+            );
+
+            // Drive the worker retry loop (no sleeps!) until the sole deferred store queues.
+            let mut final_outcome = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let current_progress = store.stats().progress;
+                if current_progress != seen_progress {
+                    seen_progress = current_progress;
+                    if store.can_retry_slabs(&deferred) {
+                        match store.store(&deferred).unwrap() {
+                            StoreOutcome::Queued => {
+                                final_outcome = Some(StoreOutcome::Queued);
+                                break;
+                            }
+                            StoreOutcome::Retry(StoreReason::Slabs) => {}
+                            other => panic!("unexpected store outcome: {other:?}"),
+                        }
+                    }
+                }
+                store.poll_at(&mut Vec::new(), retry_at).unwrap();
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                final_outcome,
+                Some(StoreOutcome::Queued),
+                "deferred store never queued after retry_after expiry"
+            );
+            assert!(store.disk.index().node(&root.key).is_some_and(|n| n.ready));
+
+            store.close().unwrap();
+            drop(store);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn disk_stored_returns_true_when_write_job_removed_without_outbound() {
+        let Some(directory) = test_directory("composite", "disk-stored-missing-outbound") else {
+            return;
+        };
+        let mut store = composite(&directory, 16, 4, 1 << 30);
+        let mut ids = Ids::new();
+        let root = parked_root(&mut store, &mut ids, 1, PAGE_TOKENS);
+        let other = parked_root(&mut store, &mut ids, 2, PAGE_TOKENS);
+        let id = JobId(999);
+        store.jobs.insert(id, DiskJob::Write(root.key));
+        store.parked.get_mut(&root.key).unwrap().writing = true;
+        store.outbound.remove(&root.key);
+        assert!(
+            store.disk_stored(id, Ok(0), None),
+            "freeing a DiskJob::Write slot must signal waiters to reconsider even without outbound"
+        );
+        assert!(!store.jobs.contains_key(&id));
+        assert!(!store.parked.contains_key(&root.key));
+        // Subsequent spill must not panic on a dangling parked entry without outbound.
+        store.spill_parked(store.memory.layout().record_slots(2, true));
+        assert!(store.parked[&other.key].writing);
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn slab_retry_while_spills_saturated_does_not_inflate_held() {
+        let Some(directory) = test_directory("composite", "slab-retry-held-bounded") else {
+            return;
+        };
+        // Park MAX_SPILLS + 4 single-page roots with only 1 spare slot above intake.
+        let mut store = composite(&directory, MAX_SPILLS + 5, MAX_SPILLS + 4, 1 << 30);
+        let mut ids = Ids::new();
+        let mut roots = Vec::new();
+        for salt in 1..=MAX_SPILLS as u32 + 4 {
+            roots.push(parked_root(&mut store, &mut ids, salt, 64));
+        }
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        // Saturate MAX_SPILLS writes in flight (covering MAX_SPILLS * one_root_slots).
+        store.spill_parked(roots.len() * one_root_slots);
+        assert_eq!(
+            store.parked.values().filter(|p| p.writing).count(),
+            MAX_SPILLS
+        );
+        // Build a large publication whose shortfall exceeds what the MAX_SPILLS
+        // in-flight writes cover while still fitting in total spillable DRAM.
+        let large_pages = (MAX_SPILLS + 2) * one_root_slots;
+        let mut history = PrefixHistory::new(IDENTITY);
+        let tokens: Vec<u32> = (0..(large_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(99))
+            .collect();
+        history.append(&tokens, &[]).unwrap();
+        let large = checkpoint(
+            &mut ids,
+            &history,
+            large_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..large_pages as u32),
+            large_pages,
+            StateSlotId(99),
+        );
+        let held_before = store.stats().held[0];
+        let progress_before = store.stats().progress;
+        for _ in 0..8 {
+            assert_eq!(
+                store.store(&large).unwrap(),
+                StoreOutcome::Retry(StoreReason::Slabs)
+            );
+        }
+        assert_eq!(
+            store.stats().held[0],
+            held_before,
+            "repeated Retry(Slabs) while MAX_SPILLS writes are already in flight must not inflate held[0]"
+        );
+        assert_eq!(
+            store.stats().progress,
+            progress_before,
+            "repeated Retry(Slabs) while MAX_SPILLS writes are in flight must not advance progress"
+        );
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_skips_unfit_large_publications_without_starving_small_ones() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-headroom") else {
+            return;
+        };
+        let mut store = composite(&directory, MAX_SPILLS + 6, MAX_SPILLS + 5, 1 << 30);
+        let mut ids = Ids::new();
+        let mut roots = Vec::new();
+        // Park MAX_SPILLS + 4 single-page roots, leaving 2 pages + 1 row free above intake.
+        for salt in 1..=MAX_SPILLS as u32 + 4 {
+            roots.push(parked_root(&mut store, &mut ids, salt, 64));
+        }
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        store.spill_parked(roots.len() * one_root_slots);
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+
+        // A large publication cannot fit while MAX_SPILLS writes are saturated.
+        let large_pages = (MAX_SPILLS + 2) * one_root_slots;
+        let mut large_history = PrefixHistory::new(IDENTITY);
+        let large_tokens: Vec<u32> = (0..(large_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(101))
+            .collect();
+        large_history.append(&large_tokens, &[]).unwrap();
+        let large = checkpoint(
+            &mut ids,
+            &large_history,
+            large_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..large_pages as u32),
+            large_pages,
+            StateSlotId(101),
+        );
+        assert!(!store.can_retry_slabs(&large));
+
+        // A small publication that fits in the remaining free slots is NOT starved.
+        let mut small_history = PrefixHistory::new(IDENTITY);
+        let small_tokens: Vec<u32> = (0..PAGE_TOKENS as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(102))
+            .collect();
+        small_history.append(&small_tokens, &[]).unwrap();
+        let small = checkpoint(
+            &mut ids,
+            &small_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(102),
+        );
+        assert!(store.can_retry_slabs(&small));
+        assert_eq!(store.store(&small).unwrap(), StoreOutcome::Queued);
+
+        // Once the parked spills commit, large becomes eligible again (no lost wakeup).
+        poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
+        assert!(store.can_retry_slabs(&large));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

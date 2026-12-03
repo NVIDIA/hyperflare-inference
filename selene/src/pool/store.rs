@@ -673,6 +673,10 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         self.copy_out(checkpoint)
     }
 
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        self.inner.can_retry_slabs(checkpoint)
+    }
+
     fn stats(&self) -> StoreStats {
         let mut stats = self.inner.stats();
         if let Some(counters) = &self.decode {

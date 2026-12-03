@@ -369,6 +369,12 @@ pub trait HostStore {
     /// Copy a published checkpoint. Only Queued promises an event and retains
     /// its GPU copy-out pin until Stored or Deferred.
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome>;
+    /// Whether retrying a publication deferred for [`StoreReason::Slabs`] can
+    /// make progress now. Returns `false` only when `store(checkpoint)` would
+    /// return `Retry(StoreReason::Slabs)` again without starting new spill work.
+    fn can_retry_slabs(&self, _checkpoint: &PublishedCheckpoint) -> bool {
+        true
+    }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}

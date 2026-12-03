@@ -284,6 +284,7 @@ Its core operations are:
 pub trait HostStore {
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit>;
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome>;
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool;
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()>;
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()>;
     fn stats(&self) -> StoreStats;
@@ -299,9 +300,18 @@ before reuse and is not announced to the pool until offered.
 Compaction also offers a deferred branch point as its heir and refreshes
 descendant offers with their new parent.
 `Queued` holds one GPU pin until `Stored` or `Deferred`; `Present`
-requires a committed local copy. `Retry` accepts no copy. The worker retains only
-checkpoint IDs for retries after store progress and discards IDs that have left
-the GPU cache. `Deferred` releases the copy pin and schedules the same retry when
+requires a committed local copy. `Retry` accepts no copy. The worker retains
+each deferred checkpoint ID with its last `StoreReason` for retries after store
+progress and discards IDs that have left the GPU cache. Before re-submitting a
+non-fresh publication deferred for `StoreReason::Slabs`, the worker checks
+`can_retry_slabs` (default `true`; `CompositeStore` returns `false` while disk
+spills are saturated at `MAX_SPILLS`, already cover the shortfall, or are under
+an `ENOSPC` backoff) and skips pinning or calling `store` when it returns
+`false`, while fresh publications bypass the gate. Repeated identical `Retry`
+outcomes do not mark worker progress, so the worker parks instead of spinning;
+`ENOSPC` disk-write failures do not advance store progress, and `CompositeStore`
+advances progress once when the 50 ms backoff expires so waiting retries resume.
+`Deferred` releases the copy pin and schedules the same retry when
 a queued publication cannot obtain host capacity. A failed transfer releases its
 pin without retrying. GPU eviction prefers probationary (un-reused) checkpoints
 before reuse-protected checkpoints, ordering victims within each tier by
@@ -1447,14 +1457,20 @@ same completion events the store produces.
   A host offer announces the GPU holding and starts its first host copy;
   GPU eviction sends its eviction notice and never starts a late copy.
 - **Retention metrics.** `flare_host_cache_held_total{tier}` counts record
-  holding events. `flare_host_cache_dropped_total{tier,reason}` counts local
+  holding events; when `CompositeStore` already has `MAX_SPILLS` writes in
+  flight, `store` skips re-invoking spill selection so `dram` holding events
+  accumulate on progress-gated `poll` maintenance ticks (including each 50 ms
+  `ENOSPC` backoff expiry) rather than once per rejected publication.
+  `flare_host_cache_dropped_total{tier,reason}` counts local
   end-of-chain, oversized publication, terminal I/O and pool refusal drops
   (`end_of_chain`, `oversize`, `io_error`, `pool_refused`). Pool refusal drops
   include invalid or oversized puts and budget or in-flight refusals after one
   retry. Tiers are `dram` and `nvme`. The `parked_records` count is
   exported as `flare_host_cache_parked_records`, a gauge.
-  `flare_host_cache_store_skipped_total` counts publications that started no
-  copy, including duplicates and retries.
+  `flare_host_cache_store_skipped_total` counts publications that reached
+  `store` and started no copy, including duplicates and retries; deferred
+  `Slabs` retries skipped by `can_retry_slabs` before entering `store` do not
+  increment `store_skipped_total` or `store_reasons_total`.
   `flare_host_cache_root_records_total{tier,reason}` and
   `flare_host_cache_root_pages_total{tier,reason}` count root records and their pages.
   `flare_host_cache_deeper_link_records_total{tier}` and

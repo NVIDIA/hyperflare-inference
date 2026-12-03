@@ -5,7 +5,7 @@
  */
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -3027,7 +3027,7 @@ impl<'a> Worker<'a> {
         let Some(store) = self.store.as_mut() else {
             return Ok(false);
         };
-        use flare_selene::{StoreEvent, StoreOutcome};
+        use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
         store.poll(&mut events)?;
         let mut progress = !events.is_empty();
@@ -3109,17 +3109,68 @@ impl<'a> Worker<'a> {
                 incoming.blocked = None;
             }
         }
+        struct PendingStore {
+            publication: PublishedCheckpoint,
+            prior_retry: Option<StoreReason>,
+            fresh: bool,
+        }
+        struct Pending {
+            list: Vec<PendingStore>,
+            at: HashMap<crate::cache::CheckpointId, usize>,
+        }
+        impl Pending {
+            fn new() -> Self {
+                Self {
+                    list: Vec::new(),
+                    at: HashMap::new(),
+                }
+            }
+
+            fn claim(
+                &mut self,
+                publication: PublishedCheckpoint,
+                prior_retry: Option<StoreReason>,
+                fresh: bool,
+            ) {
+                match self.at.entry(publication.id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(self.list.len());
+                        self.list.push(PendingStore {
+                            publication,
+                            prior_retry,
+                            fresh,
+                        });
+                    }
+                    Entry::Occupied(entry) => {
+                        let pending = &mut self.list[*entry.get()];
+                        pending.publication = publication;
+                        pending.fresh |= fresh;
+                        if prior_retry.is_some() {
+                            pending.prior_retry = prior_retry;
+                        }
+                    }
+                }
+            }
+        }
+
         let current_progress = store.stats().progress;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
-        let mut publications = self.scheduler.take_publications();
-        let retry_ids = self.deferred_stores.clone();
+        let mut pending = Pending::new();
+        for publication in self.scheduler.take_publications() {
+            pending.claim(publication, None, true);
+        }
         let mut waiting = Vec::new();
+        let mut seen_waiting = HashSet::new();
         for (id, reason) in self.deferred_stores.drain(..) {
+            if let Some(&idx) = pending.at.get(&id) {
+                pending.list[idx].prior_retry = Some(reason);
+                continue;
+            }
             if let Some(publication) = self.scheduler.publication(id) {
                 if retry {
-                    publications.push(publication);
-                } else {
+                    pending.claim(publication, Some(reason), false);
+                } else if seen_waiting.insert(id) {
                     waiting.push((id, reason));
                 }
             } else {
@@ -3138,28 +3189,49 @@ impl<'a> Worker<'a> {
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
-        for id in &deferred_copyouts {
-            if !publications.iter().any(|publication| publication.id == *id) {
-                if let Some(publication) = self.scheduler.publication(*id) {
-                    if retry_copyouts {
-                        publications.push(publication);
-                    } else {
-                        self.deferred_copyouts.push(*id);
-                    }
+        let prev_deferred_copyouts: HashSet<crate::cache::CheckpointId> =
+            deferred_copyouts.iter().copied().collect();
+        let mut seen_copyouts = HashSet::new();
+        for id in deferred_copyouts {
+            if !pending.at.contains_key(&id)
+                && !seen_waiting.contains(&id)
+                && let Some(publication) = self.scheduler.publication(id)
+            {
+                if retry_copyouts {
+                    pending.claim(publication, None, false);
+                } else if seen_copyouts.insert(id) {
+                    self.deferred_copyouts.push(id);
                 }
             }
         }
-        for mut publication in publications {
-            let next = next_admission(&self.scheduler, &self.parked, &self.pending);
-            if !self.scheduler.export_fits(publication.id, next) {
-                if !deferred_copyouts.contains(&publication.id) {
-                    self.metrics.copyout_headroom_deferrals.fetch_add(1, Ordering::Relaxed);
-                    progress = true;
+        for PendingStore {
+            mut publication,
+            prior_retry,
+            fresh,
+        } in pending.list
+        {
+            if !fresh
+                && prior_retry == Some(StoreReason::Slabs)
+                && !store.can_retry_slabs(&publication)
+            {
+                if seen_waiting.insert(publication.id) {
+                    waiting.push((publication.id, StoreReason::Slabs));
                 }
-                self.deferred_copyouts.push(publication.id);
                 continue;
             }
-            progress = true;
+            let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+            if !self.scheduler.export_fits(publication.id, next) {
+                if !prev_deferred_copyouts.contains(&publication.id) {
+                    self.metrics
+                        .copyout_headroom_deferrals
+                        .fetch_add(1, Ordering::Relaxed);
+                    progress = true;
+                }
+                if seen_copyouts.insert(publication.id) {
+                    self.deferred_copyouts.push(publication.id);
+                }
+                continue;
+            }
             let c = publication.key.consumed_tokens;
             publication.prefill_saved_ns = estimated_prefill_saved_ns(
                 &self.scheduler,
@@ -3201,27 +3273,31 @@ impl<'a> Worker<'a> {
             if let Ok(outcome) = outcome {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
-                    StoreOutcome::Queued => {}
+                    StoreOutcome::Queued
+                    | StoreOutcome::Present
+                    | StoreOutcome::Oversize
+                    | StoreOutcome::Unprofitable => {
+                        progress = true;
+                    }
                     StoreOutcome::Retry(reason) => {
-                        if !waiting.iter().any(|(id, _)| *id == publication.id) {
+                        if prior_retry != Some(reason) {
+                            progress = true;
+                        }
+                        if seen_waiting.insert(publication.id) {
                             waiting.push((publication.id, reason));
                         }
                         continue;
                     }
-                    StoreOutcome::Present
-                    | StoreOutcome::Oversize
-                    | StoreOutcome::Unprofitable => {}
                 }
                 if outcome == StoreOutcome::Oversize {
                     self.metrics.host_retry_abandoned[4].fetch_add(1, Ordering::Relaxed);
-                } else if outcome != StoreOutcome::Unprofitable
-                    && retry_ids.iter().any(|(id, _)| *id == publication.id)
-                {
+                } else if outcome != StoreOutcome::Unprofitable && prior_retry.is_some() {
                     self.metrics
                         .host_retry_success
                         .fetch_add(1, Ordering::Relaxed);
                 }
             } else {
+                progress = true;
                 self.metrics.host_retry_abandoned[5].fetch_add(1, Ordering::Relaxed);
             }
         }

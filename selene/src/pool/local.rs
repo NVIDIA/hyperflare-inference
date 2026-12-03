@@ -60,6 +60,12 @@ impl HostStore for Tiers {
         }
     }
 
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|tiers| tiers.can_retry_slabs(checkpoint))
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> crate::Result<()> {
         match &mut self.0 {
             Some(tiers) => tiers.fetch(hit, ticket),
