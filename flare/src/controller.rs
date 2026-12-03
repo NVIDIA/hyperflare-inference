@@ -1265,9 +1265,8 @@ impl Worker {
                                     .map_err(|e| e.to_string())?.1.is_none()
                             {
                                 options.revision = Some(
-                                    crate::hardware::detect_devices(&[job.settings.runtime.gpu])
-                                        .map_err(|e| e.to_string())?
-                                        .into(),
+                                    crate::hardware::desktop_platform(job.settings.runtime.gpu)
+                                        .map_err(|e| e.to_string())?,
                                 );
                             }
                             let store = ModelStore::open(job.saved.directory.clone())
@@ -1522,8 +1521,8 @@ impl Worker {
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
-                let hardware = crate::hardware::detect_devices(&[self.settings.runtime.gpu]).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware)
+                let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
+                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
                     .map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
@@ -2812,15 +2811,12 @@ impl Worker {
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
         let gpu = self.settings.runtime.gpu;
-        if !crate::hardware::inventory().map_err(|e| e.to_string())?.iter()
-            .any(|device| device.visible_ordinal == Some(gpu as u32))
-        {
-            return Err(format!("Serving GPU {gpu} is unavailable; choose a visible GPU in Settings"));
-        }
-        let options = self
+        let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
+        let mut options = self
             .settings
             .load_options(&names)
             .map_err(|e| e.to_string())?;
+        options.device_labels = Some(vec![gpu]);
         let runtime = RuntimeIdentity::new(&self.settings.runtime, &options)?;
         let model_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let path = authorized.path.canonicalize().map_err(|e| e.to_string())?.display().to_string();
@@ -2883,7 +2879,7 @@ impl Worker {
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[runtime.gpu], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core

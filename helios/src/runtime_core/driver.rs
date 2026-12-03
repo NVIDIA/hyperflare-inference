@@ -227,6 +227,8 @@ macro_rules! driver {
 driver! {
     init: "cuInit"(c_uint);
     device: "cuDeviceGet"(*mut c_int, c_int);
+    device_count: "cuDeviceGetCount"(*mut c_int);
+    device_uuid: "cuDeviceGetUuid"(*mut [u8; 16], c_int);
     device_total_memory: "cuDeviceTotalMem_v2"(*mut usize, c_int);
     device_pci_bus_id: "cuDeviceGetPCIBusId"(*mut c_char, c_int, c_int);
     device_attribute: "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
@@ -309,6 +311,30 @@ driver! {
 }
 
 impl Driver {
+    /// Enumerate visible devices in CUDA ordinal order without creating a context.
+    pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {
+        const CUDA_ERROR_NO_DEVICE: c_int = 100;
+        let mut count = 0;
+        let mut uuids = Vec::new();
+        // SAFETY: These calls use live entrypoints and valid output storage.
+        unsafe {
+            let status = (self.init)(0);
+            if status == CUDA_ERROR_NO_DEVICE {
+                return Ok(uuids);
+            }
+            self.check("cuInit", status)?;
+            self.check("cuDeviceGetCount", (self.device_count)(&mut count))?;
+            for ordinal in 0..count {
+                let mut device = 0;
+                let mut uuid = [0; 16];
+                self.check("cuDeviceGet", (self.device)(&mut device, ordinal))?;
+                self.check("cuDeviceGetUuid", (self.device_uuid)(&mut uuid, device))?;
+                uuids.push(uuid);
+            }
+        }
+        Ok(uuids)
+    }
+
     pub fn check(&self, operation: &str, status: c_int) -> Result<()> {
         if status == 0 {
             return Ok(());
