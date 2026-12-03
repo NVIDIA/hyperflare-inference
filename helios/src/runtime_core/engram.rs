@@ -256,15 +256,7 @@ pub(super) fn decode<F: super::payload::Files>(
         };
         let planes = Planes {
             weights: plane(weights, row_bytes)?,
-            scales: match scale_bytes {
-                Some(bytes) => Some(plane(scales, bytes)?),
-                None => {
-                    if scales.is_some() {
-                        return Err(invalid("single-plane Engram table cannot carry scales"));
-                    }
-                    None
-                }
-            },
+            scales: scale_bytes.map(|bytes| plane(scales, bytes)).transpose()?,
         };
         let compact_heads = (gpu && !table.shards.is_empty() && world > 1 && heads % world == 0)
             .then_some(heads / world);

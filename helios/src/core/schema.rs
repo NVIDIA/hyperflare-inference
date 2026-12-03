@@ -364,11 +364,6 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
     }
     let roles = [wire::PayloadRole::Weights, wire::PayloadRole::TunedWeights];
     for table in &engram.tables {
-        let encoding = wire::engram_table::Encoding::try_from(table.encoding)
-            .map_err(|_| invalid("engram table has no encoding"))?;
-        if encoding == wire::engram_table::Encoding::Unspecified {
-            return Err(invalid("engram table has no encoding"));
-        }
         let has_scales = engram_encoding_has_scales(table.encoding)?;
         if table.rows == 0 || table.embedding_width == 0 {
             return Err(invalid("engram table has no rows or width"));
@@ -430,7 +425,7 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         {
             return Err(invalid("engram hash head arrays disagree"));
         }
-        let bf16_row_bytes = if encoding == wire::engram_table::Encoding::Bf16 {
+        let bf16_row_bytes = if table.encoding == wire::engram_table::Encoding::Bf16 as i32 {
             Some(
                 u64::from(table.embedding_width)
                     .checked_mul(2)
