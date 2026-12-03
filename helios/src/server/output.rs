@@ -166,6 +166,12 @@ impl Accumulator {
         }
         Ok(())
     }
+    /// Forget the last call when it was announced but never completed.
+    pub(crate) fn discard_unfinished_call(&mut self) {
+        if self.calls.last().is_some_and(|call| !call.ended) {
+            self.calls.pop();
+        }
+    }
     pub(crate) fn message(&self) -> Value {
         let mut message = json!({"role":"assistant","content":if self.content.is_empty(){Value::Null}else{Value::String(self.content.clone())}});
         if !self.reasoning.is_empty() {
@@ -468,6 +474,12 @@ impl<P: ModelOutput> Drop for Decoder<'_, P> {
     }
 }
 
+/// Whether a termination cause drops a tool call that was announced but never
+/// completed, instead of reporting it as an incomplete call.
+pub(crate) fn drops_unfinished_call(cause: Termination) -> bool {
+    cause != Termination::Eos
+}
+
 #[cfg(test)]
 struct Presentation<'a, P: ModelOutput> {
     decoder: Decoder<'a, P>,
@@ -489,6 +501,9 @@ impl<'a, P: ModelOutput> Presentation<'a, P> {
     }
     fn finish(&mut self, cause: Termination) -> Result<Vec<Value>> {
         let deltas = self.output.apply(self.decoder.finish(cause)?)?;
+        if drops_unfinished_call(cause) {
+            self.output.discard_unfinished_call();
+        }
         self.output.finish()?;
         Ok(deltas)
     }
@@ -1251,20 +1266,15 @@ pub(crate) mod tests {
         );
     }
     #[test]
-    fn user_stop_cannot_retract_an_already_emitted_partial_tool_call() {
+    fn user_stop_omits_an_already_emitted_partial_tool_call() {
         let frontend = frontend(&["x"]);
         let observed = Arc::new(Mutex::new(Vec::new()));
         let mut presentation =
             Presentation::<Controls>::new(&frontend, &[98], observed, "partial".into());
         let deltas = presentation.push(98).unwrap();
         assert_eq!(deltas[0]["tool_calls"][0]["function"]["name"], "partial");
-        assert_eq!(
-            presentation
-                .finish(Termination::UserStop)
-                .unwrap_err()
-                .to_string(),
-            "incomplete emitted tool call"
-        );
+        presentation.finish(Termination::UserStop).unwrap();
+        assert!(presentation.message().get("tool_calls").is_none());
     }
     #[test]
     fn decoding_sources_cannot_be_mixed_in_either_order() {
@@ -1370,7 +1380,7 @@ pub(crate) mod tests {
                 .unwrap();
                 out.apply(Event::ToolEnd { index: 0 }, &resp_req_id)
                     .unwrap();
-                out.finish().unwrap();
+                out.finish(Termination::Eos).unwrap();
                 let Block::Tool { id, .. } = &out.blocks[0] else {
                     panic!("expected tool block");
                 };
@@ -1423,7 +1433,7 @@ pub(crate) mod tests {
                 out.apply(Event::ToolEnd { index }, &scope).unwrap();
             }
             acc.finish().unwrap();
-            out.finish().unwrap();
+            out.finish(Termination::Eos).unwrap();
             let acc_calls = acc.message()["tool_calls"].as_array().unwrap().clone();
             assert_eq!(acc_calls.len(), 128);
             assert_eq!(out.blocks.len(), 128);
@@ -1639,7 +1649,7 @@ pub(crate) mod tests {
         let blocks_before = unclosed.blocks.clone();
         let calls_before = unclosed.calls.clone();
 
-        let err = unclosed.finish().unwrap_err();
+        let err = unclosed.finish(Termination::Eos).unwrap_err();
         assert_eq!(err.to_string(), "incomplete emitted tool call");
         assert_eq!(unclosed.open, Some(0));
         assert_eq!(unclosed.blocks, blocks_before);
@@ -1667,7 +1677,7 @@ pub(crate) mod tests {
             .apply(Event::ToolEnd { index: 0 }, req_id)
             .unwrap();
         assert_eq!(unclosed.open, None);
-        assert!(unclosed.finish().unwrap().is_empty());
+        assert!(unclosed.finish(Termination::Eos).unwrap().is_empty());
     }
 }
 
@@ -1694,6 +1704,7 @@ pub(super) struct ResponseOutput {
     pub blocks: Vec<Block>,
     open: Option<usize>,
     calls: Vec<usize>,
+    abandoned: Option<usize>,
 }
 impl ResponseOutput {
     pub fn has_tools(&self) -> bool {
@@ -1721,10 +1732,33 @@ impl ResponseOutput {
         }
         Ok(())
     }
-    pub fn finish(&mut self) -> Result<Vec<Change>> {
+    pub fn finish(&mut self, cause: Termination) -> Result<Vec<Change>> {
         let mut changes = vec![];
+        if drops_unfinished_call(cause)
+            && self.open.is_some()
+            && matches!(self.blocks.last(), Some(Block::Tool { .. }))
+        {
+            let last = self.blocks.len() - 1;
+            changes.push(Change::End(last));
+            self.abandoned = Some(last);
+            self.open = None;
+        }
         self.close(&mut changes)?;
         Ok(changes)
+    }
+    /// Whether `finish` closed the tool block at `index` to send its closing
+    /// frame for a call that never completed. The block stays present until
+    /// `discard_abandoned`.
+    pub fn is_abandoned(&self, index: usize) -> bool {
+        self.abandoned == Some(index)
+    }
+    /// Remove the block `finish` closed for a truncated call, once its
+    /// closing frame has been rendered.
+    pub fn discard_abandoned(&mut self) {
+        if self.abandoned.take().is_some() {
+            self.blocks.pop();
+            self.calls.pop();
+        }
     }
     pub fn apply(&mut self, event: Event, request_id: &str) -> Result<Vec<Change>> {
         let mut changes = vec![];
