@@ -328,6 +328,7 @@ def _cache_options(cache, options=None):
             rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
         )
     return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
+                remote_cache=False if cache is None else cache.remote_cache,
                 reuse_weights=reuse)
 
 

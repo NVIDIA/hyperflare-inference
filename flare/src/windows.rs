@@ -165,6 +165,24 @@ pub fn terminal_columns() -> usize {
     (info.srWindow.Right - info.srWindow.Left + 1) as usize
 }
 
+/// The computer's DNS host name, without a domain.
+pub fn host_name() -> io::Result<String> {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNameDnsHostname, GetComputerNameExW,
+    };
+    let mut length = 0u32;
+    // SAFETY: A null buffer with a zero length only reports the required length.
+    unsafe { GetComputerNameExW(ComputerNameDnsHostname, std::ptr::null_mut(), &mut length) };
+    let mut name = vec![0u16; length as usize];
+    // SAFETY: The buffer holds `length` UTF-16 units, including the terminator.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, name.as_mut_ptr(), &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // On success the length excludes the terminator.
+    name.truncate(length as usize);
+    String::from_utf16(&name).map_err(io::Error::other)
+}
+
 /// Stable volume/file identity and hardlink count for cache ownership accounting.
 pub fn file_identity(path: &Path) -> Option<((u64, u64), u64)> {
     use std::os::windows::io::AsRawHandle;

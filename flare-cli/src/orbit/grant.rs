@@ -83,6 +83,20 @@ pub struct Core {
     pub files: Vec<String>,
     /// Set when a node holds the core; absent when the controller sends it.
     pub source: Option<Source>,
+    /// SHA-256 of the signed core envelope (`AuthorizedCore::envelope_digest`).
+    /// All zeros only on legacy grants signed before envelope binding existed.
+    #[serde(default)]
+    pub envelope_digest: [u8; 32],
+    /// Selected tensor-parallel deployment size for multi-deployment payload cores.
+    #[serde(default)]
+    pub tensor_parallel: Option<u32>,
+}
+
+impl Core {
+    /// Expected signed envelope digest when the grant binds one.
+    pub fn expected_envelope(&self) -> Option<[u8; 32]> {
+        (self.envelope_digest != [0u8; 32]).then_some(self.envelope_digest)
+    }
 }
 
 /// The controller's signed statement of one launch.
@@ -221,6 +235,8 @@ mod tests {
                 length: 10,
                 files: vec!["model.safetensors".into()],
                 source: None,
+                envelope_digest: [7u8; 32],
+                tensor_parallel: Some(2),
             },
             members: vec![Member {
                 rank: 0,
@@ -248,6 +264,16 @@ mod tests {
         assert!(body.get("package").is_some());
         assert!(body.get("core").is_none());
         assert_eq!(serde_json::from_value::<Grant>(body).unwrap(), expected);
+
+        // Legacy grants lacking envelope_digest and tensor_parallel still deserialize cleanly.
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        let package = legacy["package"].as_object_mut().unwrap();
+        package.remove("envelope_digest");
+        package.remove("tensor_parallel");
+        let decoded: Grant = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.core.envelope_digest, [0u8; 32]);
+        assert_eq!(decoded.core.expected_envelope(), None);
+        assert_eq!(decoded.core.tensor_parallel, None);
     }
 
     #[test]

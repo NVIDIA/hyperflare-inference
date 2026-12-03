@@ -45,6 +45,8 @@ httpdate = "1"
 url = "2"
 libloading = "0.8.9"
 tempfile = "3"
+# Advertises the HTTP serving endpoint over mDNS/DNS-SD; its daemon thread needs no async runtime.
+mdns-sd = { version = "0.22", default-features = false }
 
 [dev-dependencies]
 prost = "0.14"

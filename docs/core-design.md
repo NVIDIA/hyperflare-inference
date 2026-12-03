@@ -1434,25 +1434,33 @@ reuse depends on the actual prepared prefix identity; context-dependent changes
 to earlier tokens cannot reuse a checkpoint for different tokens.
 
 The scheduler chooses the last eligible complete-message boundary as the request's
-conversation anchor. If no message boundary is eligible, the prompt end is the
-anchor. When snapshot storage has zero capacity, the scheduler emits no checkpoint
-cuts. Under a nonzero extra-work fraction, anchor retention is best effort and
-independent of duration estimates; when `scheduler_checkpoint_extra_work_fraction`
-is zero, an interior message boundary is retained as the anchor only if splitting
-prefill there adds zero predicted prefill work, otherwise the prompt end serves as
-the anchor. Earlier complete-message boundaries compete in reverse message order;
-a distinct prompt end follows them. There is no capture-count limit or allocation
-of a fixed snapshot share to each request.
+candidate conversation anchor, or the prompt end if no message boundary is
+eligible. When snapshot storage has zero capacity, the scheduler emits no
+checkpoint cuts. When `scheduler_checkpoint_extra_work_fraction > 0` and the
+generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`), an interior message
+boundary before the prompt end is retained as the conversation anchor without
+charging its split so stripped reasoning tags do not invalidate multi-turn
+prefix reuse. Otherwise an interior message boundary is retained only when
+splitting prefill there adds predicted prefill work within the request's
+extra-work allowance (`scheduler_checkpoint_extra_work_fraction` times
+estimated uncached prefill work, reducing to exact zero split cost when the
+fraction is zero), with the zero-split prompt end serving as the anchor when it
+does not; when such a budgeted interior anchor is retained, its predicted split
+overhead is charged against that same extra-work allowance while its single
+anchor snapshot copy remains uncharged. Earlier complete-message boundaries
+before that candidate anchor compete in reverse message order; a distinct
+prompt end follows them. There is no capture-count limit or allocation of a
+fixed snapshot share to each request.
 
-Extra captures use a request-local work allowance. Its prefill component is
-`scheduler_checkpoint_extra_work_fraction` times the estimated uncached prefill
-work, with a default fraction of 0.05. An extra endpoint charges the additional
-predicted prefill time caused by splitting its enclosing interval, plus its
-snapshot-copy time. Prefill estimates retain measured costs after expiry, as
-ordinary dispatch does. Unknown prefill costs or unknown or stale snapshot-copy
-costs exclude extras without excluding the selected anchor; when the fraction is
-zero, unknown prefill costs fall back from an interior message boundary to the
-prompt-end anchor. Productive completed decode
+Extra captures share this request-local work allowance, with a default fraction of
+0.05. An extra endpoint charges the additional predicted prefill time caused by
+splitting its enclosing interval, plus its snapshot-copy time. Prefill estimates
+retain measured costs after expiry, as ordinary dispatch does. Unknown prefill
+costs or unknown or stale snapshot-copy costs exclude extras without excluding the
+selected anchor; under a nonzero fraction unknown prefill costs retain the last
+eligible interior message boundary as a best-effort anchor, whereas under a zero
+fraction unknown prefill costs fall back to the prompt-end anchor. Productive completed decode
 earns the same fraction of measured decode time for a distinct terminal
 endpoint. A coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not consume this allowance. Preemption
@@ -1533,16 +1541,31 @@ request publishes additional shared ancestors.
 Track logical references separately from outstanding GPU use. A page or slot
 becomes reusable only after both have ended.
 
-GPU retention orders eligible checkpoints by logical-request demand epoch, then
-role, then consumed-token count, then checkpoint identity. Prompt and terminal
-endpoints have the lowest role, earlier message checkpoints follow, and the
-conversation anchor has the highest role. Demand recency takes precedence over
-role, so an idle conversation's anchor can be reclaimed before a recently used
-endpoint. Each successfully admitted logical request receives a demand epoch;
-its captures inherit that epoch. Cache reuse and promotion touch only the selected
+GPU retention partitions eligible checkpoints into two tiers—probationary
+(un-reused) entries before reuse-protected entries—and orders victims within
+each tier by logical-request demand epoch, then role, then consumed-token count,
+then checkpoint identity. Prompt and terminal endpoints have the lowest role,
+earlier message checkpoints follow, and the conversation anchor has the highest
+role. Within a tier, demand recency takes precedence over role, so an idle
+conversation's anchor can be reclaimed before a recently used endpoint in the
+same tier. Each successfully admitted logical request receives a demand epoch;
+its captures inherit that epoch. Fresh cross-request admission hits, duplicate capture
+publications, and host-store restores with a live fresh-admission waiter promote
+the selected checkpoint into the reuse-protected tier. A newly published child
+inherits reuse protection only when its parent is currently protected and the
+parent covers at least one-third of the combined prefix (`parent_len * 2 >= tail_tokens`),
+preserving linear multi-turn continuations while keeping low-reuse scans that
+share a short boilerplate prefix probationary. Whenever a ready leaf or compacted
+ready ancestor retires, cumulative retired ready pages and ready checkpoints
+advance; any protected checkpoint whose elapsed retirements since its last reuse
+hit reach either full dual turnover (both `ready_tail_pages.max(1)` pages and
+`ready_checkpoints.max(1)` checkpoints) or `2x` `ready_checkpoints.max(1)`
+checkpoints under snapshot-bound pressure permanently demotes to probationary
+until a subsequent reuse hit. Cache reuse and promotion touch only the selected
 checkpoint's snapshot. Successful completion refreshes a published terminal and
-its direct parent with one completion-time epoch. The parent commonly holds the
-prompt end or last captured message boundary, which remains useful when a follow-up
+its direct parent with one completion-time epoch without promoting probationary
+entries into the reuse-protected tier. The parent commonly holds the prompt end
+or last captured message boundary, which remains useful when a follow-up
 rewrites generated history. The parent comes from the published checkpoint's cache
 record, including duplicate publication; it need not have been captured by the
 completing request and may have been restored from a host tier.
@@ -1562,9 +1585,11 @@ The global allocator compares victims for both snapshot rows and physical page
 backing. A removable checkpoint is an unpinned leaf or an ancestor with exactly
 one child and no direct request pin. Fenced retirement and alias ownership still
 control when its resources can be reused. Optional capture cannot displace an
-equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim lower-rank victims strictly by
-demand-recency order. Optional `Endpoint` captures (prompt-end and ordinary
-terminal endpoints) use the same demand-recency order while bounding cumulative
+equal or higher retention rank. Optional `Anchor` and `Message` captures reclaim
+lower-rank victims in the two-tier `(is_protected, RetentionRank, id)` order
+(probationary victims first, ordered by demand recency, role, and token length
+within each tier). Optional `Endpoint` captures (prompt-end and ordinary
+terminal endpoints) use the same two-tier victim order while bounding cumulative
 protected victim destruction by their marginal token gain beyond their
 already-resident parent checkpoint (or full consumed length when no parent is
 resident): role-preserving single-child interior compactions (`child.role >=

@@ -487,6 +487,8 @@ mod tests {
                         kind: ToolParserKind::QwenCoder,
                         wrapping_newlines: 0,
                         tag_separator: String::new(),
+                        open: String::new(),
+                        close: String::new(),
                     });
                     model.contract.frontend.reasoning = thinking.then(|| ReasoningParser {
                         kind: ReasoningParserKind::ThinkTags,

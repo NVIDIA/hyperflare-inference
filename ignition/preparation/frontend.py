@@ -4,11 +4,14 @@
 
 """Extract and validate the structural frontend fields consumed by Helios."""
 
-import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 import hashlib
+import json
 import math
 from enum import IntEnum
 from pathlib import Path
+from typing import Any
 
 
 class PromptEncoder(IntEnum):
@@ -19,6 +22,49 @@ class PromptEncoder(IntEnum):
 
 
 TOKEN_FIELDS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
+
+IMAGE_PROFILES = frozenset({
+    "padded_grid",
+    "glm",
+    "radio",
+    "moonvit",
+    "deepseek_row_major",
+    "deepseek4",
+    "qwen",
+    "mimo",
+})
+
+_EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
+
+
+@dataclass(frozen=True)
+class ImageProcessorSpec:
+    """Recipe-owned checkpoint validation contract for a native Helios image profile."""
+
+    profile: str
+    label: str = ""
+    processor_fields: Mapping[str, Any] = field(default_factory=dict)
+    image_processor_key: str | None = None
+    image_processor_fields: Mapping[str, Any] = field(default_factory=dict)
+    image_processor_exact_keys: bool = False
+    image_processor_optional_fields: Mapping[str, Any] = field(default_factory=dict)
+    size_fields: Mapping[str, Any] = field(default_factory=dict)
+    model_fields: Mapping[str, Any] = field(default_factory=dict)
+    model_types: tuple[str, ...] = ()
+    vision_fields: Mapping[str, Any] = field(default_factory=dict)
+    requires_preprocessor: bool = True
+    default_preprocessor: str = "preprocessor_config.json"
+    extract: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any]] | None = None
+
+    def __post_init__(self):
+        if self.profile not in IMAGE_PROFILES:
+            raise ValueError(f"unsupported image preprocessing profile {self.profile!r}")
+        if not isinstance(self.label, str):
+            raise TypeError("image processor spec label must be a string")
+        if self.image_processor_key is not None and not isinstance(self.image_processor_key, str):
+            raise TypeError("image_processor_key must be a string or None")
+        if any(not isinstance(item, str) or not item for item in self.model_types):
+            raise ValueError("model_types must contain nonempty strings")
 
 
 def annotated_template_asset(source: bytes, patch_path: Path):
@@ -89,118 +135,112 @@ def _expected(config, values, label):
             raise ValueError(f"unsupported {label} {key}")
 
 
-def image_settings(config, model, profile, qwen_model_type="qwen4_exp"):
-    """Resolve the image settings the native frontend consumes for ``profile``.
+def _qualified(label: str, noun: str) -> str:
+    return f"{label} {noun}" if label else noun
 
-    The Qwen profile serves two checkpoint families with one processor; ``qwen_model_type``
-    is the ``model_type`` the preparing recipe requires of its checkpoint.
-    """
-    if profile == "padded_grid":
-        # Inkling 2 ships the processor in processor_config.json; `size` is the token cell, not a resize target.
-        _expected(config, {"processor_class": "Inkling2Processor"}, "padded-grid processor")
-        image = config.get("image_processor")
-        expected = {"image_processor_type": "Inkling2ImageProcessor", "size": {"height": 40, "width": 40},
-            "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "rescale_factor": 1 / 255,
-            "do_rescale": True, "do_normalize": True, "do_convert_rgb": True}
-        if not isinstance(image, dict) or set(image) != set(expected):
-            raise ValueError("unsupported padded-grid image processor fields")
-        _expected(image, expected, "padded-grid image processor")
-        if model.get("model_type") not in ("inkling2", "inkling2_loop"):
-            raise ValueError("unsupported padded-grid model configuration model_type")
-        _expected(model["vision_config"], {"native_patch_size": 20, "adapter_merge_size": 2,
-            "posemb_grid_size": 32, "temporal_patch_size": 2}, "padded-grid vision configuration")
-        return {"padded_grid": {}}
-    if profile == "glm":
-        _expected(config, {"processor_class": "Glm5NextProcessor"}, "GLM processor")
-        image = config["image_processor"]
-        _expected(image, {"image_processor_type": "Glm5NextImageProcessor", "patch_size": 14,
-            "temporal_patch_size": 2, "merge_size": 2, "patch_expand_factor": 1,
-            "min_image_tokens": 16, "max_image_tokens": 8000,
-            "image_mean": [0.48145466, 0.4578275, 0.40821073],
-            "image_std": [0.26862954, 0.26130258, 0.27577711]}, "GLM image processor")
-        optional = {"resample": 3, "rescale_factor": 1 / 255,
-            "do_resize": True, "do_rescale": True, "do_normalize": True, "do_convert_rgb": True}
-        _expected(image, {key: value for key, value in optional.items() if key in image}, "GLM image processor")
-        _expected(model, {"model_type": "glm5_next", "image_token_id": 154854, "video_token_id": 154855},
-                  "GLM model configuration")
-        _expected(model["vision_config"], {"patch_size": 14, "temporal_patch_size": 2,
-            "spatial_merge_size": 2, "in_channels": 3}, "GLM vision configuration")
-        return {"glm": {}}
-    if profile == "radio":
-        _expected(config, {"image_processor_type": "NemotronH_Omni_Reasoning_V3ImageProcessor",
-            "patch_size": 16, "downsample_ratio": .5, "max_model_len": 16384,
-            "min_num_patches": 1024, "max_num_patches": 13312,
-            "norm_mean": [0.48145466, 0.4578275, 0.40821073],
-            "norm_std": [0.26862954, 0.26130258, 0.27577711]}, "RADIO image processor")
-        _expected(model, {"patch_size": 16, "downsample_ratio": .5, "ps_version": "v2",
-            "img_context_token_id": 18}, "RADIO image configuration")
-        _expected(model["vision_config"], {"max_img_size": 2048, "patch_size": 16}, "RADIO vision configuration")
-        return {"radio": {}}
-    if profile == "moonvit":
-        _expected(config["media_proc_cfg"], {"in_patch_limit": 65536, "patch_size": 14,
-            "image_mean": [0.5] * 3, "image_std": [0.5] * 3, "merge_kernel_size": 2,
-            "fixed_output_tokens": None, "patch_limit_on_one_side": 512,
-            "transparent_bg_fill_stage": "after_resize", "transparent_bg_config": {
-                "pattern": "chessboard", "chessboard_square_size": 8,
-                "chessboard_square_on_top_left": True, "chessboard_white_value": 255,
-                "chessboard_gray_value": 180}}, "MoonViT image processor")
-        _expected(model["vision_config"], {"patch_size": 14, "init_pos_emb_height": 64,
-            "init_pos_emb_width": 64, "pos_emb_interpolation_mode": "bilinear",
-            "merge_kernel_size": [2, 2]}, "MoonViT vision configuration")
-        return {"moonvit": {}}
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"unsupported image processor {name}")
+    return value
+
+
+def _validate_uint32(value: Any, name: str) -> int:
+    if type(value) is not int or not 0 <= value < 2**32:
+        raise ValueError(f"invalid model {name}")
+    return value
+
+
+def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        raise ValueError("image settings payload must be a mapping")
+    if profile in _EMPTY_IMAGE_PROFILES:
+        if payload:
+            raise ValueError(f"image profile {profile!r} takes no payload fields")
+        return {}
     if profile == "deepseek_row_major":
-        vision = model["vision_config"]
-        _expected(vision, {"patch_size": 14, "downsample_ratio": 3, "max_image_tokens": 1024,
-            "min_pixels": 295936, "max_wh_ratio": None}, "DeepSeek row-major vision configuration")
-        return {profile: dict(min_pixels=vision["min_pixels"], max_tokens=vision["max_image_tokens"])}
-    if profile == "deepseek4":
-        _expected(config, {"image_processor_type": "DeepSeekV4ImageProcessor", "patch_size": 14,
-            "merge_size": 3, "max_image_tokens": 384, "min_pixels": 147456,
-            "max_width_height_ratio": 8}, "DeepSeek image processor")
-        _expected(model, {"vision_patch_size": 14, "vision_downsample_ratio": 3,
-            "vision_max_n_token": 384, "vision_min_pixels": 147456,
-            "vision_max_wh_ratio": 8}, "DeepSeek vision configuration")
-        return {"deepseek4": {}}
-    if profile not in ("qwen", "mimo"):
-        raise ValueError("unsupported image preprocessing profile")
-    qwen = profile == "qwen"
-    if qwen:
-        _expected(config, {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}, "image processor")
-    _expected(config, {"processor_class": "Qwen3VLProcessor" if qwen else "Qwen2_5_VLProcessor",
-        "image_processor_type": "Qwen2VLImageProcessorFast" if qwen else "Qwen2VLImageProcessor",
-        "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2}, "image processor")
-    optional = {"resample": 3, "rescale_factor": 1 / 255,
-        "do_resize": True, "do_rescale": True, "do_normalize": True, "do_convert_rgb": True}
-    _expected(config, {key: value for key, value in optional.items() if key in config}, "image processor")
-    _expected(model, {"model_type": qwen_model_type if qwen else "mimo_v2"}, "model configuration")
-    vision = model["vision_config"]
-    _expected(vision, {"patch_size": 16, "temporal_patch_size": 2, "spatial_merge_size": 2}, "vision configuration")
-    if qwen:
-        _expected(vision, {"in_channels": 3, "num_position_embeddings": 2304}, "vision configuration")
-        _expected(config["size"], {"shortest_edge": 65536, "longest_edge": 16777216}, "resize area")
-        result = dict(min_pixels=65536, max_pixels=16777216, position_side=48)
-        for name in ("image_token_id", "video_token_id"):
-            value = model[name]
-            if type(value) is not int or not 0 <= value < 2**32:
-                raise ValueError(f"invalid model {name}")
-            result[name] = value
-    else:
-        # MiMo checkpoints publish their own resize area and normalization; the native frontend
-        # consumes the packaged values, so preparation validates their form rather than fixing them.
-        _expected(model, {"image_token_id": 151655}, "model configuration")
-        result = dict(min_pixels=config.get("min_pixels"), max_pixels=config.get("max_pixels"),
-                      image_mean=config.get("image_mean"), image_std=config.get("image_std"))
-        if (any(type(result[key]) is not int for key in ("min_pixels", "max_pixels"))
-                or not 0 < result["min_pixels"] <= result["max_pixels"]):
+        expected_keys = {"min_pixels", "max_tokens"}
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported deepseek_row_major image payload fields")
+        return {
+            "min_pixels": _validate_positive_int(payload["min_pixels"], "min_pixels"),
+            "max_tokens": _validate_positive_int(payload["max_tokens"], "max_tokens"),
+        }
+    if profile == "qwen":
+        expected_keys = {"min_pixels", "max_pixels", "position_side", "image_token_id", "video_token_id"}
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported qwen image payload fields")
+        min_pixels = _validate_positive_int(payload["min_pixels"], "resize area")
+        max_pixels = _validate_positive_int(payload["max_pixels"], "resize area")
+        if min_pixels > max_pixels:
             raise ValueError("unsupported image processor resize area")
+        return {
+            "min_pixels": min_pixels,
+            "max_pixels": max_pixels,
+            "position_side": _validate_positive_int(payload["position_side"], "position_side"),
+            "image_token_id": _validate_uint32(payload["image_token_id"], "image_token_id"),
+            "video_token_id": _validate_uint32(payload["video_token_id"], "video_token_id"),
+        }
+    if profile == "mimo":
+        expected_keys = {"min_pixels", "max_pixels", "image_mean", "image_std"}
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported mimo image payload fields")
+        min_pixels = payload["min_pixels"]
+        max_pixels = payload["max_pixels"]
+        if (type(min_pixels) is not int or type(max_pixels) is not int
+                or not 0 < min_pixels <= max_pixels):
+            raise ValueError("unsupported image processor resize area")
+        result: dict[str, Any] = {"min_pixels": min_pixels, "max_pixels": max_pixels}
         for key in ("image_mean", "image_std"):
-            values = result[key]
-            if (not isinstance(values, list) or len(values) != 3
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
                     or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
-                    or key == "image_std" and any(v <= 0 for v in values)):
+                    or (key == "image_std" and any(v <= 0 for v in values))):
                 raise ValueError(f"unsupported image processor {key}")
             result[key] = [float(v) for v in values]
-    return {profile: result}
+        return result
+    raise ValueError("unsupported image preprocessing profile")
+
+
+def image_settings(config, model, spec: ImageProcessorSpec):
+    """Validate checkpoint image metadata against a recipe-owned ``ImageProcessorSpec``."""
+    if not isinstance(spec, ImageProcessorSpec):
+        raise TypeError("image_settings requires an ImageProcessorSpec")
+    if spec.processor_fields:
+        _expected(config, spec.processor_fields, _qualified(spec.label, "processor"))
+    image = config if spec.image_processor_key is None else config.get(spec.image_processor_key)
+    needs_image = bool(
+        spec.image_processor_fields
+        or spec.image_processor_exact_keys
+        or spec.image_processor_optional_fields
+        or spec.size_fields
+    )
+    if needs_image:
+        if not isinstance(image, dict):
+            raise ValueError(f"unsupported {_qualified(spec.label, 'image processor')} fields")
+        if spec.image_processor_exact_keys and set(image) != set(spec.image_processor_fields):
+            raise ValueError(f"unsupported {_qualified(spec.label, 'image processor')} fields")
+        if spec.image_processor_fields:
+            _expected(image, spec.image_processor_fields, _qualified(spec.label, "image processor"))
+        if spec.image_processor_optional_fields:
+            present = {key: value for key, value in spec.image_processor_optional_fields.items() if key in image}
+            _expected(image, present, _qualified(spec.label, "image processor"))
+        if spec.size_fields:
+            size = image.get("size")
+            if not isinstance(size, dict):
+                raise ValueError("unsupported resize area")
+            _expected(size, spec.size_fields, "resize area")
+    if spec.model_types and model.get("model_type") not in spec.model_types:
+        raise ValueError(f"unsupported {_qualified(spec.label, 'model configuration')} model_type")
+    if spec.model_fields:
+        _expected(model, spec.model_fields, _qualified(spec.label, "model configuration"))
+    if spec.vision_fields:
+        vision = model.get("vision_config")
+        if not isinstance(vision, dict):
+            raise ValueError(f"unsupported {_qualified(spec.label, 'vision configuration')}")
+        _expected(vision, spec.vision_fields, _qualified(spec.label, "vision configuration"))
+    raw_payload = {} if spec.extract is None else spec.extract(image, model)
+    return {spec.profile: _validate_image_payload(spec.profile, raw_payload)}
 
 
 def _native_image_placeholder(snapshot, model, encoder):
@@ -220,11 +260,13 @@ def _native_image_placeholder(snapshot, model, encoder):
     return token_id
 
 
-def prepare_frontend(snapshot, *, eos_token_ids, image_profile=None, preprocessor=None,
-                     prompt_encoder=PromptEncoder.PROMPT_JINJA, qwen_model_type="qwen4_exp"):
-    """Resolve checkpoint structure during preparation; sampling is recipe-owned."""
+def prepare_frontend(snapshot, *, eos_token_ids, image_spec: ImageProcessorSpec | None = None,
+                     preprocessor=None, prompt_encoder=PromptEncoder.PROMPT_JINJA):
+    """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
     if not isinstance(prompt_encoder, PromptEncoder):
         raise ValueError("prompt_encoder must be a PromptEncoder")
+    if image_spec is not None and not isinstance(image_spec, ImageProcessorSpec):
+        raise TypeError("image_spec must be an ImageProcessorSpec")
     snapshot = Path(snapshot)
     if type(eos_token_ids) is int:
         eos_token_ids = [eos_token_ids]
@@ -236,16 +278,19 @@ def prepare_frontend(snapshot, *, eos_token_ids, image_profile=None, preprocesso
               "eos_token_ids": eos_token_ids}
     if prompt_encoder != PromptEncoder.PROMPT_JINJA:
         result["prompt_encoder"] = int(prompt_encoder)
-    if image_profile is not None:
+    if image_spec is not None:
+        model = json.loads((snapshot / "config.json").read_text())
         expected_profile = {PromptEncoder.DEEPSEEK_V4: "deepseek4",
                             PromptEncoder.DEEPSEEK_V41: "deepseek_row_major"}.get(prompt_encoder)
         if expected_profile is not None:
-            if image_profile != expected_profile:
+            if image_spec.profile != expected_profile:
                 raise ValueError("image profile differs from the prompt encoder")
             result["image_placeholder_token_id"] = _native_image_placeholder(
-                snapshot, json.loads((snapshot / "config.json").read_text()), prompt_encoder)
-        path = snapshot / "preprocessor_config.json" if preprocessor is None else Path(preprocessor)
-        result["image"] = image_settings({} if image_profile == "deepseek_row_major" else json.loads(path.read_text()),
-            json.loads((snapshot / "config.json").read_text()), image_profile,
-            qwen_model_type=qwen_model_type)
+                snapshot, model, prompt_encoder)
+        if not image_spec.requires_preprocessor and preprocessor is None:
+            processor_config = {}
+        else:
+            path = snapshot / image_spec.default_preprocessor if preprocessor is None else Path(preprocessor)
+            processor_config = json.loads(path.read_text())
+        result["image"] = image_settings(processor_config, model, image_spec)
     return result

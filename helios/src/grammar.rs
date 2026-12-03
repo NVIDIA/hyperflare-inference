@@ -6,6 +6,7 @@
 
 //! Native JSON-schema and llguidance Lark constraints over exact tokenizer bytes.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
@@ -33,8 +34,8 @@ pub struct RecipientEnvelope {
 /// Delimiters supplied by the same protocol that parses generated output.
 pub struct OutputEnvelope {
     pub recipient: Option<RecipientEnvelope>,
-    pub reasoning_end: Option<&'static str>,
-    pub tool: Option<(&'static str, &'static str)>,
+    pub reasoning_end: Option<Cow<'static, str>>,
+    pub tool: Option<(Cow<'static, str>, Cow<'static, str>)>,
     pub function: Option<(&'static str, &'static str)>,
     pub tool_ends_reasoning: bool,
     pub tool_body_start: bool,
@@ -265,7 +266,7 @@ impl GrammarCompiler {
         } else {
             rules.push_str("wrapped_answer: @answer\n");
         }
-        let branches = if let Some((open, close)) = envelope.tool {
+        let branches = if let Some((open, close)) = envelope.tool.as_ref() {
             if let Some((function_open, function_close)) = envelope.function {
                 rules.push_str(&format!(
                     "tool_after_open: ws {} tool_body (ws {})?\ntool: {} tool_after_open | tool_after_open\n",
@@ -299,8 +300,13 @@ impl GrammarCompiler {
                 return Err("tool-body output start requires tool syntax".into());
             }
             rules.push_str(&format!("start: tool_after_open tools_suffix {ending}\n"));
-        } else if let Some(end) = envelope.reasoning_end {
-            if let Some((open, _)) = envelope.tool.filter(|_| envelope.tool_ends_reasoning) {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
+            if let Some((open, _)) = envelope
+                .tool
+                .as_ref()
+                .filter(|_| envelope.tool_ends_reasoning)
+            {
+                let open = open.as_ref();
                 rules.push_str(&self.delimited_region("reasoning_done", end, &[end, open]));
                 rules.push_str(&self.delimited_region("reasoning_tool", open, &[end, open]));
                 // Only the outer tool opener implicitly ends reasoning.
@@ -1077,8 +1083,8 @@ pub(crate) mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+                reasoning_end: reasoning.then_some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: None,
                 tool_ends_reasoning: false,
                 response: None,
@@ -1124,8 +1130,8 @@ pub(crate) mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>"),
-                tool: Some(("<|open|>tools<|sep|>", "<|close|>tools<|sep|>")),
+                reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>".into()),
+                tool: Some(("<|open|>tools<|sep|>".into(), "<|close|>tools<|sep|>".into())),
                 function: None,
                 tool_ends_reasoning: false,
                 response: Some(("", "<|close|>response<|sep|>")),
@@ -1172,7 +1178,11 @@ pub(crate) mod tests {
                 (r#"{"ok":true}"#, false),
             ] {
                 let text = if reasoning {
-                    format!("Consider.{}{}", envelope.reasoning_end.unwrap(), body)
+                    format!(
+                        "Consider.{}{}",
+                        envelope.reasoning_end.as_deref().unwrap(),
+                        body
+                    )
                 } else {
                     body.into()
                 };
@@ -1210,6 +1220,8 @@ pub(crate) mod tests {
             kind: ToolParserKind::Xtml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         for start in [OutputStart::Content, OutputStart::Reasoning] {
             for tools in [
@@ -1269,8 +1281,8 @@ pub(crate) mod tests {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let envelope = OutputEnvelope {
             recipient: None,
-            reasoning_end: Some("</think>"),
-            tool: Some(("<tool_call>", "</tool_call>")),
+            reasoning_end: Some("</think>".into()),
+            tool: Some(("<tool_call>".into(), "</tool_call>".into())),
             function: Some(("<function=", "</function>")),
             tool_ends_reasoning: true,
             response: None,
@@ -1329,8 +1341,8 @@ pub(crate) mod tests {
         for tool_ends_reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-            reasoning_end: Some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+            reasoning_end: Some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: Some(("<function=", "</function>")),
                 tool_ends_reasoning,
                 response: None,
@@ -1406,8 +1418,8 @@ pub(crate) mod tests {
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
                 recipient: None,
-                reasoning_end: reasoning.then_some("</think>"),
-                tool: Some(("<tool_call>", "</tool_call>")),
+                reasoning_end: reasoning.then_some("</think>".into()),
+                tool: Some(("<tool_call>".into(), "</tool_call>".into())),
                 function: Some(("<function=", "</function>")),
                 tool_ends_reasoning: true,
                 response: None,
@@ -1814,7 +1826,7 @@ pub(crate) mod tests {
             let envelope = OutputEnvelope {
                 recipient: None,
                 reasoning_end: None,
-                tool: Some((open, close)),
+                tool: Some((open.into(), close.into())),
                 function: None,
                 tool_ends_reasoning: false,
                 tool_body_start: true,
@@ -1866,7 +1878,7 @@ pub(crate) mod tests {
                 .unwrap();
         let envelope = OutputEnvelope {
             recipient: None,
-            reasoning_end: Some("</think>"),
+            reasoning_end: Some("</think>".into()),
             tool: None,
             function: None,
             tool_ends_reasoning: false,

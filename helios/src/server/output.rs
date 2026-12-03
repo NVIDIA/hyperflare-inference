@@ -607,7 +607,10 @@ pub(crate) mod tests {
         let frontend = frontend(&pieces);
         let mut syntax = crate::model::testing::metadata().frontend;
         syntax.tools = Some(ToolParser { kind: ToolParserKind::TmlJson,
-            wrapping_newlines: 0, tag_separator: String::new() });
+            wrapping_newlines: 0, tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
         syntax.reasoning = Some(ReasoningParser { kind: ReasoningParserKind::ContentHeaders,
             open: pieces[0].into(), close: pieces[2].into(), wrapping_newlines: 0, terminal_markers: vec![] });
         let config = crate::output::OutputConfig { syntax,
@@ -1910,6 +1913,8 @@ mod logprob_retention_tests {
         syntax.tools = Some(crate::model::contract::ToolParser {
             kind: crate::model::contract::ToolParserKind::QwenCoder,
             wrapping_newlines: 0, tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let config = OutputConfig { syntax, control_tokens: vec![], content: Tags {
             structured: false, start: OutputStart::Content,

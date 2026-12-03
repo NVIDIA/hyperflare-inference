@@ -82,6 +82,7 @@ Embedded native code may have additional terms in the linked license files.
 | fastrand 2.5.0 | Runtime | [source](https://crates.io/api/v1/crates/fastrand/2.5.0/download) | [LICENSE-APACHE](fastrand-2.5.0/LICENSE-APACHE), [LICENSE-MIT](fastrand-2.5.0/LICENSE-MIT) |
 | idna_adapter 1.2.2 | Runtime | [source](https://crates.io/api/v1/crates/idna_adapter/1.2.2/download) | [LICENSE-APACHE](idna_adapter-1.2.2/LICENSE-APACHE), [LICENSE-MIT](idna_adapter-1.2.2/LICENSE-MIT) |
 | indexmap 2.14.2 | Runtime | [source](https://crates.io/api/v1/crates/indexmap/2.14.2/download) | [LICENSE-APACHE](indexmap-2.14.2/LICENSE-APACHE), [LICENSE-MIT](indexmap-2.14.2/LICENSE-MIT) |
+| mdns-sd 0.22.0 | Runtime | [source](https://crates.io/api/v1/crates/mdns-sd/0.22.0/download) | [LICENSE-APACHE](mdns-sd-0.22.0/LICENSE-APACHE), [LICENSE-MIT](mdns-sd-0.22.0/LICENSE-MIT) |
 | multiversion_no_op 1.0.0 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/multiversion_no_op/1.0.0/download) | [COPYRIGHT](multiversion_no_op-1.0.0/COPYRIGHT), [LICENSE-APACHE](multiversion_no_op-1.0.0/LICENSE-APACHE), [LICENSE-MIT](multiversion_no_op-1.0.0/LICENSE-MIT) |
 | pin-project 1.1.13 | Runtime | [source](https://crates.io/api/v1/crates/pin-project/1.1.13/download) | [LICENSE-APACHE](pin-project-1.1.13/LICENSE-APACHE), [LICENSE-MIT](pin-project-1.1.13/LICENSE-MIT) |
 | pin-project-internal 1.1.13 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/pin-project-internal/1.1.13/download) | [LICENSE-APACHE](pin-project-internal-1.1.13/LICENSE-APACHE), [LICENSE-MIT](pin-project-internal-1.1.13/LICENSE-MIT) |
@@ -113,6 +114,7 @@ Embedded native code may have additional terms in the linked license files.
 | Package | Role | Source | License texts |
 | --- | --- | --- | --- |
 | bytecount 0.6.9 | Runtime | [source](https://crates.io/api/v1/crates/bytecount/0.6.9/download) | [LICENSE.Apache2](bytecount-0.6.9/LICENSE.Apache2), [LICENSE.MIT](bytecount-0.6.9/LICENSE.MIT) |
+| flume 0.12.0 | Runtime | [source](https://crates.io/api/v1/crates/flume/0.12.0/download) | [LICENSE-APACHE](flume-0.12.0/LICENSE-APACHE), [LICENSE-MIT](flume-0.12.0/LICENSE-MIT) |
 | rayon-cond 0.4.0 | Runtime | [source](https://crates.io/api/v1/crates/rayon-cond/0.4.0/download) | [LICENSE-APACHE](rayon-cond-0.4.0/LICENSE-APACHE), [LICENSE-MIT](rayon-cond-0.4.0/LICENSE-MIT) |
 | signal-hook 0.3.18 | Runtime | [source](https://crates.io/api/v1/crates/signal-hook/0.3.18/download) | [LICENSE-APACHE](signal-hook-0.3.18/LICENSE-APACHE), [LICENSE-MIT](signal-hook-0.3.18/LICENSE-MIT) |
 
@@ -185,10 +187,10 @@ Embedded native code may have additional terms in the linked license files.
 | darling_core 0.20.11 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/darling_core/0.20.11/download) | [LICENSE](darling_core-0.20.11/LICENSE) |
 | darling_macro 0.20.11 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/darling_macro/0.20.11/download) | [LICENSE](darling_macro-0.20.11/LICENSE) |
 | data-encoding 2.11.1 | Runtime | [source](https://crates.io/api/v1/crates/data-encoding/2.11.1/download) | [LICENSE](data-encoding-2.11.1/LICENSE) |
-| deepseek-recipe 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270) | [LICENSE](deepseek-recipe-0.2.0/LICENSE) |
-| deepseek-recipe-core 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270) | [LICENSE](deepseek-recipe-core-0.2.0/LICENSE) |
-| deepseek-recipe-encoding 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270) | [LICENSE](deepseek-recipe-encoding-0.2.0/LICENSE) |
-| deepseek-recipe-macros 0.2.0 | Build/proc-macro only | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/6d09e9be68dbf4ae488f6b22ee9114dcf9ea6270) | [LICENSE](deepseek-recipe-macros-0.2.0/LICENSE) |
+| deepseek-recipe 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/70be62f30c64400229fcdb233a7f19a03a5e8ed6) | [LICENSE](deepseek-recipe-0.2.0/LICENSE) |
+| deepseek-recipe-core 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/70be62f30c64400229fcdb233a7f19a03a5e8ed6) | [LICENSE](deepseek-recipe-core-0.2.0/LICENSE) |
+| deepseek-recipe-encoding 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/70be62f30c64400229fcdb233a7f19a03a5e8ed6) | [LICENSE](deepseek-recipe-encoding-0.2.0/LICENSE) |
+| deepseek-recipe-macros 0.2.0 | Build/proc-macro only | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/70be62f30c64400229fcdb233a7f19a03a5e8ed6) | [LICENSE](deepseek-recipe-macros-0.2.0/LICENSE) |
 | derivre 0.3.13 | Runtime | [source](https://crates.io/api/v1/crates/derivre/0.3.13/download) | [LICENSE](derivre-0.3.13/LICENSE) |
 | email_address 0.2.9 | Runtime | [source](https://crates.io/api/v1/crates/email_address/0.2.9/download) | [LICENSE](email_address-0.2.9/LICENSE) |
 | fancy-regex 0.14.0 | Runtime | [source](https://crates.io/api/v1/crates/fancy-regex/0.14.0/download) | [LICENSE](fancy-regex-0.14.0/LICENSE) |
@@ -225,6 +227,7 @@ Embedded native code may have additional terms in the linked license files.
 | sha2-asm 0.6.4 | Runtime | [source](https://crates.io/api/v1/crates/sha2-asm/0.6.4/download) | [LICENSE](sha2-asm-0.6.4/LICENSE) |
 | simd-adler32 0.3.10 | Runtime | [source](https://crates.io/api/v1/crates/simd-adler32/0.3.10/download) | [LICENSE.md](simd-adler32-0.3.10/LICENSE.md) |
 | slab 0.4.12 | Runtime | [source](https://crates.io/api/v1/crates/slab/0.4.12/download) | [LICENSE](slab-0.4.12/LICENSE) |
+| socket-pktinfo 0.4.2 | Runtime | [source](https://crates.io/api/v1/crates/socket-pktinfo/0.4.2/download) | [LICENSE](socket-pktinfo-0.4.2/LICENSE) |
 | spin 0.9.9 | Runtime | [source](https://crates.io/api/v1/crates/spin/0.9.9/download) | [LICENSE](spin-0.9.9/LICENSE) |
 | strsim 0.11.1 | Runtime | [source](https://crates.io/api/v1/crates/strsim/0.11.1/download) | [LICENSE](strsim-0.11.1/LICENSE) |
 | strum 0.26.3 | Runtime | [source](https://crates.io/api/v1/crates/strum/0.26.3/download) | [LICENSE](strum-0.26.3/LICENSE) |
@@ -446,6 +449,12 @@ Embedded native code may have additional terms in the linked license files.
 | windows-targets 0.53.5 | Runtime | [source](https://crates.io/api/v1/crates/windows-targets/0.53.5/download) | [license-apache-2.0](windows-targets-0.53.5/license-apache-2.0), [license-mit](windows-targets-0.53.5/license-mit) |
 | windows_x86_64_msvc 0.52.6 | Runtime | [source](https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download) | [license-apache-2.0](windows_x86_64_msvc-0.52.6/license-apache-2.0), [license-mit](windows_x86_64_msvc-0.52.6/license-mit) |
 | windows_x86_64_msvc 0.53.1 | Runtime | [source](https://crates.io/api/v1/crates/windows_x86_64_msvc/0.53.1/download) | [license-apache-2.0](windows_x86_64_msvc-0.53.1/license-apache-2.0), [license-mit](windows_x86_64_msvc-0.53.1/license-mit) |
+
+## MIT OR BSD-3-Clause
+
+| Package | Role | Source | License texts |
+| --- | --- | --- | --- |
+| if-addrs 0.15.0 | Runtime | [source](https://crates.io/api/v1/crates/if-addrs/0.15.0/download) | [LICENSE-BSD](if-addrs-0.15.0/LICENSE-BSD), [LICENSE-MIT](if-addrs-0.15.0/LICENSE-MIT) |
 
 ## MIT OR Zlib OR Apache-2.0
 

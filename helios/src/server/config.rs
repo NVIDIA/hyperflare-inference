@@ -573,6 +573,8 @@ mod tests {
                 kind: crate::model::contract::ToolParserKind::Atem,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             syntax["reasoning"] = json!(crate::model::contract::ReasoningParser {
                 kind: crate::model::contract::ReasoningParserKind::RecipientHeaders,
@@ -678,6 +680,8 @@ mod tests {
                     kind: crate::model::contract::ToolParserKind::TmlJson,
                     wrapping_newlines: 0,
                     tag_separator: String::new(),
+                    open: String::new(),
+                    close: String::new(),
                 });
             let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(loaded.server.thinking_token_budget, Some(16));
@@ -847,6 +851,8 @@ mod tests {
             kind: crate::model::contract::ToolParserKind::QwenCoder,
             wrapping_newlines: 1,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         declared["model_contract"]["frontend"]["reasoning"] =
             json!(crate::model::contract::ReasoningParser {

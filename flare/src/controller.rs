@@ -187,6 +187,7 @@ pub struct Snapshot {
     pub model_update_check: Option<ModelUpdateCheck>,
     pub runtime_settings: RuntimeSettings,
     pub runtime_settings_pending_reload: bool,
+    pub active_gpu: Option<i32>,
     pub has_api_key: bool,
     pub last_settings_operation: u64,
     pub settings_error: String,
@@ -1003,6 +1004,7 @@ impl Controller {
                 let dashboard = self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).sample(&sample);
                 let bind = active.session.server().address();
                 view.bind_address = bind.to_string();
+                view.active_gpu = Some(active.runtime.gpu);
                 (
                     sample,
                     active.name.clone(),
@@ -1124,6 +1126,8 @@ struct ActiveSession {
     runtime: RuntimeIdentity,
     model_names: Vec<String>,
     session: ServingSession,
+    /// mDNS advertisement of the session's endpoint, withdrawn before the session closes.
+    advertisement: Mutex<Option<crate::mdns::Advertisement>>,
     lease: Mutex<LeaseGuard>,
     id: String,
     name: String,
@@ -1131,6 +1135,9 @@ struct ActiveSession {
 }
 impl ActiveSession {
     fn close(&self) -> flare_helios::Shutdown {
+        // Taken out first so the withdrawal, which waits on the mDNS thread, runs unlocked.
+        let advertisement = self.advertisement.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(advertisement);
         let shutdown = self.session.close();
         self.lease.lock().unwrap_or_else(|e| e.into_inner()).drained = shutdown.drained;
         shutdown
@@ -1258,7 +1265,7 @@ impl Worker {
                                     .map_err(|e| e.to_string())?.1.is_none()
                             {
                                 options.revision = Some(
-                                    crate::hardware::detect(1)
+                                    crate::hardware::detect_devices(&[job.settings.runtime.gpu])
                                         .map_err(|e| e.to_string())?
                                         .into(),
                                 );
@@ -1480,6 +1487,7 @@ impl Worker {
                 runtime.validate()?;
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
+                let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
                 let pending = if let Some(active) = &self.active {
                     let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
                     desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
@@ -1492,7 +1500,14 @@ impl Worker {
                 self.shared.update(|s| {
                     s.view.runtime_settings = runtime;
                     s.view.runtime_settings_pending_reload = pending;
+                    if gpu_changed {
+                        s.view.model_detail = None;
+                        s.view.models.retain(|model| model.flags & 16 == 0);
+                    }
                 });
+                if gpu_changed {
+                    self.catalog.clear();
+                }
                 Ok(())
             }
             Command::Refresh => {
@@ -1507,7 +1522,7 @@ impl Worker {
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
-                let hardware = crate::hardware::detect(1).ok();
+                let hardware = crate::hardware::detect_devices(&[self.settings.runtime.gpu]).ok();
                 let result = crate::catalog::search_for_hardware(&query, hardware)
                     .map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
@@ -2796,6 +2811,12 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
+        let gpu = self.settings.runtime.gpu;
+        if !crate::hardware::inventory().map_err(|e| e.to_string())?.iter()
+            .any(|device| device.visible_ordinal == Some(gpu as u32))
+        {
+            return Err(format!("Serving GPU {gpu} is unavailable; choose a visible GPU in Settings"));
+        }
         let options = self
             .settings
             .load_options(&names)
@@ -2862,7 +2883,7 @@ impl Worker {
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[runtime.gpu], &options, &progress) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core
@@ -2906,10 +2927,20 @@ impl Worker {
             }
         };
         phase.finish(format!("http://{}", session.server().address()));
+        // A failed advertisement leaves the session serving; the Ready detail reports it.
+        let (advertisement, advertisement_error) = match self.settings.advertise {
+            true => match crate::mdns::Advertisement::start(session.server()) {
+                Ok(advertisement) => (advertisement, None),
+                Err(error) => (None, Some(error)),
+            },
+            false => (None, None),
+        };
+        let advertised = advertisement.is_some();
         let active = Arc::new(ActiveSession {
             runtime,
             model_names,
             session,
+            advertisement: Mutex::new(advertisement),
             lease: Mutex::new(lease),
             id,
             name,
@@ -2937,7 +2968,14 @@ impl Worker {
                 }
             }
         } else {
-            self.state(SessionState::Ready, "Serving local requests");
+            self.state(
+                SessionState::Ready,
+                match advertisement_error {
+                    Some(error) => format!("Serving requests; mDNS advertisement failed: {error}"),
+                    None if advertised => "Serving requests; advertised over mDNS".into(),
+                    None => "Serving local requests".into(),
+                },
+            );
         }
         Ok(())
     }
@@ -3309,7 +3347,7 @@ impl Worker {
                 },
                 id.into(),
                 model.name.clone(),
-                &gpus,
+                gpus.iter().find(|gpu| gpu.visible_ordinal == Some(self.settings.runtime.gpu as u32)),
             )
             .map_err(|error| error.to_string())
         })();
@@ -3323,7 +3361,8 @@ impl Worker {
             ..Default::default()
         });
         detail.can_remove_reference = matches!(source, Some(Source::LocalPath(_))) && !active;
-        if active && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
+        if active && self.active.as_ref().is_some_and(|session| session.runtime.gpu == self.settings.runtime.gpu)
+            && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
         {
             detail.compatibility = Compatibility::Compatible;
             detail.compatibility_reason = "This core is serving in this process.".into();
@@ -3419,6 +3458,8 @@ mod runtime_settings_tests {
         std::fs::write(config.with_file_name("desktop-state.json"),r#"{"unrelated_state":{"keep":7}}"#).unwrap();
         let app=Controller::new(Some(config.clone())).unwrap();
         let mut desired=app.snapshot().runtime_settings;
+        assert_eq!(desired.gpu, 0);
+        desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
         assert_eq!(desired.kv_cache_limit, "context");
         desired.kv_cache_limit = "memory".into();
@@ -3445,6 +3486,12 @@ mod runtime_settings_tests {
         assert_eq!(ready.state,SessionState::Ready);
         assert_eq!(ready.error,"Keep runtime error");
         assert_eq!(ready.runtime_settings,desired);
+        let mut invalid = desired.clone();
+        invalid.gpu = -1;
+        let operation = app.submit(Command::SetRuntimeSettings(invalid)).unwrap();
+        let rejected = wait_settings(&app, operation);
+        assert!(!rejected.settings_error.is_empty());
+        assert_eq!(rejected.runtime_settings, desired);
         close(&app);drop(app);
         let restored=Controller::new(Some(config)).unwrap();
         assert_eq!(restored.snapshot().runtime_settings,desired);assert!(restored.snapshot().has_api_key);

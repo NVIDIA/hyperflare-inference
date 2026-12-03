@@ -2264,6 +2264,7 @@ fn resolve_weight_payload(
         Vec<u8>,
         u64,
     )> = Vec::with_capacity(payloads.len());
+    let mut remote_cached: Vec<helios_core::core::schema::wire::PayloadDescriptor> = Vec::new();
     for (is_weight, name, storage, spans) in payloads.drain(..) {
         if let Some(root) = &root {
             let mut download = device_reader
@@ -2271,9 +2272,10 @@ fn resolve_weight_payload(
                 .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
                 .transpose()?;
             let mut cache_reader = RetainedReader::new(&retained, &parts);
-            let Some((object, mapped, length)) = capture_group_into_cache(
+            let Some((captured, mapped, length)) = capture_group_into_cache(
                 root,
                 request.options.no_weights,
+                request.options.remote_cache,
                 is_weight,
                 &name,
                 spans,
@@ -2285,8 +2287,20 @@ fn resolve_weight_payload(
             else {
                 continue;
             };
-            let payload_id = object.id();
-            output.payload_leases.0.push(object);
+            let payload_id = match captured {
+                CapturedGroupPayload::Local(object) => {
+                    let id = object.id();
+                    output.payload_leases.0.push(object);
+                    id
+                }
+                CapturedGroupPayload::Remote(id) => {
+                    remote_cached.push(helios_core::core::schema::wire::PayloadDescriptor {
+                        id: id.as_bytes().to_vec(),
+                        nbytes: length,
+                    });
+                    id
+                }
+            };
             resolved.push((
                 is_weight,
                 name,
@@ -2389,8 +2403,18 @@ fn resolve_weight_payload(
         spans: Vec::new(),
         payload_id: Vec::new(),
     });
-    let cached = reused.as_ref().map(|groups| groups.iter().map(|group|
-        helios_core::core::schema::wire::PayloadDescriptor { id: group.payload_id.clone(), nbytes: group.nbytes }).collect()).unwrap_or_default();
+    let cached = reused
+        .as_ref()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|group| helios_core::core::schema::wire::PayloadDescriptor {
+                    id: group.payload_id.clone(),
+                    nbytes: group.nbytes,
+                })
+                .collect()
+        })
+        .unwrap_or(remote_cached);
     let sources = WeightPayloadSources {
         cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
@@ -2499,25 +2523,32 @@ where
     Ok(())
 }
 
+enum CapturedGroupPayload {
+    Local(helios_core::core::cache::PayloadObject),
+    Remote(helios_core::core::PayloadId),
+}
+
 /// Capture one weight or state group directly into the core cache in a single
 /// source read pass.
 ///
 /// For `--no-weights` weight groups, hashes the source stream once and verifies
-/// the installed cached blob on disk without writing a staging file. For all
-/// other groups, streams non-zero blocks once into the cache's deterministic
-/// companion wrapper, discarding the temporary file on a cache hit and publishing
-/// it directly on a miss.
+/// the installed cached blob on disk without writing a staging file (or returns
+/// only the computed identity when `remote_cache` defers cache verification to
+/// the multi-host coordinator). For all other groups, streams non-zero blocks
+/// once into the cache's deterministic companion wrapper, discarding the
+/// temporary file on a cache hit and publishing it directly on a miss.
 #[allow(clippy::type_complexity)]
 fn capture_group_into_cache<R>(
     root: &helios_core::core::cache::Root,
     no_weights: bool,
+    remote_cache: bool,
     is_weight: bool,
     name: &str,
     spans: &[weight_payload::PayloadSpan],
     read_into: &mut R,
 ) -> ExportResult<
     Option<(
-        helios_core::core::cache::PayloadObject,
+        CapturedGroupPayload,
         Vec<WeightPayloadSourceSpan>,
         u64,
     )>,
@@ -2535,11 +2566,6 @@ where
             // catalog entry; `no_weights` must not look for an empty object.
             return Ok(None);
         }
-        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
-            invalid(format!(
-                "no-weights export is missing cached payload {payload_id} (group {name})"
-            ))
-        })?;
         let mapped = blocks
             .into_iter()
             .map(|(allocation, destination_offset, source_offset, nbytes)| {
@@ -2551,7 +2577,23 @@ where
                 }
             })
             .collect();
-        return Ok(Some((object, mapped, length)));
+        if remote_cache {
+            return Ok(Some((
+                CapturedGroupPayload::Remote(payload_id),
+                mapped,
+                length,
+            )));
+        }
+        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
+            invalid(format!(
+                "no-weights export is missing cached payload {payload_id} (group {name})"
+            ))
+        })?;
+        return Ok(Some((
+            CapturedGroupPayload::Local(object),
+            mapped,
+            length,
+        )));
     }
 
     let mut mapped = Vec::new();
@@ -2592,7 +2634,11 @@ where
             "streamed payload length {length} differs from recorded span total {total} (group {name})"
         )));
     }
-    Ok(Some((object, mapped, length)))
+    Ok(Some((
+        CapturedGroupPayload::Local(object),
+        mapped,
+        length,
+    )))
 }
 
 /// Sequential reader over the same blocks, used by tests to cross-check block streams.
@@ -3437,7 +3483,7 @@ pub(crate) fn capture_rank(
                     &mut reach,
                     if cache_scan { None } else { store.as_ref() },
                     commits,
-                    request.options.no_weights,
+                    request.options.no_weights && !request.options.remote_cache,
                     !cache_scan,
                     &skip_numeric,
                     &storage_phase,
@@ -5189,8 +5235,9 @@ mod tests {
         // 1. Cold miss: reads each of the 3 blocks exactly once (3 reads, not 6).
         let miss_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &miss_reads);
-        let (object, mapped, length) = capture_group_into_cache(
+        let (captured, mapped, length) = capture_group_into_cache(
             &root,
+            false,
             false,
             true,
             "layer-000",
@@ -5198,6 +5245,9 @@ mod tests {
             &mut reader,
         )?
         .expect("non-empty weight group must publish");
+        let CapturedGroupPayload::Local(object) = captured else {
+            panic!("cold miss must produce a local cached object");
+        };
         assert_eq!(miss_reads.get(), 3, "cold miss must read source in one pass");
         assert_eq!(object.id(), expected_id);
         assert_eq!(length, (2 * block) as u64);
@@ -5210,8 +5260,9 @@ mod tests {
         // 2. Warm hit: reads each block once and returns the verified cached object.
         let hit_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &hit_reads);
-        let (hit_object, hit_mapped, hit_length) = capture_group_into_cache(
+        let (captured, hit_mapped, hit_length) = capture_group_into_cache(
             &root,
+            false,
             false,
             true,
             "layer-000",
@@ -5219,6 +5270,9 @@ mod tests {
             &mut reader,
         )?
         .expect("warm hit must return cached object");
+        let CapturedGroupPayload::Local(hit_object) = captured else {
+            panic!("warm hit must produce a local cached object");
+        };
         assert_eq!(hit_reads.get(), 3, "warm hit must read source in one pass");
         assert_eq!(hit_object.id(), expected_id);
         assert_eq!(hit_length, length);
@@ -5228,15 +5282,19 @@ mod tests {
         let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
         let no_weights_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&backing, &no_weights_reads);
-        let (nw_object, nw_mapped, nw_length) = capture_group_into_cache(
+        let (captured, nw_mapped, nw_length) = capture_group_into_cache(
             &root,
             true,
+            false,
             true,
             "layer-000",
             &spans,
             &mut reader,
         )?
         .expect("no-weights hit must return verified cached object");
+        let CapturedGroupPayload::Local(nw_object) = captured else {
+            panic!("local no-weights hit must produce a local cached object");
+        };
         assert_eq!(
             no_weights_reads.get(),
             3,
@@ -5264,6 +5322,7 @@ mod tests {
         let err = match capture_group_into_cache(
             &root,
             true,
+            false,
             true,
             "layer-000",
             &spans,
@@ -5279,18 +5338,52 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        // 4b. Remote peer `--no-weights` hashes in one pass on a completely cold/empty local cache
+        // without requiring a local blob or writing anything to staging.
+        let cold_peer_temp = tempfile::tempdir()?;
+        let cold_peer_root = helios_core::core::cache::Root::open(cold_peer_temp.path())?;
+        let remote_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &remote_reads);
+        let (remote_captured, remote_mapped, remote_length) = capture_group_into_cache(
+            &cold_peer_root,
+            true,
+            true,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("remote no-weights peer must return hashed identity");
+        let CapturedGroupPayload::Remote(remote_id) = remote_captured else {
+            panic!("remote no-weights peer must defer cache lookup to coordinator");
+        };
+        assert_eq!(remote_reads.get(), 3);
+        assert_eq!(remote_length, length);
+        assert_eq!(remote_mapped.len(), 2);
+        assert_ne!(remote_id, expected_id);
+        assert!(cold_peer_root.payload(remote_id)?.is_none());
+        let blob_files = fs::read_dir(cold_peer_root.path().join("blobs"))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+            .count();
+        assert_eq!(blob_files, 0);
+
         // 5. `--no-weights` for initial-state (`is_weight == false`) publishes in one pass.
         let state_reads = std::cell::Cell::new(0usize);
         let mut reader = read_from(&missing_backing, &state_reads);
-        let (state_object, _, _) = capture_group_into_cache(
+        let (state_captured, _, _) = capture_group_into_cache(
             &root,
             true,
+            false,
             false,
             "initial-state",
             &spans,
             &mut reader,
         )?
         .expect("state group under no-weights must publish");
+        let CapturedGroupPayload::Local(state_object) = state_captured else {
+            panic!("initial-state must publish a local object");
+        };
         assert_eq!(state_reads.get(), 3);
         assert_ne!(state_object.id(), expected_id);
         Ok(())

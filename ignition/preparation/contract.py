@@ -111,10 +111,19 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
 
 
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
-             tag_separator="", terminal_markers=(), image_preparation=None, image_layout=None,
-             position_dimensions=0, rejected_tokens=(), image_tokens=None):
-    return dict(tools=dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator),
-        reasoning=dict(kind=p.THINK_TAGS, open="<think>", close="</think>",
+             tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
+             reasoning_close="</think>", terminal_markers=(), image_preparation=None,
+             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None):
+    if bool(tool_open) != bool(tool_close):
+        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
+    if tool_open and tool_open == tool_close:
+        raise ValueError("tool_open and tool_close must be distinct")
+    tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+    if tool_open:
+        tool_spec["open"] = tool_open
+        tool_spec["close"] = tool_close
+    return dict(tools=tool_spec,
+        reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,

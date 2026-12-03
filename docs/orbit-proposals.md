@@ -9,7 +9,12 @@ settings named here except where a sentence says so. The
 ## Discovery
 
 Each agent advertises `_flare-agent._tcp.local.` through the `mdns-sd` crate;
-`--no-mdns` disables the advertisement. Its TXT record carries:
+`flare agent --no-mdns` disables the advertisement. The implemented mDNS
+advertisement describes serving endpoints, not agents: a serving process
+advertises its HTTP endpoint as `_ai-gateway._tcp.local.`, which
+`flare run --no-advertise` disables
+([mDNS advertisement](api.md#mdns-advertisement)). No agent is advertised, and
+`flare agent` has no `--no-mdns` flag. The agent's TXT record carries:
 
 | Key | Value |
 | --- | --- |

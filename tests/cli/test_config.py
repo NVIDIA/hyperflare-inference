@@ -27,6 +27,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.host") == Setting("127.0.0.1", "default")
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
+    assert configuration.get("server.advertise") == Setting(True, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -70,6 +71,7 @@ def test_flags_override_the_file_which_overrides_the_recipe(tmp_path):
 [server]
 host = "0.0.0.0"
 port = 9000
+advertise = false
 thinking_token_budget = 1536
 
 [defaults]
@@ -86,6 +88,7 @@ max_concurrency = 2
     assert configuration.get("server.port") == Setting(9000, "[server]")
     assert configuration.get("server.port", 7000) == Setting(7000, "flag")
     assert configuration.get("server.thinking_token_budget") == Setting(1536, "[server]")
+    assert configuration.get("server.advertise") == Setting(False, "[server]")
     assert configuration.model == "qwen3.8-flash" and configuration.reserve_bytes == 16 << 30
 
     assert configuration.max_concurrency("qwen3.8-flash", 4) == Setting(2, '[models."qwen3.8-flash"]')
@@ -153,6 +156,8 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
     ("[engine]\npages = 4\n", "unknown section"),
     ("[server]\nport = \"8000\"\n", "port in .* must be int"),
     ("[server]\nport = 70000\n", "1 through 65535"),
+    ("[server]\nadvertise = \"off\"\n", "advertise in .* must be bool"),
+    ("[server]\nadvertise = 0\n", "advertise in .* must be bool"),
     ("[server]\nthinking_token_budget = 0\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = -1\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = 4294967296\n", "positive 32-bit integer"),

@@ -21,7 +21,11 @@ import triton.language as tl
 from .completion import CompletionOutputs, completion_record_capacity
 from .logprobs import PreparedLogprobs
 from .capacity import MAX_CONCURRENCY
-from .flashinfer_sampling import filter_probabilities_out, probability_filter_workspace, sample_probabilities
+from .flashinfer_sampling import (
+    filter_probabilities_out,
+    probability_filter_workspace,
+    sample_probabilities_out,
+)
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
 
@@ -589,12 +593,8 @@ class PreparedSampling:
             num_warps=4, enable_fp_fusion=False)
         torch.sum(probabilities, dim=-1, keepdim=True, out=scratch["probability_mass"])
         launch(self._normalize)
-        for row in range(self._rows):
-            sampled, valid = sample_probabilities(probabilities[row:row + 1],
-                seed=scratch["packed_seed"][row:row + 1], offset=scratch["packed_offset"][row:row + 1],
-                return_valid=True)
-            scratch["sampled_tokens"][row:row + 1].copy_(sampled)
-            scratch["sample_valid"][row:row + 1].copy_(valid)
+        sample_probabilities_out(probabilities, scratch["sampled_tokens"], scratch["sample_valid"],
+            seed=scratch["packed_seed"], offset=scratch["packed_offset"], row_independent_rng=True)
 
     def __call__(self) -> None:
         if not self._prepared:

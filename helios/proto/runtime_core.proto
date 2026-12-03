@@ -462,6 +462,7 @@ enum ToolParserKind {
   GEMMA_CALL = 6;
   ATEM = 7;
   TML_JSON = 8;
+  TAGGED_JSON = 9;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -502,6 +503,8 @@ message ToolParser {
   ToolParserKind kind = 1;
   uint32 wrapping_newlines = 2;
   string tag_separator = 3;
+  string open = 4;
+  string close = 5;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;

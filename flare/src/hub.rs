@@ -822,7 +822,7 @@ struct Transport {
     /// Shared lease for this acquisition. Reclamation takes the same inode
     /// exclusively, so repository snapshot metadata cannot be removed while an
     /// acquisition still opens files through it.
-    _lease: std::fs::File,
+    _lease: crate::file_lock::FileLock,
 }
 
 /// Free bytes on the filesystem that would hold `path`, walking up to the
@@ -1517,7 +1517,7 @@ impl Transport {
         recovered
     }
 
-    fn legacy_blob_dirs(&self, folder: &str) -> Vec<(PathBuf, Option<std::fs::File>)> {
+    fn legacy_blob_dirs(&self, folder: &str) -> Vec<(PathBuf, Option<crate::file_lock::FileLock>)> {
         let mut directories = Vec::new();
         if let Ok(entries) = std::fs::read_dir(self.model_root.join("staging/trees")) {
             for entry in entries.flatten() {
@@ -1780,110 +1780,19 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_lock(path: &Path) -> Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?
-    };
-    #[cfg(windows)]
-    let file = crate::windows::private_file(path, false)?;
-    Ok(file)
-}
-
 /// Blocking exclusive lock on `path`, used to serialize one content transfer.
-fn content_lock(path: &Path) -> Result<std::fs::File> {
-    let file = open_lock(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    #[cfg(windows)]
-    if !lock_windows(&file, true, true)? {
-        return Err(format!("cannot lock {}", path.display()).into());
-    }
-    Ok(file)
+fn content_lock(path: &Path) -> Result<crate::file_lock::FileLock> {
+    Ok(crate::file_lock::FileLock::exclusive(path)?)
 }
 
 /// Blocking shared lock, used for the acquisition lifetime lease.
-fn shared_lock(path: &Path) -> Result<std::fs::File> {
-    let file = open_lock(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    #[cfg(windows)]
-    if !lock_windows(&file, false, true)? {
-        return Err(format!("cannot lock {}", path.display()).into());
-    }
-    Ok(file)
+fn shared_lock(path: &Path) -> Result<crate::file_lock::FileLock> {
+    Ok(crate::file_lock::FileLock::shared(path)?)
 }
 
 /// Exclusive lock that reports whether another holder already owns `path`.
-fn try_lock_exclusive(path: &Path) -> Result<Option<std::fs::File>> {
-    let file = open_lock(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(file));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    #[cfg(windows)]
-    {
-        if lock_windows(&file, true, false)? {
-            Ok(Some(file))
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-/// Byte-range lock over the whole (empty) lock file. Shared locks are compatible
-/// with other acquisitions; exclusive locks serialize transfers and reclamation.
-#[cfg(windows)]
-fn lock_windows(file: &std::fs::File, exclusive: bool, wait: bool) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    };
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-    let mut operation: OVERLAPPED = unsafe { std::mem::zeroed() };
-    let mut flags = 0u32;
-    if exclusive {
-        flags |= LOCKFILE_EXCLUSIVE_LOCK;
-    }
-    if !wait {
-        flags |= LOCKFILE_FAIL_IMMEDIATELY;
-    }
-    let acquired = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut operation) } != 0;
-    if acquired {
-        return Ok(true);
-    }
-    if wait {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(false)
+fn try_lock_exclusive(path: &Path) -> Result<Option<crate::file_lock::FileLock>> {
+    Ok(crate::file_lock::FileLock::try_exclusive(path)?)
 }
 
 fn source_selector(

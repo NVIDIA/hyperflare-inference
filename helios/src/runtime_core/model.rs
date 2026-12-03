@@ -807,6 +807,9 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, path| {
                 rank.load_payload(path, core, &phase, devices.len())
             })?;
+            if model.ranks.iter().any(|rank| rank.integrated) {
+                Files::release_page_cache(&files);
+            }
             phase.finish(format!(
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64

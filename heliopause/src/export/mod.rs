@@ -134,6 +134,11 @@ pub(crate) struct ExportOptions {
     pub cache: Option<PathBuf>,
     #[serde(default)]
     pub no_weights: bool,
+    /// True when a remote multi-host peer exports sources for a coordinator whose own cache
+    /// validates `--no-weights` payloads. Weight payloads are hashed once without requiring local
+    /// cache blobs on the peer.
+    #[serde(default)]
+    pub remote_cache: bool,
     #[serde(default)]
     pub reuse_weights: Option<weight_reuse::Source>,
 }

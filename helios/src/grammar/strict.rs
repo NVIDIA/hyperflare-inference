@@ -1836,7 +1836,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str("start: tool_after_open ws\n");
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             let mut r_lark = self.region("reasoning", end);
             r_lark.push_str("start: reasoning\n");
             let mut rg = GrammarWithLexer::from_lark(r_lark);
@@ -2166,7 +2166,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             if envelope.tool_ends_reasoning {
                 let mut rd = GrammarWithLexer::from_lark(format!(
                     "{}start: reasoning_done\n",
@@ -2411,7 +2411,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             let mut rg = GrammarWithLexer::from_lark(format!(
                 "{}start: reasoning\n",
                 self.region("reasoning", end)
@@ -2571,6 +2571,8 @@ mod tests {
                 kind: ToolParserKind::QwenCoder,
                 wrapping_newlines: wrapping as u32,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -2688,6 +2690,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -2821,6 +2825,8 @@ mod tests {
             kind: ToolParserKind::TmlJson,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -2935,7 +2941,7 @@ mod tests {
         let env = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<tool>", "</tool>")),
+            tool: Some(("<tool>".into(), "</tool>".into())),
             function: None,
             tool_ends_reasoning: false,
             response: None,
@@ -2948,6 +2954,7 @@ mod tests {
             ToolParserKind::MiniMaxXml,
             ToolParserKind::GemmaCall,
             ToolParserKind::Atem,
+            ToolParserKind::TaggedJson,
         ] {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
@@ -3057,7 +3064,7 @@ mod tests {
         let env = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<tool_call>", "</tool_call>")),
+            tool: Some(("<tool_call>".into(), "</tool_call>".into())),
             function: None,
             tool_ends_reasoning: false,
             response: None,
@@ -3166,6 +3173,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3288,6 +3297,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3357,6 +3368,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 1,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3412,6 +3425,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3459,6 +3474,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3603,6 +3620,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3765,6 +3784,8 @@ mod tests {
                 kind,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let mut cfg = OutputConfig {
                 syntax: syn,
@@ -3827,6 +3848,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3984,6 +4007,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -4152,6 +4177,8 @@ mod tests {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
+                open: String::new(),
+                close: String::new(),
             });
             let config = OutputConfig {
                 syntax,
@@ -4246,6 +4273,8 @@ mod tests {
             kind: ToolParserKind::Dsml,
             wrapping_newlines: 0,
             tag_separator: " ".into(),
+            open: String::new(),
+            close: String::new(),
         });
         let config = OutputConfig {
             syntax,
@@ -4420,7 +4449,7 @@ mod tests {
         let envelope = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<｜DSML｜ calls>", "</｜DSML｜ calls>")),
+            tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
             function: None,
             tool_ends_reasoning: false,
             tool_body_start: true,

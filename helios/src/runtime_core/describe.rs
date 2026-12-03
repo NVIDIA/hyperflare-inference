@@ -399,11 +399,17 @@ pub(super) fn frontend_json(
                 .and_then(|t| t.additional_special_tokens.as_ref())
                 .map_or(0, |list| list.values.len()),
         },
-        "tools": contract.and_then(|c| c.tools.as_ref()).map(|t| json!({
-            "kind": wire::ToolParserKind::try_from(t.kind).map_or("UNKNOWN", |k| k.as_str_name()),
-            "wrapping_newlines": t.wrapping_newlines,
-            "tag_separator": t.tag_separator,
-        })),
+        "tools": contract.and_then(|c| c.tools.as_ref()).map(|t| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!(wire::ToolParserKind::try_from(t.kind).map_or("UNKNOWN", |k| k.as_str_name())));
+            obj.insert("wrapping_newlines".into(), json!(t.wrapping_newlines));
+            obj.insert("tag_separator".into(), json!(t.tag_separator));
+            if !t.open.is_empty() || !t.close.is_empty() {
+                obj.insert("open".into(), json!(t.open));
+                obj.insert("close".into(), json!(t.close));
+            }
+            serde_json::Value::Object(obj)
+        }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
             "kind": wire::ReasoningParserKind::try_from(r.kind).map_or("UNKNOWN", |k| k.as_str_name()),
             "open": r.open,

@@ -71,6 +71,13 @@ See [NVIDIA driver capabilities](https://docs.nvidia.com/datacenter/cloud-native
 
 Bind Flare to `0.0.0.0` inside the container so Docker's published port reaches
 it. Add `--api-key-file` with a mounted secret when authentication is required.
+A `0.0.0.0` listener is [advertised over mDNS](api.md#mdns-advertisement) from
+inside the container. Multicast does not cross Docker's bridge network, so
+clients on the host's network do not discover a bridged container, and the
+advertisement names the container's address and the port Flare bound, not the
+port Docker publishes. Pass `--no-advertise` to a bridged container. With
+`--network host` the advertisement reaches the host's links and its port is the
+host port.
 The executable is PID 1 and handles SIGTERM directly; `docker stop` allows
 native replay to drain within the configured stop timeout.
 

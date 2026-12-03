@@ -43,14 +43,23 @@ Anthropic Messages, stateless Responses, authentication, and client configuratio
   free during preparation, and `flare run` prints what it allocated. An estimate that
   does not fit fails before any socket opens, with the numbers and the settings
   that would make it fit.
-- **No environment variables.** Flare reads none, with one exception:
-  `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller exposed, which changes
-  the GPU each index names, so Flare inspects it to interpret `--gpus`.
-  Variables that underlying libraries read are set by Flare from its own
-  configuration, and b12x's from the recipe's declared settings, before those
-  libraries are imported.
-- **Two levels of precedence.** Flags override the configuration file, which
-  overrides the recipe. Nothing else exists.
+- **No environment-variable behavior switches.** Flare reads environment
+  variables only for CUDA device selection and non-Windows preparation toolkit
+  dependency setup: `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller
+  exposed, which changes the GPU each index names, so Flare inspects it to
+  interpret `--gpus`; on non-Windows hosts, when `[paths] cuda` is unset,
+  `ignition.cli.environment` preserves a non-empty inherited `CUDA_HOME` before
+  falling back to `/usr/local/cuda` (removing blank `CUDA_HOME` values when no
+  toolkit source exists), and for any resolved toolkit it keeps a pre-set
+  `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH` when not
+  already listed. Other variables that underlying libraries read are set by
+  Flare from its own configuration, and b12x's from the recipe's declared
+  settings, before those libraries are imported.
+- **Two levels of precedence.** For Flare settings, flags override the
+  configuration file, which overrides the recipe; no environment-variable
+  settings layer exists. Host CUDA toolkit discovery on non-Windows hosts falls
+  back through inherited `CUDA_HOME` and `/usr/local/cuda` only when
+  `[paths] cuda` is unset.
 
 ## 2. Commands
 
@@ -176,7 +185,7 @@ All launch modes use the same native distribution and serving bootstrap.
 defaulting to `~/.config/flare/orbit.toml` and
 `~/.config/flare/orbit/controller.key`. `flare orbit run` takes the serving
 flags of `flare run` and applies them to every rank; `--host`, `--port`,
-`--served-model-name`, `--scheduler-policy`, `--scheduler-terminal-value`,
+`--served-model-name`, `--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
 `--scheduler-terminal-age-price`, and `--api-key-file` apply to rank zero. `--api-key-file` names a file rank zero must be able to read; Orbit does
 not upload it. Core inputs are Hugging Face repositories
 `ORG/NAME[@REVISION]`, controller-local files, or `NODE:/absolute/path` on a
@@ -696,15 +705,20 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. With a nonzero fraction, the
-scheduler considers the last eligible message endpoint as a best-effort
-conversation anchor even when timing estimates are unavailable; when the fraction
-is zero, an interior message endpoint is used as the anchor only when splitting
-prefill there adds zero predicted prefill work, and otherwise the prompt end acts
-as the anchor. Zero snapshot capacity disables all checkpoint cuts. Earlier messages
-and a distinct prompt end consume the fraction of estimated uncached prefill
-work; a distinct terminal endpoint earns its allowance from completed productive
-decode. Extra work includes snapshot copies and additional prefill caused by
+`[server] scheduler_checkpoint_extra_work_fraction`. Under a nonzero fraction,
+an interior message endpoint before the prompt end is retained without charging
+its split when the generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`). Otherwise an interior
+message endpoint serves as the conversation anchor only when splitting prefill
+there adds predicted prefill work within the request's extra-work allowance
+(reducing to zero added prefill work when the fraction is zero), and the
+zero-split prompt end acts as the anchor when it does not.
+When timing estimates are unavailable, a nonzero fraction keeps the last eligible
+message endpoint as a best-effort anchor while zero falls back to the prompt end.
+Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
+split, earlier messages, and a distinct prompt end share the fraction of estimated
+uncached prefill work; a distinct terminal endpoint earns its allowance from
+completed productive decode. Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 
@@ -737,6 +751,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--port N` | Listener port | `[server] port`, otherwise `8000` |
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
+| `--no-advertise` | Do not advertise the HTTP endpoint over mDNS | `[server] advertise`, otherwise a non-loopback listener is advertised |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
@@ -829,6 +844,15 @@ aliases; the canonical model ID remains accepted and appears as the model
 card's `root`. The override does not modify the core or change its identity.
 `flare run` accepts numeric IPv4 and IPv6 addresses through `--host`; use an
 unbracketed IPv6 address such as `--host ::1 --port 8001`.
+
+A listener on a non-loopback address is advertised over mDNS/DNS-SD as an
+instance of `_ai-gateway._tcp.local.`; a loopback listener, including the
+default `127.0.0.1`, never is. `--no-advertise` disables the advertisement, as
+does `[server] advertise = false`. The flag only disables: no flag advertises
+an endpoint that the configuration file excludes. A peer rank accepts
+`--no-advertise` and advertises nothing either way. The
+[API reference](api.md#mdns-advertisement) specifies the advertised record and
+its lifetime.
 
 Selected concurrency and draft depth cannot exceed prepared capacity.
 Concurrency three requires the batch-four bucket. Fixed host allocation selects
@@ -1335,7 +1359,7 @@ Ignition and native Flare read this file; `--config PATH` selects another file.
 An absent default file supplies no overrides; an explicitly selected missing
 file or an invalid runtime setting is an error. Help does not read the file.
 
-Native `flare run` applies `[server] host`, `port`, `api_key`, `thinking_token_budget`,
+Native `flare run` applies `[server] host`, `port`, `api_key`, `advertise`, `thinking_token_budget`,
 and `scheduler_checkpoint_extra_work_fraction`,
 `[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
@@ -1365,6 +1389,8 @@ settings. `flare run --hosts` forwards resolved runtime options to its peer rank
 host = "127.0.0.1"
 port = 8000
 api_key = ""                      # Empty: no authentication.
+# advertise = false               # flare run: do not advertise a non-loopback listener over mDNS.
+                                  # The desktop application advertises only when this is true.
 # thinking_token_budget = 1536    # Optional default reasoning-token cap.
 # scheduler_checkpoint_extra_work_fraction = 0.05  # Fraction of productive work for extra captures.
 
@@ -1452,6 +1478,7 @@ Configuration assigns each decision to one owner:
 | Concurrent requests | `--max-concurrency` |
 | Active image requests and feature slots | `--image-concurrency`, otherwise `min(4, max_concurrency)` for vision recipes |
 | Listener | Ignition and native Flare `--host` and `--port` |
+| mDNS advertisement of the listener | On for a non-loopback native `flare run` listener; `[server] advertise = false` or native `--no-advertise` disables it. Off for the desktop application unless `[server] advertise = true` |
 | Context limit | Checkpoint maximum; admission still requires sufficient shared cache capacity |
 | KV pages and GPU prefix-cache rows | Derived from available memory, graph cost, and concurrency |
 | KV history ceiling | Runtime `--kv-cache-limit` |
@@ -1466,7 +1493,7 @@ Configuration assigns each decision to one owner:
 | Compiler workers | Automatic memory-bounded sizing; `[preparation] compile_workers` or `--compile-workers` overrides |
 | Kernel search effort | `--autotune-effort`, then `[preparation] autotune_effort`, otherwise `default` |
 | Local tuning replicas | `--tuning-gpus`; independent of serving TP size |
-| CUDA toolkit | `[paths] cuda`, otherwise native build libraries discover the system toolkit |
+| CUDA toolkit | `[paths] cuda`; otherwise on non-Windows hosts non-empty inherited `CUDA_HOME`, then `/usr/local/cuda` when present; otherwise native build libraries discover the system toolkit (on non-Windows hosts, a resolved toolkit also populates unset `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`) |
 | Served names | Recipe canonical model name as the serving alias, plus the checkpoint repository ID, or a local checkpoint directory's name, as the model ID, exposed through `/v1/models`; native `--served-model-name` replaces the alias |
 | API key | `[server] api_key`, overridden by native `--api-key-file`; excluded from cores |
 | Sampling distribution controls | Recipe defaults and optional model-author ranges; request values clamp to ranges, or to defaults when no range exists |
@@ -1541,6 +1568,10 @@ SIGINT and SIGTERM end preparation immediately. Preparation exit codes are
 Display the static Hyperflare banner once on a terminal. Validate the core,
 initialize GPUs, allocate model memory, load weights and compiled kernels,
 instantiate graphs, allocate caches, load frontend assets, and start HTTP.
+Once HTTP has started, advertise a non-loopback listener over
+[mDNS](api.md#mdns-advertisement) unless it is disabled, and withdraw the
+advertisement before closing the listener. A failed advertisement prints one
+`Could not advertise over mDNS` line and does not stop serving.
 On Linux, when starting a single-process tensor-parallel core with more than one
 local GPU, `flare run` runs the basic PCIe `TP > 1` checks
 (`/proc/driver/nvidia/params` and Linux IOMMU mode; PCIe ACS is not checked

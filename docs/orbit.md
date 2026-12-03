@@ -286,7 +286,12 @@ sequenceDiagram
    `/health` response.
 
 Rank zero's `--host` and `--port` apply on rank zero's host; the controller
-prints the resulting URL and does not proxy requests.
+prints the resulting URL and does not proxy requests. Rank zero advertises a
+non-loopback endpoint over [mDNS](api.md#mdns-advertisement) unless the launch
+passes `--no-advertise`, which Orbit forwards to rank zero alone. A saved group
+that lists `--no-advertise` in its `rank_zero` options keeps it on later
+launches; no flag re-enables the advertisement, so remove the option from the
+orbit file.
 
 ## Process ownership
 

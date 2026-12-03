@@ -23,6 +23,12 @@ pub(super) async fn no_websocket() -> Response {
         "GET /v1/responses and WebSocket transport are not supported; use POST /v1/responses with HTTP JSON or SSE",
     )
 }
+fn failure_response(state: &HttpState, protocol: Protocol, failure: Error) -> Response {
+    let mut body = protocol.failure(&failure);
+    let (status, message) = rejection_details(state, failure);
+    body["error"]["message"] = message.into();
+    (status, Json(body)).into_response()
+}
 fn rejection(
     state: &HttpState,
     protocol: Protocol,
@@ -31,10 +37,7 @@ fn rejection(
     failure: Error,
 ) -> Response {
     if state.log_to_stderr { log_failure(id, stage, &failure); }
-    let mut body = protocol.failure(&failure);
-    let (status, message) = rejection_details(state, failure);
-    body["error"]["message"] = message.into();
-    with_request_id((status, Json(body)).into_response(), id)
+    with_request_id(failure_response(state, protocol, failure), id)
 }
 fn with_request_id(mut response: Response, id: &str) -> Response {
     response
@@ -113,6 +116,21 @@ pub(super) fn decode_body(
         )
     })
 }
+enum PreparationError {
+    Http(StatusCode, String),
+    Failure(Error),
+}
+
+fn preparation_error(error: Error) -> PreparationError {
+    match error {
+        Error::Admission(AdmissionError::Invalid(_)) => {
+            PreparationError::Http(StatusCode::BAD_REQUEST, error.to_string())
+        }
+        Error::Admission(_) => PreparationError::Failure(error),
+        other => PreparationError::Http(StatusCode::BAD_REQUEST, other.to_string()),
+    }
+}
+
 enum Delivery {
     Frame(Frame),
     Complete(Value),
@@ -191,9 +209,9 @@ pub(super) async fn generate(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)?;
-        let mut decoded = protocol::decode(protocol, body, count)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)
+            .map_err(|(status, message)| PreparationError::Http(status, message))?;
+        let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -210,16 +228,16 @@ pub(super) async fn generate(
                         .grammar
                         .compile_text(&grammar.syntax, &grammar.source)
                         .map(|compiled| (tool.native_name(), compiled))
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+                        .map_err(preparation_error)
                 })
             })
             .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
         let size = decoded
             .request
             .generation_count()
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            .map_err(preparation_error)?;
         if size > prepare_state.ingress_capacity {
-            return Err((
+            return Err(PreparationError::Http(
                 StatusCode::BAD_REQUEST,
                 format!(
                     "generation group of {size} exceeds capacity {}",
@@ -234,7 +252,7 @@ pub(super) async fn generate(
                     .clone()
                     .try_acquire_many_owned((size - 1) as u32)
                     .map_err(|_| {
-                        (
+                        PreparationError::Http(
                             StatusCode::TOO_MANY_REQUESTS,
                             "native generation admission is full".into(),
                         )
@@ -243,8 +261,9 @@ pub(super) async fn generate(
         } else {
             None
         };
-        let strict_validators = request::compile_strict_validators(&prepare_state.grammar, &decoded.request)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let strict_validators =
+            request::compile_strict_validators(&prepare_state.grammar, &decoded.request)
+                .map_err(preparation_error)?;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
             prepared.push(
@@ -258,15 +277,7 @@ pub(super) async fn generate(
                     count,
                     prepare_state.model.input_store(),
                 )
-                .map_err(|e| {
-                    rejection_details(
-                        &prepare_state,
-                        match e {
-                            Error::Admission(_) => e,
-                            _ => e.admission_context(AdmissionError::Invalid),
-                        },
-                    )
-                })?,
+                .map_err(preparation_error)?,
             );
         }
         Ok((decoded, prepared, extra, tool_grammars, strict_validators))
@@ -274,7 +285,10 @@ pub(super) async fn generate(
     .await;
     let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
         Ok(Ok(v)) => v,
-        Ok(Err((status, message))) => return error(protocol, status, message),
+        Ok(Err(PreparationError::Http(status, message))) => return error(protocol, status, message),
+        Ok(Err(PreparationError::Failure(failure))) => {
+            return failure_response(&state, protocol, failure);
+        }
         Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     if count {
@@ -720,5 +734,75 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn preparation_error_preserves_typed_admission_errors_and_keeps_untyped_bad_requests() {
+        for (input, expected_code, expected_status) in [
+            (
+                Error::admission(AdmissionError::Context, "prompt too long"),
+                "context_length_exceeded",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Error::admission(AdmissionError::Feature, "unsupported"),
+                "unsupported_feature",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Error::admission(AdmissionError::Grammar, "bad grammar"),
+                "invalid_grammar",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Error::admission(AdmissionError::Image, "bad image"),
+                "invalid_image",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Error::admission(AdmissionError::Capacity, "capacity full"),
+                "capacity_exhausted",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Error::admission(AdmissionError::Unavailable, "runtime paused"),
+                "server_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            match preparation_error(input) {
+                PreparationError::Failure(failure) => {
+                    assert_eq!(error_code(&failure), expected_code);
+                    assert_eq!(status(&failure), expected_status);
+                }
+                PreparationError::Http(status, message) => {
+                    panic!(
+                        "expected typed failure for {expected_code}, got HTTP {status}: {message}"
+                    );
+                }
+            }
+        }
+        for (input, expected_message) in [
+            (
+                Error::admission(AdmissionError::Invalid, "bad stop"),
+                "bad stop",
+            ),
+            (
+                Error::from("messages must be an array"),
+                "messages must be an array",
+            ),
+        ] {
+            match preparation_error(input) {
+                PreparationError::Http(status, message) => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert_eq!(message, expected_message);
+                    let body = Protocol::Chat.error(status, &message);
+                    assert_eq!(body["error"]["code"], "invalid_request_error");
+                }
+                PreparationError::Failure(failure) => {
+                    panic!("expected HTTP 400 invalid_request_error, got typed failure: {failure}");
+                }
+            }
+        }
     }
 }

@@ -4243,9 +4243,20 @@ impl Pruned {
     }
 }
 
-/// Process-owned file lock; dropping the descriptor releases it.
+/// Process-owned file lock; dropping it releases the lock immediately.
 #[allow(dead_code)]
 struct Lock(File);
+
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // A concurrent `fork()` can briefly inherit this open file description before `execve`
+        // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
+        // immediately instead of keeping it held until the child reaches `execve`.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
 
 impl Lock {
     fn shared(path: impl AsRef<Path>) -> Result<Self> {
@@ -9601,6 +9612,31 @@ mod selection_tests {
         assert_eq!(collected.objects, 1);
         assert!(!orbit_cores.join("active-2").exists());
         assert!(!active_blob.exists());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_drop_releases_flock_even_with_duplicate_descriptor() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-lock-drop-{}",
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let lock_file = path.join("entry.lock");
+        let lock = Lock::exclusive(&lock_file).unwrap();
+        // Simulate a concurrent `fork()` inheriting the open file description before `execve`.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(Lock::try_exclusive(&lock_file).unwrap().is_none());
+        drop(lock);
+        let reacquired = Lock::try_exclusive(&lock_file).unwrap();
+        assert!(
+            reacquired.is_some(),
+            "dropping Lock must unlock the open file description even while an inherited descriptor remains open"
+        );
+        drop(reacquired);
+        drop(inherited);
         let _ = fs::remove_dir_all(path);
     }
 }

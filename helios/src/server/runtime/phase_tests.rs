@@ -212,6 +212,7 @@ impl Fixture {
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
+            preserve_message_anchor: false,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
@@ -697,6 +698,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             kind: ToolParserKind::TmlJson,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -913,6 +916,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -1539,9 +1544,11 @@ fn packing_sees_reserved_pages_and_pack_failure_retains_submission_until_drain()
 #[test]
 fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() {
     let fixture = Fixture::new();
+    let boundary = fixture.config.limits.prefill_chunk_size;
+    let prompt_len = boundary + 3;
     let (sender, receiver) = mpsc::channel();
-    let (mut incoming, mut generation) = fixture.incoming(vec![0; 13], 2);
-    incoming.prompt.message_boundaries = vec![10];
+    let (mut incoming, mut generation) = fixture.incoming(vec![0; prompt_len], 2);
+    incoming.prompt.message_boundaries = vec![boundary];
     sender.send(vec![incoming]).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
@@ -1555,7 +1562,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     advance(&mut worker, GraphKind::Prefill, 2, None);
     assert_eq!(
         worker.scheduler.request(handle).unwrap().consumed_tokens,
-        10
+        boundary as u64
     );
     assert_eq!(worker.scheduler.stats().message_checkpoints, 0);
     assert!(!worker.publish().unwrap());
@@ -1565,7 +1572,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         .iter()
         .find(|u| u.buffer == "state_expected_consumed")
         .unwrap();
-    assert_eq!(&expected.bytes[..8], &10i64.to_le_bytes());
+    assert_eq!(&expected.bytes[..8], &(boundary as i64).to_le_bytes());
     assert_eq!(worker.scheduler.stats().message_checkpoints, 0);
     worker
         .complete(GraphKind::Snapshot, completion(&worker, &snapshot, 3, None))
@@ -1582,7 +1589,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     advance(&mut worker, GraphKind::Prefill, 4, Some(1));
     assert_eq!(
         worker.scheduler.request(handle).unwrap().consumed_tokens,
-        13
+        prompt_len as u64
     );
     assert_eq!(worker.scheduler.stats().prompt_checkpoints, 0);
     assert!(!worker.publish().unwrap());
@@ -1595,7 +1602,10 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     assert!(!worker.publish().unwrap());
     assert_eq!(worker.scheduler.stats().snapshot_publications, 3);
     let metrics = fixture.metrics.snapshot(false);
-    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 2));
+    assert_eq!(
+        (metrics.prefill_tokens, metrics.generated_tokens),
+        (prompt_len as u64, 2)
+    );
     let mut finished = 0;
     while let Ok(event) = generation.events.try_recv() {
         if let GenerationEvent::Finished {
@@ -1613,7 +1623,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         }
     }
     assert_eq!(finished, 1);
-    let (repeat, _generation) = fixture.incoming(vec![0; 13], 2);
+    let (repeat, _generation) = fixture.incoming(vec![0; prompt_len], 2);
     sender.send(vec![repeat]).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let live = worker
@@ -1622,12 +1632,12 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
         .unwrap();
     assert_eq!(
         (live.phase, live.reused_prompt_tokens()),
-        (RequestPhase::Restore, 13)
+        (RequestPhase::Restore, prompt_len as u64)
     );
     advance(&mut worker, GraphKind::Restore, 8, None);
     advance(&mut worker, GraphKind::Resume, 9, Some(1));
     let metrics = fixture.metrics.snapshot(false);
-    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (13, 3));
+    assert_eq!((metrics.prefill_tokens, metrics.generated_tokens), (prompt_len as u64, 3));
 }
 
 #[test]
@@ -3893,6 +3903,13 @@ fn exercise_text_preemption(
         graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot { 10 } else { 1000 };
     }
     worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    worker
+        .scheduler
+        .configure_policy(crate::scheduler::PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 2);
     assert_eq!(worker.scheduler.free_page_count(), 2);
@@ -3983,6 +4000,7 @@ fn exercise_text_preemption(
                 prompt: vec![3; page_tokens * 5],
                 max_new_tokens: 1,
                 growable_output: false,
+                preserve_message_anchor: false,
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -4587,6 +4605,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             let mut fixture = Fixture::reasoning();
             fixture.config.contract.frontend.tools = Some(ToolParser {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -4757,6 +4777,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -5755,6 +5777,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: true,
+                    preserve_message_anchor: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -5818,6 +5841,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         reused_prompt_tokens: Some(56),
         generated_tokens: 7,
         seed: Some(99),
+        last_output_ns: None,
     };
     worker.active[0].as_mut().unwrap().last_token = Some(2);
     let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
@@ -6494,6 +6518,7 @@ fn unpinned_checkpoint(
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -6655,6 +6680,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -6828,6 +6854,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            preserve_message_anchor: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -7090,6 +7117,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: true,
+        preserve_message_anchor: false,
     };
     let running = worker
         .active
@@ -8094,6 +8122,8 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
         kind: crate::model::contract::ToolParserKind::TmlJson,
         wrapping_newlines: 0,
         tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
     });
     let tok = fixture.frontend.tokenizer();
     let id = |s: &str| tok.token_to_id(s).unwrap();
@@ -8316,4 +8346,666 @@ fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_env
     assert!(incoming.prompt.grammar_reasoning.is_none());
     assert!(!incoming.speculative_grammar_reasoning());
     assert!(incoming.spec().grammar_constrained);
+}
+
+#[test]
+fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmission() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
+    use crate::output::tagged::OutputStart;
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let prepare = |fixture: &Fixture, protocol: Protocol, body: serde_json::Value| {
+        let decoded = decode(protocol, body, false).unwrap();
+        let compiler = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &fixture.config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        crate::server::request::prepare_inference(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap()
+    };
+
+    // 1. OutputStart::Reasoning sets preserve_message_anchor = true and carries it through readmission.
+    let reasoning_fixture = Fixture::reasoning();
+    let reasoning_body = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{"role": "user", "content": "a"}],
+        "add_generation_prompt": true,
+        "max_tokens": 1
+    });
+    let prepared_reasoning = prepare(&reasoning_fixture, Protocol::Chat, reasoning_body.clone());
+    assert_eq!(
+        prepared_reasoning.output.as_ref().unwrap().content.start,
+        OutputStart::Reasoning
+    );
+    assert!(prepared_reasoning.prompt.preserve_message_anchor);
+    let (incoming, _generation, _, _) =
+        prepared_budget_request(&reasoning_fixture, Protocol::Chat, reasoning_body);
+    assert!(incoming.prompt.preserve_message_anchor);
+    assert!(incoming.spec().preserve_message_anchor);
+    let (sender, receiver) = mpsc::channel();
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = reasoning_fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    assert!(worker.scheduler.request(handle).unwrap().preserve_message_anchor);
+    let mut seq = 1u64;
+    while worker.scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+        let step = worker.scheduler.plan().unwrap();
+        let kind = step.kind;
+        let prompt_tokens = worker.scheduler.request(handle).unwrap().prompt_tokens as u64;
+        let emits = match kind {
+            GraphKind::Prefill => {
+                step.lanes[0].start_position + step.lanes[0].tokens as u64 == prompt_tokens
+            }
+            GraphKind::Decode => true,
+            _ => false,
+        };
+        advance(&mut worker, kind, seq, emits.then_some(1));
+        seq += 1;
+    }
+    worker.park(0, &[], 6).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert!(worker.scheduler.request(readmitted).unwrap().preserve_message_anchor);
+
+    // 2. OutputStart::Content sets preserve_message_anchor = false (both plain and closed-think templates).
+    let content_fixture = Fixture::new();
+    let prepared_plain = prepare(
+        &content_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert!(!prepared_plain.prompt.preserve_message_anchor);
+    let mut closed_think_fixture = Fixture::with_template(
+        b"a{% mark %}assistant<think></think>",
+        &["<eos>", "<think>", "</think>"],
+        &["assistant"],
+    );
+    closed_think_fixture.config.contract.frontend.assistant_marker = "assistant".into();
+    closed_think_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_content = prepare(
+        &closed_think_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_content.output.as_ref().unwrap().content.start,
+        OutputStart::Content
+    );
+    assert!(!prepared_content.prompt.preserve_message_anchor);
+
+    // 3. OutputStart::RecipientHeader (normal ATEM chat turn) sets preserve_message_anchor = false.
+    let mut atem_fixture = Fixture::with_template(
+        b"a<|eot|>{% mark %}{% if add_generation_prompt %}<|start|>assistant{% endif %}",
+        &["<eos>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
+        &["assistant"],
+    );
+    atem_fixture.config.contract.frontend.assistant_marker = "<|start|>assistant".into();
+    atem_fixture.config.contract.frontend.message_end_markers =
+        vec!["<|eom|>".into(), "<|eot|>".into()];
+    atem_fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::Atem,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::RecipientHeaders,
+        open: "<|start|>assistant to=self<|message|>".into(),
+        close: "<|eom|>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_recipient_header = prepare(
+        &atem_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_recipient_header.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientHeader
+    );
+    assert!(!prepared_recipient_header.prompt.preserve_message_anchor);
+
+    // 4. OutputStart::RecipientFrame (ATEM add_generation_prompt=false and normal TMLv0 chat turn)
+    //    sets preserve_message_anchor = false.
+    let prepared_atem_frame = prepare(
+        &atem_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "chat_template_kwargs": {"add_generation_prompt": false},
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_atem_frame.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientFrame
+    );
+    assert!(!prepared_atem_frame.prompt.preserve_message_anchor);
+
+    let mut tml_fixture = Fixture::with_template(
+        b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}",
+        &[
+            "<eos>",
+            "<|message_model|>",
+            "<|message_user|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool_text|>",
+            "<|content_tool_error|>",
+            "<|content_xml|>",
+            "<|content_image|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|begin_of_text|>",
+        ],
+        &[],
+    );
+    tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
+    tml_fixture.config.contract.frontend.message_end_markers = vec![
+        "<|end_message|>".into(),
+        "<|content_model_end_sampling|>".into(),
+    ];
+    tml_fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::TmlJson,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ContentHeaders,
+        open: "<|content_thinking|>".into(),
+        close: "<|end_message|>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    let prepared_tml_frame = prepare(
+        &tml_fixture,
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "a"}],
+            "add_generation_prompt": true,
+            "max_tokens": 8
+        }),
+    );
+    assert_eq!(
+        prepared_tml_frame.output.as_ref().unwrap().content.start,
+        OutputStart::RecipientFrame
+    );
+    assert!(!prepared_tml_frame.prompt.preserve_message_anchor);
+
+    // 5. Raw completions prompt (no output config) sets preserve_message_anchor = false.
+    let prepared_completions = prepare(
+        &reasoning_fixture,
+        Protocol::Completions,
+        json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 8
+        }),
+    );
+    assert!(prepared_completions.output.is_none());
+    assert!(!prepared_completions.prompt.preserve_message_anchor);
+}
+
+#[test]
+fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without_prior_publication() {
+    // Case 1: With a prior graph publication, host-published close tokens advance
+    // `first_output_wait_ns` on readmission to at least the later host publication time.
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 2);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let arrival_ns = worker.scheduler.request(handle).unwrap().accounting().arrival_ns;
+    let mut seq = 1;
+    advance(&mut worker, GraphKind::Init, seq, None);
+    seq += 1;
+    advance(&mut worker, GraphKind::Prefill, seq, Some(1));
+    seq += 1;
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+    }
+    let prior_graph_pub = worker
+        .scheduler
+        .request(handle)
+        .unwrap()
+        .accounting()
+        .last_output_ns
+        .expect("prefill should record a prior graph publication");
+    advance(&mut worker, GraphKind::Decode, seq, Some(1));
+    seq += 1;
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let before_host_close = crate::server::observation::monotonic_ns();
+    assert!(worker.publish().unwrap());
+    let (_, parked) = worker.parked.front().unwrap();
+    let carried_last_output = parked
+        .carried
+        .last_output_ns
+        .expect("forced reasoning close must carry host publication timestamp");
+    assert!(
+        carried_last_output >= before_host_close && carried_last_output > prior_graph_pub,
+        "expected carried last_output_ns ({carried_last_output}) >= before_host_close ({before_host_close}) > prior_graph_pub ({prior_graph_pub})"
+    );
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active[0].as_ref().unwrap().request;
+    let readmitted_acc = worker.scheduler.request(readmitted).unwrap().accounting();
+    assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
+    assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
+
+    // Case 2: Without any prior graph publication (token held in stop buffer until
+    // forced close flushes/emits on host), readmission still anchors to host publication
+    // rather than stale original arrival time.
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming(vec![0], 1);
+    incoming.prompt.stop_sequences = vec![vec![1, 9]];
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let arrival_ns = worker.scheduler.request(handle).unwrap().accounting().arrival_ns;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    if worker.scheduler.request(handle).unwrap().phase == RequestPhase::Snapshot {
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+    }
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().accounting().last_output_ns,
+        None,
+        "held stop-prefix token must not have recorded a prior graph publication"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let before_host_close = crate::server::observation::monotonic_ns();
+    assert!(worker.publish().unwrap());
+    let (_, parked) = worker.parked.front().unwrap();
+    let carried_last_output = parked
+        .carried
+        .last_output_ns
+        .expect("host-published close token must populate carried last_output_ns");
+    assert!(
+        carried_last_output >= before_host_close && carried_last_output > arrival_ns,
+        "expected carried last_output_ns ({carried_last_output}) >= before_host_close ({before_host_close}) > arrival_ns ({arrival_ns})"
+    );
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active[0].as_ref().unwrap().request;
+    let readmitted_acc = worker.scheduler.request(readmitted).unwrap().accounting();
+    assert_eq!(readmitted_acc.arrival_ns, arrival_ns);
+    assert_eq!(readmitted_acc.first_output_wait_ns, carried_last_output);
+}
+
+#[tokio::test]
+async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envelopes() {
+    use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    let make_state = |with_images: bool, context_hint: &str| {
+        let mut fixture = Fixture::with_template(
+            b"{% mark %}{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'text' %}{{ p.text }}{% else %}a{% endif %}{% endfor %}{% endif %}{% endfor %}",
+            &["<eos>"],
+            &[],
+        );
+        fixture.config.limits.max_sequence_tokens = 8;
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let mut state = http_state_for(fixture, sender, None, &[]);
+        {
+            let s = Arc::get_mut(&mut state).unwrap();
+            s.images = with_images.then(|| {
+                Arc::new(
+                    ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default())
+                        .unwrap(),
+                )
+            });
+            s.max_body_bytes = 4096;
+            s.context_hint = context_hint.to_owned();
+        }
+        (state, receiver)
+    };
+
+    async fn send_raw(
+        state: Arc<super::super::HttpState>,
+        path: &str,
+        encoding: Option<&str>,
+        payload: String,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if path.starts_with("/v1/messages") {
+            builder = builder.header("anthropic-version", "2023-06-01");
+        }
+        if let Some(encoding) = encoding {
+            builder = builder.header("content-encoding", encoding);
+        }
+        let request = builder.body(axum::body::Body::from(payload)).unwrap();
+        let response = super::super::http::generate(
+            axum::extract::State(state),
+            axum::Extension(ingress),
+            request,
+        )
+        .await;
+        let status = response.status();
+        assert!(
+            response.headers().get("x-request-id").is_none(),
+            "{path} preparation failure should not set x-request-id"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    let assert_envelope = |path: &str, body: &Value, expected_type: &str, expected_code: &str| {
+        assert_eq!(body["error"]["type"], expected_type, "{path}: {body}");
+        assert!(
+            body["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{path}: {body}"
+        );
+        if path.starts_with("/v1/messages") {
+            assert_eq!(body["type"], "error", "{path}: {body}");
+            assert!(body["error"].get("code").is_none(), "{path}: {body}");
+            assert!(body["error"].get("param").is_none(), "{path}: {body}");
+        } else {
+            assert_eq!(body["error"]["code"], expected_code, "{path}: {body}");
+            assert_eq!(
+                body["error"].get("param"),
+                Some(&Value::Null),
+                "{path}: {body}"
+            );
+        }
+    };
+
+    // 1. context_length_exceeded across all protocols (including count_tokens and stream=true),
+    // preserving context_hint in the rendered message.
+    for stream in [false, true] {
+        for (path, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/completions",
+                json!({"prompt": "a", "max_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/responses",
+                json!({"input": "a", "max_output_tokens": 32, "stream": stream}),
+            ),
+            (
+                "/v1/messages",
+                json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 32, "stream": stream}),
+            ),
+        ] {
+            let (state, receiver) = make_state(false, "increase --max-context");
+            let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} stream={stream}");
+            assert_envelope(path, &body, "invalid_request_error", "context_length_exceeded");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("increase --max-context"),
+                "{path}: {body}"
+            );
+            assert!(receiver.try_recv().is_err(), "{path}");
+        }
+    }
+    {
+        let (state, receiver) = make_state(false, "increase --max-context");
+        let (status, body) = send_raw(
+            state,
+            "/v1/messages/count_tokens",
+            None,
+            json!({"messages": [{"role": "user", "content": "a a a a a a a a a a"}]}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_envelope(
+            "/v1/messages/count_tokens",
+            &body,
+            "invalid_request_error",
+            "context_length_exceeded",
+        );
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("increase --max-context"),
+            "{body}"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // 2. unsupported_feature from both protocol::decode and prepare_validated_inference
+    // (image input on a text-only runtime).
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "a"}], "logit_bias": {"0": 1}}),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "a", "suffix": "b"}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": "a", "store": true}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 4, "logprobs": true}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}], "max_tokens": 4}),
+        ),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "unsupported_feature");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 3. invalid_grammar across response/output schema compilation, strict tool schema validation,
+    // and custom tool grammar compilation.
+    let invalid_schema = json!({"type": "not-a-valid-json-schema-type"});
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "response_format": {"type": "json_schema", "json_schema": {"name": "bad", "schema": invalid_schema}}
+            }),
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "prompt": "a",
+                "response_format": {"type": "json_schema", "schema": invalid_schema}
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "input": "a",
+                "text": {"format": {"type": "json_schema", "schema": invalid_schema}}
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 4,
+                "output_config": {"format": {"type": "json_schema", "schema": invalid_schema}}
+            }),
+        ),
+        // compile_strict_validators path (strict tool schema without additionalProperties: false)
+        (
+            "/v1/chat/completions",
+            json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "tools": [{"type": "function", "function": {"name": "lookup", "strict": true, "parameters": {"type": "object"}}}]
+            }),
+        ),
+        // compile_text path (invalid regex custom tool grammar on Responses)
+        (
+            "/v1/responses",
+            json!({
+                "input": "a",
+                "tools": [{"type": "custom", "name": "sql", "format": {"type": "grammar", "syntax": "regex", "definition": "["}}]
+            }),
+        ),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_grammar");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 4. invalid_image on a vision-enabled runtime (invalid base64 and corrupt PNG bytes).
+    for (path, payload) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,not-valid-base64!!!"}}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}], "max_tokens": 4}),
+        ),
+    ] {
+        let (state, receiver) = make_state(true, "");
+        let (status, body) = send_raw(state, path, None, payload.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_image");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
+
+    // 4b. General invalid-request 400s (both AdmissionError::Invalid and untyped checks)
+    // emit HTTP 400 with invalid_request_error.
+    for payload in [
+        json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "stop": ["a", "b", "c", "d", "e"]
+        }),
+        json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 0
+        }),
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(
+            state,
+            "/v1/chat/completions",
+            None,
+            payload.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_envelope(
+            "/v1/chat/completions",
+            &body,
+            "invalid_request_error",
+            "invalid_request_error",
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    // 5. Non-typed HTTP validation errors return their status-derived error codes.
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+    ] {
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "{".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "{}".into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, Some("unknown"), "{}".into()).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}: {body}");
+        assert_envelope(path, &body, "invalid_request_error", "invalid_request_error");
+        assert!(receiver.try_recv().is_err(), "{path}");
+
+        let (state, receiver) = make_state(false, "");
+        let (status, body) = send_raw(state, path, None, "x".repeat(4200)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
+        assert_envelope(path, &body, "request_too_large", "request_too_large");
+        assert!(receiver.try_recv().is_err(), "{path}");
+    }
 }

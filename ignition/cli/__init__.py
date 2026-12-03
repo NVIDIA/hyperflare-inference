@@ -363,11 +363,11 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
 
 def main(argv=None, *, recipes=(), prog="ignition", source_roots=()) -> int:
     from ignition.preparation.source_identity import source_roots as bind_source_roots
-    from ignition.registry import active_recipes
+    from ignition.registry import active_prog, active_recipes
 
     recipes = tuple(recipes)
     try:
-        with active_recipes(recipes), bind_source_roots(source_roots):
+        with active_recipes(recipes), active_prog(prog), bind_source_roots(source_roots):
             args = parse_args(argv, recipes=recipes, prog=prog)
             return args.handler(args) or 0
     except FlareError as error:

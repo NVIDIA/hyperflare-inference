@@ -221,9 +221,12 @@ When active decoders are under-batched relative to the measured decode or
 speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
 not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
 an additional coalescing continuation term pricing the multi-step `K -> K + m`
-decode-batch throughput surplus over a bounded per-stream decode horizon
-(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
-post-prefill output budget and the active decoders' minimum remaining budget),
+decode-batch throughput surplus over a bounded cohort-mean decode horizon
+(`coalescing_horizon_tokens`, default `64.0`, averaged across active decoders
+after clamping each decoder's remaining output budget to the prefiller's
+post-prefill output budget and the configured horizon, with speculative
+per-round expected output similarly clamped per decoder and averaged across the
+cohort),
 amortized uniformly across the prefiller's uncached prompt tokens so total
 credit sums to 1× regardless of chunking and chunk sizing stays smooth under
 active decoder waiting age. The surplus is valued at intrinsic
@@ -231,7 +234,9 @@ active decoder waiting age. The surplus is valued at intrinsic
 vanishes when active decode capacity is already saturated or when a queued
 prefiller cannot enter decode (`max_new_tokens == 1`).
 
-Only decoding requests have a delivery coordinate or output-age cost. Normalized
+Only decoding requests have a delivery coordinate or join the common
+`-T/2 * sum c_j` output-age penalty; waiting prompts with remaining output budget
+participate through the first-output waiting-age credit below. Normalized
 service prices follow the entropy-dual update in `scheduling-utility.md`. When a
 prefilling request's maximum feasible token rate changes between chunks (for
 example from a faster intermediate `PREFILL` chunk to a slower
@@ -264,9 +269,27 @@ For a ready inference graph, selection maximizes
 
 ```text
 (sum of expected priced token and delivery service
- + sum over served decoders of c_i*sigma_i*(A_i+T)) / T
+ + sum over served decoders of c_i*sigma_i*(A_i+T)
+ + sum over served waiting prompts of decode_age_price*(b_served*T_dec)*A_first*frac) / T
  - T/2 * sum over active decoders of c_i.
 ```
+
+Here `b_served * T_dec` is the fastest pure incumbent `Decode` or `Speculative`
+round's work-time in stream-milliseconds (excluding `Mixed` graphs, and zero when
+no measured decoder is active); `A_first` is elapsed milliseconds from
+`first_output_wait_ns` and `frac` is `1` on prompt completion or
+`work / initial_prefill` on partial chunks, carried through prerequisite and
+two-stage continuation scoring (`Init`, `Restore`, `Vision`, `Snapshot`). See
+`scheduling-utility.md` for anchor-split preservation, readmission anchoring,
+and inertness conditions. Under an active age-priced stream
+(`decode_age_price > 0`), non-terminal `Prefill` chunks without a checkpoint
+capture also preserve `first_output_wait_ns` across chunks whenever the
+request's uncached prompt at admission fits in one eligible prefill graph
+(`TerminalPrefill` on `TERMINAL_PREFILL` cores). When such a prompt holds
+deferred prefill state and a `TerminalPrefill` chunk lands on an interior
+checkpoint cut before `prompt_tokens`, `first_output_value` credits the
+reconciled segment since `prefix_tokens` (`(end - prefix_tokens) / initial_prefill`)
+while token-work credit stays proportional to that chunk's tokens.
 
 All values in one decision share a positive scaling factor to keep large prices
 representable. `ScheduledPlan::selection_value_rate()` exposes the scaled score;
@@ -300,23 +323,31 @@ work, including optional cuts and their split and copy budgets
 ([checkpoint retention](#prerequisites-and-completion)), without quoting snapshot
 storage. Estimates and quoted selections are cached separately within each
 planning scope. Both paths reuse a stored selection when it contains any
-non-anchor cut. Submission quotes storage for the winning prompt row. When no
+non-anchor cut or an unreached anchor cut with an active guard, spent extra
+work, or a nonzero charged split. Submission quotes storage for the winning
+prompt row. When no
 quote fails, estimated and submitted work agree. Storage shortage can change
 which cuts fit the work budget, so the estimate and quoted selection can differ
 in either direction. If the quoted work differs from the winning estimate, an
-ordinary prefill or mixed plan advances toward the quoted cut up to the catalog
-maximum and uses the smallest catalog capacity covering that work, with duration
-and value recomputed. Mixed plans resize only the prompt capacity among shapes
+ordinary mixed plan—or a pure prefill plan with `age_price == 0` or required
+terminal completion—advances toward the quoted cut up to the catalog maximum,
+whereas an age-priced non-terminal prefill caps growth at the winning
+candidate's capacity; both paths use the smallest eligible catalog capacity
+covering that work (restricting `deferred_prefill` requests to
+`TERMINAL_PREFILL` capacities), with duration and value recomputed. Mixed plans
+resize only the prompt capacity among shapes
 with the same batch capacity and decode width; decode lanes retain their token
 counts. If a required lookup is unavailable, it retains the winning candidate
 and clips work to that candidate's capacity. Refresh and discovery plans
 retain their capacities and clip work to fit. Atomic image spans, feature windows,
 and prompt length also restrict logical work. A graph with 64 useful prompt tokens
 earns 64 prompt units and at most one output token, regardless of physical capacity.
-Apart from the natural-fit restriction on unmeasured pure prefill graphs
-described below, candidate scoring has no smallest-fitting-shape filter,
-duration ceiling, forced oldest-request filter, or per-chunk prefill lateness
-cost.
+Apart from the unmeasured pure prefill discovery and interpolated exploration
+rules described below, candidate scoring has no smallest-fitting-shape filter,
+duration ceiling, forced oldest-request filter, or per-chunk prefill deadline
+or lateness penalty in the common `-T/2 * sum c_j` waiting sum (waiting prompts
+with remaining output budget participate only through the positive first-output
+waiting-age credit above).
 
 When a prepared model registers `TERMINAL_PREFILL` graphs for a subset of
 aligned prefill capacities, Helios infers the tail-protection window as the
@@ -327,9 +358,13 @@ penultimate chunk leaving at most the tail-protection window, while earlier
 chunks run `PREFILL`. Committing a non-terminal `PREFILL` chunk at a capacity
 present in the terminal catalog marks the request as holding deferred
 continuation state until a `TERMINAL_PREFILL` chunk completes. While deferred
-state is active, the scheduler excludes the request from `MIXED` graphs and
-suppresses checkpoint and early-retirement snapshot capture so incomplete
-continuation state is never published. Checkpoint cut budgeting prices
+state is active, the scheduler excludes the request from `MIXED` graphs and from
+prefill capacities absent from `TERMINAL_PREFILL`, and suppresses checkpoint and
+early-retirement snapshot capture so incomplete continuation state is never
+published. While active age-priced streams exist, requests whose remaining work
+fits inside the largest terminal capacity still allow legal non-terminal
+`PREFILL` chunks rather than requiring one monolithic `TERMINAL_PREFILL` step.
+Checkpoint cut budgeting prices
 non-terminal and terminal chunks using their separate measured durations with
 sibling fallback when only one operation is measured.
 
@@ -462,12 +497,25 @@ Host dispatch, completion delivery, and polling time do not enter a graph's cost
 Missing or zero device intervals neither change an estimate nor make it fresh.
 
 Pure prefill exploration restricts unmeasured graphs (`PREFILL`,
-`TERMINAL_PREFILL`, and `SCORED_PREFILL`) to the natural-fit capacity: the
-smallest registered catalog capacity that achieves the maximum single-step
-token work through the next checkpoint cut, atomic span, or prompt endpoint
-(respecting terminal-completion requirements). Smaller unmeasured prefill
-shapes do not preempt larger fitting graphs during cold discovery, and larger
-padded unmeasured shapes that consume no additional tokens are excluded.
+`TERMINAL_PREFILL`, and `SCORED_PREFILL`) to the natural-fit capacity when no
+active age-priced streams exist: the smallest registered catalog capacity that
+achieves the maximum single-step token work through the next checkpoint cut,
+atomic span, or prompt endpoint (respecting terminal-completion requirements).
+Smaller unmeasured prefill shapes do not preempt larger fitting graphs during
+cold discovery, and larger padded unmeasured shapes that consume no additional
+tokens are excluded. When active age-priced streams (decoding, resume, or
+terminal cleanup) exist and a measured sibling (`PREFILL` or `TERMINAL_PREFILL`)
+or strictly larger measured peer plus a positive lower floor (a smaller measured
+prefill peer or the fastest measured decode step) is available, unmeasured
+pure-prefill capacities up to the natural fit compete by `ValueRate` using that
+positive interpolated GPU estimate instead of zero-duration discovery priority.
+Their first execution still drains the queue (`!is_fresh`), commits as
+`TimingOrigin::Discovery` without earning refresh credit, and records the actual
+GPU replay duration in `ActionCosts`. On `TERMINAL_PREFILL` catalogs, requests
+whose remaining work fits inside the largest terminal capacity still allow
+legal non-terminal `PREFILL` chunks leaving more than the tail-protection window
+while active age-priced streams exist, while keeping non-terminal-catalog shapes
+excluded whenever `deferred_prefill` is active.
 Measured prefill graphs of every capacity remain eligible according to their
 observed costs and funded timing refresh.
 
@@ -604,7 +652,9 @@ owned through their last submitted fence.
 The transport has two frame slots. Ordinary decode, complete speculative
 generation, and consecutive nonterminal `PREFILL` chunks may occupy both when
 they neither reach prompt completion or a conditioned-window limit nor arm or
-land on a checkpoint cut. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
+land on a checkpoint cut, and only when no active age-priced decoding, resume,
+or terminal-cleanup stream exists so active decoders re-compete with actual
+completion feedback after every prefill chunk. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
 mixed execution, resume, vision, and state operations drain the window. Unknown
 or stale costs, grammar, copy-only proposals, host-fed pending tokens or
 committed cursors, history inputs, and phase transitions also require completion
@@ -612,28 +662,30 @@ feedback. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
-frontend. Zero snapshot capacity disables all checkpoint cuts. Otherwise, the last
-eligible completed message is a best-effort conversation anchor, falling back to
-the prompt end when no message is eligible or when
-`scheduler_checkpoint_extra_work_fraction` is zero and splitting prefill at an
-interior message boundary would add predicted prefill work. Earlier
-messages are considered in reverse order, followed by a distinct prompt end.
-Additional prefill splits and snapshot copies must fit a request-local allowance
-of `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill
-work, defaulting to 0.05. Prefill predictions use measured costs, including stale
+frontend under the anchor-budgeting and shared request-local allowance rules in
+[exact endpoint capture](core-design.md#exact-endpoint-capture): zero snapshot
+capacity disables cuts; when `scheduler_checkpoint_extra_work_fraction > 0`
+(defaulting to 0.05), an interior message boundary is retained without charging
+its split if the generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`, so stripped reasoning tags
+do not invalidate multi-turn prefix reuse), and otherwise is retained only when
+its predicted prefill split fits that allowance (charging the split while
+leaving the anchor snapshot copy uncharged); earlier messages plus a distinct
+prompt end compete within that same allowance.
+Prefill predictions use measured costs, including stale
 estimates retained for dispatch ranking. Pricing skips unmeasured capacities
 that consume no additional tokens over a smaller capacity, and unmeasured
 capacities other than the chunk's pricing capacity: the smallest catalog
 capacity covering the tokens remaining before the chunk's limit, falling back
-to the largest catalog capacity when none does. Pure prefill dispatch discovers
-only the natural-fit capacity, and an atomic span can make the natural fit
-smaller than the pricing capacity. An unmeasured pricing capacity that consumes
-additional tokens leaves the prefill cost unknown. Unknown prefill costs and
-unknown or stale snapshot-copy costs disable extras while preserving the
-selected anchor; when the fraction is zero, unknown prefill costs fall back from
-an interior message boundary to the prompt-end anchor. Productive completed
-decode earns the same fraction of measured time for a distinct terminal capture.
-There is no fixed capture count or concurrency-based snapshot share.
+to the largest catalog capacity when none does. Pure prefill dispatch follows
+the natural-fit exploration limits in [Duration estimates](#duration-estimates),
+and an atomic span can make the natural fit smaller than the pricing capacity.
+An unmeasured pricing capacity that consumes additional tokens leaves the
+prefill cost unknown, applying the unknown-cost anchor and extra-cut rules in
+[exact endpoint capture](core-design.md#exact-endpoint-capture). Productive
+completed decode earns the same fraction of measured time for a distinct
+terminal capture. There is no fixed capture count or concurrency-based snapshot
+share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
 If its cost expires after dispatch, its copy can be skipped after the split has
@@ -641,8 +693,11 @@ already executed. A row guarded for the later anchor protects it from earlier
 optional captures; mandatory execution
 may revoke an unused guard. Armed destinations and in-flight copies retain their
 rows through GPU completion and cancellation. The alias-aware global allocator
-uses demand recency, checkpoint role, and endpoint length to compare eligible
-victims; optional `Endpoint` captures additionally bound cumulative
+orders probationary (un-reused) victims ahead of reuse-protected victims and
+uses demand recency, checkpoint role, and endpoint length within each tier
+(with continuation inheritance and sticky turnover demotion specified in
+[checkpoint lifetime](core-design.md#branching-and-lifetime)); optional
+`Endpoint` captures additionally bound cumulative
 age-discounted protected victim cost (`leaf_tokens / (1 + age)` for
 higher-role/root leaves and role-destroying compactions) by their marginal token
 gain beyond their resident parent, while leaving role-preserving single-child

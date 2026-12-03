@@ -300,11 +300,11 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
     fn grammar_envelope(config: &Self::Config) -> Option<crate::grammar::OutputEnvelope> {
         Some(crate::grammar::OutputEnvelope {
             recipient: None,
-            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>"),
+            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>".into()),
             tool: (!config.tools.is_empty()).then_some(if SPACED {
-                ("<｜DSML｜ calls>", "</｜DSML｜ calls>")
+                ("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())
             } else {
-                ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>")
+                ("<｜DSML｜tool_calls>".into(), "</｜DSML｜tool_calls>".into())
             }),
             function: None,
             tool_ends_reasoning: false,

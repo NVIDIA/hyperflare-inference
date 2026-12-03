@@ -19,6 +19,7 @@ from pathlib import Path
 from ignition import runtime_patches
 
 _DLL_DIRECTORIES = []
+_DEFAULT_LINUX_CUDA = Path("/usr/local/cuda")
 
 
 def flashinfer_workspace(kernel_cache: Path) -> Path:
@@ -51,9 +52,16 @@ def apply(configuration, gpus, b12x=()) -> None:
         **dict(b12x),
     })
     # cuTile discovers its compiler bundle independently of the native toolkit.
+    # Non-Windows CUDA toolkit precedence is specified in docs/cli-design.md.
     cuda = configuration.directory("cuda")
-    if cuda is None and os.name != "nt" and Path("/usr/local/cuda").is_dir():
-        cuda = Path("/usr/local/cuda")
+    if cuda is None and os.name != "nt":
+        inherited_cuda = os.environ.get("CUDA_HOME", "").strip()
+        if inherited_cuda:
+            cuda = Path(inherited_cuda)
+        elif _DEFAULT_LINUX_CUDA.is_dir():
+            cuda = _DEFAULT_LINUX_CUDA
+        else:
+            os.environ.pop("CUDA_HOME", None)
     if cuda is not None:
         os.environ["CUDA_HOME"] = str(cuda)
         if os.name == "nt":

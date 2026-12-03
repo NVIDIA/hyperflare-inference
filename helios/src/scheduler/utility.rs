@@ -85,11 +85,24 @@ pub(super) struct LaneValue {
     pub age_price: f64,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
+    /// Scaled first-output waiting credit for a prompt competing against active decoders:
+    /// `unit * decode_age_price * (b_served * T_dec) * age_ms`.
+    pub first_output_value: f64,
 }
 
 impl LaneValue {
-    pub fn prefill(&self, consumed: usize, first_output: bool) -> f64 {
-        self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output)
+    pub fn prefill_within(&self, consumed: usize, initial_prefill: usize, first_output: bool) -> f64 {
+        let mut value =
+            self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output);
+        if self.first_output_value > 0.0 && (consumed > 0 || first_output) {
+            let fraction = if first_output {
+                1.0
+            } else {
+                consumed as f64 / initial_prefill.max(consumed).max(1) as f64
+            };
+            value += self.first_output_value * fraction;
+        }
+        value
     }
 
     pub fn decode(&self, expected_output: f64, duration_ms: f64) -> f64 {
@@ -389,9 +402,9 @@ mod tests {
             output_token: 64.0,
             ..Default::default()
         };
-        assert_eq!(value.prefill(64, true), 128.0);
-        let small = ValueRate::new(3_000_000, value.prefill(64, true), 0.0);
-        let padded = ValueRate::new(66_000_000, value.prefill(64, true), 0.0);
+        assert_eq!(value.prefill_within(64, 64, true), 128.0);
+        let small = ValueRate::new(3_000_000, value.prefill_within(64, 64, true), 0.0);
+        let padded = ValueRate::new(66_000_000, value.prefill_within(64, 64, true), 0.0);
         assert!(small.compare(padded).is_gt());
     }
 

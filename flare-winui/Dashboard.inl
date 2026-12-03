@@ -155,8 +155,11 @@
     void update_hardware(flare_snapshot const* snapshot,flare_status const& status) {
         auto count=flare_snapshot_gpu_count(snapshot);
         flare_gpu gpu{};
-        if(count&&flare_snapshot_gpu(snapshot,0,&gpu)) {
-            for(size_t i=0;i<count;++i){flare_gpu candidate{};if(flare_snapshot_gpu(snapshot,i,&candidate)&&candidate.has_visible_ordinal&&candidate.visible_ordinal==0){gpu=candidate;break;}}
+        flare_runtime_settings runtime{};flare_snapshot_runtime_settings(snapshot,&runtime);
+        auto selected=runtime.active_gpu>=0?runtime.active_gpu:runtime.gpu;
+        bool found=false;
+        for(size_t i=0;i<count;++i){flare_gpu candidate{};if(flare_snapshot_gpu(snapshot,i,&candidate)&&candidate.has_visible_ordinal&&candidate.visible_ordinal==static_cast<uint32_t>(selected)){gpu=candidate;found=true;break;}}
+        if(found) {
             auto name=wide(gpu.name);auto annotation=name.find(L" (");if(annotation!=std::wstring::npos)name.resize(annotation);
             text(L"DeviceName",name);text(L"DeviceState",gpu.has_visible_ordinal?L"GPU detected":L"Not exposed to CUDA");
             if(gpu.has_total_memory&&gpu.has_free_memory&&gpu.total_memory_bytes) {

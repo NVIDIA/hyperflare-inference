@@ -80,7 +80,12 @@
     reclamation under growable admission. Large output limits alone do not
     reserve their full page extent; the resident-prompts case exercises pressure.
 
-[ ] Orbit: mDNS discovery, the fabric check with a ring-order proposal,
+[ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
+    with a loaded core on Linux, and through `flare run` and the desktop
+    application on Windows, where flare/src/mdns.rs is type-checked only. See
+    api.md#mdns-advertisement.
+
+[ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
     reconciliation (`flare orbit apply`). See orbit-proposals.md.
 
@@ -307,6 +312,12 @@
     inference, Flare.exe on a machine without the development environment,
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
+
+[ ] Qualify WinUI Serving GPU selection on a host with two CUDA GPUs. Load a
+    single-GPU core on GPU 1, save a different selection while serving, reload,
+    and verify that execution and dashboard memory move to the selected GPU.
+    Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
+    to check device numbering, download selection, and compatibility filtering.
 
 [ ] Run .github/workflows/release.yml on GitHub-hosted runners through
     workflow_dispatch; it has never run there. The run must establish that

@@ -38,6 +38,15 @@ def sample_probabilities(probabilities, seed, offset, return_valid=False):
 
 
 @torch.compiler.allow_in_graph
+def sample_probabilities_out(probabilities, samples, valid, seed, offset, *, row_independent_rng=False):
+    """Sample every row in one launch directly into caller-owned output buffers."""
+    sampling.get_sampling_module()
+    torch.ops.flashinfer.sampling_from_probs_out(
+        probabilities, samples, valid, None, True, seed, 0, offset, 0, row_independent_rng
+    )
+
+
+@torch.compiler.allow_in_graph
 def verify_chain(draft_probs, draft_ids, target_probs, accepted, emitted, seed, offset):
     # Each row draws from its own seed and offset only, so its tokens do not depend on its batch slot.
     return sampling.chain_speculative_sampling(draft_probs, draft_ids, target_probs,

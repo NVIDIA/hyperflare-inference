@@ -47,6 +47,9 @@ pub struct Prompt {
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
+    /// Retain the last eligible interior message boundary as the conversation anchor
+    /// under nonzero `checkpoint_extra_work_fraction`.
+    pub preserve_message_anchor: bool,
 }
 
 #[derive(Clone)]
@@ -282,6 +285,7 @@ impl Incoming {
                 && !self.speculative_grammar_reasoning(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
+            preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
     }
 
@@ -424,6 +428,9 @@ struct Carried {
     generated_tokens: u32,
     /// The request's own sampling seed, from which each continuation's seed derives.
     seed: Option<u64>,
+    /// Most recent output publication time carried across preemption/readmission so
+    /// readmitted streams do not inherit stale pre-generation arrival age.
+    last_output_ns: Option<u64>,
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -1568,7 +1575,11 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
-            self.scheduler.set_arrival(handle, incoming.arrival_ns)?;
+            self.scheduler.set_arrival(
+                handle,
+                incoming.arrival_ns,
+                parked.as_ref().and_then(|parked| parked.carried.last_output_ns),
+            )?;
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
@@ -2243,6 +2254,7 @@ impl<'a> Worker<'a> {
                                 );
                             let forced =
                                 request.reasoning.take().unwrap().reasoning_open() && close_allowed;
+                            let publications_before = request.incoming.publications.get();
                             let mut injected = Vec::new();
                             let mut abandon = false;
                             if forced {
@@ -2265,6 +2277,16 @@ impl<'a> Worker<'a> {
                                 }
                             }
                             if forced && !abandon {
+                                if request.incoming.publications.get() != publications_before {
+                                    let published_ns = super::observation::monotonic_ns();
+                                    self.scheduler.advance_to(published_ns)?;
+                                    request.carried.last_output_ns = Some(
+                                        request
+                                            .carried
+                                            .last_output_ns
+                                            .map_or(published_ns, |prev| prev.max(published_ns)),
+                                    );
+                                }
                                 self.metrics
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
@@ -2447,12 +2469,17 @@ impl<'a> Worker<'a> {
         let live = self.scheduler.request(handle)?;
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
+        let live_last_output_ns = live.accounting().last_output_ns;
         if publish_terminal {
             self.scheduler.finish(handle)?;
         } else {
             self.scheduler.cancel(handle)?;
         }
         let mut active = self.clear_active_slot(slot).unwrap();
+        let last_output_ns = live_last_output_ns
+            .into_iter()
+            .chain(active.carried.last_output_ns)
+            .max();
         if drop_reasoning {
             active.reasoning = None;
         }
@@ -2486,6 +2513,7 @@ impl<'a> Worker<'a> {
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
                 seed: Some(seed),
+                last_output_ns,
             },
         };
         self.parked.push_back((incoming, parked));
@@ -3476,6 +3504,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -3561,6 +3590,7 @@ mod tests {
                 ignore_eos: false,
                 grammar: None,
                 grammar_reasoning: None,
+                preserve_message_anchor: false,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -3746,6 +3776,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         }
     }
 
@@ -4247,6 +4278,7 @@ mod tests {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();

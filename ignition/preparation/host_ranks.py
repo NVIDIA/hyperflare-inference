@@ -676,12 +676,17 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             _, options, settings = command
             native_stage = flare_heliopause.NativeExportStage(
                 None, export_staging, core_cache)
+            core = None
             try:
                 path = Path(native_stage.rank_path(rank))
+                # Peer hosts never commit a local model entry; capture transient blobs inside the
+                # export stage so `native_stage.close()` reclaims them immediately post-transfer,
+                # and defer `--no-weights` cache verification to rank zero's coordinator cache.
+                peer_cache = Path(native_stage.path) / "peer-cache"
                 if progress is not None:
                     progress(f"exporting rank {rank}")
-                context = export_options(core_cache, no_weights=settings.no_weights,
-                    reuse_weights=settings.reuse_weights) if core_cache is not None else contextlib.nullcontext()
+                context = export_options(peer_cache, no_weights=settings.no_weights,
+                    reuse_weights=settings.reuse_weights, remote_cache=True)
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            bundle_only=True, sources=True)
@@ -689,6 +694,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                                     channels=[channel for channel, _ in source.channel_stats])
                 source.close_transport()
             finally:
+                core = None
                 native_stage.close()
             command = receive_object(control)
         source.close_transport()

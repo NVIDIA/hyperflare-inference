@@ -875,13 +875,22 @@ fn receive_rank(
                 return Err(invalid("cached rank payload differs from its declared group"));
             }
             if cached_objects.insert(id) {
+                let payload_id = helios_core::core::PayloadId::from_bytes(id);
                 let root = helios_core::core::cache::Root::open(cache)?;
-                let object = root.payload(helios_core::core::PayloadId::from_bytes(id))?
-                    .ok_or_else(|| invalid("reused payload object disappeared"))?;
+                let object = root.payload(payload_id)?.ok_or_else(|| {
+                    invalid(if no_weights {
+                        "--no-weights requires the peer payload object in the coordinator cache"
+                    } else {
+                        "reused payload object disappeared"
+                    })
+                })?;
                 if object.length() != descriptor.nbytes {
                     return Err(invalid("reused payload object has the wrong length"));
                 }
-                installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
+                installed
+                    .lock()
+                    .map_err(|_| invalid("payload lease lock poisoned"))?
+                    .push(object);
                 cached_bytes += descriptor.nbytes;
                 cached_files += 1;
             }
@@ -2167,5 +2176,87 @@ mod tests {
                 .to_string()
                 .contains("capacity")
         );
+    }
+
+    #[test]
+    fn remote_no_weights_peer_reuses_coordinator_cache_and_rejects_missing_or_corrupt() {
+        let directory = Directory::new();
+        let cache = directory.0.join("cache");
+        let root = helios_core::core::cache::Root::open(&cache).unwrap();
+        let payload_bytes = vec![0x5a; 4096];
+        let (cached_object, payload_len) = root
+            .capture_streaming_payload(|writer| {
+                writer.write_all(&payload_bytes)?;
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        let payload_id = cached_object.id();
+        drop(cached_object);
+
+        // Cold peer has no local blob leases and declares its hashed weights in `cached`.
+        let mut peer_rank = RankOutput {
+            index: super::super::wire::ModelIndex {
+                version: 4,
+                ranks: vec![Default::default()],
+                ..Default::default()
+            },
+            payload: Vec::new(),
+            allocations: Vec::new(),
+            module_globals: Vec::new(),
+            external: Vec::new(),
+            hardware: None,
+            staging: None,
+            weight_payload: Some(crate::export::WeightPayloadSources {
+                groups: vec![crate::export::WeightPayloadGroup {
+                    name: "layer-000".into(),
+                    storage: "stable".into(),
+                    spans: Vec::new(),
+                    payload_id: payload_id.as_bytes().to_vec(),
+                    nbytes: payload_len,
+                }],
+                initial_state: crate::export::WeightPayloadGroup {
+                    name: "initial-state".into(),
+                    storage: "stable".into(),
+                    spans: Vec::new(),
+                    payload_id: Vec::new(),
+                    nbytes: 0,
+                },
+                views: Vec::new(),
+                cached: vec![helios_core::core::schema::wire::PayloadDescriptor {
+                    id: payload_id.as_bytes().to_vec(),
+                    nbytes: payload_len,
+                }],
+                engram: None,
+            }),
+            payload_leases: Default::default(),
+        };
+
+        // 1. Coordinator cache holds the blob -> succeeds with 0 payload bytes transferred.
+        let received = roundtrip(&directory, "cold-peer-ok.json", &peer_rank, true).unwrap();
+        assert_eq!(received.stats["payload_bytes"], 0);
+        assert_eq!(received.leases.0.len(), 1);
+        assert_eq!(received.leases.0[0].id(), payload_id);
+        drop(received);
+
+        // 2. Declared length mismatch -> rejected before publication.
+        let mut wrong_len = peer_rank.clone();
+        wrong_len.weight_payload.as_mut().unwrap().groups[0].nbytes = payload_len + 1;
+        wrong_len.weight_payload.as_mut().unwrap().cached[0].nbytes = payload_len + 1;
+        let err = roundtrip(&directory, "cold-peer-wrong-len.json", &wrong_len, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("wrong length"), "{err}");
+
+        // 3. Missing blob in coordinator cache -> fails with clear `--no-weights` error.
+        let blob_path = cache.join("blobs").join(format!("{payload_id}.safetensors"));
+        fs::remove_file(&blob_path).unwrap();
+        let err = roundtrip(&directory, "cold-peer-missing.json", &peer_rank, true)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("--no-weights"), "{err}");
+        let _ = &mut peer_rank;
     }
 }

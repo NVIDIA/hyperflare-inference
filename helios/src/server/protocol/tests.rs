@@ -482,6 +482,8 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                     kind,
                     wrapping_newlines,
                     tag_separator: separator.into(),
+                    open: String::new(),
+                    close: String::new(),
                 });
                 let mut parser = OutputPipeline::new(OutputConfig {
                     syntax,
@@ -626,6 +628,8 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
@@ -2194,6 +2198,8 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
+                open: String::new(),
+                close: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -2418,6 +2424,8 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 kind: case.kind,
                 wrapping_newlines: case.wrapping_newlines,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,

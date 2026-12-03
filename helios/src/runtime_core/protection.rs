@@ -1702,7 +1702,9 @@ impl PayloadSource {
             context.update(&buffer[..count]);
             offset += count as u64;
         }
-        if context.finish().as_ref() != id {
+        let digest = context.finish();
+        crate::os::release_page_cache_range(&file.file, file.start, nbytes);
+        if digest.as_ref() != id {
             return Err(invalid("payload content verification failed"));
         }
         Ok(())
@@ -2380,7 +2382,9 @@ impl PayloadVerifiedCore {
             context.update(&buffer[..count]);
             offset += count as u64;
         }
-        if context.finish().as_ref() != id {
+        let digest = context.finish();
+        crate::os::release_page_cache_range(&file.file, file.start, placement.nbytes);
+        if digest.as_ref() != id {
             return Err(invalid("payload content verification failed"));
         }
         Ok(())

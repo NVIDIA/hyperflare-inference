@@ -282,8 +282,9 @@ subranges into a free host frame, enqueues asynchronous uploads and graph
 execution, records a production event, and queues the completion transfer on
 the copy stream behind that event. Omitted input ranges preserve device state.
 `poll` returns ordered `FrameCompletion` records after transfer completion and
-then permits frame reuse. Only ordinary decode and complete speculative
-generation can share the two-frame window; other operations drain it. A third
+then permits frame reuse. Only ordinary decode, complete speculative generation, and non-terminal
+`PREFILL` without active age-priced streams (or checkpoint and completion
+barriers) can share the two-frame window; other operations drain it. A third
 submission receives backpressure; a grammar submission requires an empty window and blocks further submissions until its
 completion is consumed. The direct executor has no Python calls or per-step
 CUDA allocation.
@@ -369,18 +370,22 @@ capacity. Among candidates of one graph kind and cohort that perform the same
 logical work, selection first discards any shape whose capacities are all at
 least as large as another candidate's and larger in at least one. An unmeasured
 prefill graph is not explored when a smaller loaded capacity consumes the same
-tokens. Checkpoint selection prioritizes the last eligible message boundary,
-using the prompt end when no message boundary is eligible. Earlier messages and
-a distinct prompt end compete within a work allowance of
-`scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill work,
-defaulting to 0.05. Extra captures charge snapshot-copy cost and additional prefill
-caused by splitting chunks. Productive completed decode earns the same fraction
-of measured time for a distinct terminal capture. Unknown costs exclude extras
-while preserving best-effort anchor retention. There is no capture-count cap or
-per-request share of snapshot rows. The global allocator accounts for snapshot
-aliases, guards a later anchor against earlier optional captures, and reclaims
-unused guards for mandatory execution. Only obtainable capture destinations
-introduce prefill cuts. See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
+tokens. Checkpoint selection retains the last eligible interior message
+boundary as the conversation anchor without charging its split when
+`scheduler_checkpoint_extra_work_fraction > 0` (defaulting to 0.05) and the
+generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`), so stripped reasoning tags
+do not invalidate multi-turn prefix reuse. Otherwise an interior message
+boundary is kept only when its predicted prefill split fits that request-local
+allowance (charging the split while leaving the anchor snapshot copy
+uncharged), falling back to the prompt end when it does not, and earlier
+messages plus a distinct prompt end compete for the remaining headroom.
+Productive completed decode earns the same fraction of measured time for a
+distinct terminal capture. There is no capture-count cap or per-request share of
+snapshot rows; the global allocator accounts for snapshot aliases, guards a later
+anchor against earlier optional captures, and reclaims unused guards for
+mandatory execution. Only obtainable capture destinations introduce prefill cuts.
+See [checkpoint ownership](../docs/core-design.md#exact-endpoint-capture). `prefill_chunk_size` must be 64-aligned, at least 64, and within the
 context capacity. Batched graphs declare batch capacities in `1..=request_slots`
 (at most 64); Helios enumerates and schedules whatever valid batch capacities
 the loaded core provides rather than requiring a hardcoded bucket list.
@@ -422,8 +427,12 @@ the cost becomes stale but remains available for selection. The next valid
 observation replaces the stale estimate. Tensor-parallel observations use the
 maximum positive rank interval, with measured embedding-readiness waits subtracted
 when available. Host delays and queue wait do not enter graph estimates. An
-unmeasured candidate ranks ahead of every measured candidate; unmeasured
-candidates compete among themselves by expected useful value. Both
+unmeasured candidate with no duration estimate ranks ahead of every measured
+candidate and competes with other indeterminate candidates by expected useful
+value; when active age-priced streams exist and measured GPU timings provide a
+sibling or bracketing estimate, unmeasured pure-prefill capacities up to the
+natural fit instead compete by interpolated `ValueRate` while still draining on
+their first execution. Both
 unmeasured and stale physical dispatches require an empty queue and completion
 before another submission. When multiple packed speculative shapes cover a
 `(batch, width)` duration lookup, Helios uses the minimum positive measured
@@ -711,10 +720,13 @@ fence before releasing resources.
 Pinning increments the selected checkpoint and every ancestor. Direct pin
 accounting prevents an ancestor unpin from consuming a descendant's reference.
 The scheduler records GPU use through `mark_used` before submission; releasing
-logical pins does not imply completion of that use. Leaf LRU eviction accepts
-separate page and snapshot pressure targets and produces `RetiredResources`,
-which explicitly carry their final-use fence. The cache continues reserving
-those IDs. Only `advance_completed(...).reusable` grants permission to reuse
+logical pins does not imply completion of that use. Two-tier scan-resistant
+eviction (probationary before reuse-protected, ordered by demand recency and
+role within each tier, via leaf removal or single-child ancestor compaction)
+accepts separate page and snapshot pressure targets and produces
+`RetiredResources`, which explicitly carry their final-use fence. The cache
+continues reserving those IDs. Only `advance_completed(...).reusable` grants
+permission to reuse
 the corresponding storage.
 
 Fences describe a single monotonic completion timeline covering model execution

@@ -141,6 +141,12 @@ impl Peers {
                         .to_owned(),
                 ],
                 source: None,
+                envelope_digest: core.envelope_digest(),
+                tensor_parallel: core
+                    .identity()
+                    .ok()
+                    .map(|id| id.tensor_parallel)
+                    .filter(|&tp| tp > 0),
             },
             members,
             rendezvous,

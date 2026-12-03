@@ -1188,6 +1188,17 @@ mod tests {
             .unwrap(),
             ReasoningParserKind::ChannelThought
         );
+        assert_eq!(
+            ToolParserKind::try_from(wire::ToolParser::decode(&[0x08, 9][..]).unwrap().kind)
+                .unwrap(),
+            ToolParserKind::TaggedJson
+        );
+        let tagged = wire::ToolParser::decode(
+            &b"\x08\x09\x22\x07<ctrl3>\x2a\x07<ctrl4>"[..],
+        )
+        .unwrap();
+        assert_eq!(tagged.open, "<ctrl3>");
+        assert_eq!(tagged.close, "<ctrl4>");
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {

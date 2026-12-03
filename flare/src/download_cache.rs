@@ -17,11 +17,9 @@
 //! free, preserves the transport root and its marker, and never removes lock
 //! inodes.
 
-#[cfg(unix)]
-use std::fs::OpenOptions;
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     io,
     path::{Path, PathBuf},
 };
@@ -862,7 +860,10 @@ struct LegacyTree {
 enum LegacyAccess {
     /// Every applicable lock is held by this pass; the tree can be removed before
     /// the guards are dropped.
-    Held { _lease: File, _locks: Vec<File> },
+    Held {
+        _lease: crate::file_lock::FileLock,
+        _locks: Vec<crate::file_lock::FileLock>,
+    },
     /// A staging lease or transfer lock is held by another process.
     Active,
     /// Safe inactivity cannot be established, so the tree is preserved.
@@ -991,9 +992,9 @@ fn legacy_trees(parent: &Path, model_root: &Path) -> Result<Vec<LegacyTree>, Fai
 }
 
 enum LockState {
-    /// No transfer holds the lock. The file keeps the exclusive lock while it
+    /// No transfer holds the lock. The lock guard keeps the exclusive lock while it
     /// stays alive, so reclamation holds it until the guarded file is removed.
-    Free(Option<File>),
+    Free(Option<crate::file_lock::FileLock>),
     Held,
 }
 
@@ -1003,62 +1004,17 @@ enum LockState {
 /// Reclamation passes `create = true` and keeps the returned lock until the
 /// guarded file is gone.
 fn lock_free(path: &Path, create: bool) -> Result<LockState, Failure> {
-    let file = match open_lock(path, create) {
+    let file = match crate::file_lock::open_lock_file(path, create) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(LockState::Free(None));
         }
         Err(error) => return Err(error.into()),
     };
-    if try_exclusive(&file)? {
-        Ok(LockState::Free(Some(file)))
-    } else {
-        Ok(LockState::Held)
+    match crate::file_lock::FileLock::try_exclusive_file(file)? {
+        Some(lock) => Ok(LockState::Free(Some(lock))),
+        None => Ok(LockState::Held),
     }
-}
-
-#[cfg(unix)]
-fn open_lock(path: &Path, create: bool) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    if create {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-    } else {
-        File::open(path)
-    }
-}
-
-#[cfg(not(unix))]
-fn open_lock(path: &Path, create: bool) -> io::Result<File> {
-    if create {
-        crate::windows::private_file(path, false)
-    } else {
-        File::open(path)
-    }
-}
-
-#[cfg(unix)]
-fn try_exclusive(file: &File) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
-        Ok(false)
-    } else {
-        Err(error)
-    }
-}
-
-#[cfg(not(unix))]
-fn try_exclusive(file: &File) -> io::Result<bool> {
-    crate::windows::try_lock(file)
 }
 
 /// Metadata for a directory entry that another pass may have removed.
@@ -1347,42 +1303,17 @@ use crate::windows::file_identity as windows_file_identity;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
-    fn hold(path: &Path) -> File {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        file
+    fn hold(path: &Path) -> crate::file_lock::FileLock {
+        crate::file_lock::FileLock::try_exclusive(path)
+            .unwrap()
+            .expect("test lock should be free")
     }
 
-    fn hold_shared(path: &Path) -> File {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
-            0
-        );
-        file
+    fn hold_shared(path: &Path) -> crate::file_lock::FileLock {
+        crate::file_lock::FileLock::try_shared(path)
+            .unwrap()
+            .expect("test shared lock should be free")
     }
 
     fn write(path: &Path, bytes: &[u8]) {

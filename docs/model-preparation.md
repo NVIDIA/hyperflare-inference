@@ -120,9 +120,10 @@ to compile the embedded GPU KV-cache codec module (`kv_codec_gpu.cu`) for cores
 that declare a codec layout. Compiled cubins are cached under
 `[paths] kernel_cache/kv_codec` when configured, falling back to a private
 mode-`0700` user directory under `$TMPDIR` (or a fresh temporary directory) when
-`kernel_cache` is unset or unwritable. Native build libraries discover the
-system toolkit; `[paths] cuda` overrides that discovery with an explicit toolkit
-directory.
+`kernel_cache` is unset or unwritable. `[paths] cuda` selects an explicit
+toolkit directory; when unset, non-Windows hosts follow the `CUDA_HOME` and
+`/usr/local/cuda` fallback rules in [the CLI design](cli-design.md) before
+native build libraries discover the system toolkit.
 
 The `prepare` extra installs `cuda-tile[tileiras]`, including the `tileiras`
 compiler toolchain required by cuTile kernels during model preparation.

@@ -359,6 +359,13 @@ def test_pure_manifest_emission_and_reproduction_args_round_trip(monkeypatch):
         reparsed_plan = planning.plan(recipe, recipe.checkpoints[0], (_gpu(0),), selected=(0,), parameters=reparsed_params)
         repro_manifest = rebuild_manifest.from_plan(SimpleNamespace(directory=None), reparsed_plan)
         assert repro_manifest["parameters"] == manifest["parameters"]
+        assert manifest["reproduction_args"][0] == "ignition"
+        from ignition.registry import active_prog
+
+        with active_prog("ignition-jetson"):
+            jetson_manifest = rebuild_manifest.from_plan(SimpleNamespace(directory=None), plan)
+        assert jetson_manifest["reproduction_args"][0] == "ignition-jetson"
+        assert jetson_manifest["reproduction_args"][1:] == manifest["reproduction_args"][1:]
 
 
 def test_recipe_declared_speculative_method_metadata_cli_display_and_planning():

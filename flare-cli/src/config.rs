@@ -67,6 +67,9 @@ impl Configuration {
                         run.port = port.get();
                     }
                 }
+                if self.server.advertise == Some(false) {
+                    run.no_advertise = true;
+                }
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
@@ -225,6 +228,19 @@ mod tests {
             let text = format!("[server]\nscheduler_checkpoint_extra_work_fraction={invalid}");
             assert!(Configuration::parse(&text).is_err());
         }
+    }
+
+    #[test]
+    fn advertisement_is_on_unless_the_configuration_or_the_flag_disables_it() {
+        let args = ["flare", "run", "model.safetensors"];
+        let flag = ["flare", "run", "model.safetensors", "--no-advertise"];
+        assert!(!configured("", &args, &[]).1.no_advertise);
+        assert!(!configured("[server]\nadvertise=true", &args, &[]).1.no_advertise);
+        assert!(configured("[server]\nadvertise=false", &args, &[]).1.no_advertise);
+        for text in ["", "[server]\nadvertise=true", "[server]\nadvertise=false"] {
+            assert!(configured(text, &flag, &[]).1.no_advertise);
+        }
+        assert!(Configuration::parse("[server]\nadvertise='off'").is_err());
     }
 
     #[test]
