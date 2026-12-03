@@ -218,10 +218,11 @@ pub fn ipv4_subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
-/// This host's RoCE devices in name order, and the GID index and traffic class they use.
+/// This host's RoCE devices in name order, and the per-device RoCEv2 GID indices and traffic class
+/// they use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub endpoints: Vec<Endpoint>,
 }
@@ -306,7 +307,7 @@ impl Links {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub hcas: Vec<String>,
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub rails: usize,
     pub routes: Vec<Vec<(u32, u32)>>,
@@ -377,10 +378,10 @@ fn has_rocev2_ipv4_gid(device: &Path, index: u32) -> bool {
 }
 
 /// Discover the RoCE devices under `root` (normally /sys/class/infiniband): every device whose
-/// port 1 is active and holds a RoCEv2 GID at the chosen index. The index is 3 when every active
-/// device has a RoCEv2 IPv4 GID there, otherwise the lowest index at which one does. `prefix`
-/// gives a network device's prefix length for an address it holds, and `lldp` the LLDP neighbor
-/// MAC addresses of each listed network device (see `parse_lldp`).
+/// port 1 is active and holds a RoCEv2 IPv4 GID. Each active device selects index 3 when it has a
+/// RoCEv2 IPv4 GID there, otherwise its own lowest index with a RoCEv2 IPv4 GID. `prefix` gives a
+/// network device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC
+/// addresses of each listed network device (see `parse_lldp`).
 pub fn discover_in(
     root: &Path,
     prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
@@ -402,36 +403,37 @@ pub fn discover_in(
         .collect();
     names.sort();
     let roce_v2_ipv4 = |name: &str, index: u32| has_rocev2_ipv4_gid(&root.join(name), index);
-    let gid_index = if !names.is_empty()
-        && names
-            .iter()
-            .all(|name| roce_v2_ipv4(name, PREFERRED_GID_INDEX))
-    {
-        PREFERRED_GID_INDEX
-    } else {
-        (0..GID_TABLE)
-            .find(|&index| names.iter().any(|name| roce_v2_ipv4(name, index)))
-            .ok_or_else(|| failure("no active RDMA device has a RoCEv2 IPv4 GID"))?
+    let pick_gid_index = |name: &str| {
+        if roce_v2_ipv4(name, PREFERRED_GID_INDEX) {
+            Some(PREFERRED_GID_INDEX)
+        } else {
+            (0..GID_TABLE).find(|&index| roce_v2_ipv4(name, index))
+        }
     };
-    let devices: Vec<(&String, Option<String>)> = names
+    let devices: Vec<(&String, u32, Option<String>)> = names
         .iter()
-        .filter(|name| roce_v2_ipv4(name, gid_index))
-        .take(MAX_DEVICES)
-        .map(|name| {
+        .filter_map(|name| {
+            let gid = pick_gid_index(name)?;
             let port = root.join(name).join("ports/1");
-            (
+            Some((
                 name,
-                read(&port.join(format!("gid_attrs/ndevs/{gid_index}"))),
-            )
+                gid,
+                read(&port.join(format!("gid_attrs/ndevs/{gid}"))),
+            ))
         })
+        .take(MAX_DEVICES)
         .collect();
-    let netdevs: Vec<String> = devices.iter().filter_map(|(_, n)| n.clone()).collect();
+    if devices.is_empty() {
+        return Err(failure("no active RDMA device has a RoCEv2 IPv4 GID"));
+    }
+    let gid_indices: Vec<u32> = devices.iter().map(|(_, gid, _)| *gid).collect();
+    let netdevs: Vec<String> = devices.iter().filter_map(|(_, _, n)| n.clone()).collect();
     let mut neighbors = lldp(&netdevs);
     let endpoints: Vec<Endpoint> = devices
         .into_iter()
-        .map(|(name, netdev)| {
+        .map(|(name, gid, netdev)| {
             let port = root.join(name).join("ports/1");
-            let address = read(&port.join(format!("gids/{gid_index}")))
+            let address = read(&port.join(format!("gids/{gid}")))
                 .as_deref()
                 .and_then(mapped_ipv4);
             let ipv4 = address
@@ -464,7 +466,7 @@ pub fn discover_in(
         })
         .collect();
     Ok(Fabric {
-        gid_index,
+        gid_indices,
         traffic_class: 0,
         endpoints,
     })
@@ -999,6 +1001,19 @@ pub fn plan_shape_routes(
 }
 
 impl Fabric {
+    /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
+    pub fn gid_index(&self) -> u32 {
+        self.gid_indices
+            .first()
+            .copied()
+            .unwrap_or(PREFERRED_GID_INDEX)
+    }
+
+    /// The RoCEv2 GID index selected for endpoint `index`.
+    pub fn gid_index_for(&self, index: usize) -> Option<u32> {
+        self.gid_indices.get(index).copied()
+    }
+
     /// The topology this rank opens for `shape` over `links`, from every rank's endpoints in rank
     /// order.
     pub fn topology(
@@ -1011,11 +1026,18 @@ impl Fabric {
         if endpoints.get(rank) != Some(&self.endpoints) || endpoints.iter().any(Vec::is_empty) {
             return Err(failure("every rank needs at least one RoCE device"));
         }
+        if self.gid_indices.len() != self.endpoints.len() {
+            return Err(failure(format!(
+                "RoCE fabric has {} GID indices for {} devices",
+                self.gid_indices.len(),
+                self.endpoints.len()
+            )));
+        }
         let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
         let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
-            gid_index: self.gid_index,
+            gid_indices: self.gid_indices.clone(),
             traffic_class: self.traffic_class,
             rails,
             direct: direct_peers(endpoints, rank, &routes),
@@ -1121,7 +1143,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*asked.borrow(), ["net-roceP2p1s0f0", "net-rocep1s0f0"]);
-        assert_eq!(fabric.gid_index, 3);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 3]);
         assert_eq!(
             fabric.endpoints,
             vec![
@@ -1154,10 +1177,78 @@ mod tests {
             &[(1, "RoCE v2", a), (3, "IB/RoCE v1", a)],
         );
         let fabric = discover_in(&root, |_, _| Some(16), |_| Default::default()).unwrap();
-        assert_eq!((fabric.gid_index, fabric.endpoints.len()), (1, 1));
+        assert_eq!((fabric.gid_index(), fabric.endpoints.len()), (1, 1));
+        assert_eq!(fabric.gid_indices, vec![1]);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         assert!(discover_in(&root, |_, _| Some(16), |_| Default::default()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_per_hca_gid_indices_discover_both_ipv4_rails() {
+        let root = scratch("mixed-gid");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        device(&root, "roceP2p1s0f0", "4: ACTIVE", &[(3, "RoCE v2", b)]);
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        // Link-local IPv6 occupies index 3 on rocep1s0f0, while its IPv4 RoCEv2 GID sits at 5.
+        let port = root.join("rocep1s0f0/ports/1");
+        std::fs::write(
+            port.join("gids/3"),
+            "fe80:0000:0000:0000:0200:00ff:fe00:0001\n",
+        )
+        .unwrap();
+        std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+        std::fs::write(port.join("gid_attrs/ndevs/3"), "net-rocep1s0f0\n").unwrap();
+
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.endpoints.len(), 2);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.gid_index_for(0), Some(3));
+        assert_eq!(fabric.gid_index_for(1), Some(5));
+        assert_eq!(fabric.gid_index_for(2), None);
+        assert_eq!(fabric.endpoints[0].name, "roceP2p1s0f0");
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].name, "rocep1s0f0");
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
+
+        let peer = vec![
+            endpoint("roceP2p1s0f0", "10.200.2.11/24"),
+            endpoint("rocep1s0f0", "10.200.1.11/24"),
+        ];
+        let topology = fabric
+            .topology(
+                &[fabric.endpoints.clone(), peer],
+                0,
+                Shape::Mesh,
+                Links::All,
+            )
+            .unwrap();
+        assert_eq!(topology.rails, 2);
+        assert_eq!(topology.gid_indices, vec![3, 5]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_gid_index_wins_per_hca_over_lower_roce_v2_index() {
+        let root = scratch("prefer-three-per-hca");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        // First HCA has valid RoCE v2 IPv4 GIDs at both 1 and 3: preferred index 3 must win.
+        device(
+            &root,
+            "roceP2p1s0f0",
+            "4: ACTIVE",
+            &[(1, "RoCE v2", a), (3, "RoCE v2", b)],
+        );
+        // Sibling HCA only has its RoCE v2 IPv4 GID at index 5.
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1506,7 +1597,7 @@ mod tests {
             assert_eq!(route_devices(&pair, rank, switched), sorted(SWITCH_DEVICES));
         }
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; pair[0].len()],
             traffic_class: 0,
             endpoints: pair[0].clone(),
         };
@@ -1620,7 +1711,7 @@ mod tests {
     fn a_topology_marks_and_lists_each_peer_route() {
         let endpoints = switch_with_partner_cables();
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; endpoints[1].len()],
             traffic_class: 0,
             endpoints: endpoints[1].clone(),
         };
@@ -1771,7 +1862,7 @@ mod tests {
     #[test]
     fn a_topology_opens_every_device_and_caps_rails_at_the_smallest_rank() {
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             endpoints: vec![endpoint("a", "10.0.0.1/24"), endpoint("b", "10.0.1.1/24")],
         };

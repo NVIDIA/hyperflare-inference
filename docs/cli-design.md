@@ -1708,7 +1708,7 @@ on these hosts and are unverified when no GPU is selected or detected.
 - PCI identifies the ConnectX-7 physical function (`15b3:1021`) even if its
   RDMA driver has not bound. The fabric check is not applicable when the
   adapter is absent.
-- The report uses serving's RoCEv2 GID index and lists the selected
+- The report uses serving's per-device RoCEv2 GID indices and lists the selected
   ConnectX-7 devices, interface names, IPv4 prefixes, and observed MTUs.
   One active device with an assigned IPv4 address and RoCEv2 GID is
   sufficient. The report identifies active devices skipped by discovery.
