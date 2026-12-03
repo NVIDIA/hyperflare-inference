@@ -1010,6 +1010,46 @@ fn drain_out(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backed_shm_bytes_measures_real_tmpfs_pages() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // SAFETY: sysconf only queries the process-independent page size.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page_size > 0);
+        let page_size = page_size as usize;
+        let page = vec![0x5a; page_size];
+        let path = std::path::PathBuf::from(format!(
+            "/dev/shm/flare-backed-shm-test-{}",
+            std::process::id()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&page).unwrap();
+        file.set_len((2 * page_size) as u64).unwrap();
+        file.seek(SeekFrom::Start((2 * page_size) as u64))
+            .unwrap();
+        file.write_all(&page).unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            backed_shm_bytes(path, (3 * page_size) as u64),
+            (2 * page_size) as u64
+        );
+        assert_eq!(backed_shm_bytes(path, page_size as u64), page_size as u64);
+        assert_eq!(backed_shm_bytes(path, 0), 0);
+        drop(file);
+        assert_eq!(backed_shm_bytes("/dev/shm/not-present", 4096), 0);
+        assert_eq!(backed_shm_bytes("/proc/version", 4096), 0);
+    }
+
     #[test]
     fn missing_shared_memory_names_container_access_causes() {
         let reason = register_memory(None, None, &super::super::startup::ClosedRegistrar, 0, None)
