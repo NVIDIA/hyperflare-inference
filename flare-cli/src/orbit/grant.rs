@@ -133,6 +133,9 @@ pub struct Grant {
     /// Serve over a chain in rank order; a grant without the field is not a chain.
     #[serde(default)]
     pub roce_chain: bool,
+    /// Serve over a hardware-hairpin ring in rank order; a grant without the field is not one.
+    #[serde(default)]
+    pub roce_hairpin: bool,
     pub issued: u64,
     pub expires: u64,
 }
@@ -259,6 +262,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: 100,
             expires: 700,
         }

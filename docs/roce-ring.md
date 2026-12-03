@@ -26,8 +26,11 @@ authenticated agent sessions and signed grants. See
 [core transfers](orbit.md#core-transfers-through-fabric-interfaces).
 
 The ring can run over a switch or hosts cabled directly to their neighbors.
-Forwarding runs on host CPUs; ConnectX hardware hairpin forwarding is not
-implemented.
+With `--roce-ring` or `--roce-chain`, forwarding runs on host CPUs through the
+native proxy. With `--roce-hairpin`, every rank opens direct RoCEv2 queue pairs
+to every peer without CPU proxy relaying, relying on ConnectX-7 NIC-level
+hardware hairpin (`skip_sw` `in_hw`) configured on intermediate hosts to forward
+non-neighbor RoCEv2 packets between physical ports.
 
 ## Rank order and routes
 
@@ -397,6 +400,54 @@ The limit keeps zero-initialized chunk-ready words distinct from staged data
 and reserves zero as the healthy error sentinel. It applies to mesh and ring
 routing, independently of the number of model steps or requests. Sequence wrap
 is unsupported; restarting the proxy thread alone does not reset the runtime.
+
+## Hardware-hairpin ring (`--roce-hairpin`)
+
+`--roce-hairpin` (mutually exclusive with `--roce-ring` and `--roce-chain`)
+targets switchless physical rings whose intermediate ConnectX-7 NICs forward
+non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
+`in_hw`), bypassing host CPU and PCIe relay hops.
+
+### Route planning and proxy behavior
+
+- Every rank opens direct RC queue pairs to every peer (`Shape::HairpinRing`
+  with `relays() == false`), using the unmodified native RoCE proxy ABI and
+  existing exported cores without re-export.
+- Direct ring neighbors (`(rank + 1) % N` and `(rank + N - 1) % N`) use their
+  physical point-to-point cable links, matching `--roce-ring`.
+- Non-neighbor peers pair each rank's arc-entry device with the peer's arc-exit
+  device along the shorter arc around the cycle.
+- On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a 4-Spark ring),
+  a two-rail topology splits traffic across both arcs: Rail 0 crosses the
+  clockwise arc and Rail 1 crosses the counter-clockwise arc, choosing rail
+  slots that keep PCIe links and physical ports disjoint at both ends.
+- Bulk TCP core distribution (`flare-cli/src/fabric.rs`) retains neighbor-relayed
+  ring paths so NIC hairpin rules need only offload RoCEv2 traffic.
+
+### Host setup and verification
+
+Flare does not modify host NIC switchdev mode, `tc` offload filters, static
+routes, or ARP tables. Configure and verify hardware hairpin on each ring node
+before launching `flare run --roce-hairpin` or `flare orbit run --roce-hairpin`.
+
+[scripts/setup_cx7_hairpin_ring.sh](../scripts/setup_cx7_hairpin_ring.sh)
+generates (dry-run by default), applies (`--apply`), verifies (`--verify`), or
+removes (`--teardown`) the per-node ConnectX-7 `tc flower skip_sw` L3 hairpin
+rules (`pedit` MAC rewrite plus `mirred egress redirect`) and static `/32`
+routes and permanent neighbor entries for a 4-node ring.
+
+Before running model traffic, confirm:
+
+1. Every intermediate node's transit filter reports `in_hw` in
+   `tc -s filter show dev <if> ingress` (no software fallback).
+2. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 <remote_ip>`)
+   succeeds across both diagonal pairs (`0 <-> 2` and `1 <-> 3`) on both arcs
+   with zero dropped or retransmitted packets.
+3. Priority flow control (PFC) on TC 0 remains active on all ring ports.
+
+Physical switchless 4-Spark hardware validation of `--roce-hairpin` is pending;
+unit tests cover route symmetry, PCIe-link and physical-port separation, proxy
+preflight, CLI forwarding, and Orbit grant validation.
 
 ## Failures
 

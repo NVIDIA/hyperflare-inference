@@ -159,6 +159,7 @@ impl Peers {
             rank_zero: Vec::new(),
             roce_ring: args.roce_ring,
             roce_chain: args.roce_chain,
+            roce_hairpin: args.roce_hairpin,
             transfer_fabric: None,
             single_host: false,
             issued,

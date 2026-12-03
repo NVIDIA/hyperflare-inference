@@ -202,6 +202,7 @@ pub struct RunOptions {
     pub roce_ring: bool,
     pub transfer_streams: Option<u8>,
     pub roce_chain: bool,
+    pub roce_hairpin: bool,
     /// An executable to upload; absent means each node uses its installed agent executable.
     pub executable: Option<PathBuf>,
     /// Return once every rank has started instead of following the group.
@@ -226,8 +227,10 @@ pub struct LaunchOptions {
     /// Place and verify the core on the members without sending the executable or
     /// starting ranks; the returned launch then has no rank sessions.
     pub stage_only: bool,
-    /// Serve over a chain in rank order (exclusive with roce_ring).
+    /// Serve over a chain in rank order (exclusive with roce_ring and roce_hairpin).
     pub roce_chain: bool,
+    /// Serve over a hardware-hairpin ring in rank order (exclusive with roce_ring and roce_chain).
+    pub roce_hairpin: bool,
 }
 
 /// A `flare orbit run` core argument.
@@ -762,12 +765,14 @@ impl Controller {
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
         // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
-        let (roce_ring, roce_chain) = if options.roce_ring || options.roce_chain {
-            (options.roce_ring, options.roce_chain)
-        } else {
-            spec.as_ref()
-                .map_or((false, false), |s| (s.roce_ring, s.roce_chain))
-        };
+        let (roce_ring, roce_chain, roce_hairpin) =
+            if options.roce_ring || options.roce_chain || options.roce_hairpin {
+                (options.roce_ring, options.roce_chain, options.roce_hairpin)
+            } else {
+                spec.as_ref().map_or((false, false, false), |s| {
+                    (s.roce_ring, s.roce_chain, s.roce_hairpin)
+                })
+            };
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -937,6 +942,7 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
+                roce_hairpin,
                 executable: options
                     .executable
                     .as_deref()
@@ -982,6 +988,7 @@ impl Controller {
                 transfer_streams,
                 stage_only: false,
                 roce_chain,
+                roce_hairpin,
             },
         )?;
         eprintln!(
@@ -1030,6 +1037,7 @@ impl Controller {
             stage_only: true,
             roce_ring: run_args.roce_ring,
             roce_chain: run_args.roce_chain,
+            roce_hairpin: run_args.roce_hairpin,
             transfer_streams,
             ..LaunchOptions::default()
         };
@@ -1047,9 +1055,9 @@ impl Controller {
             );
             return Ok(());
         }
-        if run_args.roce_ring || run_args.roce_chain {
+        if run_args.roce_ring || run_args.roce_chain || run_args.roce_hairpin {
             return Err(
-                "--roce-ring and --roce-chain push require one target node per core rank, in rank order"
+                "--roce-ring, --roce-chain, and --roce-hairpin push require one target node per core rank, in rank order"
                     .into(),
             );
         }
@@ -1362,11 +1370,12 @@ impl Controller {
                 format!("{} placements for {world} ranks", options.placements.len()).into(),
             );
         }
-        if (options.roce_ring || options.roce_chain)
+        if (options.roce_ring || options.roce_chain || options.roce_hairpin)
             && !(core.needs.multi_host && (2..=16).contains(&world))
         {
             return Err(
-                "--roce-ring and --roce-chain require a multi-host core with 2..16 ranks".into(),
+                "--roce-ring, --roce-chain, and --roce-hairpin require a multi-host core with 2..16 ranks"
+                    .into(),
             );
         }
         // Parallel streams require the signed fabric plan. A transfer from a source outside the
@@ -1455,6 +1464,7 @@ impl Controller {
                 &records,
                 options.roce_ring,
                 options.roce_chain,
+                options.roce_hairpin,
                 switch_only,
             )?)
         } else {
@@ -1496,6 +1506,7 @@ impl Controller {
             transfer_fabric,
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
+            roce_hairpin: options.roce_hairpin,
             issued,
             expires,
         };
@@ -3737,6 +3748,7 @@ mod tests {
                     transfer_streams: Some(8),
                     stage_only: false,
                     roce_chain: false,
+                    roce_hairpin: false,
                 },
             )
             .unwrap();

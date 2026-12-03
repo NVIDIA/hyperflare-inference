@@ -227,7 +227,7 @@ impl RoceTransport {
             return Err(failure(format!("RoCE transport setup failed: {text}")));
         }
         let enabled = match topology.shape {
-            Shape::Mesh => 0,
+            Shape::Mesh | Shape::HairpinRing => 0,
             Shape::Ring => unsafe { roce_enable_ring(context) },
             Shape::Chain => unsafe { roce_enable_ring_open(context) },
         };
