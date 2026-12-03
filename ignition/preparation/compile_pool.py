@@ -41,7 +41,19 @@ class CompilerResources:
     limit: int
     worker_bytes: int
     headroom: int
-    min_worker_bytes: int
+    min_worker_bytes: int | None = None
+
+    def __post_init__(self):
+        if self.min_worker_bytes is None:
+            if self.worker_bytes < host_memory.FORWARD_WORKER_BYTES:
+                raise ValueError("min_worker_bytes is required when worker_bytes is below FORWARD_WORKER_BYTES")
+            object.__setattr__(
+                self,
+                "min_worker_bytes",
+                self.worker_bytes - host_memory.FORWARD_WORKER_BYTES + host_memory._WORKER_BYTES,
+            )
+        elif self.min_worker_bytes <= 0:
+            raise ValueError("min_worker_bytes must be positive")
 
 
 def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None):

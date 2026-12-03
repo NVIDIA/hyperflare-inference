@@ -138,7 +138,7 @@ def topology_gpu(topology, index):
 
     gpu = topology["gpu"]
     return Gpu(index, gpu["name"], gpu["uuid"], gpu["total_bytes"], gpu["free_bytes"],
-               tuple(gpu["capability"]), integrated=bool(gpu.get("integrated", False)))
+               tuple(gpu["capability"]), integrated=bool(gpu["integrated"]))
 
 
 def interface_of(address):

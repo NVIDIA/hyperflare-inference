@@ -63,6 +63,8 @@ def cpu_workers(requested=None, *, pools=1):
 
 def release_unused(*, generation=2):
     """Collect preparation temporaries and release unused glibc arenas on Linux."""
+    # Keep the 8 GiB threshold so <= 16 GiB integrated hosts escalate to gen-2 GC whenever
+    # available memory is below 8 GiB (always on 8 GiB SoCs) against promoted tensor cycles.
     if generation == 0 and available_bytes() < _HEADROOM_BYTES:
         generation = 2
     gc.collect(generation)

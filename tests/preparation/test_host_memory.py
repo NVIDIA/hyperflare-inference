@@ -327,3 +327,77 @@ def test_tuning_boundary_keeps_large_integrated_windows_and_16gib_discrete_uncha
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
     monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (2 << 30, 16 << 30))
     assert host_memory.candidate_scratch_limit(0, headroom_bytes=512 << 20) == 512 << 20
+
+
+@pytest.mark.parametrize(
+    ("requested_workers", "default_workers", "expected_configured", "expected_final"),
+    [
+        (None, 4, [None, 1], 1),
+        (None, 0, [None], 0),
+        (4, 4, [4, 1], 1),
+    ],
+)
+def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
+    monkeypatch, requested_workers, default_workers, expected_configured, expected_final,
+):
+    from contextlib import nullcontext
+    import torch
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    configured = []
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix", cpu_count=lambda: 8))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda ordinal: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator.memory, "empty_host_cache", lambda: None)
+    monkeypatch.setattr("ignition.preparation.tuning.release_unused", lambda: None)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (520 << 20, 8 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 520 << 20)
+
+    session = object.__new__(RecordedPreparationSession)
+    session._require_collecting = lambda: None
+    session._recorded_requests = {
+        "req": SimpleNamespace(
+            name="req",
+            plan=SimpleNamespace(
+                component_id="c",
+                selection=SimpleNamespace(source="cache", config=1),
+                contract=SimpleNamespace(config_payload=lambda cfg: SimpleNamespace(to_dict=lambda: {})),
+            ),
+        ),
+    }
+    session.is_cancelled = lambda: False
+    session.tuning_replica = None
+    session._replica_coordinator = None
+    session.autotune = True
+    session._coordinator = None
+    session.device = SimpleNamespace(ordinal=0, identity=None)
+    session._reserve_scratch = lambda reqs: {}
+    session.requested_compile_workers = requested_workers
+    session.compile_workers = default_workers
+
+    def set_workers(count):
+        configured.append(count)
+        session.compile_workers = default_workers if count is None else count
+
+    session.configure_compile_workers = set_workers
+    session.headroom_bytes = 128 << 20
+    session.race_budget = None
+    session._jobs = lambda reqs: []
+    session._tuning_clocks = lambda: nullcontext()
+    session._scratch_arena = None
+    session._finalizers = []
+    session.synchronize = lambda: None
+    session._workload_schema = 1
+    session.namespace = SimpleNamespace(to_dict=lambda: {})
+    session.autotune_effort = "default"
+    session.native_dense_activations = False
+    session._benchmark_resources = {}
+    session._benchmark_restorers = {}
+    session._restore_benchmark_resources = lambda: None
+    session._search_limits = {}
+
+    session.tune()
+    assert configured == expected_configured
+    assert session.compile_workers == expected_final
+    assert session.race_budget == 66 << 20

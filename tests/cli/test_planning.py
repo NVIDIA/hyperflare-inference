@@ -675,7 +675,4 @@ def test_multi_host_topology_preserves_integrated_gpu_flag(monkeypatch):
     for gpu in (orin_nano, rtx5080):
         restored = host_ranks.topology_gpu(host_ranks.local_topology(gpu), gpu.index)
         assert restored == gpu
-    legacy = host_ranks.local_topology(orin_nano)
-    del legacy["gpu"]["integrated"]
-    assert host_ranks.topology_gpu(legacy, 0).integrated is False
 

@@ -1281,11 +1281,8 @@ class MixedPrefillParameters(ParameterGroup):
         )
         # Incoming headroom_bytes already includes the chunk surcharge for prefill_chunk;
         # add only the additional tokens introduced by mixed prefill+decode shapes.
-        extra_tokens = (
-            max(0, tokens - planning.HEADROOM_CHUNK_TOKENS)
-            - max(0, context.root.prefill_chunk - planning.HEADROOM_CHUNK_TOKENS)
-        )
-        return headroom_bytes + max(0, extra_tokens) * planning.HEADROOM_CHUNK_TOKEN_BYTES
+        extra_tokens = max(0, tokens - max(context.root.prefill_chunk, planning.HEADROOM_CHUNK_TOKENS))
+        return headroom_bytes + extra_tokens * planning.HEADROOM_CHUNK_TOKEN_BYTES
 
     def validate_for_benchmark(self, settings: Any, context: ParameterContext) -> None:
         if self.enabled:

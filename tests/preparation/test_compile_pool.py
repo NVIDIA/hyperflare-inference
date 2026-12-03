@@ -464,7 +464,7 @@ def test_windows_compiler_workers_fit_host_ram_with_larger_device_budget(monkeyp
 def test_host_admission_leaves_zero_worker_ranks_when_ram_cannot_cover_every_owner():
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(32, 104 << 30, 16, 32 << 30, 8 << 30, 2 << 30)] * 16
+    resources = [CompilerResources(32, 104 << 30, 16, 32 << 30, 8 << 30)] * 16
     workers = allocate_workers(resources, [8] * 16, ["host"] * 16)
     assert workers == [1] * 3 + [0] * 13
     assert sum(workers) * (32 << 30) + (8 << 30) == 104 << 30
@@ -474,7 +474,7 @@ def test_host_admission_leaves_zero_worker_ranks_when_ram_cannot_cover_every_own
 def test_host_admission_respects_cpu_device_and_missing_work_limits(limit, capacity, jobs, expected):
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(capacity, 1024 << 30, limit, 32 << 30, 8 << 30, 2 << 30)] * 2
+    resources = [CompilerResources(capacity, 1024 << 30, limit, 32 << 30, 8 << 30)] * 2
     workers = allocate_workers(resources, [jobs, 0], ["host"] * 2)
     assert sum(workers) == expected
     assert max(workers) <= capacity
@@ -483,16 +483,16 @@ def test_host_admission_respects_cpu_device_and_missing_work_limits(limit, capac
 def test_shared_device_admission_counts_host_and_device_storage_once():
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(16, 76 << 30, 16, 34 << 30, 8 << 30, 4 << 30)] * 4
+    resources = [CompilerResources(16, 76 << 30, 16, 34 << 30, 8 << 30)] * 4
     assert allocate_workers(resources, [10] * 4, ["host"] * 4) == [1, 1, 0, 0]
-    resources = [CompilerResources(16, 84 << 30, 16, 34 << 30, 16 << 30, 4 << 30)] * 4
+    resources = [CompilerResources(16, 84 << 30, 16, 34 << 30, 16 << 30)] * 4
     assert allocate_workers(resources, [10] * 4, ["host"] * 4) == [1, 1, 0, 0]
 
 
 def test_host_admission_uses_conservative_peer_samples_and_independent_host_budgets():
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(8, free << 30, limit, 32 << 30, 8 << 30, 2 << 30)
+    resources = [CompilerResources(8, free << 30, limit, 32 << 30, 8 << 30)
                  for free, limit in [(136, 16), (136, 4), (72, 16), (136, 16)]]
     assert allocate_workers(resources, [10] * 4, ["a", "b", "a", "b"]) == [1, 2, 1, 2]
 
@@ -500,7 +500,7 @@ def test_host_admission_uses_conservative_peer_samples_and_independent_host_budg
 def test_cached_host_needs_no_compiler_capacity_but_missing_work_requires_one():
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(0, 0, 16, 32 << 30, 8 << 30, 2 << 30)]
+    resources = [CompilerResources(0, 0, 16, 32 << 30, 8 << 30)]
     assert allocate_workers(resources, [0], ["cached"]) == [0]
     with pytest.raises(MemoryError, match="host 'missing'.*1 missing forwards.*no capacity"):
         allocate_workers(resources, [1], ["missing"])
@@ -510,9 +510,9 @@ def test_cached_host_needs_no_compiler_capacity_but_missing_work_requires_one():
 def test_minimum_worker_allowance_preserves_one_worker_per_host(shared_bytes, available):
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(8, available << 30, 16, (32 + shared_bytes) << 30, 8 << 30, (2 + shared_bytes) << 30)] * 4
+    resources = [CompilerResources(8, available << 30, 16, (32 + shared_bytes) << 30, 8 << 30)] * 4
     assert allocate_workers(resources, [10] * 4, ["a", "b", "a", "b"]) == [1, 1, 0, 0]
-    resources = [CompilerResources(8, 11 << 30, 16, 34 << 30, 8 << 30, 4 << 30)] * 2
+    resources = [CompilerResources(8, 11 << 30, 16, 34 << 30, 8 << 30)] * 2
     with pytest.raises(MemoryError, match="no capacity"):
         allocate_workers(resources, [10] * 2, ["a"] * 2)
 
@@ -671,7 +671,7 @@ def test_prepare_ranks_flushes_cuda_cache_before_resource_barrier(monkeypatch, t
 
     def fake_resources(*args, **kwargs):
         events.append("compiler_resources")
-        return compile_pool.CompilerResources(1, 64 << 30, 1, 32 << 30, 8 << 30, 2 << 30)
+        return compile_pool.CompilerResources(1, 64 << 30, 1, 32 << 30, 8 << 30)
 
     monkeypatch.setattr(compile_pool, "compiler_resources", fake_resources)
     if fail_flush:
@@ -797,3 +797,7 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
     assert (res_disc.capacity, res_disc.worker_bytes, res_disc.headroom, res_disc.min_worker_bytes) == (
         3, 32 << 30, 8 << 30, 2 << 30,
     )
+    with pytest.raises(ValueError, match="min_worker_bytes"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
+    with pytest.raises(ValueError, match="positive"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
