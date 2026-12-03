@@ -251,7 +251,7 @@ class PreparedRankGroup:
                 for control in self.controls:
                     if control.recv() != "export_released":
                         raise RuntimeError("peer did not confirm export resource release")
-            self.supervisor.begin_shutdown(60000)
+            self.supervisor.begin_shutdown(300000)
             if not self._started:
                 for control in self.controls:
                     control.send("close")
@@ -348,7 +348,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
         return PreparedRankGroup(model, processes, connections, controls, supervisor, rendezvous, reports,
                                  progress=progress)
     except TuningComplete:
-        supervisor.begin_shutdown(60000)
+        supervisor.begin_shutdown(300000)
         for control in controls:
             if control.recv() != "tuning_complete":
                 supervisor.abort("tuning replica did not confirm completion")
