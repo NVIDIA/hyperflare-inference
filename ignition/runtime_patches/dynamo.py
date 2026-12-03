@@ -1,18 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bind guard-manager lifetime to wrappers and defer input-mutation stream scans."""
+"""Bind guard-manager lifetime to wrappers, defer input-mutation stream scans, and canonicalize Max-Q GPU checks."""
 
+from dataclasses import replace
 from functools import wraps
 
 from . import _replace
 
 
 def replacements():
-    from torch._dynamo import exc
+    from torch._dynamo import exc, package
     from torch._dynamo.guards import CheckFunctionManager
     from torch._dynamo.output_graph import OutputGraph
     from torch._dynamo.symbolic_convert import SpeculationLog
+
+    from ignition.preparation.device_binding import canonical_device_name
 
     initialize_guards = _replace(CheckFunctionManager.__init__, ((
         "        self.guard_manager = guard_manager\n"
@@ -58,10 +61,34 @@ def replacements():
             )
         return check_event(self, stream_index)
 
-    return [
+    result = [
         (CheckFunctionManager, "__init__", initialize_guards),
         (CheckFunctionManager, "id_ref", id_ref),
         (SpeculationLog, "__init__", initialize_speculation_log),
         (OutputGraph, "check_input_mutation_on_current_stream", check_input_mutation_on_current_stream),
         (OutputGraph, "check_event_record_after_input_mutation", check_event_record_after_input_mutation),
     ]
+    system_info = getattr(package, "SystemInfo", None)
+    if system_info is not None:
+        check_compatibility = system_info.check_compatibility
+
+        @wraps(check_compatibility)
+        def check_system_compatibility(self, other, *args, **kwargs):
+            if (
+                other is not None
+                and isinstance(self.gpu_name, str)
+                and isinstance(other.gpu_name, str)
+                and self.gpu_name != other.gpu_name
+                and canonical_device_name(self.gpu_name) == canonical_device_name(other.gpu_name)
+            ):
+                canonical = canonical_device_name(self.gpu_name)
+                return check_compatibility(
+                    replace(self, gpu_name=canonical),
+                    replace(other, gpu_name=canonical),
+                    *args,
+                    **kwargs,
+                )
+            return check_compatibility(self, other, *args, **kwargs)
+
+        result.append((system_info, "check_compatibility", check_system_compatibility))
+    return result

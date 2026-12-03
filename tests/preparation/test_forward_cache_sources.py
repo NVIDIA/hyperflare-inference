@@ -425,3 +425,91 @@ def test_prepare_recipe_propagates_source_roots_to_spawned_tuning_replica(tmp_pa
     assert replica1["extra_roots"] == replica0["extra_roots"]
     assert replica1["cache_root"] == replica0["cache_root"]
     assert replica1["cache_root"] != baseline_root
+
+
+def test_forward_cache_unifies_maxq_variant_when_architecture_and_sm_count_match(tmp_path, monkeypatch):
+    from ignition.preparation.device_binding import canonical_device_name
+
+    assert canonical_device_name("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition") == (
+        "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+    )
+    assert canonical_device_name("NVIDIA RTX PRO 6000 Blackwell Workstation Edition") == (
+        "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+    )
+
+    def root_for(name, sm_count=188):
+        monkeypatch.setattr(
+            aot.torch.cuda,
+            "get_device_properties",
+            lambda device: SimpleNamespace(name=name, major=12, minor=0, multi_processor_count=sm_count),
+        )
+        return aot.ForwardCache(namespace={"model": "example"}, device="cuda:0", root=tmp_path).root
+
+    standard = root_for("NVIDIA RTX PRO 6000 Blackwell Workstation Edition", sm_count=188)
+    maxq = root_for("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", sm_count=188)
+    different_sms = root_for("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", sm_count=170)
+    assert maxq == standard
+    assert different_sms != standard
+
+
+def test_restore_prepared_device_updates_identity_product_name(monkeypatch):
+    from dataclasses import dataclass
+
+    from ignition.preparation import device_binding
+
+    @dataclass(frozen=True)
+    class _Identity:
+        product_name: str
+        sm_count: int
+
+    class _Detected:
+        pass
+
+    monkeypatch.setattr(
+        device_binding.torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(
+            uuid="GPU-1234",
+            name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+        ),
+    )
+
+    state = {
+        "ordinal": 0,
+        "uuid": "GPU-0000",
+        "identity": _Identity(product_name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition", sm_count=188),
+    }
+    with device_binding.bind_device("cuda:3"):
+        restored = device_binding.restore_prepared_device(_Detected, state)
+
+    assert restored.ordinal == 3
+    assert restored.uuid == "GPU-1234"
+    assert restored.identity == _Identity(
+        product_name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+        sm_count=188,
+    )
+
+
+def test_dynamo_system_info_patch_accepts_canonical_maxq_match_and_rejects_other_gpus(monkeypatch):
+    from dataclasses import replace
+
+    import torch
+    from torch._dynamo import package
+
+    from ignition.runtime_patches import dynamo
+
+    system_info = getattr(package, "SystemInfo", None)
+    if system_info is None:
+        pytest.skip("torch._dynamo.package.SystemInfo unavailable in this PyTorch build")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    patched = dict((attr, fn) for owner, attr, fn in dynamo.replacements() if owner is system_info)
+    check = patched["check_compatibility"]
+    base = system_info.current()
+    workstation = replace(base, gpu_name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition")
+    maxq = replace(base, gpu_name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition")
+    other = replace(base, gpu_name="NVIDIA GeForce RTX 5090")
+
+    check(workstation, maxq, device_type="cuda")
+    check(maxq, workstation, device_type="cuda")
+    with pytest.raises(RuntimeError, match="different GPU"):
+        check(workstation, other, device_type="cuda")

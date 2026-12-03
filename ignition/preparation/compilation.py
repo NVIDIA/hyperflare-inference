@@ -276,7 +276,7 @@ def _compile_module(module, calls, owner, output_tree):
     from torch._inductor.codecache import torch_key
 
     from .aot import _load_inductor
-    from .device_binding import bind_device
+    from .device_binding import bind_device, canonical_device_name
 
     graph = module.graph
     inputs = []
@@ -312,7 +312,7 @@ def _compile_module(module, calls, owner, output_tree):
     cache_code = torch.fx.GraphModule({}, cache_graph).code
     key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
         runtime_patches.identity(),
-        torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
+        torch.cuda.get_device_capability(), canonical_device_name(torch.cuda.get_device_name())))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
     cache_hit = path.is_file()
     if cache_hit:
