@@ -357,11 +357,6 @@ fn seal_resident(file: &File) -> Result<()> {
     seal_resident_seals(file, RESIDENT_SEALS)
 }
 
-#[cfg(target_os = "linux")]
-fn seal_resident_future(file: &File) -> Result<()> {
-    seal_resident_seals(file, RESIDENT_FUTURE_SEALS)
-}
-
 #[cfg(unix)]
 fn has_resident_seals(seals: i32) -> bool {
     if seals & RESIDENT_SEALS == RESIDENT_SEALS {
@@ -465,8 +460,6 @@ impl Resident {
             }
             Ok(())
         })
-    }
-
     #[cfg(test)]
     pub(super) fn load(file: &File, plane: &Plane) -> Result<Self> {
         Self::load_with_progress(file, plane, ThpAdvice::Default, None)
@@ -625,7 +618,7 @@ impl Resident {
                 )
                 .into());
             }
-            seal_resident_future(&backing)?;
+            seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
             Ok(Self {
                 storage,
                 file: backing,
@@ -1575,6 +1568,7 @@ impl Reader {
             false,
         )
     }
+    #[cfg(test)]
     pub fn from_files(
         files: &[Arc<File>],
         planes: &Planes,
@@ -2715,6 +2709,43 @@ mod tests {
             }
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn retained_resident_mapping_is_read_only_and_future_seal_rejects_writable_mapping() {
+        let file = unsealed_resident_file();
+        let plane = Plane {
+            file: 0,
+            offset: 0,
+            nbytes: BLOCK,
+            row_bytes: 64,
+        };
+        let resident = Resident::load(&file, plane).unwrap();
+        let seals = unsafe { libc::fcntl(resident.file.as_raw_fd(), libc::F_GET_SEALS) };
+        assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
+
+        let writable = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                BLOCK,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                resident.file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_eq!(writable, libc::MAP_FAILED);
+        assert!(matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES | libc::EPERM)
+        ));
+
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let prefix = format!("{:x}-", resident.storage.address);
+        let line = maps.lines().find(|line| line.starts_with(&prefix)).unwrap();
+        let permissions = line.split_whitespace().nth(1).unwrap();
+        assert!(permissions.starts_with("r--"), "{permissions}");
     }
 
     #[test]
