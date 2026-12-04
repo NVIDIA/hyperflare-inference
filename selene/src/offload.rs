@@ -162,7 +162,11 @@ impl PrefixCacheOffload {
         let disk = self.disk_enabled();
         let capture = local_pages.filter(|_| self.pool_only());
         let intake = if let Some(pages) = capture {
-            let chain = pages
+            let chain_pages = match inputs.max_sequence_pages {
+                Some(limit) if limit > 0 => pages.min(limit),
+                _ => pages,
+            };
+            let chain = chain_pages
                 .checked_add(layout.row_slots() as u64)
                 .ok_or("pool capture slot count overflow")?;
             let budget = match budget_override {
@@ -336,6 +340,10 @@ pub struct PrepareInputs {
     /// Whether any local rank's device reports integrated memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`);
     /// bounds disk-only intake on shared-memory GPUs.
     pub integrated: bool,
+    /// Optional single-sequence page ceiling (`max_sequence_tokens.div_ceil(page_tokens)`).
+    /// When `Some(limit)` with `limit > 0`, `pool_only()` bounds its capture chain to
+    /// `local_pages.min(limit)` because no single sequence chain can exceed `max_sequence_tokens`.
+    pub max_sequence_pages: Option<u64>,
 }
 
 /// Elapsed durations for host prefix-cache startup sub-steps.
@@ -617,6 +625,7 @@ pub fn prepare_with_inputs_budget_with_progress(
         input_staging,
         shard,
         integrated,
+        max_sequence_pages: _,
     } = inputs;
     options.validate_compression()?;
     if !options.enabled() {

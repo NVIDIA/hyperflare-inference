@@ -1078,6 +1078,10 @@ impl NativeModel {
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
         let integrated = self.ranks.iter().any(|rank| rank.integrated);
+        let max_sequence_pages = self
+            .server_config["max_sequence_tokens"]
+            .as_u64()
+            .map(|tokens| tokens.div_ceil(contract.cache.page_tokens as u64));
         let prepared = crate::offload::prepare_with_inputs_budget_with_progress(
             &options.prefix_cache,
             identity,
@@ -1088,6 +1092,7 @@ impl NativeModel {
                 input_staging: staging,
                 shard,
                 integrated,
+                max_sequence_pages,
             },
             planned_host_budget,
             |step| phase.detail(step),

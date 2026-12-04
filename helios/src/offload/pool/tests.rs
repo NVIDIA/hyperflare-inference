@@ -131,6 +131,7 @@ fn peer_registration_budget_fails_startup() {
                 input_staging: 0,
                 shard: Some((1, 2)),
                 integrated: false,
+                max_sequence_pages: None,
             },
         )
         .unwrap();

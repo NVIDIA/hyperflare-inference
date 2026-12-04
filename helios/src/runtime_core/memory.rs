@@ -885,6 +885,7 @@ impl NativeModel {
             .as_u64()
             .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
         let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let max_sequence_pages = context.div_ceil(contract.cache.page_tokens as u64);
         let minimum_pages = ceiling.map_or(active as u64 * 8192u64.div_ceil(page_tokens), |limit| limit.minimum);
         let capture = options.prefix_cache.pool_only() && self.cluster().is_none();
         let cfg = &options.prefix_cache;
@@ -1018,8 +1019,9 @@ impl NativeModel {
                     input_staging: staging,
                     shard: self.cluster().map(|cluster| (cluster.rank, cluster.world)),
                     integrated: integrated > 0,
+                    max_sequence_pages: Some(max_sequence_pages),
                 },
-                capture.then_some(minimum_pages),
+                capture.then_some(minimum_pages.min(max_sequence_pages)),
                 initial_budget,
             )?;
             let device = device
@@ -1373,7 +1375,7 @@ impl NativeModel {
                     return Some(0);
                 };
                 let shared = if self.ranks[rank].integrated { integrated } else { 0 };
-                capture_growth(layout, pages, tier_host, host_growth, shared)
+                capture_growth(layout, pages.min(max_sequence_pages), tier_host, host_growth, shared)
             },
         )?;
         // Fewer pages only shrink KV, and fewer rows only the snapshot slots aliased into it, so
@@ -1440,6 +1442,7 @@ impl NativeModel {
         let planned_offload_host = if capture {
             let layout = capture_layout.as_ref().unwrap();
             let chain_bytes = pages
+                .min(max_sequence_pages)
                 .saturating_add(layout.row_slots() as u64)
                 .saturating_mul(layout.page_record_bytes);
             Some(tier_host.max(chain_bytes))
@@ -1905,6 +1908,7 @@ mod tests {
             input_staging: 0,
             shard: None,
             integrated: true,
+            max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
             memory_bytes: Some(0),

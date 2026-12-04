@@ -11,6 +11,7 @@ fn inputs(max_active: usize) -> PrepareInputs {
         input_staging: 0,
         shard: None,
         integrated: false,
+        max_sequence_pages: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn prepare_with_inputs(
             input_staging,
             shard,
             integrated: false,
+            max_sequence_pages: None,
         },
         &crate::testing::IdentityRegistrar,
     )
@@ -559,6 +561,57 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
             (2 * STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
         );
     }
+}
+
+#[test]
+fn pool_only_caps_capture_buffer_to_max_sequence_pages() {
+    let options = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let mut ranks = vec![crate::testing::geometry(64, &[("kv", 4096)], 8192); 2];
+    ranks[0].page_capacity = 512;
+    ranks[1].page_capacity = 512;
+    let registrar = crate::testing::TrackingRegistrar::default();
+    let bounded_inputs = PrepareInputs {
+        max_sequence_pages: Some(64),
+        ..inputs(4)
+    };
+    let Preparation::Store(prepared) = super::prepare_with_inputs(
+        &options,
+        [0; 32],
+        ranks.clone(),
+        vec![(0, 0), (1, 1)],
+        bounded_inputs,
+        &registrar,
+    )
+    .unwrap() else {
+        panic!("missing capture buffer");
+    };
+    let layout = &prepared.layout;
+    let capped_slots = intake_slots(layout, 4).max(64 + layout.row_slots());
+    let full_slots = intake_slots(layout, 4).max(512 + layout.row_slots());
+    assert!(capped_slots < full_slots);
+    let capped_bytes = capped_slots as u64 * layout.page_record_bytes;
+    let buffer = prepared.memory_pool.as_ref().unwrap();
+    assert_eq!((buffer.slot_count(), buffer.intake_slots()), (capped_slots, 0));
+    assert_eq!(
+        options
+            .headroom_with_inputs(2, layout, bounded_inputs, Some(512))
+            .unwrap(),
+        (2 * STORE_DEVICE_MARGIN_BYTES + capped_bytes.div_ceil(512), capped_bytes)
+    );
+    let zero_cap_inputs = PrepareInputs {
+        max_sequence_pages: Some(0),
+        ..inputs(4)
+    };
+    let full_bytes = full_slots as u64 * layout.page_record_bytes;
+    assert_eq!(
+        options
+            .headroom_with_inputs(2, layout, zero_cap_inputs, Some(512))
+            .unwrap(),
+        (2 * STORE_DEVICE_MARGIN_BYTES + full_bytes.div_ceil(512), full_bytes)
+    );
 }
 
 struct RecordingFactory {

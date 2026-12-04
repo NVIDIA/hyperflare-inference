@@ -1349,7 +1349,12 @@ same completion events the store produces.
   ends, because its copies could not be drained, keeps its pin. A store that
   rejects a pinned export gets the pin back at once. The store, which knows the
   record sizes, refuses an export larger than the staging the manager reserved
-  (`NoWindows`).
+  (`NoWindows`). Because `selene-manager` backs staging with a power-of-two
+  buddy allocator (`Arena`), each staging window rounds up to the next power of
+  two and a non-power-of-two `--staging` value splits into descending
+  power-of-two blocks (for example, `--staging 14G` splits into `8G + 4G + 2G`,
+  capping single-window allocations at `8 GiB`, so `>8 GiB` exports require
+  `--staging 16G`).
 - **Headroom.** `RequestScheduler::export_fits` is read-only. It asks whether,
   with the checkpoint pinned, the free pages and rows, those awaiting
   retirement fences, and what eviction could still reclaim cover the next step
@@ -1535,11 +1540,11 @@ local disks, the manager can restore records it retained before shutdown.
 
 With only a pool configured and all ranks in one process, Flare registers a
 CPU-readable capture buffer. Its slot count is the larger of automatic intake
-and the largest GPU page capacity plus one row's slots, bounded by the host
+and one full single-sequence capture chain (`min(GPU page capacity, prepared max-sequence pages)` where prepared max-sequence pages is `ceil(max_sequence_tokens / page_tokens)`, plus one row's slots), bounded by the host
 budget. All slots are available for capture. For GLM-5.3-Flash NVFP4 at TP4
 with 32 concurrent requests, automatic intake sets it to 11.0 GiB (1,664 slots);
-the full-chain floor is 7.1 GiB. Helios limits GPU page capacity so the buffer
-fits the host budget. If even the minimum page capacity plus one row does not
+the full-chain floor is 7.1 GiB. Helios limits GPU page capacity so one sequence chain plus one row
+fits the host budget. If even the capped minimum page capacity plus one row does not
 fit, startup fails with `host budget cannot hold a full pool capture`. Configure `--prefix-cache-memory` to choose
 the host memory explicitly. While the manager can accept
 records, each poll selects completed leaves for retirement, with up to four
