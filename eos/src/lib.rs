@@ -21,6 +21,17 @@ pub mod ioring;
 
 use std::{fs::File, io};
 
+/// Transparent-hugepage advice for a newly mapped host region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThpAdvice {
+    /// Leave the mapping under the kernel's current policy.
+    Default,
+    /// Request huge pages for the mapping.
+    Huge,
+    /// Explicitly request base pages for the mapping.
+    NoHuge,
+}
+
 pub trait FileReadAt {
     fn read_at(&self, bytes: &mut [u8], offset: u64) -> io::Result<usize>;
     fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {

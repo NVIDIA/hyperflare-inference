@@ -14,7 +14,7 @@ use super::{
     protection::FilesRef,
     protobuf,
 };
-use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
+use crate::{Result, execution::ExecutionManifest, os::ThpAdvice, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::{collections::HashSet, thread};
 
@@ -745,6 +745,16 @@ impl NativeModel {
                         .checked_add(plane.resident_bytes()? as u64)
                         .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
                 })?;
+            // Decide the shmem THP policy once for all groups so concurrent loaders
+            // cannot each spend the same free-PMD supply.
+            #[cfg(target_os = "linux")]
+            let embedding_thp = if resident_bytes == 0 {
+                ThpAdvice::Default
+            } else {
+                crate::os::shmem_thp_advice(resident_bytes as usize)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let embedding_thp = ThpAdvice::Default;
             let embedding_table_cache_bytes = options.embedding_cache_bytes(
                 !engram.is_empty(),
                 model.ranks.iter().any(|rank| rank.integrated),
@@ -909,6 +919,7 @@ impl NativeModel {
                                         embedding_workers,
                                         embedding_table_resident_scales,
                                         embedding_table_prefetch,
+                                        embedding_thp,
                                         Some(phase_ref),
                                     )
                                     .map(|shared| (ranks, shared))
@@ -918,10 +929,18 @@ impl NativeModel {
                                 })?,
                         );
                     }
-                    for handle in handles {
-                        let (ranks, shared) = handle
-                            .join()
-                            .map_err(|_| invalid("Engram rank loader panicked"))??;
+                    // Join every loader before propagating an error. Leaving a
+                    // panicked scoped handle unjoined makes `thread::scope` panic.
+                    let results = handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .map_err(|_| invalid("Engram rank loader panicked"))
+                        })
+                        .collect::<Vec<_>>();
+                    for result in results {
+                        let (ranks, shared) = result??;
                         for (delivery_rank, local) in ranks.into_iter().enumerate() {
                             bindings.push((local, shared.clone(), delivery_rank));
                         }

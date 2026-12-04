@@ -14,6 +14,7 @@ use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
     execution::{ExecutionManifest, GraphKind, Upload},
+    os::ThpAdvice,
     startup::Phase,
 };
 #[cfg(unix)]
@@ -623,6 +624,7 @@ impl Shared {
         workers: usize,
         resident_scales: bool,
         prefetch: bool,
+        thp: ThpAdvice,
         progress: Option<&Phase>,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
@@ -654,6 +656,7 @@ impl Shared {
                     stats.clone(),
                     workers,
                     resident_scales,
+                    thp,
                     progress,
                 )
             })
