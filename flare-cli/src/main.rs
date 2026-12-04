@@ -567,6 +567,7 @@ fn serve_peer(
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
     let records = joined.records.take();
     manifest.collectives = Some(cluster::health(&joined.transport));
+    progress.complete();
     progress.finish_animation();
     eprintln!(
         "Serving rank {} of {} for rank zero at {address}",

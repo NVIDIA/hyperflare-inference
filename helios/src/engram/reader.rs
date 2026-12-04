@@ -7,7 +7,7 @@
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
 use super::{Stats, cache::RowCache};
-use crate::{Result, startup::Phase};
+use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
@@ -187,7 +187,7 @@ impl ResidentMapping {
         }
     }
 
-    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
+    fn new(file: &File, nbytes: usize, writable: bool, thp: ThpAdvice) -> Result<Self> {
         let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         // Linux kernels prior to 6.7 refuse `MAP_SHARED | PROT_READ` on a write-sealed
         // memfd through an `O_RDWR` descriptor because the VMA retains `VM_MAYWRITE`.
@@ -225,14 +225,21 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        // Ask shmem to back the resident tables with transparent huge pages only
-        // when the host policy and free PMD-sized supply make it safe.
         #[cfg(target_os = "linux")]
-        if writable && crate::os::shmem_thp_advice(nbytes) {
-            unsafe {
-                libc::madvise(address as *mut libc::c_void, nbytes, libc::MADV_HUGEPAGE);
+        if writable {
+            let advice = match thp {
+                ThpAdvice::Default => None,
+                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
+                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
+            };
+            if let Some(advice) = advice {
+                unsafe {
+                    libc::madvise(address as *mut libc::c_void, nbytes, advice);
+                }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = thp;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -309,11 +316,16 @@ fn has_resident_seals(seals: i32) -> bool {
 impl Resident {
     #[cfg(test)]
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
-        Self::load_with_progress(file, plane, None)
+        Self::load_with_progress(file, plane, ThpAdvice::Default, None)
     }
 
-    fn load_with_progress(file: &File, plane: Plane, progress: Option<&Phase>) -> Result<Self> {
-        Self::initialize(plane, |address, extent, required| {
+    fn load_with_progress(
+        file: &File,
+        plane: Plane,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+    ) -> Result<Self> {
+        Self::initialize(plane, thp, |address, extent, required| {
             let skip = (plane.offset % BLOCK as u64) as usize;
             let offset = plane.offset - skip as u64;
             std::thread::scope(|scope| -> Result<()> {
@@ -363,7 +375,7 @@ impl Resident {
         if plane.offset != 0 {
             return Err("assembled embedding planes must start at offset zero".into());
         }
-        Self::initialize(plane, |address, _, _| {
+        Self::initialize(plane, ThpAdvice::Default, |address, _, _| {
             let mut destination = 0usize;
             for (file, offset, nbytes) in segments {
                 let end = destination
@@ -402,6 +414,7 @@ impl Resident {
 
     fn initialize(
         plane: Plane,
+        thp: ThpAdvice,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
         let skip = (plane.offset % BLOCK as u64) as usize;
@@ -432,7 +445,7 @@ impl Resident {
             backing
         };
         #[cfg(unix)]
-        let storage = ResidentMapping::new(&backing, extent, true)?;
+        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
         #[cfg(unix)]
         let address = storage.address;
         #[cfg(windows)]
@@ -494,7 +507,7 @@ impl Resident {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
         Ok(Self {
-            storage: ResidentMapping::new(&file, extent, false)?,
+            storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
             file,
             skip,
             nbytes: plane.nbytes,
@@ -1416,6 +1429,7 @@ impl Reader {
             stats,
             workers,
             resident_scales,
+            ThpAdvice::Default,
             None,
         )
     }
@@ -1429,6 +1443,7 @@ impl Reader {
         stats: Arc<Stats>,
         workers: usize,
         resident_scales: bool,
+        thp: ThpAdvice,
         progress: Option<&Phase>,
     ) -> Result<Self> {
         if resident && cache_bytes != 0 {
@@ -1442,12 +1457,13 @@ impl Reader {
                 Arc::new(Resident::load_with_progress(
                     &files[planes.weights.file],
                     planes.weights,
+                    thp,
                     progress,
                 )?),
                 planes
                     .scales
                     .map(|plane| {
-                        Resident::load_with_progress(&files[plane.file], plane, progress)
+                        Resident::load_with_progress(&files[plane.file], plane, thp, progress)
                             .map(Arc::new)
                     })
                     .transpose()?,
@@ -1459,6 +1475,7 @@ impl Reader {
                     disk.resident_scales = Some(Resident::load_with_progress(
                         &files[scale_plane.file],
                         scale_plane,
+                        thp,
                         progress,
                     )?);
                     stats.resident_scale_bytes.fetch_add(
@@ -1667,7 +1684,7 @@ mod tests {
         use std::time::Duration;
 
         let file = unsealed_resident_file();
-        let mapping = ResidentMapping::new(&file, BLOCK, true).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
         unsafe { std::ptr::write_bytes(mapping.address as *mut u8, 0x39, BLOCK) };
         let mut descriptors = [-1; 2];
         assert_eq!(
@@ -1729,7 +1746,7 @@ mod tests {
     fn resident_sealing_rejects_a_retained_writable_mapping() {
         let file = unsealed_resident_file();
         let initial_seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        let mapping = ResidentMapping::new(&file, BLOCK, true).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
         assert!(seal_resident(&file).is_err());
         assert_eq!(
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) },
@@ -2641,7 +2658,7 @@ mod tests {
     fn sealed_resident_readonly_mapping_drops_write_capability_via_proc_reopen() {
         let file = unsealed_resident_file();
         {
-            let writable = ResidentMapping::new(&file, BLOCK, true).unwrap();
+            let writable = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
             unsafe { std::ptr::write_bytes(writable.address as *mut u8, 0x5C, BLOCK) };
         }
         seal_resident(&file).unwrap();
@@ -2650,7 +2667,7 @@ mod tests {
         let flags = unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
 
-        let mapping = ResidentMapping::new(&file, BLOCK, false).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, false, ThpAdvice::Default).unwrap();
         let slice = unsafe { std::slice::from_raw_parts(mapping.address as *const u8, BLOCK) };
         assert_eq!(slice, &[0x5C; BLOCK]);
         // Without VM_MAYWRITE, upgrading the mapping to PROT_WRITE fails with EACCES.
