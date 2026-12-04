@@ -499,6 +499,49 @@ fn read_compact_stall() -> Option<u64> {
     parse_vmstat_counter(&contents, "compact_stall")
 }
 
+/// Whether a shmem mapping may request transparent huge pages without risking
+/// synchronous compaction under the host's current THP policy.
+///
+/// Under a synchronous defrag policy, require enough free PMD-sized blocks for
+/// this mapping before advising it. This mirrors the anonymous `map_host`
+/// policy while accounting for the separate `shmem_enabled` control.
+#[cfg(target_os = "linux")]
+pub fn shmem_thp_advice(bytes: usize) -> bool {
+    let shmem = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+        .ok()
+        .and_then(|contents| parse_active_sysfs_token(&contents).map(str::to_owned));
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .ok()
+        .and_then(|contents| parse_active_sysfs_token(&contents).map(str::to_owned));
+    let Some(shmem) = shmem else {
+        return false;
+    };
+    if matches!(shmem.as_str(), "never" | "deny") {
+        return false;
+    }
+    if !matches!(
+        shmem.as_str(),
+        "always" | "within_size" | "advise" | "force"
+    ) {
+        return false;
+    }
+    if matches!(defrag.as_deref(), Some("defer" | "never")) {
+        return true;
+    }
+    let base_page_size = page_size();
+    let Some(hpage_pmd_size) = read_hpage_pmd_size(base_page_size) else {
+        return false;
+    };
+    let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let allowed_nodes = read_mems_allowed_list();
+    read_buddyinfo_free_hugepages(
+        hpage_pmd_size,
+        base_page_size,
+        allowed_nodes.as_deref(),
+    )
+    .is_some_and(|free| free >= required)
+}
+
 #[cfg(target_os = "linux")]
 fn advise_range(ptr: *mut u8, len: usize, advice: libc::c_int) {
     if len == 0 {
