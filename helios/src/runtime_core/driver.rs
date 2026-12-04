@@ -91,6 +91,14 @@ pub const CU_DEV_SM_RESOURCE_GROUP_BACKFILL: c_uint = 1;
 pub const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 1;
 /// `CU_STREAM_NON_BLOCKING`: required flag for streams created on a green context.
 pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
+/// `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS`: device supports v2 64-bit stream memory ops.
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS: c_int = 122;
+/// `CU_STREAM_WRITE_VALUE_DEFAULT`: release-ordered 64-bit stream write after prior stream work.
+pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
+/// `CU_MEMHOSTREGISTER_PORTABLE`: register pinned host memory usable across all CUDA contexts.
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
+/// `CU_MEMHOSTREGISTER_DEVICEMAP`: map registered host memory into the device address space.
+pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 /// `CUDA_ERROR_NOT_READY`: asynchronous stream or event operation has not completed.
 pub const CUDA_ERROR_NOT_READY: c_int = 600;
 /// `CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE`: primary context flags were already fixed by an active user.
@@ -205,6 +213,8 @@ macro_rules! driver {
         pub struct Driver {
             _library: Library,
             pub green_ctx: Option<GreenCtxDriver>,
+            pub stream_write_value64:
+                Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
             $(pub $field: unsafe extern "C" fn($($arg),*) -> c_int,)*
         }
 
@@ -217,7 +227,16 @@ macro_rules! driver {
                     $(let $field = *library.get(concat!($symbol, "\0").as_bytes())
                         .map_err(|e| e.to_string())?;)*
                     let green_ctx = GreenCtxDriver::try_load(&library);
-                    Ok(Self { _library: library, green_ctx, $($field,)* })
+                    let stream_write_value64 = library
+                        .get(b"cuStreamWriteValue64_v2\0")
+                        .ok()
+                        .map(|symbol| *symbol);
+                    Ok(Self {
+                        _library: library,
+                        green_ctx,
+                        stream_write_value64,
+                        $($field,)*
+                    })
                 }
             }
         }
@@ -227,6 +246,8 @@ macro_rules! driver {
 driver! {
     init: "cuInit"(c_uint);
     device: "cuDeviceGet"(*mut c_int, c_int);
+    device_count: "cuDeviceGetCount"(*mut c_int);
+    device_uuid: "cuDeviceGetUuid"(*mut [u8; 16], c_int);
     device_total_memory: "cuDeviceTotalMem_v2"(*mut usize, c_int);
     device_pci_bus_id: "cuDeviceGetPCIBusId"(*mut c_char, c_int, c_int);
     device_attribute: "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
@@ -269,6 +290,7 @@ driver! {
     stream_end_capture: "cuStreamEndCapture"(Handle, *mut Handle);
     event_create: "cuEventCreate"(*mut Handle, c_uint);
     event_record: "cuEventRecord"(Handle, Handle);
+    event_query: "cuEventQuery"(Handle);
     event_sync: "cuEventSynchronize"(Handle);
     event_destroy: "cuEventDestroy_v2"(Handle);
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
@@ -309,6 +331,30 @@ driver! {
 }
 
 impl Driver {
+    /// Enumerate visible devices in CUDA ordinal order without creating a context.
+    pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {
+        const CUDA_ERROR_NO_DEVICE: c_int = 100;
+        let mut count = 0;
+        let mut uuids = Vec::new();
+        // SAFETY: These calls use live entrypoints and valid output storage.
+        unsafe {
+            let status = (self.init)(0);
+            if status == CUDA_ERROR_NO_DEVICE {
+                return Ok(uuids);
+            }
+            self.check("cuInit", status)?;
+            self.check("cuDeviceGetCount", (self.device_count)(&mut count))?;
+            for ordinal in 0..count {
+                let mut device = 0;
+                let mut uuid = [0; 16];
+                self.check("cuDeviceGet", (self.device)(&mut device, ordinal))?;
+                self.check("cuDeviceGetUuid", (self.device_uuid)(&mut uuid, device))?;
+                uuids.push(uuid);
+            }
+        }
+        Ok(uuids)
+    }
+
     pub fn check(&self, operation: &str, status: c_int) -> Result<()> {
         if status == 0 {
             return Ok(());

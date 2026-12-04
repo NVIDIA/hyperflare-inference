@@ -1,6 +1,7 @@
 //! Typed host configuration independent of frontend argument parsing.
-use flare_helios::offload::{
-    KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size,
+use flare_helios::{
+    offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
+    runtime_core::PoolMemoryLimit,
 };
 use serde::Deserialize;
 use std::{
@@ -46,6 +47,8 @@ pub struct Model {
 #[serde(default)]
 pub struct Memory {
     pub reserve: Option<String>,
+    pub pool_vram: Option<String>,
+    pub pool_ram: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -86,6 +89,16 @@ impl Configuration {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
         }
         size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
+        if let Some(value) = nonempty(configuration.memory.pool_vram.as_deref()) {
+            value
+                .parse::<PoolMemoryLimit>()
+                .map_err(|error| format!("memory.pool_vram: {error}"))?;
+        }
+        if let Some(value) = nonempty(configuration.memory.pool_ram.as_deref()) {
+            value
+                .parse::<PoolMemoryLimit>()
+                .map_err(|error| format!("memory.pool_ram: {error}"))?;
+        }
         size(
             nonempty(configuration.prefix_cache.memory.as_deref()),
             "prefix_cache.memory",

@@ -31,7 +31,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("ResponseLifecycle", "server::runtime::phase_tests::response_lifecycle_tests::native_responses_match_lifecycle_model",
            "RESPONSE_EDGE ", 28),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
-           "CHECKPOINT_RESERVATION_EDGE ", 16)]
+           "CHECKPOINT_RESERVATION_EDGE ", 16),
+          ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
+           "ASYNC_TRANSFER_EDGE ", 13)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -396,6 +398,26 @@ def main():
                  "       ELSE /\\ request \\notin before.deferred",
                  "    /\\ IF row = 0 THEN after = before\n"
                  "       ELSE /\\ TRUE", "DeferredHasNoReadyCapture"),
+                ("AsyncTransfer",
+                 "FinishDrainOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING\n"
+                 "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0",
+                 "FinishDrainOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING",
+                 "StoppedHasZeroInflight"),
+                ("AsyncTransfer",
+                 "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
+                 "          /\\ (~isBg \\/ before.inBgDma < MaxBgDma)",
+                 "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
+                 "          /\\ TRUE",
+                 "BoundedHardwareDepth"),
+                ("AsyncTransfer",
+                 "             !.bQDma = 0,\n"
+                 "             !.freeBounce = @ + before.bQDma])",
+                 "             !.bQDma = 0,\n"
+                 "             !.freeBounce = @])",
+                 "BounceSlotConservation"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -514,8 +536,16 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
-                 "let tokens = self.protected_eviction_tokens(node, rank);",
-                 "let tokens = 0;",
+                 """                        let tokens = if role_preserving
+                            || (node.child_count == 0
+                                && node.role == RetentionRole::Endpoint
+                                && node.parent.is_some())
+                        {
+                            0
+                        } else {
+                            self.age_discounted_protected_tokens(node, rank)
+                        };""",
+                 "                        let tokens = 0;",
                  "short terminal endpoint must not evict a larger protected anchor leaf"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
@@ -674,6 +704,24 @@ def main():
                  "accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, chosen));",
                  "accounting.budgeted_anchor = None;",
                  "multi-chunk prefill must retain budgeted-anchor prompt-end fallback"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
+                ("unconfirmed async transfer drain",
+                 "if stream_drained && self.inflight_io.is_empty() && self.inflight_dma.is_empty() {",
+                 "if true {",
+                 "unconfirmed drain must not complete into Stopped"),
+                ("exceeded background DMA cap",
+                 "if prio.is_background() && bg_used >= self.max_bg_dma {",
+                 "if false {",
+                 "background DMA depth exceeded cap"),
+                ("leaked bounce slot on drain",
+                 "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
+                 "let _ = op.bounce_slot();",
+                 "bounce slot conservation violated"),
+                ("failed drain allowed memory release",
+                 "matches!(self.state, ChannelState::Idle | ChannelState::Stopped)",
+                 "matches!(self.state, ChannelState::Idle | ChannelState::Stopped | ChannelState::FailedDrain)",
+                 "failed drain must retain pinned memory"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)

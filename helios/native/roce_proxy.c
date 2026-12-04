@@ -82,6 +82,16 @@
 // On the ring transports a credit to a rank that is not a neighbor travels as an empty mailbox
 // write, whose flag lands on every rail; only rail 0's credit word is read.
 //
+// On closed rings of three or more ranks, pipelined reduce-scatter (ctrl kind[slot] = 7),
+// shard gather (ctrl kind[slot] = 8), and fused reduce-scatter plus all-gather (ctrl kind[slot]
+// = 9) also run as bidirectional 1-hop ring collectives over pipe_send, pipe_recv, and
+// pipe_flag.  Each direction (clockwise and counter-clockwise) owns half of the payload across
+// W shards; every RDMA write targets a direct neighbor striped across all rails and rotated
+// across n_lane QPs with no CPU mailbox relay.  pipe_recv holds 4 * (W - 1) half-shard slots
+// of shard_cap / 2 (2 * (W - 1) for RS, 2 * (W - 1) for AG), and pipe_flag uses rows 0..1
+// (RS) and W..W + 1 (AG).  Cross-family transitions between two-shot/pipe and ring_bidir ops
+// exchange start-of-op credits because their pipe_recv layouts overlap.
+//
 // A cabled fabric can relay the all-gather chunks (phase 1 of a two-shot op or a shard gather)
 // when its ranks form pairs joined by direct cables (roce_set_relay).  A rank then sends its
 // reduced shard to its partner and to one rank in every other pair, which forwards each chunk to
@@ -138,6 +148,15 @@
 #define ROCE_FLAG_STRIDE 128
 #define ROCE_PORT 1
 #define ROCE_SEND_DEPTH 512
+// Signaled-op ceilings per (HCA, peer, lane) QP. Direct stripes chain two WRs
+// and ring relay packets chain three. Keeping local origin writes strictly
+// below the relay forwarding cap preserves lane-0 priority for inbound relays
+// while leaving room for up to ROCE_MAX_PEERS * RING_WINDOW unreserved
+// per-origin ACKs plus provider SQE overhead.
+#define ROCE_RELAY_OPS (ROCE_SEND_DEPTH / 8u)
+#define ROCE_RESERVE_OPS 48u
+_Static_assert(ROCE_RESERVE_OPS < ROCE_RELAY_OPS,
+               "local origin reserve limit must stay strictly below relay cap");
 #define ROCE_ABI_VERSION 14
 #define ROCE_MAX_CHUNKS 64
 #define ROCE_VARLEN_MAX_CHUNKS 512
@@ -172,19 +191,18 @@ _Static_assert(CTRL_CREDIT >= CTRL_READY_VL + ROCE_VARLEN_MAX_CHUNKS &&
 #define KIND_GATHER_SHARDS 4
 #define KIND_RING2_STEP1 5u
 #define KIND_RING2_STEP2 6u
+#define KIND_RING_RS 7
+#define KIND_RING_AG 8
+#define KIND_RING_RSAG 9
 // Two-step ring direct writes signal 1 in RING2_SIGNAL_STRIDE ops per (HCA, peer)
 // QP. Capping signaled outstanding ops at RING2_MAX_OUTSTANDING keeps at most
 // RING2_MAX_OUTSTANDING * RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_STRIDE - 1) * 2
-// = 222 WRs in flight on a 512-deep send queue, leaving room for up to 85
-// subsequent three-WR relay ops (255 WRs) plus world=4 ring ACKs.
+// = 222 WRs in flight on a 512-deep send queue, leaving room for up to
+// ROCE_RELAY_OPS three-WR relay ops (192 WRs) plus world=4 ring ACKs (64 WRs).
 #define RING2_SIGNAL_STRIDE 16u
 #define RING2_MAX_OUTSTANDING 6u
 _Static_assert((RING2_SIGNAL_STRIDE & (RING2_SIGNAL_STRIDE - 1u)) == 0,
                "RING2_SIGNAL_STRIDE must be a power of two");
-_Static_assert(RING2_MAX_OUTSTANDING* RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_STRIDE - 1u) * 2 +
-                       (ROCE_SEND_DEPTH / 6) * 3 <=
-                   ROCE_SEND_DEPTH,
-               "batched ring2 WRs must fit inside ROCE_SEND_DEPTH with queue slack");
 // run_pipe_op phase mask: reduce-scatter chunks, all-gather chunks.
 #define PIPE_PHASE_RS 1u
 #define PIPE_PHASE_AG 2u
@@ -202,8 +220,14 @@ _Static_assert(RING2_MAX_OUTSTANDING* RING2_SIGNAL_STRIDE * 2 + (RING2_SIGNAL_ST
 // The startup region, sized for the world, holds per (origin, rail, slot):
 // mailboxes, then 8-byte acknowledgment words, then outgoing descriptors.
 #define RING_CHUNK_BYTES 65536
-#define RING_WINDOW 8
+#define RING_WINDOW 16
 #define RING_COMPLETION (UINT64_C(1) << 63)
+_Static_assert(ROCE_RELAY_OPS * 3u + ROCE_MAX_PEERS * RING_WINDOW <= ROCE_SEND_DEPTH,
+               "send queue depth must hold reserved/relay chains plus all per-origin ring ACKs");
+_Static_assert(RING2_MAX_OUTSTANDING* RING2_SIGNAL_STRIDE * 2u + (RING2_SIGNAL_STRIDE - 1u) * 2u +
+                       ROCE_RELAY_OPS * 3u + 4u * RING_WINDOW <=
+                   ROCE_SEND_DEPTH,
+               "batched ring2 WRs plus relay chains and world=4 ACKs must fit ROCE_SEND_DEPTH");
 typedef struct {
   uint64_t serial, target, offset, flag_offset, flag_value, nbytes, previous;
   uint8_t padding[72];
@@ -240,6 +264,8 @@ typedef struct {
   uint32_t mtu[ROCE_MAX_HCAS];
   uint32_t qp_num[ROCE_MAX_HCAS][ROCE_MAX_PEERS][ROCE_MAX_LANES];
   uint32_t lanes;
+  uint32_t ring_window;
+  uint64_t ring_bytes;
 } roce_blob_t;
 
 typedef struct {
@@ -256,6 +282,7 @@ typedef struct {
   uint16_t lid;
   enum ibv_mtu mtu;
   uint32_t max_inline;
+  int gid_index;
 } roce_hca_t;
 
 typedef struct {
@@ -264,7 +291,6 @@ typedef struct {
   int n_hca;
   int n_rail;
   int n_lane;
-  int gid_index;
   int traffic_class;
   roce_hca_t hca[ROCE_MAX_HCAS];
   uint8_t* region;
@@ -420,7 +446,7 @@ int roce_layout(int world, uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t va
 
 uint64_t roce_blob_bytes(void) { return sizeof(roce_blob_t); }
 
-static int open_hca(roce_ctx_t* c, int h, const char* name) {
+static int open_hca(roce_ctx_t* c, int h, const char* name, int gid_index) {
   int num = 0;
   struct ibv_device** list = ibv_get_device_list(&num);
   if (list == NULL) {
@@ -457,7 +483,8 @@ static int open_hca(roce_ctx_t* c, int h, const char* name) {
   }
   hca->lid = port.lid;
   hca->mtu = port.active_mtu;
-  if (ibv_query_gid(hca->ctx, ROCE_PORT, c->gid_index, &hca->gid) != 0) {
+  hca->gid_index = gid_index;
+  if (ibv_query_gid(hca->ctx, ROCE_PORT, hca->gid_index, &hca->gid) != 0) {
     set_err(c, "ibv_query_gid", errno);
     return -1;
   }
@@ -527,16 +554,24 @@ static int open_hca(roce_ctx_t* c, int h, const char* name) {
   return 0;
 }
 
-roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n_hca, int gid_index,
-                        int traffic_class, int n_lane, void* region, uint64_t region_bytes,
-                        uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
-                        uint64_t err_len) {
+roce_ctx_t* roce_create_with_gids(int world, int rank, const char* const* hca_names, int n_hca,
+                                  const int* gid_indices, int traffic_class, int n_lane,
+                                  void* region, uint64_t region_bytes, uint64_t slot_bytes,
+                                  uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
+                                  uint64_t err_len) {
   uint64_t layout[17];
   if (roce_layout(world, slot_bytes, pipe_bytes, varlen_bytes, layout) != 0 ||
       layout[4] > region_bytes || rank < 0 || rank >= world || n_hca < 1 || n_hca > ROCE_MAX_HCAS ||
-      traffic_class < 0 || traffic_class > 255 || n_lane < 1 || n_lane > ROCE_MAX_LANES) {
+      gid_indices == NULL || traffic_class < 0 || traffic_class > 255 || n_lane < 1 ||
+      n_lane > ROCE_MAX_LANES) {
     snprintf(err, err_len, "invalid roce runtime geometry");
     return NULL;
+  }
+  for (int h = 0; h < n_hca; h++) {
+    if (gid_indices[h] < 0 || gid_indices[h] > 255) {
+      snprintf(err, err_len, "invalid roce gid index %d for HCA %d", gid_indices[h], h);
+      return NULL;
+    }
   }
   roce_ctx_t* c = calloc(1, sizeof(*c));
   if (c == NULL) {
@@ -546,7 +581,6 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
   c->world = world;
   c->rank = rank;
   c->n_hca = n_hca;
-  c->gid_index = gid_index;
   c->traffic_class = traffic_class;
   c->n_lane = n_lane;
   c->region = region;
@@ -565,13 +599,25 @@ roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n
   c->varlen_flag_off = layout[14];
   c->varlen_bytes = layout[15];
   for (int h = 0; h < n_hca; h++) {
-    if (open_hca(c, h, hca_names[h]) != 0) {
+    if (open_hca(c, h, hca_names[h], gid_indices[h]) != 0) {
       snprintf(err, err_len, "%s", c->err);
       roce_destroy(c);
       return NULL;
     }
   }
   return c;
+}
+
+roce_ctx_t* roce_create(int world, int rank, const char* const* hca_names, int n_hca, int gid_index,
+                        int traffic_class, int n_lane, void* region, uint64_t region_bytes,
+                        uint64_t slot_bytes, uint64_t pipe_bytes, uint64_t varlen_bytes, char* err,
+                        uint64_t err_len) {
+  int gids[ROCE_MAX_HCAS];
+  for (int h = 0; h < ROCE_MAX_HCAS; h++) {
+    gids[h] = gid_index;
+  }
+  return roce_create_with_gids(world, rank, hca_names, n_hca, gids, traffic_class, n_lane, region,
+                               region_bytes, slot_bytes, pipe_bytes, varlen_bytes, err, err_len);
 }
 
 // Enable before exchanging blobs; startup allocation, never during replay.
@@ -616,6 +662,8 @@ int roce_local_blob(roce_ctx_t* c, void* out, uint64_t out_len) {
   blob.region_addr = (uint64_t)(uintptr_t)c->region;
   blob.ring_addr = (uint64_t)(uintptr_t)c->ring;
   blob.lanes = (uint32_t)c->n_lane;
+  blob.ring_window = c->ring == NULL ? 0 : (uint32_t)RING_WINDOW;
+  blob.ring_bytes = c->ring == NULL ? 0 : (uint64_t)ring_bytes(c->world);
   for (int h = 0; h < c->n_hca; h++) {
     blob.rkey[h] = c->hca[h].mr->rkey;
     blob.ring_rkey[h] = c->ring == NULL ? 0 : c->ring_mr[h]->rkey;
@@ -651,7 +699,7 @@ static int connect_qp(roce_ctx_t* c, int h, int r, int p, int lane, const roce_b
   rtr.ah_attr.src_path_bits = 0;
   rtr.ah_attr.port_num = ROCE_PORT;
   memcpy(rtr.ah_attr.grh.dgid.raw, peer->gid[r], 16);
-  rtr.ah_attr.grh.sgid_index = (uint8_t)c->gid_index;
+  rtr.ah_attr.grh.sgid_index = (uint8_t)hca->gid_index;
   rtr.ah_attr.grh.hop_limit = 64;
   rtr.ah_attr.grh.traffic_class = (uint8_t)c->traffic_class;
   rtr.ah_attr.grh.flow_label = 0;
@@ -693,6 +741,8 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
     snprintf(c->err, sizeof(c->err), "invalid rail count %d", n_rail);
     return -1;
   }
+  const uint32_t expected_ring_window = c->ring == NULL ? 0 : (uint32_t)RING_WINDOW;
+  const uint64_t expected_ring_bytes = c->ring == NULL ? 0 : (uint64_t)ring_bytes(c->world);
   const roce_blob_t* all = (const roce_blob_t*)blobs;
   for (int p = 0; p < c->world; p++) {
     if ((all[p].ring_addr != 0) != (c->ring != NULL)) {
@@ -702,6 +752,13 @@ int roce_connect(roce_ctx_t* c, const void* blobs, uint64_t blobs_len, const int
     if (all[p].lanes != (uint32_t)c->n_lane) {
       snprintf(c->err, sizeof(c->err), "rank %d uses %u queue-pair lanes where this rank uses %d",
                p, all[p].lanes, c->n_lane);
+      return -1;
+    }
+    if (all[p].ring_window != expected_ring_window || all[p].ring_bytes != expected_ring_bytes) {
+      snprintf(c->err, sizeof(c->err),
+               "rank %d uses ring window %u (%llu bytes) where this rank uses %u (%llu bytes)", p,
+               all[p].ring_window, (unsigned long long)all[p].ring_bytes, expected_ring_window,
+               (unsigned long long)expected_ring_bytes);
       return -1;
     }
     c->peer_addr[p] = all[p].region_addr;
@@ -845,11 +902,12 @@ static int reserve_limit(roce_ctx_t* c, int h, int p, int lane, uint32_t limit) 
 }
 
 // Wait until lane `lane` of HCA h can take one more stripe to peer p. Direct stripes need two
-// requests and relay packets chain three. One sixth of the send queue (85 signaled ops, at most
-// 255 chained WRs) leaves room for up to 128 unreserved per-origin ACKs at world=16 plus provider
-// SQE overhead.
+// requests and relay packets chain three. Capping local origin writes at ROCE_RESERVE_OPS (48),
+// strictly below ring_service_slot()'s ROCE_RELAY_OPS (64, at most 192 chained WRs), preserves
+// lane-0 headroom for inbound relay forwarding plus up to 256 unreserved per-origin ACKs at
+// world=16 with RING_WINDOW=16 and provider SQE overhead.
 static int reserve(roce_ctx_t* c, int h, int p, int lane) {
-  return reserve_limit(c, h, p, lane, ROCE_SEND_DEPTH / 6);
+  return reserve_limit(c, h, p, lane, ROCE_RESERVE_OPS);
 }
 
 // Each original sender has RING_WINDOW private mailbox slots per rail at every
@@ -978,7 +1036,7 @@ static int ring_service_slot(roce_ctx_t* c, int origin, int rail, int slot) {
   c->ring_inflight[origin][rail][slot] = serial;
   int next = ring_next(c, target);
   int h = c->rail_hca[next][rail];
-  if (c->hca[h].outstanding[next][0] >= ROCE_SEND_DEPTH / 4) return 1;
+  if (c->hca[h].outstanding[next][0] >= ROCE_RELAY_OPS) return 1;
   if (next != target) {
     if (ring_submit(c, origin, rail, slot, next, box->data, c->ring_mr[h]->lkey, d) != 0) return -1;
     *pending = 2;
@@ -1211,10 +1269,10 @@ static int drain_cqs(roce_ctx_t* c) {
 }
 
 static int drain_all(roce_ctx_t* c) {
-  if (ring_service(c) != 0) {
+  if (drain_cqs(c) != 0) {
     return -1;
   }
-  return drain_cqs(c);
+  return ring_service(c);
 }
 
 // Post one-shot op seq to every peer: the whole payload, one stripe plus its flag
@@ -1447,14 +1505,42 @@ static int forward_pipe_chunk(roce_ctx_t* c, uint32_t seq, int s, uint32_t chunk
   return 0;
 }
 
+static uint32_t kind_phases(uint32_t kind) {
+  switch (kind) {
+    case KIND_TWOSHOT:
+    case KIND_RING_RSAG:
+      return PIPE_PHASE_RS | PIPE_PHASE_AG;
+    case KIND_REDUCE_SCATTER:
+    case KIND_RING_RS:
+      return PIPE_PHASE_RS;
+    case KIND_GATHER_SHARDS:
+    case KIND_RING_AG:
+      return PIPE_PHASE_AG;
+    default:
+      return 0;
+  }
+}
+
+static int kind_1hop(uint32_t kind) { return kind >= KIND_RING_RS && kind <= KIND_RING_RSAG; }
+
 // The phases of an op of `kind` following an op of `prev` that must wait for peers' credits (see
-// the header): phase 0 after a reduce-scatter, phase 1 of a shard gather after an op that gathers.
+// the header): phase 0 after a reduce-scatter, phase 1 of a shard gather after an op that gathers,
+// and the first phase of any cross-family transition between pipe and ring_bidir (which partition
+// pipe_recv with different phase layouts).
 static uint32_t credit_phases(uint32_t prev, uint32_t kind) {
+  uint32_t prev_p = kind_phases(prev);
+  uint32_t cur_p = kind_phases(kind);
+  if (prev_p == 0 || cur_p == 0) {
+    return 0;
+  }
+  if (kind_1hop(prev) != kind_1hop(kind)) {
+    return (cur_p & PIPE_PHASE_RS) != 0 ? CREDIT_RS : CREDIT_AG;
+  }
   uint32_t need = 0;
-  if (prev == KIND_REDUCE_SCATTER && (kind == KIND_REDUCE_SCATTER || kind == KIND_TWOSHOT)) {
+  if (prev_p == PIPE_PHASE_RS && (cur_p & PIPE_PHASE_RS) != 0) {
     need |= CREDIT_RS;
   }
-  if (kind == KIND_GATHER_SHARDS && (prev == KIND_TWOSHOT || prev == KIND_GATHER_SHARDS)) {
+  if ((prev_p & PIPE_PHASE_AG) != 0 && cur_p == PIPE_PHASE_AG) {
     need |= CREDIT_AG;
   }
   return need;
@@ -1509,6 +1595,41 @@ static int credits_arrived(const roce_ctx_t* c, uint32_t seq) {
     }
   }
   return 1;
+}
+
+// Release pipe_send: wait until every posted write completed, so the NIC no longer reads the
+// buffer the next op will overwrite, then publish CTRL_PIPE_DONE.
+static int pipe_op_release(roce_ctx_t* c, uint32_t seq, const char* what) {
+  volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
+  c->ops_posted += 1;
+  for (;;) {
+    if (drain_all(c) != 0) {
+      return -1;
+    }
+    uint32_t pending = 0;
+    for (int h = 0; h < c->n_hca; h++) {
+      for (int p = 0; p < c->world; p++) {
+        for (int l = 0; l < c->n_lane; l++) {
+          pending += c->hca[h].outstanding[p][l];
+        }
+      }
+    }
+    if (pending == 0) {
+      break;
+    }
+    uint32_t err_seq = __atomic_load_n(&ctrl[CTRL_ERROR], __ATOMIC_ACQUIRE);
+    if (err_seq != 0) {
+      snprintf(c->err, sizeof(c->err), "%s op %u abandoned: kernel timed out at seq %u", what, seq,
+               err_seq);
+      return -1;
+    }
+    if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+      snprintf(c->err, sizeof(c->err), "RoCE proxy stopped releasing %s op %u", what, seq);
+      return -1;
+    }
+  }
+  __atomic_store_n(&ctrl[CTRL_PIPE_DONE], seq, __ATOMIC_RELEASE);
+  return 0;
 }
 
 // Run pipelined op seq over the phases in `phases`: post each reduce-scatter
@@ -1572,6 +1693,9 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
       }
     }
     if (posted) {
+      if (c->ring != NULL && drain_all(c) != 0) {
+        return -1;
+      }
       idle = 0;
       continue;
     }
@@ -1591,36 +1715,192 @@ static int run_pipe_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t ch
       }
     }
   }
-  c->ops_posted += 1;
-  // Release pipe_send: wait until every posted write, our all-gather included,
-  // completed, so the NIC no longer reads the shard the next op will overwrite.
+  return pipe_op_release(c, seq, "two-shot");
+}
+
+static inline void ring_dir_shard_bounds(const roce_ctx_t* c, int dir, int shard, uint32_t total,
+                                         uint32_t* first_out, uint32_t* end_out) {
+  uint32_t half_p = total / 2u;
+  uint32_t base = dir == 0 ? 0u : half_p;
+  uint32_t len = dir == 0 ? half_p : (total - half_p);
+  *first_out = base + (uint32_t)(((uint64_t)shard * len) / (uint64_t)c->world);
+  *end_out = base + (uint32_t)(((uint64_t)(shard + 1) * len) / (uint64_t)c->world);
+}
+
+// Post one 1-hop chunk along `dir` (0 = CW, 1 = CCW) for `shard`.  When `src_slot < 0`,
+// read from pipe_send at the shard's global offset; otherwise forward zero-copy from
+// pipe_recv[src_slot].  Clamping lo/hi to end preserves empty-chunk flag writes so
+// receivers wait uniformly for every chunk.
+static int post_ring_bidir_chunk(roce_ctx_t* c, uint32_t seq, int dir, int shard, uint32_t total,
+                                 uint32_t c_idx, uint32_t chunk_packs, int src_slot, int dst_slot,
+                                 int flag_row, uint32_t flag_idx) {
+  uint32_t first, end;
+  ring_dir_shard_bounds(c, dir, shard, total, &first, &end);
+  uint64_t lo = (uint64_t)first + (uint64_t)c_idx * chunk_packs;
+  uint64_t hi = lo + chunk_packs;
+  if (lo > end) {
+    lo = end;
+  }
+  if (hi > end) {
+    hi = end;
+  }
+  uint64_t half_cap = c->shard_cap / 2u;
+  uint64_t off_bytes = (lo - first) * 16u;
+  const uint8_t* src =
+      src_slot < 0 ? (c->region + c->pipe_send_off + lo * 16u)
+                   : (c->region + c->pipe_recv_off + (uint64_t)src_slot * half_cap + off_bytes);
+  uint64_t remote_off = c->pipe_recv_off + (uint64_t)dst_slot * half_cap + off_bytes;
+  uint64_t flag_off =
+      c->pipe_flag_off +
+      (((uint64_t)flag_row * ROCE_MAX_CHUNKS + (uint64_t)flag_idx) * (uint64_t)c->n_rail) *
+          ROCE_FLAG_STRIDE;
+  int peer = dir == 0 ? (c->rank + 1) % c->world : (c->rank + c->world - 1) % c->world;
+  return post_striped(c, peer, src, remote_off, (uint32_t)(hi - lo), flag_off, seq,
+                      (int)(flag_idx % (uint32_t)c->n_lane));
+}
+
+// Concurrent multi-rail, bidirectional 1-hop closed-ring collective supporting:
+//   PIPE_PHASE_RS                  (KIND_RING_RS   = 7): standalone 1-hop Reduce-Scatter
+//   PIPE_PHASE_AG                  (KIND_RING_AG   = 8): standalone 1-hop All-Gather
+//   PIPE_PHASE_RS | PIPE_PHASE_AG  (KIND_RING_RSAG = 9): fused Reduce-Scatter + All-Gather
+// Every RDMA write crosses strictly 1 hop to CW/CCW direct neighbors, striped across all
+// n_rail links and rotated across n_lane QPs per rail (zero 2-hop CPU mailbox relay).
+static int run_ring_bidir_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t chunk_packs,
+                             uint32_t chunks, uint32_t phases, uint32_t credit) {
+  volatile uint32_t* ctrl = (volatile uint32_t*)(c->region + c->ctrl_off);
+  int W = c->world;
+  int R = c->rank;
+  int do_rs = (phases & PIPE_PHASE_RS) != 0;
+  int do_ag = (phases & PIPE_PHASE_AG) != 0;
+  if (c->ring == NULL || c->ring_open || W < 3 || nbytes == 0 || nbytes % 16 != 0 ||
+      nbytes > c->pipe_bytes || (uint64_t)(W - 1) * chunks > ROCE_MAX_CHUNKS) {
+    snprintf(c->err, sizeof(c->err),
+             "invalid ring_bidir op %u: world=%d nbytes=%u chunks=%u chunk_packs=%u phases=%u", seq,
+             W, nbytes, chunks, chunk_packs, phases);
+    return -1;
+  }
+  uint32_t total = nbytes / 16u;
+  uint32_t half_max = (total + 1u) / 2u;
+  uint32_t widest = (half_max + (uint32_t)W - 1u) / (uint32_t)W;
+  uint64_t half_cap = c->shard_cap / 2u;
+  if ((uint64_t)chunks * chunk_packs < widest) {
+    snprintf(c->err, sizeof(c->err), "ring_bidir op %u chunk coverage %u*%u < widest %u", seq,
+             chunks, chunk_packs, widest);
+    return -1;
+  }
+  if ((uint64_t)widest * 16u > half_cap) {
+    snprintf(c->err, sizeof(c->err), "ring_bidir op %u half-shard %llu exceeds half_cap %llu", seq,
+             (unsigned long long)((uint64_t)widest * 16u), (unsigned long long)half_cap);
+    return -1;
+  }
+
+  uint32_t rs_sent[ROCE_MAX_PEERS];
+  uint32_t ag_fwd[2][ROCE_MAX_PEERS];
+  for (int s = 0; s < W - 1; s++) {
+    rs_sent[s] = do_rs ? 0u : chunks;
+    ag_fwd[0][s] = (do_ag && s >= 1) ? 0u : chunks;
+    ag_fwd[1][s] = (do_ag && s >= 1) ? 0u : chunks;
+  }
+  uint32_t ag0_sent = do_ag ? 0u : chunks;
+  uint64_t idle = 0;
+  uint32_t post_batch = 0;
+
   for (;;) {
-    if (drain_all(c) != 0) {
-      return -1;
+    int done = (ag0_sent == chunks);
+    for (int s = 0; s < W - 1; s++) {
+      if (rs_sent[s] < chunks) done = 0;
+      if (s >= 1 && (ag_fwd[0][s] < chunks || ag_fwd[1][s] < chunks)) done = 0;
     }
-    uint32_t pending = 0;
-    for (int h = 0; h < c->n_hca; h++) {
-      for (int p = 0; p < c->world; p++) {
-        for (int l = 0; l < c->n_lane; l++) {
-          pending += c->hca[h].outstanding[p][l];
+    if (done) break;
+
+    if (credit != 0 && credits_arrived(c, seq)) {
+      credit = 0;
+    }
+
+    int posted = 0;
+
+    // 1. Prioritize zero-copy 1-hop AG forwarding so incoming shards keep the ring pipeline full.
+    if (do_ag && !(credit & CREDIT_AG)) {
+      for (int s = 1; s < W - 1; s++) {
+        for (int dir = 0; dir < 2; dir++) {
+          uint32_t c_idx = ag_fwd[dir][s];
+          if (c_idx < chunks) {
+            uint32_t prev_flag_idx = (uint32_t)(s - 1) * chunks + c_idx;
+            if (pipe_chunk_arrived(c, seq, dir, prev_flag_idx)) {
+              int sh = dir == 0 ? ((R - s + 2 * W) % W) : ((R + s) % W);
+              int src_slot = 2 * (W - 1) + dir * (W - 1) + (s - 1);
+              uint32_t dst_flag_idx = (uint32_t)s * chunks + c_idx;
+              if (post_ring_bidir_chunk(c, seq, dir, sh, total, c_idx, chunk_packs, src_slot,
+                                        src_slot + 1, W + dir, dst_flag_idx) != 0) {
+                return -1;
+              }
+              ag_fwd[dir][s]++;
+              posted = 1;
+            }
+          }
         }
       }
     }
-    if (pending == 0) {
-      break;
+
+    // 2. RS step s: once the kernel marks RS step s chunk c_idx ready, send CW and CCW 1-hop.
+    if (do_rs && !(credit & CREDIT_RS)) {
+      for (int s = 0; s < W - 1; s++) {
+        uint32_t c_idx = rs_sent[s];
+        if (c_idx < chunks) {
+          uint32_t r_word = (uint32_t)s * chunks + c_idx;
+          if (__atomic_load_n(&ctrl[CTRL_READY_RS + r_word], __ATOMIC_ACQUIRE) == seq) {
+            int sh_dir[2] = {(R - 1 - s + 2 * W) % W, (R + 1 + s) % W};
+            for (int dir = 0; dir < 2; dir++) {
+              if (post_ring_bidir_chunk(c, seq, dir, sh_dir[dir], total, c_idx, chunk_packs, -1,
+                                        dir * (W - 1) + s, dir, r_word) != 0) {
+                return -1;
+              }
+            }
+            rs_sent[s]++;
+            posted = 1;
+          }
+        }
+      }
     }
-    if (ctrl[CTRL_ERROR] != 0) {
-      snprintf(c->err, sizeof(c->err), "two-shot op %u abandoned: kernel timed out at seq %u", seq,
-               ctrl[CTRL_ERROR]);
-      return -1;
+
+    // 3. AG step 0: send own shard R directly 1-hop CW and CCW across all rails.
+    if (do_ag && !(credit & CREDIT_AG) && ag0_sent < chunks &&
+        __atomic_load_n(&ctrl[CTRL_READY_AG + ag0_sent], __ATOMIC_ACQUIRE) == seq) {
+      uint32_t c_idx = ag0_sent;
+      for (int dir = 0; dir < 2; dir++) {
+        if (post_ring_bidir_chunk(c, seq, dir, R, total, c_idx, chunk_packs, -1,
+                                  2 * (W - 1) + dir * (W - 1), W + dir, c_idx) != 0) {
+          return -1;
+        }
+      }
+      ag0_sent++;
+      posted = 1;
     }
-    if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
-      snprintf(c->err, sizeof(c->err), "RoCE proxy stopped releasing two-shot op %u", seq);
-      return -1;
+
+    if (posted) {
+      if ((++post_batch & 3u) == 0u) {
+        if (drain_cqs(c) != 0) {
+          return -1;
+        }
+      }
+      idle = 0;
+      continue;
+    }
+    if (++idle % 64 == 0) {
+      if (drain_all(c) != 0) return -1;
+      uint32_t err_seq = __atomic_load_n(&ctrl[CTRL_ERROR], __ATOMIC_ACQUIRE);
+      if (err_seq != 0) {
+        snprintf(c->err, sizeof(c->err), "ring_bidir op %u abandoned: kernel timed out at seq %u",
+                 seq, err_seq);
+        return -1;
+      }
+      if (!atomic_load_explicit(&c->running, memory_order_relaxed)) {
+        snprintf(c->err, sizeof(c->err), "RoCE proxy stopped inside ring_bidir op %u", seq);
+        return -1;
+      }
     }
   }
-  __atomic_store_n(&ctrl[CTRL_PIPE_DONE], seq, __ATOMIC_RELEASE);
-  return 0;
+  return pipe_op_release(c, seq, "ring_bidir");
 }
 
 // Run variable-length all-gather op seq: post each chunk of our contribution, from our row of
@@ -1838,21 +2118,21 @@ static void* proxy_main(void* arg) {
         rc = post_ring2_step(c, s, nbytes, 0);
       } else if (kind == KIND_RING2_STEP2) {
         rc = post_ring2_step(c, s, nbytes, 1);
-      } else if (kind == KIND_TWOSHOT || kind == KIND_REDUCE_SCATTER ||
-                 kind == KIND_GATHER_SHARDS) {
-        uint32_t phases = kind == KIND_TWOSHOT          ? (PIPE_PHASE_RS | PIPE_PHASE_AG)
-                          : kind == KIND_REDUCE_SCATTER ? PIPE_PHASE_RS
-                                                        : PIPE_PHASE_AG;
+      } else if (kind == KIND_VARLEN) {
+        rc = run_varlen_op(c, s, nbytes, ctrl[CTRL_SLOT_CHUNK_PACKS + slot],
+                           ctrl[CTRL_SLOT_CHUNKS + slot]);
+      } else if (kind_phases(kind) != 0) {
+        uint32_t phases = kind_phases(kind);
         // Every rank runs the same op sequence, so all of them post and await the same credits.
         uint32_t credit = credit_phases(c->last_kind, kind);
         rc = credit != 0 ? post_credits(c, s) : 0;
         if (rc == 0) {
-          rc = run_pipe_op(c, s, nbytes, ctrl[CTRL_SLOT_CHUNK_PACKS + slot],
-                           ctrl[CTRL_SLOT_CHUNKS + slot], phases, credit);
+          uint32_t chunk_packs = ctrl[CTRL_SLOT_CHUNK_PACKS + slot];
+          uint32_t chunks = ctrl[CTRL_SLOT_CHUNKS + slot];
+          rc = kind_1hop(kind)
+                   ? run_ring_bidir_op(c, s, nbytes, chunk_packs, chunks, phases, credit)
+                   : run_pipe_op(c, s, nbytes, chunk_packs, chunks, phases, credit);
         }
-      } else if (kind == KIND_VARLEN) {
-        rc = run_varlen_op(c, s, nbytes, ctrl[CTRL_SLOT_CHUNK_PACKS + slot],
-                           ctrl[CTRL_SLOT_CHUNKS + slot]);
       } else {
         snprintf(c->err, sizeof(c->err), "unknown op kind %u at seq %u", kind, s);
         rc = -1;

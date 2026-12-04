@@ -311,6 +311,18 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
+    match value.get_item("async_transfers") {
+        Ok(channels) if !channels.is_none() => {
+            if channels.try_iter()?.next().is_some() {
+                return Err(PyValueError::new_err(
+                    "async transfer channels require native core serving (export a core and serve with flare run)",
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
+        Err(error) => return Err(error),
+    }
     Ok(ExecutionManifest {
         collectives: None,
         engram: crate::embedding_tables::binding(value)?,
@@ -665,6 +677,7 @@ fn flare_heliopause(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeServer>()?;
     module.add_function(wrap_pyfunction!(current_context, module)?)?;
     module.add_function(wrap_pyfunction!(memory_inventory, module)?)?;
+    module.add_function(wrap_pyfunction!(roce_devices, module)?)?;
     module.add_function(wrap_pyfunction!(roce_gid_index, module)?)?;
     module.add_function(wrap_pyfunction!(serve_tensor_parallel_rank, module)?)?;
     #[cfg(target_os = "linux")]
@@ -689,14 +702,36 @@ fn memory_inventory(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> 
     Ok(result)
 }
 
-/// This host's RoCE GID index by the rule native serving uses: 3 when every active device has a
-/// RoCEv2 IPv4 GID there, otherwise the lowest index at which one does.
+/// The first selected RoCE device's GID index by the rule native serving uses: each active device
+/// prefers index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest RoCEv2 IPv4 GID
+/// index. Prefer `roce_devices` when HCAs on the host may have distinct GID indices.
 #[pyfunction]
 fn roce_gid_index() -> PyResult<u32> {
     #[cfg(target_os = "linux")]
     {
         crate::execution::roce_fabric::discover()
-            .map(|fabric| fabric.gid_index)
+            .map(|fabric| fabric.gid_index())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+}
+
+/// This host's discovered RoCE devices and their per-device RoCEv2 IPv4 GID indices, in the same
+/// name-sorted order as native serving discovery.
+#[pyfunction]
+fn roce_devices() -> PyResult<Vec<(String, u32)>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::execution::roce_fabric::discover()
+            .map(|fabric| {
+                fabric
+                    .endpoints
+                    .into_iter()
+                    .zip(fabric.gid_indices)
+                    .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
+                    .collect()
+            })
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
     #[cfg(not(target_os = "linux"))]

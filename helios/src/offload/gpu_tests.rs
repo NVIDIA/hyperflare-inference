@@ -1464,7 +1464,7 @@ mod disk_store {
         let layout = Layout::new(&geometry).unwrap();
         let fingerprint = fingerprint(&geometry);
         let page_tokens = rank.page_tokens;
-        assert!(rank.page_capacity >= 400 && rank.row_capacity >= 4);
+        assert!(rank.page_capacity >= 400 && rank.row_capacity >= 5);
 
         const SOURCE: u32 = 100;
         const RESTORED: u32 = 200;
@@ -1475,7 +1475,7 @@ mod disk_store {
         let extra_pages = pages(SOURCE + PAGES..SOURCE + PAGES + EXTRA);
         let (source_slot, child_slot, restored_slot, again_slot) = (
             StateSlotId(1),
-            StateSlotId(0),
+            StateSlotId(4),
             StateSlotId(2),
             StateSlotId(3),
         );

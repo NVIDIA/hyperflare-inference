@@ -44,7 +44,7 @@ explicit = true
 torch = { index = "pytorch-cu132" }
 torchvision = { index = "pytorch-cu132" }
 flare-heliopause = { path = "heliopause" }
-flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", rev = "5a8ceed80ccc58e11a4d49ccc910f52967699c09" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", rev = "1441ce862ffbc9d8550fdda7ad90e97ca04f4b8e" }
 
 [tool.setuptools.packages.find]
 include = ["ignition*"]

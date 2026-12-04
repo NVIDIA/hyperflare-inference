@@ -68,10 +68,15 @@ impl LoadedSession {
             )
         };
         match server {
-            Ok(server) => Ok(ServingSession {
-                server,
-                owner: Mutex::new(owner),
-            }),
+            Ok(server) => {
+                if let Some(model) = owner.value.as_ref() {
+                    server.attach_async_transfers(model.async_transfer_handles());
+                }
+                Ok(ServingSession {
+                    server,
+                    owner: Mutex::new(owner),
+                })
+            }
             Err(failure) => {
                 owner.drained = failure.drained;
                 Err(failure)

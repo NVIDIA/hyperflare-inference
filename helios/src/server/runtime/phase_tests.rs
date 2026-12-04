@@ -250,6 +250,7 @@ impl Fixture {
                 blocked: None,
                 pool_lookup: None,
                 pool_lookup_started: None,
+                pool_lookup_reissued: false,
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
@@ -1738,7 +1739,6 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     assert!(worker.scheduler.request(handle).is_err());
     assert!(!worker.service_store().unwrap());
     assert_eq!(fixture.metrics.cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(worker.prefill_started.capacity(), 0);
     assert_eq!(worker.prefill_rate, flare_selene::INITIAL_PREFILL_RATE);
     let stats = worker.scheduler.stats();
     assert_eq!((stats.cache_hits, stats.reused_tokens), (1, 13));
@@ -2049,6 +2049,7 @@ fn fatal_broadcast_preserves_first_failure_and_reaches_pending_and_ingress() {
 struct FakeStore {
     copies: std::collections::HashSet<crate::cache::PrefixKey>,
     hit: Option<flare_selene::HostHit>,
+    pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
@@ -2066,11 +2067,15 @@ struct FakeStore {
     pooled: bool,
     /// Token counts of the histories `begin_lookup` received.
     begun: Vec<u64>,
+    /// Resident token counts `begin_lookup` received.
+    begun_residents: Vec<u64>,
     reused: Vec<crate::cache::PrefixKey>,
     /// Whether each `lookup_for` call carried a ticket.
     tickets_seen: Vec<bool>,
     /// Tickets released by their request.
     withdrawn: Arc<AtomicUsize>,
+    active_lookups: Arc<AtomicUsize>,
+    max_lookups: Option<usize>,
     exports: Vec<(flare_selene::ExportId, flare_selene::ExportChain)>,
     refused: Vec<(flare_selene::ExportId, flare_selene::ExportRefusal)>,
     reject_export: bool,
@@ -2084,12 +2089,14 @@ struct FakeStore {
         Option<flare_selene::PublishedCheckpoint>,
         usize,
     )>,
+    pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
 }
 
 impl FakeStore {
     fn new(hit: Option<flare_selene::HostHit>) -> Self {
         Self {
             hit,
+            pool_hit: None,
             copies: Default::default(),
             reject_fetch: false,
             store_outcomes: VecDeque::new(),
@@ -2106,9 +2113,12 @@ impl FakeStore {
             drops: Arc::new(AtomicUsize::new(0)),
             pooled: false,
             begun: Vec::new(),
+            begun_residents: Vec::new(),
             reused: Vec::new(),
             tickets_seen: Vec::new(),
             withdrawn: Arc::new(AtomicUsize::new(0)),
+            active_lookups: Arc::new(AtomicUsize::new(0)),
+            max_lookups: None,
             exports: Vec::new(),
             refused: Vec::new(),
             reject_export: false,
@@ -2116,6 +2126,7 @@ impl FakeStore {
             pending_tickets: false,
             refused_lookups: 0,
             evicted: Vec::new(),
+            pool_candidates: Vec::new(),
         }
     }
 }
@@ -2130,22 +2141,33 @@ impl flare_selene::HostStore for FakeStore {
     fn begin_lookup(
         &mut self,
         history: &dyn flare_selene::History,
+        resident: u64,
     ) -> Option<flare_selene::pool::LookupTicket> {
         self.begun.push(history.token_count());
+        self.begun_residents.push(resident);
         if self.refused_lookups != 0 {
             self.refused_lookups -= 1;
             return Some(flare_selene::pool::LookupTicket::none());
         }
+        if let Some(max) = self.max_lookups
+            && self.active_lookups.load(Ordering::Relaxed) >= max
+        {
+            return Some(flare_selene::pool::LookupTicket::none());
+        }
+        self.active_lookups.fetch_add(1, Ordering::Relaxed);
+        let active = self.active_lookups.clone();
         let withdrawn = self.withdrawn.clone();
-        Some(flare_selene::pool::LookupTicket::watched(
+        Some(flare_selene::pool::LookupTicket::watched_at(
             if self.pending_tickets {
                 flare_selene::pool::LookupState::Pending
             } else {
                 flare_selene::pool::LookupState::Ready(Arc::new(flare_selene::pool::Answer {
-                    candidates: vec![],
+                    candidates: self.pool_candidates.clone(),
                 }))
             },
+            resident,
             move || {
+                active.fetch_sub(1, Ordering::Relaxed);
                 withdrawn.fetch_add(1, Ordering::Relaxed);
             },
         ))
@@ -2158,6 +2180,16 @@ impl flare_selene::HostStore for FakeStore {
         before: u64,
     ) -> Option<flare_selene::HostHit> {
         self.tickets_seen.push(ticket.is_some());
+        if ticket.is_some()
+            && let Some(hit) = self.pool_hit.clone().filter(|hit| {
+                history.key_at(hit.consumed_tokens) == Some(hit.key)
+                    && hit.consumed_tokens > resident
+                    && hit.consumed_tokens <= history.token_count()
+                    && hit.consumed_tokens < before
+            })
+        {
+            return Some(hit);
+        }
         self.lookup(history, resident, before)
     }
     fn export_pinned(
@@ -2363,6 +2395,69 @@ fn shutdown_retains_the_store_when_its_drain_panics() {
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn early_startup_close_store_preserves_drain_and_slab_retention_contract() {
+    // 1. Clean drain closes and drops the pre-opened store.
+    let store = FakeStore::new(None);
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: Some(Error::from("executor startup failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor startup failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+    // 2. Store drain error marks shutdown undrained and retains the store.
+    let mut store = FakeStore::new(None);
+    store.close_error = Some("offload thread stuck".into());
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: Some(Error::from("executor startup failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(!shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor startup failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    // 3. Undrained executor skips store.close() and retains the store.
+    let store = FakeStore::new(None);
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: false,
+        error: Some(Error::from("executor drain failed")),
+    };
+    close_store(Some(Box::new(store)), &mut shutdown);
+    assert!(!shutdown.drained);
+    assert_eq!(shutdown.error.unwrap().to_string(), "executor drain failed");
+    assert_eq!(close_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    // 4. Panic inside store.close() leaves drained=false and retains the store.
+    let mut store = FakeStore::new(None);
+    store.close_panics = true;
+    let close_calls = store.close_calls.clone();
+    let drops = store.drops.clone();
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: None,
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        close_store(Some(Box::new(store)), &mut shutdown);
+    }));
+    assert!(result.is_err());
+    assert!(!shutdown.drained);
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+}
+
 /// A store that cannot account for its transfers stops the worker, so ids and
 /// pins held by those transfers are never reused or released.
 #[test]
@@ -2393,6 +2488,7 @@ fn host_hit(history: &crate::cache::PrefixHistory, consumed: u64) -> flare_selen
         pages: (consumed / 64) as usize,
         bytes: 1 << 20,
         tier: flare_selene::Tier::Dram,
+        pooled: false,
         estimated_seconds: 0.0,
         chain: flare_selene::index::Match {
             key,
@@ -2409,6 +2505,98 @@ fn fake_store<'w>(worker: &'w mut Worker<'_>) -> &'w mut FakeStore {
     let store = worker.store.as_mut().unwrap().as_mut() as *mut dyn flare_selene::HostStore;
     // SAFETY: The worker holds the only store and it was constructed as a FakeStore.
     unsafe { &mut *(store as *mut FakeStore) }
+}
+
+fn set_measured_prefill_ns(fixture: &Fixture, worker: &mut Worker<'_>, nanos: u64) {
+    let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if graph.kind.is_prefill() { nanos } else { 1000 };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+}
+
+fn incoming_with_hit(
+    fixture: &Fixture,
+    tokens: Vec<u32>,
+    max_new_tokens: u32,
+    consumed: u64,
+) -> (Incoming, Generation, flare_selene::HostHit) {
+    let (incoming, generation) = fixture.incoming(tokens, max_new_tokens);
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&incoming.prompt.tokens, &[]).unwrap();
+    let hit = host_hit(&history, consumed);
+    (incoming, generation, hit)
+}
+
+fn pool_dram_candidate(key: crate::cache::PrefixKey) -> flare_selene::pool::PoolCandidate {
+    flare_selene::pool::PoolCandidate {
+        plan: flare_selene::plan::Candidate {
+            level: flare_selene::levels::Level::HostDram,
+            source: flare_selene::plan::SourceId(1),
+            key,
+            begin_tokens: 0,
+            skip_pages: 0,
+            nodes: vec![flare_selene::plan::ChainNode { key, tail_pages: 0 }],
+        },
+        source: flare_selene::pool::SourceRef {
+            instance: vec![1],
+            session_incarnation: 1,
+        },
+        tier: flare_selene::Tier::Dram,
+    }
+}
+
+fn observe_row_samples(worker: &mut Worker<'_>, source: RowRestoreSource, samples: &[f64]) {
+    for &seconds in samples {
+        worker.row_restore_latency.observe(source, seconds);
+    }
+}
+
+fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
+    let handle = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt,
+            message_boundaries: vec![],
+            preserve_message_anchor: false,
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: true,
+        })
+        .unwrap();
+    worker.scheduler.cancel(handle).unwrap();
+}
+
+fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, ns: u64) {
+    let mut gpu_ns = [None; 16];
+    gpu_ns[0] = Some(ns);
+    worker.scheduler.observe_execution(
+        &crate::scheduler::ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: RequestHandle {
+                    slot: 0,
+                    generation: 1,
+                },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        },
+        crate::execution::ExecutionTiming {
+            gpu_ns,
+            wall_ns: ns,
+            queued: false,
+            readiness: None,
+        },
+    );
 }
 
 #[test]
@@ -2547,12 +2735,11 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
 fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let expected_key = hit.key;
     sender.send(vec![incoming]).unwrap();
     let mut worker = fixture.worker(receiver);
-    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 70))))));
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let live = worker.scheduler.request(handle).unwrap();
@@ -2601,7 +2788,7 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
         ),
         (restored, 1, 1)
     );
-    assert_eq!(publication.key, history.key_at(70).unwrap());
+    assert_eq!(publication.key, expected_key);
     assert_eq!(pins(&worker, restored), 1);
     assert_eq!(fake_store(&mut worker).stored.len(), 1);
     advance(&mut worker, GraphKind::Restore, 1, None);
@@ -2617,16 +2804,14 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
 fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     sender.send(vec![incoming]).unwrap();
     let mut worker = fixture.worker(receiver);
     worker
         .scheduler
         .share_snapshot_pages(&vec![0..16; 16])
         .unwrap();
-    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 70))))));
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     assert_eq!(
@@ -2644,6 +2829,7 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
         let fixture = Fixture::new();
         let (sender, receiver) = mpsc::channel();
         let mut worker = fixture.worker(receiver);
+        set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
         // Every snapshot row aliases pages reserved by the running request.
         worker
             .scheduler
@@ -2652,15 +2838,12 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
         let (running, running_generation) = fixture.incoming(vec![7; 70], 4);
         sender.send(vec![running]).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let (requests, _generations): (Vec<_>, Vec<_>) =
-            (0..2).map(|_| fixture.incoming(vec![0; 70], 4)).unzip();
-        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-        history.append(&requests[0].prompt.tokens, &[]).unwrap();
-        let mut store = FakeStore::new(Some(host_hit(&history, 70)));
+        let (req0, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+        let (req1, _g1) = fixture.incoming(vec![0; 70], 4);
+        let mut store = FakeStore::new(Some(hit));
         store.pooled = pooled;
         worker.attach_store(Some(Box::new(store)));
-        worker.prefill_rate = 1.0;
-        sender.send(requests).unwrap();
+        sender.send(vec![req0, req1]).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
@@ -2702,6 +2885,7 @@ fn host_restore_wait_expires_without_a_resource_change() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     worker
         .scheduler
         .share_snapshot_pages(&vec![0..2; 16])
@@ -2709,11 +2893,8 @@ fn host_restore_wait_expires_without_a_resource_change() {
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
     sender.send(vec![running]).unwrap();
     let _ = worker.admit().unwrap();
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
-    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 70))))));
-    worker.prefill_rate = 1.0;
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     sender.send(vec![incoming]).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
@@ -2739,6 +2920,7 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     worker
         .scheduler
         .share_snapshot_pages(&vec![0..2; 16])
@@ -2746,15 +2928,12 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
     sender.send(vec![running]).unwrap();
     let _ = worker.admit().unwrap();
-    let (waiting, waiting_generation) = fixture.incoming(vec![0; 70], 4);
+    let (waiting, waiting_generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let (unrelated, _unrelated_generation) = fixture.incoming(vec![1; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&waiting.prompt.tokens, &[]).unwrap();
-    let mut store = FakeStore::new(Some(host_hit(&history, 70)));
+    let mut store = FakeStore::new(Some(hit));
     store.pooled = true;
     let withdrawn = store.withdrawn.clone();
     worker.attach_store(Some(Box::new(store)));
-    worker.prefill_rate = 1.0;
     sender.send(vec![waiting, unrelated]).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
@@ -2774,14 +2953,12 @@ fn host_restore_wait_expires_once_when_recomputation_also_needs_capacity() {
     fixture.config.limits.pages = 3;
     let (sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
     sender.send(vec![running]).unwrap();
     let _ = worker.admit().unwrap();
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
-    worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 70))))));
-    worker.prefill_rate = 1.0;
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     sender.send(vec![incoming]).unwrap();
     let _ = worker.admit().unwrap();
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
@@ -2803,11 +2980,9 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
         fixture.config.limits.snapshots = 1;
         let (sender, receiver) = mpsc::channel();
         let mut worker = fixture.worker(receiver);
-        let (first, first_generation) = fixture.incoming(vec![1; 70], 4);
-        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-        history.append(&first.prompt.tokens, &[]).unwrap();
-        worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 70))))));
-        worker.prefill_rate = 1.0;
+        let (first, first_generation, first_hit) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+        worker.attach_store(Some(Box::new(FakeStore::new(Some(first_hit)))));
+        set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
         sender.send(vec![first]).unwrap();
         let _ = worker.admit().unwrap();
         let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
@@ -2816,10 +2991,8 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
         assert_eq!(worker.scheduler.stats().active_requests, 0);
         assert_eq!(worker.scheduler.free_snapshot_count(), 0);
 
-        let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-        history.append(&incoming.prompt.tokens, &[]).unwrap();
-        fake_store(&mut worker).hit = Some(host_hit(&history, 70));
+        let (incoming, _generation, second_hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+        fake_store(&mut worker).hit = Some(second_hit);
         sender.send(vec![incoming]).unwrap();
         let _ = worker.admit().unwrap();
         assert_eq!(worker.pending.len(), 1);
@@ -2857,11 +3030,9 @@ fn host_restore_waits_for_a_copyout_pin_without_live_requests() {
     worker.service_store().unwrap();
     assert_eq!(pins(&worker, id), 1);
     assert_eq!(worker.scheduler.stats().active_requests, 0);
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
-    fake_store(&mut worker).hit = Some(host_hit(&history, 70));
-    worker.prefill_rate = 1.0;
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    fake_store(&mut worker).hit = Some(hit);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     sender.send(vec![incoming]).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
@@ -2879,12 +3050,10 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
     for reject_at_fetch in [false, true] {
         let fixture = Fixture::new();
         let (sender, receiver) = mpsc::channel();
-        let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-        let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-        history.append(&incoming.prompt.tokens, &[]).unwrap();
+        let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         sender.send(vec![incoming]).unwrap();
         let mut worker = fixture.worker(receiver);
-        let mut store = FakeStore::new(Some(host_hit(&history, 70)));
+        let mut store = FakeStore::new(Some(hit));
         store.reject_fetch = reject_at_fetch;
         worker.attach_store(Some(Box::new(store)));
         let free_pages = worker.scheduler.free_page_count();
@@ -3223,19 +3392,17 @@ fn a_refused_pool_lookup_retries_only_when_admission_is_eligible() {
     let fixture = Fixture::new();
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     worker.scheduler.share_snapshot_pages(&vec![0..2; 16]).unwrap();
     let (running, running_generation) = fixture.incoming(vec![7; 70], 4);
     worker.enqueue(vec![running]);
     let _ = worker.admit().unwrap();
 
-    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
-    history.append(&incoming.prompt.tokens, &[]).unwrap();
-    let mut store = FakeStore::new(Some(host_hit(&history, 70)));
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
     store.pooled = true;
     store.refused_lookups = 2;
     worker.attach_store(Some(Box::new(store)));
-    worker.prefill_rate = 1.0;
     worker.enqueue(vec![incoming]);
     assert_eq!(fake_store(&mut worker).begun, [70]);
 
@@ -3376,12 +3543,136 @@ fn gpu_residency_is_rechecked_using_the_queued_history() {
 }
 
 #[test]
+fn pooled_lookup_passes_resident_tokens_and_bounds_stale_ticket_reissues() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let parent = unpinned_checkpoint(&mut worker, 0, 64);
+    let _leaf = unpinned_checkpoint(&mut worker, 0, 128);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    worker.attach_store(Some(Box::new(store)));
+
+    // Enqueue a prompt extending the 128-token GPU prefix; arrival lookup receives resident=128.
+    let (incoming, _generation) = fixture.incoming(vec![0; 192], 4);
+    worker.enqueue(vec![incoming]);
+    assert_eq!(fake_store(&mut worker).begun_residents, [128]);
+    assert_eq!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().resident(),
+        128
+    );
+    assert!(!worker.pending[0].pool_lookup_reissued);
+
+    // Pin the 64-token parent while admitting a 3-page evictor on a 4-page cache so only
+    // the 128-token leaf is evicted, leaving resident=64.
+    worker.scheduler.pin_checkpoint(parent).unwrap();
+    evict_with_prompt(&mut worker, vec![9; 150]);
+    worker.scheduler.unpin_checkpoint(parent).unwrap();
+
+    // First shrink (128 -> 64): begin_pool_lookup reissues once with resident=64.
+    let mut queued = worker.pending.pop_front().unwrap();
+    begin_pool_lookup(
+        &mut worker.scheduler,
+        worker.store.as_mut().unwrap().as_mut(),
+        &worker.config.contract.core_parameters,
+        &mut queued,
+    );
+    assert!(queued.pool_lookup_reissued);
+    assert_eq!(fake_store(&mut worker).begun_residents, [128, 64]);
+    assert_eq!(queued.pool_lookup.as_ref().unwrap().resident(), 64);
+    assert_eq!(queued.pool_plan.as_ref().unwrap().resident_tokens(), 64);
+
+    // Second shrink (64 -> 0): evict the remaining 64-token parent with a 4-page request.
+    evict_with_prompt(&mut worker, vec![8; 200]);
+
+    // Re-admission must NOT reissue a second time: it drops the stale ticket and proceeds
+    // immediately via local lookup.
+    worker.pending.push_front(queued);
+    let _ = worker.admit().unwrap();
+    assert_eq!(fake_store(&mut worker).begun_residents, [128, 64]);
+    assert_eq!(fake_store(&mut worker).tickets_seen, [false]);
+    assert!(worker.pending.is_empty());
+    assert!(worker.active.iter().flatten().count() == 1);
+}
+
+#[test]
+fn stale_pending_ticket_is_dropped_before_replacement_lookup_in_full_registry() {
+    use flare_selene::pool::{Answer, LookupState};
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let parent = unpinned_checkpoint(&mut worker, 0, 64);
+    let _leaf = unpinned_checkpoint(&mut worker, 0, 128);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    store.max_lookups = Some(1);
+    let active_lookups = store.active_lookups.clone();
+    let withdrawn = store.withdrawn.clone();
+    worker.attach_store(Some(Box::new(store)));
+
+    // Enqueue with resident=128; this fills the 1-slot lookup registry with a Pending ticket.
+    let (incoming, _generation) = fixture.incoming(vec![0; 192], 4);
+    worker.enqueue(vec![incoming]);
+    assert_eq!(fake_store(&mut worker).begun_residents, [128]);
+    assert_eq!(active_lookups.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
+        LookupState::Pending
+    ));
+
+    // Expire the lookup grace window and shrink GPU residency from 128 -> 64.
+    worker.pending[0].pool_lookup_started =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    worker.scheduler.pin_checkpoint(parent).unwrap();
+    evict_with_prompt(&mut worker, vec![9; 150]);
+    worker.scheduler.unpin_checkpoint(parent).unwrap();
+
+    // admit() must drop/cancel the stale pending ticket BEFORE calling begin_lookup(64)
+    // so the 1-slot registry accepts the replacement instead of returning LookupState::None.
+    let _ = worker.admit().unwrap();
+    assert_eq!(withdrawn.load(Ordering::Relaxed), 1);
+    assert_eq!(active_lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(fake_store(&mut worker).begun_residents, [128, 64]);
+    assert_eq!(worker.pending.len(), 1);
+    {
+        let ticket = worker.pending[0].pool_lookup.as_ref().unwrap();
+        assert_eq!(ticket.resident(), 64);
+        assert!(
+            matches!(ticket.state(), LookupState::Pending),
+            "replacement lookup must not be refused by the stale ticket's slot"
+        );
+    }
+    assert!(worker.pending[0].pool_lookup_reissued);
+    assert!(fake_store(&mut worker).tickets_seen.is_empty());
+
+    // Once the replacement answers, the request admits cleanly.
+    worker.pending[0]
+        .pool_lookup
+        .as_ref()
+        .unwrap()
+        .set_state(LookupState::Ready(Arc::new(Answer {
+            candidates: vec![],
+        })));
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(fake_store(&mut worker).tickets_seen, [true]);
+}
+
+#[test]
 fn late_pool_replies_retry_all_capacity_blocked_requests() {
     use flare_selene::pool::{Answer, LookupState};
     let mut fixture = Fixture::new();
     fixture.config.limits.pages = 3;
     let (_sender, receiver) = mpsc::channel();
     let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     let (first, _first_generation) = fixture.incoming(vec![0; 70], 4);
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&first.prompt.tokens, &[]).unwrap();
@@ -5766,6 +6057,10 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
         history.append(&incoming.prompt.tokens, &[]).unwrap();
         sender.send(vec![incoming]).unwrap();
         let mut worker = fixture.worker(receiver);
+        // Observe a fill-proportional prefill slope so partial-chunk prefix hits save positive work.
+        for (work, ns) in [(16, 500_000), (64, 2_000_000), (64, 2_000_000)] {
+            observe_prefill(&mut worker, 64, work, 0, ns);
+        }
         if expected == 0 {
             let occupied = worker
                 .scheduler
@@ -9007,5 +9302,1067 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {body}");
         assert_envelope(path, &body, "request_too_large", "request_too_large");
         assert!(receiver.try_recv().is_err(), "{path}");
+    }
+}
+
+#[test]
+fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 10 ms per 64-token chunk => 70-token prompt takes 20 ms (worth_restore threshold = 10 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+    // Poison the wall-clock EMA to 0.5 tok/s (which would falsely estimate 140 seconds!).
+    worker.prefill_rate = 0.5;
+
+    let (rejected_incoming, _g1, mut expensive_hit) =
+        incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    expensive_hit.estimated_seconds = 0.015; // 15 ms >= 10 ms threshold
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(expensive_hit)))));
+    sender.send(vec![rejected_incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(
+        fake_store(&mut worker).fetched.is_empty(),
+        "poisoned EMA must not falsely admit a 15 ms restore against a 20 ms prefill"
+    );
+    let active0 = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        active0.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+    assert_eq!(
+        worker.scheduler.request(active0.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+
+    // A 5 ms restore (< 10 ms threshold) IS admitted.
+    let (admitted_incoming, _g2, mut cheap_hit) = incoming_with_hit(&fixture, vec![2; 70], 4, 70);
+    cheap_hit.estimated_seconds = 0.005;
+    fake_store(&mut worker).hit = Some(cheap_hit);
+    sender.send(vec![admitted_incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let active1 = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active1.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+}
+
+#[test]
+fn host_restore_same_chunk_zero_delta_is_rejected_without_ema_fallback() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 10_000_000);
+    worker.prefill_rate = 1.0;
+
+    // 100-token prompt with flat 64-token chunks: both [0..100) and [18..100) take 2 chunks -> 0 ns saved.
+    let (incoming, _gen, mut zero_savings_hit) = incoming_with_hit(&fixture, vec![3; 100], 4, 18);
+    zero_savings_hit.estimated_seconds = 0.0;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(zero_savings_hit)))));
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+}
+
+#[test]
+fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        4,
+    );
+    assert_eq!(
+        worker
+            .scheduler
+            .estimate_prefill_delta_ns(70, 0, 70, false, &[], &[]),
+        None
+    );
+    // Cold fallback uses worker.prefill_rate (8000 tok/s => 70 / 8000 = 8.75 ms, half = 4.375 ms).
+    let (incoming1, _g1, mut slow_hit) = incoming_with_hit(&fixture, vec![4; 70], 4, 70);
+    slow_hit.estimated_seconds = 0.010;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(slow_hit)))));
+    sender.send(vec![incoming1]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+
+    let (incoming2, _g2, mut fast_hit) = incoming_with_hit(&fixture, vec![5; 70], 4, 70);
+    fast_hit.estimated_seconds = 0.002;
+    fake_store(&mut worker).hit = Some(fast_hit);
+    sender.send(vec![incoming2]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+}
+
+#[test]
+fn host_restore_bounded_wait_uses_same_scheduler_prefill_delta_as_fetch_gating() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker
+        .scheduler
+        .share_snapshot_pages(&vec![0..2; 16])
+        .unwrap();
+    // 100 ms per 64-token chunk => 70 tokens saves 200 ms (half = 100 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 100_000_000);
+    // Poison EMA to 0.001 tok/s (would produce a 35,000-second wait deadline if used!).
+    worker.prefill_rate = 0.001;
+
+    let (running, _running_gen) = fixture.incoming(vec![7; 70], 4);
+    sender.send(vec![running]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let (waiting, _waiting_gen, mut hit) = incoming_with_hit(&fixture, vec![8; 70], 4, 70);
+    hit.estimated_seconds = 0.050; // 50 ms transfer => remaining wait budget = 50 ms
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+    sender.send(vec![waiting]).unwrap();
+    let before = std::time::Instant::now();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    let retry_at = worker.pending[0]
+        .restore_wait
+        .retry_at
+        .expect("bounded wait must be armed");
+    let wait_budget = retry_at.saturating_duration_since(before);
+    assert!(
+        wait_budget <= std::time::Duration::from_millis(100),
+        "bounded wait {wait_budget:?} must reflect 50 ms scheduler delta budget, not poisoned EMA"
+    );
+}
+
+#[test]
+fn row_only_restore_latency_is_measured_separately_from_bulk_page_transfers() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 40 ms per 64-token chunk => threshold = 20 ms for a 1-chunk (32-token) full-prompt hit.
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    // Failed row-only restores do not record a latency sample.
+    let local_dram = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Dram,
+    };
+    let dummy_key = crate::cache::PrefixKey {
+        consumed_tokens: 32,
+        digest: [9; 16],
+    };
+    worker.row_restore_latency.start(dummy_key, local_dram);
+    worker.row_restore_latency.finish(&dummy_key, false);
+    assert_eq!(worker.row_restore_latency.estimate_seconds(local_dram), 0.0);
+
+    // Record 3 row-only restore samples (median = 50 ms) separately from bulk bandwidth.
+    observe_row_samples(&mut worker, local_dram, &[0.045, 0.055, 0.050]);
+    assert!(worker.row_restore_latency.estimate_seconds(local_dram) >= 0.045);
+
+    // Failed row-only restores must NOT reset the decay clock of an aged median.
+    if let Some((_, last)) = worker
+        .row_restore_latency
+        .buckets
+        .get_mut(&local_dram)
+        .and_then(|bucket| bucket.last_median.as_mut())
+    {
+        *last = std::time::Instant::now() - std::time::Duration::from_secs(30);
+    }
+    let decayed_before = worker.row_restore_latency.estimate_seconds(local_dram);
+    assert!(
+        decayed_before < 0.010,
+        "30s aged 50ms median should decay below 10ms, got {decayed_before}"
+    );
+    worker.row_restore_latency.start(dummy_key, local_dram);
+    // While in flight, estimate holds the undecayed median.
+    assert!(worker.row_restore_latency.estimate_seconds(local_dram) >= 0.045);
+    worker.row_restore_latency.finish(&dummy_key, false);
+    let decayed_after = worker.row_restore_latency.estimate_seconds(local_dram);
+    assert!(
+        decayed_after <= decayed_before,
+        "failed row-only fetch must preserve decay clock ({decayed_after} <= {decayed_before})"
+    );
+
+    // Refresh the median for the admission-gating check below.
+    observe_row_samples(&mut worker, local_dram, &[0.045, 0.055, 0.050]);
+    assert!(worker.row_restore_latency.estimate_seconds(local_dram) >= 0.045);
+
+    // Row-only candidate (pages == 0, consumed == 32) is gated by the 50 ms row-only latency
+    // (>= 20 ms threshold) even though its raw byte/bandwidth estimate is 1 ms.
+    let (row_only_req, _g1, mut row_hit) = incoming_with_hit(&fixture, vec![1; 32], 4, 32);
+    assert_eq!(row_hit.pages, 0);
+    row_hit.estimated_seconds = 0.001;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(row_hit)))));
+    sender.send(vec![row_only_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+
+    // Bulk page restore (pages == 1, consumed == 70 => 80 ms prefill, 40 ms threshold) is
+    // unaffected by row-only latency and uses its bulk transfer estimate (2 ms < 40 ms).
+    let (bulk_req, _g2, mut bulk_hit) = incoming_with_hit(&fixture, vec![2; 70], 4, 70);
+    assert_eq!(bulk_hit.pages, 1);
+    bulk_hit.estimated_seconds = 0.002;
+    fake_store(&mut worker).hit = Some(bulk_hit);
+    sender.send(vec![bulk_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+}
+
+#[test]
+fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 40 ms per 64-token chunk => 20 ms admission threshold for a 32-token full-prompt hit.
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    let local_dram = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Dram,
+    };
+    let local_nvme = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Nvme,
+    };
+    let pool_dram = RowRestoreSource {
+        pooled: true,
+        tier: flare_selene::Tier::Dram,
+    };
+    for source in [local_nvme, pool_dram] {
+        observe_row_samples(&mut worker, source, &[0.050, 0.055, 0.045]);
+        assert!(worker.row_restore_latency.estimate_seconds(source) >= 0.045);
+    }
+    assert_eq!(worker.row_restore_latency.estimate_seconds(local_dram), 0.0);
+
+    // 1. Slow local NVMe row-only hit is gated by the local NVMe latency bucket.
+    let (nvme_req, _g1, mut nvme_hit) = incoming_with_hit(&fixture, vec![1; 32], 4, 32);
+    nvme_hit.tier = flare_selene::Tier::Nvme;
+    nvme_hit.estimated_seconds = 0.001;
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(nvme_hit)))));
+    sender.send(vec![nvme_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+
+    // 2. Slow pool DRAM row-only hit is gated by the pooled DRAM latency bucket.
+    let (pool_req, _g2, mut pool_hit) = incoming_with_hit(&fixture, vec![2; 32], 4, 32);
+    pool_hit.tier = flare_selene::Tier::Dram;
+    pool_hit.pooled = true;
+    pool_hit.estimated_seconds = 0.001;
+    let pool_key = pool_hit.key;
+    let store = fake_store(&mut worker);
+    store.pooled = true;
+    store.pool_candidates = vec![pool_dram_candidate(pool_key)];
+    store.hit = Some(pool_hit);
+    sender.send(vec![pool_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(
+        worker.active[1]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+
+    // 3. Fast local DRAM row-only hit (not in pool) is unaffected and IS admitted.
+    let (dram_req, _g3, mut dram_hit) = incoming_with_hit(&fixture, vec![3; 32], 4, 32);
+    dram_hit.tier = flare_selene::Tier::Dram;
+    dram_hit.estimated_seconds = 0.001;
+    let store = fake_store(&mut worker);
+    store.pool_candidates.clear();
+    store.hit = Some(dram_hit);
+    sender.send(vec![dram_req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let active2 = worker.active[2].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active2.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+}
+
+#[test]
+fn local_dram_hit_with_same_key_in_pool_ticket_charges_local_dram_row_latency() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 40 ms per 64-token chunk => 20 ms admission threshold for a 32-token full-prompt hit.
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    let local_dram = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Dram,
+    };
+    let pool_dram = RowRestoreSource {
+        pooled: true,
+        tier: flare_selene::Tier::Dram,
+    };
+    // Poison pooled DRAM row latency (50 ms >> 20 ms threshold) while local DRAM has no slow samples.
+    observe_row_samples(&mut worker, pool_dram, &[0.050, 0.055, 0.045]);
+    assert!(worker.row_restore_latency.estimate_seconds(pool_dram) >= 0.045);
+    assert_eq!(worker.row_restore_latency.estimate_seconds(local_dram), 0.0);
+
+    let (req, _guard, mut hit) = incoming_with_hit(&fixture, vec![7; 32], 4, 32);
+    assert_eq!(hit.pages, 0);
+    hit.tier = flare_selene::Tier::Dram;
+    // PooledStore::lookup_for selected local DRAM (`pooled: false`) despite the pool lookup ticket
+    // also advertising a candidate with the exact same key.
+    hit.pooled = false;
+    hit.estimated_seconds = 0.001;
+    let key = hit.key;
+
+    let mut fake = FakeStore::new(Some(hit));
+    fake.pooled = true;
+    fake.pool_candidates = vec![pool_dram_candidate(key)];
+    worker.attach_store(Some(Box::new(fake)));
+
+    sender.send(vec![req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(
+        fake_store(&mut worker).fetched.len(),
+        1,
+        "local DRAM hit must not be rejected by slow pooled DRAM row latency"
+    );
+    let active0 = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active0.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+
+    // Verify in-flight tracking and completion charge the local DRAM bucket, not pooled DRAM.
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .in_flight
+            .get(&key)
+            .map(|(source, _)| *source),
+        Some(local_dram)
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&local_dram)
+            .map(|b| b.in_flight),
+        Some(1)
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&pool_dram)
+            .map(|b| b.in_flight),
+        Some(0)
+    );
+    worker.row_restore_latency.finish(&key, true);
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&local_dram)
+            .map(|b| b.count),
+        Some(1)
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&pool_dram)
+            .map(|b| b.count),
+        Some(3)
+    );
+}
+
+#[test]
+fn rejected_slow_pooled_row_hit_falls_back_to_affordable_local_dram_at_same_endpoint() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 40 ms per 64-token chunk => 20 ms admission threshold for a 32-token full-prompt hit.
+    set_measured_prefill_ns(&fixture, &mut worker, 40_000_000);
+
+    let local_dram = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Dram,
+    };
+    let pool_dram = RowRestoreSource {
+        pooled: true,
+        tier: flare_selene::Tier::Dram,
+    };
+    // Poison pooled DRAM row latency (50 ms >> 20 ms threshold) while local DRAM is fast.
+    observe_row_samples(&mut worker, pool_dram, &[0.050, 0.055, 0.045]);
+    assert!(worker.row_restore_latency.estimate_seconds(pool_dram) >= 0.045);
+    assert_eq!(worker.row_restore_latency.estimate_seconds(local_dram), 0.0);
+
+    let (req, _guard, mut local_hit) = incoming_with_hit(&fixture, vec![9; 32], 4, 32);
+    assert_eq!(local_hit.pages, 0);
+    local_hit.tier = flare_selene::Tier::Dram;
+    local_hit.pooled = false;
+    local_hit.estimated_seconds = 0.001;
+    let key = local_hit.key;
+
+    let mut pooled_hit = local_hit.clone();
+    pooled_hit.pooled = true;
+
+    let mut fake = FakeStore::new(Some(local_hit));
+    fake.pooled = true;
+    fake.pool_candidates = vec![pool_dram_candidate(key)];
+    // `lookup_for` returns the slow pooled candidate first, while local `lookup` holds
+    // the affordable local DRAM copy at the exact same endpoint.
+    fake.pool_hit = Some(pooled_hit);
+    worker.attach_store(Some(Box::new(fake)));
+
+    sender.send(vec![req]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let fetched = &fake_store(&mut worker).fetched;
+    assert_eq!(
+        fetched.len(),
+        1,
+        "affordable local DRAM copy at the same endpoint must be admitted after slow pooled row rejection"
+    );
+    assert!(!fetched[0].0.pooled);
+    assert_eq!(fetched[0].0.consumed_tokens, 32);
+    assert_eq!(fetched[0].0.key, key);
+    let active0 = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active0.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .in_flight
+            .get(&key)
+            .map(|(source, _)| *source),
+        Some(local_dram)
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&local_dram)
+            .map(|b| b.in_flight),
+        Some(1)
+    );
+    assert_eq!(
+        worker
+            .row_restore_latency
+            .buckets
+            .get(&pool_dram)
+            .map(|b| b.in_flight),
+        Some(0)
+    );
+
+    // When BOTH the pooled copy and the local copy are slow at the same endpoint,
+    // admission rejects and advances `before` without looping.
+    observe_row_samples(&mut worker, local_dram, &[0.050, 0.055, 0.045]);
+    let (req2, _guard2, mut local_hit2) = incoming_with_hit(&fixture, vec![11; 32], 4, 32);
+    local_hit2.tier = flare_selene::Tier::Dram;
+    local_hit2.pooled = false;
+    local_hit2.estimated_seconds = 0.001;
+    let key2 = local_hit2.key;
+    let mut pooled_hit2 = local_hit2.clone();
+    pooled_hit2.pooled = true;
+    let store = fake_store(&mut worker);
+    store.pool_candidates = vec![pool_dram_candidate(key2)];
+    store.pool_hit = Some(pooled_hit2);
+    store.hit = Some(local_hit2);
+
+    sender.send(vec![req2]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(
+        worker.active[1]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::CostRejected)
+    );
+}
+
+#[test]
+fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_partial_or_multi_lane()
+{
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let initial = worker.prefill_rate;
+    let lane = |slot: u32, tokens: usize| crate::scheduler::ScheduledLane {
+        request: RequestHandle {
+            slot,
+            generation: 1,
+        },
+        start_position: 0,
+        tokens,
+    };
+    let make_step =
+        |kind: GraphKind, token_capacity: usize, lanes: Vec<crate::scheduler::ScheduledLane>| {
+            crate::scheduler::ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: lanes.len().max(1),
+                token_capacity,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes,
+                requires_feedback: true,
+            }
+        };
+    let mut gpu_ns = [None; 16];
+    gpu_ns[0] = Some(10_000_000); // 10 ms
+    let timing = crate::execution::ExecutionTiming {
+        gpu_ns,
+        wall_ns: 10_000_000,
+        queued: false,
+        readiness: None,
+    };
+
+    // Under 50% fill (31 * 2 < 64) must be ignored.
+    worker.observe_prefill_rate(&make_step(GraphKind::Prefill, 64, vec![lane(0, 31)]), 31, timing);
+    assert_eq!(worker.prefill_rate, initial);
+
+    // Multi-lane steps must be ignored even when each lane is >= 50% full.
+    worker.observe_prefill_rate(
+        &make_step(GraphKind::Prefill, 64, vec![lane(0, 32), lane(1, 32)]),
+        64,
+        timing,
+    );
+    assert_eq!(worker.prefill_rate, initial);
+
+    // Non-prefill steps must be ignored.
+    worker.observe_prefill_rate(&make_step(GraphKind::Decode, 1, vec![lane(0, 1)]), 1, timing);
+    assert_eq!(worker.prefill_rate, initial);
+
+    // Single-lane pure prefill at exactly 50% fill (32 / 64) updates the EMA.
+    worker.observe_prefill_rate(&make_step(GraphKind::Prefill, 64, vec![lane(0, 32)]), 32, timing);
+    let expected_first = 0.8 * initial + 0.2 * 3_200.0;
+    assert!(
+        (worker.prefill_rate - expected_first).abs() < 1e-6,
+        "expected {expected_first}, got {}",
+        worker.prefill_rate
+    );
+
+    // Single-lane terminal prefill at 100% fill (64 / 64) also updates the EMA.
+    worker.observe_prefill_rate(
+        &make_step(GraphKind::TerminalPrefill, 64, vec![lane(0, 64)]),
+        64,
+        timing,
+    );
+    let expected_second = 0.8 * expected_first + 0.2 * 6_400.0;
+    assert!(
+        (worker.prefill_rate - expected_second).abs() < 1e-6,
+        "expected {expected_second}, got {}",
+        worker.prefill_rate
+    );
+}
+
+#[test]
+fn row_restore_latency_recovers_on_first_fast_probe_after_single_slow_spike() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let local_dram = RowRestoreSource {
+        pooled: false,
+        tier: flare_selene::Tier::Dram,
+    };
+
+    // Single 500 ms spike (count == 1).
+    worker.row_restore_latency.observe(local_dram, 0.500);
+    assert!(worker.row_restore_latency.estimate_seconds(local_dram) >= 0.45);
+
+    // Age last_median by 60 s so the estimate decays well below threshold.
+    worker
+        .row_restore_latency
+        .buckets
+        .get_mut(&local_dram)
+        .unwrap()
+        .last_median
+        .as_mut()
+        .unwrap()
+        .1 = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    assert!(worker.row_restore_latency.estimate_seconds(local_dram) < 0.010);
+
+    // Fast 2 ms recovery probe (count == 2): lower median must drop to ~2 ms, NOT jump back to 500 ms.
+    worker.row_restore_latency.observe(local_dram, 0.002);
+    let estimate = worker.row_restore_latency.estimate_seconds(local_dram);
+    assert!(
+        estimate <= 0.0025,
+        "fast recovery probe must clear single slow spike (got {estimate:.6}s)"
+    );
+}
+
+#[test]
+fn full_gpu_hit_evicted_while_queued_issues_pool_lookup_on_next_admission() {
+    use flare_selene::pool::{Answer, LookupState};
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let _checkpoint = unpinned_checkpoint(&mut worker, 0, 70);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+
+    // Enqueue a prompt that starts as a full GPU hit: arrival skips pool lookup.
+    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
+    worker.enqueue(vec![incoming]);
+    assert!(fake_store(&mut worker).begun.is_empty());
+    assert!(worker.pending[0].pool_lookup.is_none());
+    assert_eq!(
+        worker.pending[0]
+            .pool_plan
+            .as_ref()
+            .unwrap()
+            .resident_tokens(),
+        70
+    );
+
+    // While the request is queued, evict its GPU checkpoint.
+    evict_with_prompt(&mut worker, vec![9; 200]);
+
+    // Next admission attempt must refresh pool_plan, issue a pool lookup from resident=0,
+    // and hold the request while the lookup ticket is pending.
+    let _ = worker.admit().unwrap();
+    assert_eq!(fake_store(&mut worker).begun, [70]);
+    assert_eq!(fake_store(&mut worker).begun_residents, [0]);
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(
+        worker.pending[0]
+            .pool_plan
+            .as_ref()
+            .unwrap()
+            .resident_tokens(),
+        0
+    );
+    assert!(matches!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
+        LookupState::Pending
+    ));
+    assert!(fake_store(&mut worker).tickets_seen.is_empty());
+
+    // Once the pool lookup answers, admission completes with the pool ticket.
+    worker.pending[0]
+        .pool_lookup
+        .as_ref()
+        .unwrap()
+        .set_state(LookupState::Ready(Arc::new(Answer {
+            candidates: vec![],
+        })));
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(fake_store(&mut worker).tickets_seen, [true]);
+}
+
+fn enable_vlm_image_tokens(
+    config: &mut ModelConfig,
+    feature_token: u32,
+    span: Option<crate::model::contract::ImageSpan>,
+) {
+    config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+    };
+    config.contract.frontend.image_preparation =
+        Some(crate::model::contract::ImagePreparationKind::Qwen);
+    config.contract.frontend.image_layout = Some(crate::model::contract::ImageLayoutKind::Qwen);
+    config.contract.frontend.image_tokens = Some(crate::model::contract::ImageTokenLayout {
+        feature_token,
+        span,
+    });
+}
+
+#[test]
+fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
+    let feature_token = 18u32;
+    let prompt_data = |n: usize| PromptData {
+        positions: (0..n).map(|p| [p as i64; 3]).collect(),
+        vision_token_indices: vec![-1; n],
+        spans: vec![],
+    };
+
+    // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
+    // eviction, plus a second park/readmit round preserving the original prompt boundary).
+    for evict_checkpoint in [false, true] {
+        let mut fixture = Fixture::new();
+        enable_vlm_image_tokens(&mut fixture.config, feature_token, None);
+        fixture.config.prepared_sequence_tokens = 4096;
+        fixture.config.limits.max_sequence_tokens = 4096;
+        fixture.config.limits.pages = 6;
+        fixture.config.limits.max_active = 2;
+        let page_tokens = crate::model::scheduler_capabilities(&fixture.config).page_tokens;
+        let budget = (page_tokens * 4) as u32;
+        let (sender, receiver) = mpsc::channel();
+        let (first, mut first_generation) = fixture.incoming_for(vec![0; 60], budget, prompt_data(60));
+        let (second, mut second_generation) =
+            fixture.incoming_for(vec![2; 60], budget, prompt_data(60));
+        sender.send(vec![first, second]).unwrap();
+        let mut worker = fixture.worker_for(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let mut sequence = 0;
+        while worker.parked.is_empty() {
+            sequence += 1;
+            assert!(sequence < (page_tokens * 8) as u64, "no request was parked");
+            let step = worker.plan().unwrap().0.expect("page pressure must make progress");
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+            let sample = match step.kind {
+                GraphKind::Decode | GraphKind::Resume => Some(feature_token),
+                GraphKind::Prefill => {
+                    let lane = &step.lanes[0];
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    (lane.start_position as usize + lane.tokens == live.prompt_tokens)
+                        .then_some(feature_token)
+                }
+                _ => None,
+            };
+            let frame = completion(&worker, &step, sequence, sample);
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+            let _ = budget_events(&mut first_generation);
+            let _ = budget_events(&mut second_generation);
+        }
+        let (parked_in, parked_state) = worker.parked.front().unwrap();
+        assert_eq!(parked_state.carried.prompt_tokens, Some(60));
+        assert!(parked_in.prompt.tokens[60..].contains(&feature_token));
+        assert!(parked_in.prompt.data.vision_token_indices[60..].iter().all(|&i| i == -1));
+
+        let running = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|active| active.request)
+            .collect::<Vec<_>>();
+        worker.retire(&running).unwrap();
+        if evict_checkpoint {
+            let pressure = worker
+                .scheduler
+                .admit(RequestSpec {
+                    prompt: vec![3; page_tokens * 5],
+                    max_new_tokens: 1,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                    message_boundaries: vec![],
+                    conditioning: vec![],
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                })
+                .unwrap();
+            worker.scheduler.cancel(pressure).unwrap();
+        }
+        // Readmission succeeds without killing the worker thread.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.parked.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        let resumed_slot = worker
+            .active
+            .iter()
+            .position(Option::is_some)
+            .unwrap();
+        // Drive prefill/restore and one decode step emitting feature_token again, then pack and verify.
+        let mut saw_prefill = false;
+        let mut decoded_after_readmit = false;
+        for _ in 0..16 {
+            let Some(step) = worker.plan().unwrap().0 else {
+                break;
+            };
+            sequence += 1;
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+            if step.kind == GraphKind::Prefill {
+                saw_prefill = true;
+                let uploads = crate::model::Inputs::uploads(worker.inputs.as_ref().unwrap());
+                let indices = uploads
+                    .iter()
+                    .find(|upload| upload.buffer == "vision_token_indices")
+                    .unwrap()
+                    .bytes;
+                assert!(
+                    indices
+                        .chunks_exact(4)
+                        .all(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()) == -1),
+                    "decoded feature_token continuation must pack -1 vision_token_indices"
+                );
+            }
+            let sample = match step.kind {
+                GraphKind::Decode | GraphKind::Resume => {
+                    decoded_after_readmit = true;
+                    Some(feature_token)
+                }
+                GraphKind::Prefill => {
+                    let lane = &step.lanes[0];
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    (lane.start_position as usize + lane.tokens == live.prompt_tokens)
+                        .then_some(feature_token)
+                }
+                _ => None,
+            };
+            let frame = completion(&worker, &step, sequence, sample);
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+            if decoded_after_readmit {
+                break;
+            }
+        }
+        assert!(saw_prefill, "evict_checkpoint={evict_checkpoint}");
+        assert!(decoded_after_readmit, "evict_checkpoint={evict_checkpoint}");
+
+        // Trigger a second park (via non-terminal park_with_tokens, as grammar transition does)
+        // and verify carried.prompt_tokens remains anchored at the original 60 prompt tokens.
+        let live = worker
+            .scheduler
+            .request(worker.active[resumed_slot].as_ref().unwrap().request)
+            .unwrap();
+        let tokens = live.tokens().to_vec();
+        let generated = live.generated_tokens;
+        let remaining = worker.active[resumed_slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .prompt
+            .max_new_tokens
+            .saturating_sub(generated)
+            .max(1);
+        worker
+            .park_with_tokens(resumed_slot, tokens, generated, remaining, false, None, false)
+            .unwrap();
+        assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(60));
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+    }
+
+    // 2. thinking_token_budget park + readmit after decoding feature_token.
+    let mut fixture = Fixture::new();
+    enable_vlm_image_tokens(&mut fixture.config, feature_token, None);
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming_for(vec![0; 4], 2, prompt_data(4));
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker_for(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut sequence = 0;
+    budget_pass(&mut worker, &mut sequence, &[feature_token, feature_token]);
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(4));
+    assert_eq!(
+        worker.parked.front().unwrap().0.prompt.tokens,
+        vec![0, 0, 0, 0, feature_token, feature_token, 4]
+    );
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.parked.is_empty());
+    budget_pass(&mut worker, &mut sequence, &[2, 2]);
+    let (tokens, finished, _) = budget_events(&mut generation);
+    assert_eq!(tokens, vec![feature_token, feature_token, 4, 2, 2]);
+    assert_eq!(finished, vec![(4, 5, "length")]);
+}
+
+#[test]
+fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
+    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
+    // Tokens in speculative_reasoning_fixture: 0="a", 1="b", 2="c", 3="d", 4="x".
+    // Configure token 0 as in-vocab feature_token and tokens 1/4 as in-vocab atomic span bounds.
+    enable_vlm_image_tokens(
+        &mut fixture.config,
+        0,
+        Some(crate::model::contract::ImageSpan {
+            start_token: 1,
+            end_token: 4,
+            max_tokens: 16,
+            interior_tokens: vec![2],
+            unscoped_tokens: vec![],
+        }),
+    );
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    // Initial prompt uses non-image token 3 ("d") only.
+    let (mut incoming, mut generation) = fixture.incoming_for(
+        vec![3, 3],
+        16,
+        PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1, -1],
+            spans: vec![],
+        },
+    );
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker_for(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // decodes feature_token (0)
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let first = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    // Burst decodes span start_token (1), feature_token (0), then </think> with overshoot.
+    let frame = speculative_burst_frame(
+        &worker,
+        &first,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, 0, think_end, 4],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    assert_eq!(
+        worker.parked.front().unwrap().0.prompt.tokens,
+        vec![3, 3, 0, 1, 0, think_end]
+    );
+    assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(2));
+
+    // Readmission transitions to constrained mode with decoded feature and span tokens treated as
+    // ordinary text.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let next_handle = worker.active.iter().flatten().next().unwrap().request;
+    let next_slot = next_handle.slot as usize;
+    assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
+
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(2)); // "c"
+    advance(&mut worker, GraphKind::Snapshot, 7, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 8);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let final_frame = speculative_burst_frame(
+        &worker,
+        &step,
+        8,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[3], // "d"
+        false,
+    );
+    worker.complete(GraphKind::Speculative, final_frame).unwrap();
+    let step = planned(&mut worker, GraphKind::Speculative, 9);
+    let live = worker.scheduler.request(next_handle).unwrap();
+    let eos_frame = speculative_burst_frame(
+        &worker,
+        &step,
+        9,
+        next_slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, eos_frame).unwrap();
+    worker.publish().unwrap();
+    let (tokens, finished, _) = budget_events(&mut generation);
+    assert_eq!(tokens, vec![0, 1, 0, think_end, 2, 3, eos]);
+    assert_eq!(finished, vec![(2, 7, "stop")]);
+}
+
+#[test]
+fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_worker() {
+    #[derive(Clone, Copy)]
+    enum FailureKind {
+        FromPrompt,
+        TokenStops,
+        TextStops,
+    }
+
+    for kind in [
+        FailureKind::FromPrompt,
+        FailureKind::TokenStops,
+        FailureKind::TextStops,
+    ] {
+        let mut fixture = Fixture::new();
+        enable_vlm_image_tokens(&mut fixture.config, 18, None);
+        let (sender, receiver) = mpsc::channel();
+        let good_data = PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1, -1],
+            spans: vec![],
+        };
+        let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
+        match kind {
+            FailureKind::FromPrompt => {
+                // Initial prompt places feature_token with -1 index so Admission::from_continuation fails.
+                bad.prompt.tokens = vec![1, 18];
+            }
+            FailureKind::TokenStops => {
+                bad.prompt.stop_sequences = vec![vec![fixture.config.contract.vocabulary as u32]];
+            }
+            FailureKind::TextStops => {
+                bad.prompt.stop_strings = vec![String::new()];
+            }
+        }
+        let (healthy, mut healthy_generation) = fixture.incoming_for(vec![1, 2], 4, good_data);
+        sender.send(vec![bad, healthy]).unwrap();
+
+        let mut worker = fixture.worker_for(receiver);
+        let initial_pages = worker.scheduler.free_page_count();
+        let initial_slots = worker.scheduler.free_slot_count();
+
+        // Worker::admit must succeed, fail only the malformed request, and admit the healthy peer.
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(matches!(
+            bad_generation.events.try_recv(),
+            Ok(GenerationEvent::Error(_))
+        ));
+        assert!(bad_generation.failure.lock().unwrap().is_some());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.admissions.iter().flatten().count(), 1);
+        assert!(healthy_generation.events.try_recv().is_err());
+
+        // Retiring the healthy request must return every scheduler slot and page cleanly.
+        let handle = worker.active.iter().flatten().next().unwrap().request;
+        worker.retire(&[handle]).unwrap();
+        assert_eq!(worker.scheduler.free_slot_count(), initial_slots);
+        assert_eq!(worker.scheduler.free_page_count(), initial_pages);
+        assert!(worker.admissions.iter().all(Option::is_none));
     }
 }

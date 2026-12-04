@@ -14,8 +14,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::roce_fabric::Topology;
 use super::roce_fabric::Shape;
+use super::roce_fabric::Topology;
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
 
@@ -43,12 +43,12 @@ unsafe extern "C" {
         out: *mut u64,
     ) -> c_int;
     fn roce_blob_bytes() -> u64;
-    fn roce_create(
+    fn roce_create_with_gids(
         world: c_int,
         rank: c_int,
         hca_names: *const *const c_char,
         n_hca: c_int,
-        gid_index: c_int,
+        gid_indices: *const c_int,
         traffic_class: c_int,
         n_lane: c_int,
         region: *mut c_void,
@@ -178,6 +178,13 @@ impl RoceTransport {
                 )));
             }
         }
+        if topology.gid_indices.len() != topology.hcas.len() {
+            return Err(failure(format!(
+                "RoCE topology has {} GID indices for {} HCAs",
+                topology.gid_indices.len(),
+                topology.hcas.len()
+            )));
+        }
         let names = topology
             .hcas
             .iter()
@@ -196,13 +203,14 @@ impl RoceTransport {
         let region = spec.region_address as *mut c_void;
         // Flags and the control record must start at zero: every rank begins again at sequence 1.
         unsafe { std::ptr::write_bytes(region.cast::<u8>(), 0, spec.region_bytes as usize) };
+        let gid_indices: Vec<c_int> = topology.gid_indices.iter().map(|&g| g as c_int).collect();
         let context = unsafe {
-            roce_create(
+            roce_create_with_gids(
                 spec.world as c_int,
                 spec.rank as c_int,
                 pointers.as_ptr(),
                 pointers.len() as c_int,
-                topology.gid_index as c_int,
+                gid_indices.as_ptr(),
                 topology.traffic_class as c_int,
                 PROXY_LANES,
                 region,
@@ -388,7 +396,7 @@ mod tests {
         };
         let topology = Topology {
             hcas: vec!["rail0".into(), "rail1".into()],
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             rails: 2,
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
@@ -433,6 +441,7 @@ mod tests {
     fn peer_records_require_one_native_ring_protocol() {
         // SAFETY: This query has no arguments, device access, or allocation.
         let size = unsafe { roce_blob_bytes() } as usize;
+        assert_eq!(size, 1176);
         let record = |abi: u32, value: u8| {
             let mut bytes = abi.to_le_bytes().to_vec();
             bytes.extend(vec![value; size]);
@@ -442,6 +451,9 @@ mod tests {
         let expected = [vec![0x12; size], vec![0x34; size]].concat();
         assert_eq!(peer_blobs(&records, 2).unwrap(), expected);
         assert!(peer_blobs(&records, 3).is_err());
+        let mut legacy = records.clone();
+        legacy[1].truncate(4 + 1168);
+        assert!(peer_blobs(&legacy, 2).is_err());
         let mut foreign = records.clone();
         foreign[1] = record(9, 0x34);
         assert!(peer_blobs(&foreign, 2).is_err());
@@ -456,7 +468,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..10 {
+        for case in 0..11 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -472,6 +484,9 @@ mod tests {
                 7 => topology.routes[1].clear(),
                 8 => topology.routes[2] = vec![(0, 0), (1, 1)],
                 9 => topology.routes[3][1].0 = 2,
+                10 => {
+                    topology.gid_indices.pop();
+                }
                 _ => unreachable!(),
             }
             // SAFETY: Every case fails preflight before accessing or registering the region.
@@ -518,6 +533,71 @@ mod tests {
             assert!(
                 text.contains("libibverbs.so.1") && text.contains("libibverbs1"),
                 "unexpected dlopen error: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn roce_create_with_gids_rejects_null_and_out_of_range_gid_indices() {
+        let (mut region, spec, _) = specification();
+        let names = [
+            CString::new("rail0").unwrap(),
+            CString::new("rail1").unwrap(),
+        ];
+        let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        let mut message = [0 as c_char; 512];
+
+        // SAFETY: NULL `gid_indices` is rejected in geometry validation before touching `region`
+        // or calling into libibverbs.
+        let ctx = unsafe {
+            roce_create_with_gids(
+                spec.world as c_int,
+                spec.rank as c_int,
+                pointers.as_ptr(),
+                pointers.len() as c_int,
+                std::ptr::null(),
+                0,
+                PROXY_LANES,
+                region.as_mut_ptr().cast(),
+                spec.region_bytes,
+                spec.slot_bytes,
+                spec.pipe_bytes,
+                spec.varlen_bytes,
+                message.as_mut_ptr(),
+                message.len() as u64,
+            )
+        };
+        assert!(ctx.is_null());
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+        assert!(text.contains("invalid roce runtime geometry"), "{text}");
+
+        for bad in [-1 as c_int, 256 as c_int] {
+            let gids = [3 as c_int, bad];
+            message.fill(0);
+            // SAFETY: Out-of-range GID indices fail before allocation or RDMA device access.
+            let ctx = unsafe {
+                roce_create_with_gids(
+                    spec.world as c_int,
+                    spec.rank as c_int,
+                    pointers.as_ptr(),
+                    pointers.len() as c_int,
+                    gids.as_ptr(),
+                    0,
+                    PROXY_LANES,
+                    region.as_mut_ptr().cast(),
+                    spec.region_bytes,
+                    spec.slot_bytes,
+                    spec.pipe_bytes,
+                    spec.varlen_bytes,
+                    message.as_mut_ptr(),
+                    message.len() as u64,
+                )
+            };
+            assert!(ctx.is_null());
+            let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+            assert!(
+                text.contains(&format!("invalid roce gid index {bad} for HCA 1")),
+                "{text}"
             );
         }
     }

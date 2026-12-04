@@ -111,3 +111,5 @@ jobs:
           cargo check --locked --manifest-path selene/Cargo.toml --tests --features rdma
           cargo check --locked --manifest-path selene-manager/Cargo.toml --tests --features rdma
           cargo check --locked --manifest-path flare-cli/Cargo.toml --tests --features roce,rdma
+      - name: Test native RoCE transport
+        run: cargo test --locked --release --manifest-path helios/Cargo.toml --features roce --lib execution::roce

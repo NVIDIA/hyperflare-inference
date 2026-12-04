@@ -44,6 +44,18 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(
+                ".flare.runtime.Execution.async_transfers",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.device_completions",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.extents",
+                "#[serde(default)]",
+            )
+            .field_attribute(
                 ".flare.runtime.PersistentWorker.metrics",
                 "#[serde(default)]",
             )

@@ -69,7 +69,7 @@ pub use archive::{
     CoreFile, LegacyHeader, LegacyLayout, MAX_LEGACY_HEADER, MAX_LEGACY_INDEX, MAX_LEGACY_PAYLOAD,
     core_companions, is_snapshot_blob_name, read_legacy_header, validate_companion_filename,
 };
-pub use limits::{KvCacheLimit, MemoryLimit};
+pub use limits::{KvCacheLimit, MemoryLimit, PoolMemoryLimit};
 pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster, rank_needs,
     rank_ranges, reserve_bytes,
@@ -127,6 +127,7 @@ pub struct NativeResources {
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
+    async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -331,7 +332,7 @@ impl NativeResources {
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
             owner.load_payload(files, &core, &phase, 1)?;
-            owner.prepare_kernels(files, &core, &phase, None)?;
+            owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
         }
         phase.finish("");
@@ -425,6 +426,7 @@ impl NativeResources {
                 host_mappings: Vec::new(),
                 green_partition: None,
                 persistent_worker: None,
+                async_transfers: Vec::new(),
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -758,6 +760,7 @@ impl NativeResources {
         core: &Core,
         phase: &Phase,
         skip_module: Option<&str>,
+        reserve_codec_partition: bool,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
@@ -774,12 +777,19 @@ impl NativeResources {
                         &driver,
                         self.device,
                         worker.worker_sm_count,
+                        reserve_codec_partition,
                     )?;
-                    let (worker_context, compute_context) =
-                        (partition.worker_context, partition.compute_context);
+                    let (worker_context, compute_context, codec_context) = (
+                        partition.worker_context,
+                        partition.compute_context,
+                        partition.codec_context,
+                    );
                     self.green_partition = Some(partition);
                     apply_context_settings(&driver, worker_context, &core.context)?;
                     apply_context_settings(&driver, compute_context, &core.context)?;
+                    if !codec_context.is_null() {
+                        apply_context_settings(&driver, codec_context, &core.context)?;
+                    }
                 }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
@@ -1405,6 +1415,239 @@ impl NativeResources {
             .map_or(self.context, |partition| partition.compute_context)
     }
 
+    /// CUDA context for host prefix-cache offload streams and GPU codec kernels.
+    ///
+    /// Persistent-worker cores with GPU compression reserve a disjoint codec green
+    /// context so codec kernels never contend with cooperative compute SMs. Without
+    /// a codec partition, offload uses the rank's base context so DMA-only transfers
+    /// do not bind to the compute green context.
+    pub(super) fn offload_context(&self) -> Handle {
+        self.green_partition
+            .as_ref()
+            .filter(|partition| !partition.codec_context.is_null())
+            .map_or(self.context, |partition| partition.codec_context)
+    }
+
+    /// Map physical VMM backing for one runtime-sized `Capacity::DEVICE_POOL` allocation
+    /// at its fixed reserved CUDA virtual address, grant access, and zero it.
+    pub(in crate::runtime_core) unsafe fn map_device_pool(
+        &mut self,
+        allocation: &format::Allocation,
+        nbytes: usize,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let address = allocation
+            .address
+            .ok_or_else(|| invalid("runtime-sized device pool requires a fixed virtual address"))?;
+        if nbytes % allocation.alignment != 0 || nbytes > allocation.extent() {
+            return Err(invalid(
+                "runtime-sized device pool size must be aligned and within its virtual extent",
+            ));
+        }
+        let driver = self.driver.clone();
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: self.device,
+                },
+                windows: null_mut(),
+                flags: [0; 8],
+            };
+            let mut physical = 0;
+            driver.check(
+                "cuMemCreate(device_pool)",
+                (driver.physical_create)(&mut physical, nbytes, &properties, 0),
+            )?;
+            let mapped = (driver.map)(address, nbytes, 0, physical, 0);
+            (driver.physical_release)(physical);
+            driver.check("cuMemMap(device_pool)", mapped)?;
+            if let Some(storage) = self.allocations.get_mut(&allocation.name) {
+                storage.nbytes = nbytes;
+                storage.mappings = vec![(address, nbytes)];
+            }
+            self.grant_storage_access(&allocation.name)?;
+            driver.check("cuMemsetD8_v2(device_pool)", (driver.zero)(address, 0, nbytes))?;
+            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+        }
+        Ok(())
+    }
+
+    /// Resolve authenticated external extents, allocate pinned host pools, publish startup
+    /// control headers, and prepare every `Execution.async_transfers` channel on this rank.
+    pub(in crate::runtime_core) unsafe fn prepare_async_transfers<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        planned_host_cap: u64,
+    ) -> Result<()> {
+        let Some(execution) = core.execution.as_ref() else {
+            return Ok(());
+        };
+        if execution.async_transfers.is_empty() {
+            return Ok(());
+        }
+        let mut remaining_host = planned_host_cap;
+        for channel in &execution.async_transfers {
+            let device_pool = self.allocation(&channel.device_pool)?;
+            let control_ref = channel.control.as_ref().ok_or_else(|| {
+                invalid(format!(
+                    "async transfer channel {:?} lacks a control reference",
+                    channel.name
+                ))
+            })?;
+            let control_alloc = self.allocation(&control_ref.allocation)?;
+            let control_offset = protobuf::size(control_ref.offset)?;
+            let control_bytes = protobuf::size(channel.control_bytes)?;
+            let device_completions_base = match channel.device_completions.as_ref() {
+                Some(comp_ref) => {
+                    let comp_alloc = self.allocation(&comp_ref.allocation)?;
+                    comp_alloc.address as u64 + comp_ref.offset
+                }
+                None => 0,
+            };
+
+            // Resolve authenticated extents from either payload-format `external_extents` or legacy `extents`.
+            let mut source_file_map: HashMap<usize, u32> = HashMap::new();
+            let mut opened_files: Vec<std::fs::File> = Vec::new();
+            let mut open_source = |src_idx: usize| -> Result<u32> {
+                if let Some(&local_idx) = source_file_map.get(&src_idx) {
+                    return Ok(local_idx);
+                }
+                let direct = files.direct_file(src_idx)?;
+                let cloned = direct
+                    .try_clone()
+                    .map_err(|e| invalid(format!("clone direct core file: {e}")))?;
+                let local_idx = u32::try_from(opened_files.len())
+                    .map_err(|_| invalid("too many external extent files"))?;
+                opened_files.push(cloned);
+                source_file_map.insert(src_idx, local_idx);
+                Ok(local_idx)
+            };
+
+            let extents = if let Some(table) = core
+                .external_extents
+                .iter()
+                .find(|t| t.channel == channel.name)
+            {
+                let dir_bytes = files.read(core, &table.directory)?;
+                let mut resolved_segments = Vec::with_capacity(table.segments.len());
+                for seg_key in &table.segments {
+                    let span = files.span(core, seg_key)?;
+                    let src_idx = files.source_index(span)?;
+                    let (_, abs_off) = files.source(span)?;
+                    let local_file = open_source(src_idx)?;
+                    resolved_segments.push((local_file, abs_off, span.nbytes));
+                }
+                crate::async_transfer::decode_extent_directory(
+                    &dir_bytes,
+                    &resolved_segments,
+                    channel.alignment,
+                )
+                .map_err(invalid)?
+            } else {
+                let align_mask = u64::from(channel.alignment) - 1;
+                let mut entries = Vec::with_capacity(channel.extents.len());
+                for (idx, span) in channel.extents.iter().enumerate() {
+                    let src_idx = files.source_index(span)?;
+                    let (_, abs_off) = files.source(span)?;
+                    if span.nbytes == 0
+                        || (abs_off & align_mask) != 0
+                        || (span.nbytes & align_mask) != 0
+                    {
+                        return Err(invalid(format!(
+                            "async transfer extent {idx} violates {}-byte direct-I/O alignment",
+                            channel.alignment
+                        )));
+                    }
+                    let local_file = open_source(src_idx)?;
+                    entries.push(crate::async_transfer::ExtentEntry {
+                        file_index: local_file,
+                        offset: abs_off,
+                        nbytes: span.nbytes,
+                    });
+                }
+                entries
+            };
+
+            let host_pool_bytes = crate::async_transfer::resolve_pool_bytes(
+                remaining_host,
+                None,
+                channel.max_host_pool_bytes,
+                2 << 20,
+            );
+            remaining_host = remaining_host.saturating_sub(host_pool_bytes);
+
+            let io_backend =
+                crate::async_transfer::io_backend::from_direct_files(opened_files)
+                    .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
+
+            let cfg = crate::async_transfer::ChannelConfig {
+                name: channel.name.clone(),
+                device_pool_base: device_pool.address as u64,
+                device_pool_bytes: device_pool.nbytes as u64,
+                host_pool_bytes,
+                control_address: control_alloc.address + control_offset,
+                control_bytes,
+                device_completions_base,
+                completion_slots: channel.completion_slots,
+                ring_capacity: channel.ring_capacity,
+                alignment: channel.alignment,
+                extents,
+            };
+            let runtime = unsafe {
+                crate::async_transfer::AsyncTransferRuntime::new(
+                    cfg,
+                    self.driver.clone(),
+                    self.context,
+                    self.device,
+                    io_backend,
+                )?
+            };
+            self.async_transfers.push(runtime);
+        }
+        Ok(())
+    }
+
+    /// Start all prepared `AsyncTransfer` channel workers on this rank.
+    pub fn start_async_transfers(&self) -> Result<()> {
+        for channel in &self.async_transfers {
+            channel.start()?;
+        }
+        Ok(())
+    }
+
+    /// Stop and drain all prepared `AsyncTransfer` channel workers on this rank.
+    pub fn stop_async_transfers(&self) -> Result<()> {
+        let mut first_err = None;
+        for channel in self.async_transfers.iter().rev() {
+            if let Err(err) = channel.stop() {
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Lock-free telemetry snapshots for all `AsyncTransfer` channels on this rank.
+    pub fn async_transfer_snapshots(&self) -> Vec<crate::async_transfer::AsyncTransferSnapshot> {
+        self.async_transfers.iter().map(|c| c.snapshot()).collect()
+    }
+
+    /// Shared handles to all `AsyncTransfer` channels owned by this rank for lock-free telemetry.
+    pub fn async_transfer_handles(
+        &self,
+    ) -> Vec<Arc<crate::async_transfer::AsyncTransferRuntime>> {
+        self.async_transfers.clone()
+    }
+
     /// Launch the prepared persistent worker graph once on its green-context worker stream.
     /// No-op when the core declares no persistent worker or the worker is already running.
     pub fn start_persistent_worker(&self) -> Result<()> {
@@ -1536,11 +1779,12 @@ impl NativeResources {
         if self.context.is_null() {
             return true;
         }
-        if self.stop_persistent_worker().is_err() {
+        if self.stop_persistent_worker().is_err() || self.stop_async_transfers().is_err() {
             std::mem::forget(self.driver.clone());
             self.context = null_mut();
             return false;
         }
+        self.async_transfers.clear();
         unsafe {
             let mut previous = null_mut();
             let had_previous = (self.driver.context_get)(&mut previous) == 0;
@@ -1621,7 +1865,10 @@ impl NativeResources {
             }
             let mut previous_destroyed = false;
             if let Some(mut partition) = self.green_partition.take() {
-                if previous == partition.worker_context || previous == partition.compute_context {
+                if previous == partition.worker_context
+                    || previous == partition.compute_context
+                    || (!partition.codec_context.is_null() && previous == partition.codec_context)
+                {
                     previous_destroyed = true;
                 }
                 partition.destroy_green_contexts(&self.driver);

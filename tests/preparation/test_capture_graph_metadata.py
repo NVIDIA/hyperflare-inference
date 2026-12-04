@@ -320,21 +320,15 @@ def test_executable_instantiation_flags_reuses_cached_cuda_driver(monkeypatch):
         runtime_core._cuda_driver.cache_clear()
 
 
-def test_capture_forwards_export_sets_node_priority_instantiation_flag(monkeypatch, recorder):
-    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
-    storage = SimpleNamespace(
-        pool=SimpleNamespace(id=(0, 1)),
-        graph_pool=SimpleNamespace(id=(0, 2)),
-        transient=nullcontext,
-        retain_transient_backing=nullcontext,
-    )
-
+def _patch_export_capture(monkeypatch, stream, *, on_graph=None):
     class ExportGraph(Graph):
         def pools(self):
             return [(0, 2)]
 
     @contextmanager
     def graph_scope(graph, **kwargs):
+        if on_graph is not None:
+            on_graph(graph, kwargs)
         yield
         graph.capture_end()
 
@@ -346,6 +340,17 @@ def test_capture_forwards_export_sets_node_priority_instantiation_flag(monkeypat
         monkeypatch.setattr(torch.cuda, name, value)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+
+
+def test_capture_forwards_export_sets_node_priority_instantiation_flag(monkeypatch, recorder):
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+    _patch_export_capture(monkeypatch, stream)
     graphs, _ = capture.capture_forwards(
         {"prefill": lambda: None, "decode": lambda: None},
         {"prefill": SimpleNamespace(kind="prefill"), "decode": SimpleNamespace(kind="decode")},
@@ -472,3 +477,119 @@ def test_export_resources_accept_recorded_graphs_and_executable_tuners(monkeypat
     recorded.reset()
     with pytest.raises(ValueError, match="released"):
         bundle._validate_resources(export_graphs=True)
+
+
+def test_seed_warmup_workspaces_warms_both_mm_and_addmm(monkeypatch):
+    events = []
+    stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+
+    monkeypatch.setattr(capture, "_warmup_pools", {})
+    monkeypatch.setattr(torch.cuda, "device", lambda value: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "MemPool", lambda: "pool")
+    monkeypatch.setattr(torch.cuda, "stream", lambda value: nullcontext())
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda value: nullcontext())
+
+    real_mm, real_addmm = torch.mm, torch.addmm
+
+    def record_mm(*args, **kwargs):
+        events.append("mm")
+        return real_mm(*args, **kwargs)
+
+    def record_addmm(*args, **kwargs):
+        events.append("addmm")
+        return real_addmm(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "mm", record_mm)
+    monkeypatch.setattr(torch, "addmm", record_addmm)
+
+    capture._seed_warmup_workspaces(stream, "cpu")
+    assert events == ["mm", "addmm", "sync"]
+
+
+def test_capture_forwards_integrated_storage_probes_and_reseals_low_window(monkeypatch, recorder):
+    events = []
+    stream = SimpleNamespace(
+        wait_stream=lambda other: None,
+        synchronize=lambda: events.append("stream_sync"),
+    )
+
+    @contextmanager
+    def transient():
+        events.append("transient_enter")
+        yield
+        events.append("transient_exit")
+        storage.seal_low_window()
+
+    storage = SimpleNamespace(
+        integrated=True,
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=transient,
+        retain_transient_backing=nullcontext,
+        seal_low_window=lambda: events.append("seal_low_window"),
+    )
+    monkeypatch.setattr(capture, "os", SimpleNamespace(name="posix"))
+    _patch_export_capture(
+        monkeypatch,
+        stream,
+        on_graph=lambda _graph, kwargs: events.append(
+            "probe_capture" if "pool" not in kwargs else "serving_capture"
+        ),
+    )
+    capture.capture_forwards(
+        {"prefill": lambda: None, "decode": lambda: None},
+        {"prefill": SimpleNamespace(kind="prefill"), "decode": SimpleNamespace(kind="decode")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    # Probe capture runs inside transient storage, whose exit synchronizes and reseals before the
+    # first serving capture; each exported graph reseals again after record_export_graph.
+    capture_phase = events[events.index("probe_capture"):]
+    assert capture_phase == [
+        "probe_capture",
+        "transient_exit",
+        "seal_low_window",
+        "serving_capture",
+        "seal_low_window",
+        "serving_capture",
+        "seal_low_window",
+    ]
+
+
+def test_capture_forwards_integrated_storage_skips_probe_and_reseal_on_windows(monkeypatch, recorder):
+    events = []
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        integrated=True,
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        seal_low_window=lambda: events.append("seal_low_window"),
+    )
+    monkeypatch.setattr(capture, "os", SimpleNamespace(name="nt"))
+    _patch_export_capture(
+        monkeypatch,
+        stream,
+        on_graph=lambda _graph, kwargs: events.append(
+            "probe_capture" if "pool" not in kwargs else "serving_capture"
+        ),
+    )
+    capture.capture_forwards(
+        {"decode": lambda: None},
+        {"decode": SimpleNamespace(kind="decode")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert events == ["serving_capture"]

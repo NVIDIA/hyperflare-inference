@@ -1352,6 +1352,7 @@ mod tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            external_extents: vec![],
         }
     }
     fn roundtrip(
@@ -2229,6 +2230,7 @@ mod tests {
                 }],
                 engram: None,
             }),
+            external_extents: vec![],
             payload_leases: Default::default(),
         };
 

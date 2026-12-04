@@ -308,6 +308,12 @@
     random source; they open /dev/urandom, so the selene test suite is not
     qualified on Windows.
 
+[ ] Run the Helios release tests on Windows once the RoCE sysfs fixture in
+    helios/src/execution/roce_fabric.rs is limited to Linux. The fixture uses
+    std::os::unix::fs::symlink and prevents the Windows test binary from compiling.
+    Preserve LF bytes in the Kimi K3 template used by the message_boundaries
+    integration test. A CRLF checkout changes the hash used by the upgrade check.
+
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
     inference, Flare.exe on a machine without the development environment,
     transfer interruption, switching under load, accessibility, and recovery

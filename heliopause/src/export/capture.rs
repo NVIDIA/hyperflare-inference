@@ -3248,6 +3248,7 @@ pub(crate) fn capture_rank(
         staging: Some(stage.path.clone()),
         weight_payload: None,
         hardware: None,
+        external_extents: vec![],
         payload_leases: Default::default(),
     };
     let mut roots = request.roots.clone();
@@ -3269,7 +3270,69 @@ pub(crate) fn capture_rank(
     if let Some(execution) = &request.execution {
         let execution = super::binding::execution(execution, &allocations)?;
         reach.execution(&execution)?;
+        if !request.external_extents.is_empty() {
+            let mut seen_channels = BTreeSet::new();
+            for ext in &request.external_extents {
+                if !seen_channels.insert(ext.channel.clone()) {
+                    return Err(invalid(format!(
+                        "duplicate external_extents table for channel {:?}",
+                        ext.channel
+                    )));
+                }
+                let channel = execution
+                    .async_transfers
+                    .iter()
+                    .find(|ch| ch.name == ext.channel)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "external_extents references unknown async transfer channel {:?}",
+                            ext.channel
+                        ))
+                    })?;
+                if ext.segments.is_empty() {
+                    return Err(invalid(format!(
+                        "external_extents channel {:?} requires at least one segment",
+                        ext.channel
+                    )));
+                }
+                let dir_bytes = fs::read(&ext.directory).map_err(|e| {
+                    invalid(format!(
+                        "read external extent directory {}: {e}",
+                        ext.directory.display()
+                    ))
+                })?;
+                let mut resolved_segments = Vec::with_capacity(ext.segments.len());
+                let align = u64::from(channel.alignment);
+                for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
+                    let meta = fs::metadata(seg_path).map_err(|e| {
+                        invalid(format!(
+                            "stat external extent segment {}: {e}",
+                            seg_path.display()
+                        ))
+                    })?;
+                    let len = meta.len();
+                    if len == 0 || len % align != 0 {
+                        return Err(invalid(format!(
+                            "external extent segment {} length {len} must be a positive multiple of {align}",
+                            seg_path.display()
+                        )));
+                    }
+                    resolved_segments.push((seg_idx as u32, 0u64, len));
+                }
+                helios_core::async_transfer::decode_extent_directory(
+                    &dir_bytes,
+                    &resolved_segments,
+                    channel.alignment,
+                )
+                .map_err(invalid)?;
+            }
+            output.external_extents = request.external_extents.clone();
+        }
         output.index.ranks[0].execution = Some(execution);
+    } else if !request.external_extents.is_empty() {
+        return Err(invalid(
+            "external_extents requires an execution manifest with matching async_transfers",
+        ));
     }
     let mut other_resources = Vec::new();
     let graph_phase = progress.phase("Serialize CUDA graphs", Some(request.graphs.len() as u64));
@@ -3783,6 +3846,7 @@ mod tests {
             external: vec![],
             staging: Some(directory.join("stage")),
             weight_payload: None,
+            external_extents: vec![],
         };
         fs::create_dir_all(directory.join("stage"))?;
         Ok((request, output))

@@ -718,7 +718,9 @@ message endpoint as a best-effort anchor while zero falls back to the prompt end
 Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
 split, earlier messages, and a distinct prompt end share the fraction of estimated
 uncached prefill work; a distinct terminal endpoint earns its allowance from
-completed productive decode. Extra work includes snapshot copies and additional prefill caused by
+completed productive decode (allowing at most one in-flight zero-priced discovery
+copy when no snapshot cost has been measured yet and the fraction is positive).
+Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 
@@ -755,6 +757,8 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
+| `--pool-vram-memory LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
+| `--pool-ram-memory LIMIT` | Per-rank ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers`: nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
@@ -1709,7 +1713,7 @@ on these hosts and are unverified when no GPU is selected or detected.
 - PCI identifies the ConnectX-7 physical function (`15b3:1021`) even if its
   RDMA driver has not bound. The fabric check is not applicable when the
   adapter is absent.
-- The report uses serving's RoCEv2 GID index and lists the selected
+- The report uses serving's per-device RoCEv2 GID indices and lists the selected
   ConnectX-7 devices, interface names, IPv4 prefixes, and observed MTUs.
   One active device with an assigned IPv4 address and RoCEv2 GID is
   sufficient. The report identifies active devices skipped by discovery.

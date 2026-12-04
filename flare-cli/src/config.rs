@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
     offload::{parse_drain_on_shutdown, parse_max_age},
-    runtime_core::MemoryLimit,
+    runtime_core::{MemoryLimit, PoolMemoryLimit},
 };
 
 use crate::cli;
@@ -77,6 +77,24 @@ impl Configuration {
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
                         .map(MemoryLimit::Reserve);
+                }
+                if serving.pool_vram_memory.is_none() {
+                    serving.pool_vram_memory = nonempty(self.memory.pool_vram.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<PoolMemoryLimit>()
+                                .map_err(|error| format!("memory.pool_vram: {error}"))
+                        })
+                        .transpose()?;
+                }
+                if serving.pool_ram_memory.is_none() {
+                    serving.pool_ram_memory = nonempty(self.memory.pool_ram.as_deref())
+                        .map(|value| {
+                            value
+                                .parse::<PoolMemoryLimit>()
+                                .map_err(|error| format!("memory.pool_ram: {error}"))
+                        })
+                        .transpose()?;
                 }
                 if serving.prefix_cache_memory.is_none() {
                     serving.prefix_cache_memory = size(

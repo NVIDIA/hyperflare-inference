@@ -12,6 +12,14 @@ pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Manifest, message)
 }
 
+/// Resolved external extent table for one `AsyncTransfer` channel in payload-format cores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalExtentTable {
+    pub channel: String,
+    pub segments: Vec<String>,
+    pub directory: String,
+}
+
 #[derive(Debug)]
 pub(super) struct Core {
     pub resources: HashMap<String, super::protobuf::wire::Span>,
@@ -24,6 +32,7 @@ pub(super) struct Core {
     pub execution: Option<super::protobuf::wire::Execution>,
     pub context: Context,
     pub events: Vec<String>,
+    pub external_extents: Vec<ExternalExtentTable>,
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +313,7 @@ impl Core {
                     || a.file.is_some()
                     || !a.data_spans.is_empty()
                     || !a.relocations.is_empty()
-                    || ![0, 1].contains(&s.capacity)
+                    || ![0, 1, 2].contains(&s.capacity)
                     || s.unit_bytes == 0
                     || s.maximum == 0
                     || s.maximum > i32::MAX as u64
@@ -507,6 +516,7 @@ impl Core {
         }
         if let Some(execution) = self.execution.as_ref() {
             super::protobuf::validate_persistent_workers(self, execution)?;
+            super::protobuf::validate_async_transfers(self, execution)?;
         }
         Ok(())
     }
@@ -653,6 +663,7 @@ mod tests {
             reservations: vec![],
             execution: None,
             context: Context::default(),
+            external_extents: vec![],
             graphs: vec![Graph {
                 name: "copy".into(),
                 flags: 0,

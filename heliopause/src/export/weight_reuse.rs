@@ -976,6 +976,7 @@ mod tests {
             staging: None,
             weight_payload: None,
             hardware: None,
+            external_extents: vec![],
             payload_leases: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {
@@ -1148,6 +1149,7 @@ mod tests {
             staging: None,
             weight_payload: None,
             hardware: None,
+            external_extents: vec![],
             payload_leases: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {

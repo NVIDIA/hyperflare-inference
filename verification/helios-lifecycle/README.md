@@ -7,7 +7,8 @@ Rank-control checks cover readiness and completion predicates guarding
 tensor-parallel submission and queue removal.
 Additional checks cover native response admission and buffered events,
 prefix-checkpoint ownership, speculative scheduling arithmetic, snapshot backing
-aliases, and multi-rank offload reply aggregation.
+aliases, multi-rank offload reply aggregation, and asynchronous extent-transfer
+scheduling and drain ownership.
 
 ## Run the check
 
@@ -345,6 +346,31 @@ rank count. Duplicate in-flight submission and empty polling are checked too.
 CUDA copies, physical slab ownership, worker channel lifetimes, shutdown drain,
 and scheduler cancellation require their separate contracts and execution tests.
 
+## Asynchronous extent transfer scheduling
+
+`AsyncTransfer.tla` checks bounded asynchronous extent-transfer scheduling and
+drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
+`FAILED_DRAIN`) with `MaxTotalIo = 2`, `MaxBgIo = 1`, `MaxTotalDma = 2`,
+`MaxBgDma = 1`, `BounceSlots = 1`, `MaxEpoch = 2`, and `MaxQueue = 2`.
+Invariants enforce no memory release while any storage I/O or Copy Engine DMA is
+in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
+(`FailedDrainRetainsResources`), zero in-flight work when stopped
+(`StoppedHasZeroInflight`), bounded total and background hardware concurrency
+(`BoundedHardwareDepth`), exact conservation of internal bounce slots across
+in-flight I/O, queued follow-on DMA, and in-flight DMA (`BounceSlotConservation`),
+and drained queues once shutdown begins (`DrainingHasEmptyQueues`).
+
+`async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model`
+drives production `TransferScheduler` transitions (`start`, `enqueue`,
+`cancel_epoch`, `dispatch_io`, `complete_io`, `dispatch_dma`, `complete_dma`,
+`begin_drain`, `finish_drain`, `fail_drain`) across priority preemption,
+epoch cancellation, fused bounce-staged transfers, and confirmed vs. failed
+drain. Its 13-integer projection carries the phase, active epoch, queued I/O and
+DMA counts, demand/background in-flight I/O and DMA counts, bounce-slot
+partition, and release predicate. Linux `io_uring` submission, CUDA Copy Engine
+ordering, `cuStreamWriteValue64` completion signaling, and pinned host memory
+registration require their separate CUDA integration tests.
+
 ## Assumptions and limits
 
 Scheduler methods are atomic relative to other scheduler calls because one
@@ -401,8 +427,9 @@ Run the sequential validator proofs from the repository root:
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
 ```
 
-The harnesses call production functions in `execution/transport.rs`, `model.rs`,
-`model/contract.rs`, and `output/tagged.rs`. They compile only under `cfg(kani)`
+The harnesses call production functions in `async_transfer/ring.rs`,
+`execution/transport.rs`, `model.rs`, `model/contract.rs`, and
+`output/tagged.rs`. They compile only under `cfg(kani)`
 and do not select a serving path. Kani 0.68.0 uses CBMC 6.11.0 and
 nightly-2026-08-21. Automatic safety and unwinding checks remain enabled. The
 completion harnesses use unwind bound 20, the 65-token mask-boundary harness
@@ -448,6 +475,16 @@ stride vectors. An independent dtype-size table and `u128` arithmetic specify
 both acceptance and rejection, including overflow and exact boundaries. Each
 vector allocates one element before selecting its empty/single-element length;
 allocation sites are independent of the geometry cases.
+
+Four harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
+against independent `u128` arithmetic oracles over arbitrary inputs:
+`control_layout_matches_u128_oracle` (`validate_control_layout`),
+`extent_entry_matches_u128_oracle` (`validate_extent_entry`),
+`resolve_pool_bytes_is_aligned_and_bounded` (`resolve_pool_bytes`, including
+alignment maximality), and
+`validate_command_guarantees_bounds_and_alignment_for_all_inputs`
+(`validate_command` across all opcodes, priorities, completion slots, bounce
+sentinels, and two-entry extent slices).
 
 Run the accompanying manifest-lookup and diagnostic test:
 

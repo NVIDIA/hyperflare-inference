@@ -3,7 +3,7 @@
 use flare_helios::{
     engram::Storage,
     offload::{parse_drain_on_shutdown, parse_max_age, parse_size},
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit},
+    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,6 +15,8 @@ use std::{
 pub struct RuntimeSettings {
     pub gpu: i32,
     pub memory_limit: String,
+    pub pool_vram_memory: String,
+    pub pool_ram_memory: String,
     pub kv_cache_limit: String,
     pub host: String,
     pub port: u16,
@@ -36,6 +38,8 @@ impl Default for RuntimeSettings {
         Self {
             gpu: 0,
             memory_limit: String::new(),
+            pool_vram_memory: String::new(),
+            pool_ram_memory: String::new(),
             kv_cache_limit: "context".into(),
             host: "127.0.0.1".into(),
             port: 8000,
@@ -84,6 +88,8 @@ impl RuntimeSettings {
         self.bind()?;
         for (name, value) in [
             ("memory limit", &self.memory_limit),
+            ("VRAM pool memory", &self.pool_vram_memory),
+            ("RAM pool memory", &self.pool_ram_memory),
             ("KV limit", &self.kv_cache_limit),
             ("prefix memory", &self.prefix_cache_memory),
             ("prefix disk limit", &self.prefix_cache_disk_limit),
@@ -104,6 +110,12 @@ impl RuntimeSettings {
         }
         if !self.memory_limit.trim().is_empty() {
             base.memory_limit = Some(self.memory_limit.parse::<MemoryLimit>()?);
+        }
+        if !self.pool_vram_memory.trim().is_empty() {
+            base.pool_vram_limit = Some(self.pool_vram_memory.parse::<PoolMemoryLimit>()?);
+        }
+        if !self.pool_ram_memory.trim().is_empty() {
+            base.pool_ram_limit = Some(self.pool_ram_memory.parse::<PoolMemoryLimit>()?);
         }
         base.kv_cache_limit = self.kv_cache_limit.trim().parse::<KvCacheLimit>()?;
         if let Some(n) = self.max_concurrency {
@@ -166,6 +178,8 @@ pub(crate) struct RuntimeIdentity {
     verify_weights: bool,
     kv_cache_limit: KvCacheLimit,
     memory_limit: Option<MemoryLimit>,
+    pool_vram_limit: Option<PoolMemoryLimit>,
+    pool_ram_limit: Option<PoolMemoryLimit>,
     max_concurrency: Option<usize>,
     mtp_draft_tokens: Option<usize>,
     adaptive_verification: Option<bool>,
@@ -181,6 +195,8 @@ impl RuntimeIdentity {
             verify_weights: runtime.verify_weights,
             kv_cache_limit: options.kv_cache_limit,
             memory_limit: options.memory_limit,
+            pool_vram_limit: options.pool_vram_limit,
+            pool_ram_limit: options.pool_ram_limit,
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,

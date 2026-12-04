@@ -106,9 +106,9 @@ that receiving kernels wait for. The proxy performs transport work, not the
 model's reductions.
 
 Ring mode also allocates registered host memory on each rank at startup, sized
-for the group: about 1.004 MiB per rank in the group, so 4.02 MiB on each rank
-of a four-rank group and 16.06 MiB at sixteen ranks. This region contains
-eight relay mailboxes, acknowledgment words, and outgoing descriptors for every
+for the group: about 2.008 MiB per rank in the group, so 8.03 MiB on each rank
+of a four-rank group and 32.13 MiB at sixteen ranks. This region contains
+sixteen relay mailboxes, acknowledgment words, and outgoing descriptors for every
 origin rank and each of two rails. It is
 separate from captured graph storage and the core's collective region.
 Relay payloads occupy at most 64 KiB per packet.
@@ -126,7 +126,7 @@ A transfer from rank 0 to rank 2 through rank 1 proceeds as follows:
    The last relay waits for its send completion, then acknowledges the packet
    to the preceding hop. Longer paths pass acknowledgments back through each
    relay to the origin.
-4. Rank 0 keeps at most eight packets in flight on a rail: it reuses a mailbox
+4. Rank 0 keeps at most sixteen packets in flight on a rail: it reuses a mailbox
    slot only after the acknowledgment of the packet that last used that slot
    returns. Relay buffers and outgoing descriptors remain live until
    downstream acknowledgment permits reuse.
@@ -158,13 +158,14 @@ uv sync --locked --extra prepare --extra test
 cargo build --release --manifest-path flare-cli/Cargo.toml
 ```
 
-Preparation and serving use proxy ABI 14. Its proxy holds eight packets in flight per sender and
-rail in ring mailboxes that the runtime allocates at startup, serves the pipelined reduce-scatter
-and shard-gather operations, connects four queue-pair lanes per rail, and exchanges start-of-op
-credits between proxies. Cores recording proxy ABI 9, 10 or 11 have the same captured region
-layout, so the runtime loads cores that record ABI 9, 10, 11 or 14. Serving does not enable
-FlashInfer's all-gather relay. The chain topology is a mode of this layout, and startup rejects
-any other proxy ABI before replay.
+Preparation and serving use proxy ABI 14. Its proxy holds sixteen packets in flight per sender and
+rail in ring mailboxes that the runtime allocates at startup (validated across ranks during
+connect), serves the pipelined reduce-scatter, shard-gather, and closed-ring 1-hop bidirectional
+reduce-scatter and shard-gather operations, connects four queue-pair lanes per rail, and exchanges
+start-of-op credits between proxies. Cores recording proxy ABI 9, 10 or 11 have the same captured
+region layout, so the runtime loads cores that record ABI 9, 10, 11 or 14. Serving does not enable
+FlashInfer's all-gather relay. The chain topology is a mode of this layout, and startup rejects any
+other proxy ABI before replay.
 
 ### Prepare across four hosts
 
@@ -415,9 +416,9 @@ failed collective as a completed model step.
 
 | Component | Responsibility |
 | --- | --- |
-| [Fabric discovery and route planning](../helios/src/execution/roce_fabric.rs) | Finds host devices and builds symmetric neighbor routes. |
+| [Fabric discovery and route planning](../helios/src/execution/roce_fabric.rs) | Finds host devices with per-HCA GIDs and builds symmetric neighbor routes. |
 | [Native transport owner](../helios/src/execution/roce.rs) | Validates the core ABI and layout, registers its region, enables the ring, and retains transport resources. |
-| [RDMA proxy](../helios/native/roce_proxy.c) | Posts direct and relayed writes, progresses mailboxes and acknowledgments, and releases two-shot send buffers. |
+| [RDMA proxy](../helios/native/roce_proxy.c) | Posts direct, 1-hop closed-ring, and relayed writes, progresses mailboxes and acknowledgments, and releases two-shot send buffers. |
 | [Serving distribution](../flare-cli/src/distribution.rs) | Receives and verifies rank cores before handing rendezvous sockets to serving. |
 | [Cluster startup](../flare-cli/src/cluster.rs) | Exchanges endpoints and connection records before native replay. |
 | [Collective preparation](../ignition/preparation/collectives.py) | Passes the routing choice to b12x and retains the transport through export. |

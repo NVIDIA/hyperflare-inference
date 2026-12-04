@@ -1087,6 +1087,7 @@ mod tests {
             execution: Some(wire::Execution {
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
+                async_transfers: vec![],
                 abi_version: 9,
                 completion_token_capacity: 0,
                 max_active: 32,

@@ -175,7 +175,7 @@ impl PrefixCacheOffload {
             chain
                 .max(intake_slots(layout, inputs.max_active) as u64)
                 .min(budget)
-        } else if memory != 0 || disk {
+        } else if disk {
             let budget = match budget_override {
                 Some(budget) => budget,
                 None => host_pool_budget(memory)?,
@@ -218,9 +218,20 @@ impl PrefixCacheOffload {
     }
 }
 
-/// Slots for two publication bursts and two streaming windows.
+/// Slots for two publication bursts and two streaming windows (the non-borrowable
+/// disk streaming reserve when local disk is configured).
 pub fn intake_slots(layout: &Layout, max_active: usize) -> usize {
     2 * max_active * layout.row_slots() + 2 * slab::WINDOW_PAGES
+}
+
+/// Bounded foreground capture headroom inside the warm retention region
+/// (`slot_count - intake_slots`).
+///
+/// Separating this from the non-borrowable disk streaming reserve (`intake_slots`)
+/// keeps warm L1 retention from being squeezed by a `2 × intake_slots` maintenance
+/// target while still keeping bounded room ahead of concurrent captures.
+pub fn capture_headroom_slots(layout: &Layout, retention_slots: usize) -> usize {
+    crate::store::headroom(retention_slots as u64, layout.row_slots().max(1) as u64) as usize
 }
 
 /// Target intake slot count for local tiers before clamping to the host budget
@@ -662,7 +673,11 @@ pub fn prepare_with_inputs_budget_with_progress(
         ..options.clone()
     };
     let sized_concurrency = if integrated { 1 } else { max_active };
-    let required_intake = target_intake_slots(&layout, max_active, integrated);
+    let required_intake = if directory.is_some() {
+        target_intake_slots(&layout, max_active, integrated)
+    } else {
+        0
+    };
     let directory_lock = directory
         .as_deref()
         .map(record::DirectoryLock::acquire)
@@ -688,6 +703,13 @@ pub fn prepare_with_inputs_budget_with_progress(
         let intake = if capture { 0 } else { transfer_slots as usize };
         let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
             * layout.page_record_bytes;
+        if bytes == 0 {
+            return Err(format!(
+                "prefix cache memory of {checkpoint_memory} bytes is smaller than one {}-byte page record",
+                layout.page_record_bytes
+            )
+            .into());
+        }
         let size_label = gibibytes(bytes);
         // Shared and compressed records must be readable by the CPU.
         // Memory-only pools split by rank through HOST_NUMA VMM where the driver
@@ -952,11 +974,22 @@ pub fn host_pool_budget(future: u64) -> Result<u64> {
     host_pool_budget_with_reserve(future, true)
 }
 
+/// Like [`host_pool_budget`], returning `(budget_bytes, total_host_ram_bytes)`.
+pub fn host_pool_budget_and_total(future: u64) -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes()?;
+    Ok((host_pool_budget_from(available, total, future, true), total))
+}
+
 /// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit
 /// to omit the implicit service and system reserves.
 pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result<u64> {
+    let (available, total) = host_memory_bytes()?;
+    Ok(host_pool_budget_from(available, total, future, apply_reserve))
+}
+
+fn host_memory_bytes() -> Result<(u64, u64)> {
     #[cfg(unix)]
-    let (available, total) = {
+    {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
         let total = info
             .lines()
@@ -969,19 +1002,18 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
             .ok_or_else(|| {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
-        (available_memory(&info, usize::MAX)? as u64, total)
-    };
+        Ok((available_memory(&info, usize::MAX)? as u64, total))
+    }
     #[cfg(windows)]
-    let (available, total) = unsafe {
+    unsafe {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
         memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut memory) == 0 {
             return Err(std::io::Error::last_os_error().to_string().into());
         }
-        (memory.ullAvailPhys, memory.ullTotalPhys)
-    };
-    Ok(host_pool_budget_from(available, total, future, apply_reserve))
+        Ok((memory.ullAvailPhys, memory.ullTotalPhys))
+    }
 }
 
 /// Resources retained from pre-sizing registration through the worker's store attachment.

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+pub mod async_transfer;
 pub mod cache;
 #[cfg(all(test, feature = "frontend"))]
 #[path = "../tests/support/templates.rs"]

@@ -28,6 +28,7 @@ from .flashinfer_sampling import (
 )
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 EOS_CAPACITY = 8
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
@@ -128,7 +129,9 @@ class DeviceRequestState:
 
     @cached_property
     def vocab_ids(self) -> torch.Tensor:
-        return persistent_copy(torch.arange(self.vocab_size, dtype=torch.int64, device=self.histogram.device))
+        ids = persistent_copy(torch.arange(self.vocab_size, dtype=torch.int64, device=self.histogram.device))
+        record_numeric_tensor(ids)
+        return ids
 
     def admit(self, slot: int, admission: RequestAdmission, prompt_ids, *, consumed_tokens: int = 0) -> None:
         """Bootstrap a slot outside replay; Rust admission uploads the same fields.

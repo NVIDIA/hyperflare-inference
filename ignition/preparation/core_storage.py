@@ -65,7 +65,10 @@ class CoreStorage:
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
             # Jetson Orin (GA10B) exposes a 128 GiB CUDA VMM address window (below 0x20_0000_0000).
-            self.EXTERNAL_FLOOR = 0x300000000
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB) so external library allocations lie in
+            # the 36 GiB [0x9_0000_0000, 0x12_0000_0000) band below DEVICE_BASE (72 GiB), above
+            # cuRAND precalc_xorwow_offset_matrix 64-bit words in [0x3_0000_0000, 0x3_0300_0000].
+            self.EXTERNAL_FLOOR = 0x900000000
             self.DEVICE_BASE = 0x1200000000
             self.RESERVATION_BYTES = 48 << 30
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)

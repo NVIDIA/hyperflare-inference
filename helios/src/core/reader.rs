@@ -222,6 +222,12 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
                 add(global.contents.as_ref())?;
             }
         }
+        for table in &rank.external_extents {
+            add(table.directory.as_ref())?;
+            for segment in &table.segments {
+                add(Some(segment))?;
+            }
+        }
     }
     if let Some(engram) = core
         .deployment()

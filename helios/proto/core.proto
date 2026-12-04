@@ -173,6 +173,16 @@ message RankBody {
   flare.runtime.RoceTransport roce = 15;
   PreparedWeightCatalog prepared_weights = 16;
   CompressedPreparedWeightCatalog compressed_prepared_weights = 17;
+  // Authenticated read-only byte extents addressed by index through `Execution.async_transfers`.
+  repeated ExternalExtentTable external_extents = 18;
+}
+
+// Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
+// Each directory entry is 24 little-endian bytes: `[u32 segment_index, u32 reserved, u64 offset, u64 nbytes]`.
+message ExternalExtentTable {
+  string channel = 1;
+  repeated PayloadUse segments = 2;
+  PayloadUse directory = 3;
 }
 
 message Allocation {

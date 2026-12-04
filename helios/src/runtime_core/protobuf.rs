@@ -388,6 +388,130 @@ pub(super) fn validate_persistent_workers(core: &Core, execution: &wire::Executi
     Ok(())
 }
 
+pub(super) fn validate_async_transfers(core: &Core, execution: &wire::Execution) -> Result<()> {
+    let mut names = std::collections::HashSet::with_capacity(execution.async_transfers.len());
+    for channel in &execution.async_transfers {
+        if channel.name.is_empty() || !names.insert(channel.name.as_str()) {
+            return Err(invalid(
+                "async transfer channel names must be nonempty and unique",
+            ));
+        }
+        if !crate::async_transfer::validate_control_layout(
+            channel.control_bytes,
+            channel.ring_capacity,
+            channel.completion_slots,
+            channel.alignment,
+        ) {
+            return Err(invalid(format!(
+                "async transfer channel {:?} has invalid ring, completion, or alignment layout",
+                channel.name
+            )));
+        }
+        let device_pool = core
+            .allocations
+            .iter()
+            .find(|a| a.name == channel.device_pool && matches!(a.memory, Memory::Device))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "async transfer channel {:?} references unknown or non-device pool {:?}",
+                    channel.name, channel.device_pool
+                ))
+            })?;
+        if device_pool
+            .sizing
+            .as_ref()
+            .is_some_and(|s| s.capacity != wire::Capacity::DevicePool as i32)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} device pool cannot use KV or state-row sizing",
+                channel.name
+            )));
+        }
+        let control = channel.control.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "async transfer channel {:?} requires a mapped-host control reference",
+                channel.name
+            ))
+        })?;
+        let control_alloc = core
+            .allocations
+            .iter()
+            .find(|a| {
+                a.name == control.allocation
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.sizing.is_none()
+            })
+            .ok_or_else(|| {
+                invalid(format!(
+                    "async transfer channel {:?} control must reside in a mapped host allocation",
+                    channel.name
+                ))
+            })?;
+        let control_offset = size(control.offset)?;
+        let control_bytes = size(channel.control_bytes)?;
+        if control_offset % 64 != 0
+            || control_offset
+                .checked_add(control_bytes)
+                .is_none_or(|end| end > control_alloc.nbytes)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} control range must be 64-byte aligned and in bounds",
+                channel.name
+            )));
+        }
+        if let Some(dev_comp) = channel.device_completions.as_ref() {
+            let comp_alloc = core
+                .allocations
+                .iter()
+                .find(|a| {
+                    a.name == dev_comp.allocation
+                        && matches!(a.memory, Memory::Device)
+                        && a.sizing.is_none()
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "async transfer channel {:?} device completions must reside in a fixed device allocation",
+                        channel.name
+                    ))
+                })?;
+            let comp_offset = size(dev_comp.offset)?;
+            let comp_bytes = (channel.completion_slots as usize)
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or_else(|| invalid("async transfer completion table size overflow"))?;
+            if comp_offset % 8 != 0
+                || comp_offset
+                    .checked_add(comp_bytes)
+                    .is_none_or(|end| end > comp_alloc.nbytes)
+            {
+                return Err(invalid(format!(
+                    "async transfer channel {:?} device completions must be 8-byte aligned and in bounds",
+                    channel.name
+                )));
+            }
+        }
+        if !channel.extents.is_empty()
+            && core
+                .external_extents
+                .iter()
+                .any(|t| t.channel == channel.name)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} cannot declare both inline extents and an external extent table",
+                channel.name
+            )));
+        }
+    }
+    for table in &core.external_extents {
+        if !names.contains(table.channel.as_str()) {
+            return Err(invalid(format!(
+                "external extent table references unknown async transfer channel {:?}",
+                table.channel
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
     normalize_execution(&mut value.execution)?;
     let context = required(value.context, "CUDA context")?;
@@ -462,6 +586,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
             })
         })?,
         execution: value.execution,
+        external_extents: vec![],
     };
     Ok(core)
 }
@@ -1384,6 +1509,27 @@ pub(super) fn payload_rank(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let mut external_extents = Vec::with_capacity(rank.external_extents.len());
+    for (table_index, table) in rank.external_extents.iter().enumerate() {
+        let dir_use = table
+            .directory
+            .as_ref()
+            .ok_or_else(|| invalid("external extent table lacks a directory payload"))?;
+        let directory = span_for(format!("extents/{table_index}/directory"), dir_use)?;
+        let mut segments = Vec::with_capacity(table.segments.len());
+        for (seg_index, seg_use) in table.segments.iter().enumerate() {
+            segments.push(span_for(
+                format!("extents/{table_index}/segment/{seg_index}"),
+                seg_use,
+            )?);
+        }
+        external_extents.push(ExternalExtentTable {
+            channel: table.channel.clone(),
+            segments,
+            directory,
+        });
+    }
+
     let context = rank
         .context
         .clone()
@@ -1412,6 +1558,7 @@ pub(super) fn payload_rank(
             })?,
         },
         events: rank.events.clone(),
+        external_extents,
     };
     Ok(core)
 }
@@ -1520,6 +1667,7 @@ mod payload_tests {
             roce: None,
             prepared_weights: None,
             compressed_prepared_weights: None,
+            external_extents: vec![],
         }
     }
 
@@ -1713,6 +1861,7 @@ mod payload_tests {
                 resources: HashMap::new(),
                 events: vec![],
                 architecture: [10, 3],
+                external_extents: vec![],
                 allocations: vec![
                     Allocation {
                         name: "device_buf".into(),

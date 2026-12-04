@@ -157,6 +157,13 @@ pub(crate) enum DeviceIdentity {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ExternalExtentInput {
+    pub channel: String,
+    pub directory: PathBuf,
+    pub segments: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CaptureRequest {
     pub path: PathBuf,
     #[serde(default)]
@@ -204,6 +211,8 @@ pub(crate) struct CaptureRequest {
     #[serde(default)]
     pub device_identity: DeviceIdentity,
     pub execution: Option<serde_json::Value>,
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
     pub server: Option<serde_json::Value>,
     #[serde(default)]
     pub transports: Vec<serde_json::Value>,
@@ -373,6 +382,9 @@ pub(crate) struct RankOutput {
     /// Platform identifier detected from the capture device.
     #[serde(default)]
     pub hardware: Option<String>,
+    /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,

@@ -78,3 +78,45 @@ def test_windows_host_range_stays_below_stalling_wddm_addresses():
     # RTX Spark's driver stalls on host-address hints at 16 TiB and 32 TiB.
     assert CoreStorage.DEVICE_BASE + CoreStorage.RESERVATION_BYTES <= CoreStorage.HOST_BASE
     assert CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES <= 16 << 40
+
+
+def test_ga10b_integrated_window_places_external_floor_above_curand_table(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+
+    recorded = {}
+
+    class StopAfterWindow(RuntimeError):
+        pass
+
+    class FakeCuda:
+        def __init__(self):
+            recorded["called"] = True
+            raise StopAfterWindow
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=True, major=8, minor=7, total_memory=8 << 30),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+    owner = CoreStorage.__new__(CoreStorage)
+    with pytest.raises(StopAfterWindow):
+        CoreStorage.__init__(owner, rank=0, world=1, device=0)
+    assert recorded["called"]
+    assert owner.integrated is True
+    assert owner.EXTERNAL_FLOOR == 0x900000000
+    assert owner.DEVICE_BASE == 0x1200000000
+    assert owner.RESERVATION_BYTES == 48 << 30
+
+
+def test_device_request_state_vocab_ids_records_numeric_tensor():
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=16, capacity=1)
+    with NumericStorage() as numeric:
+        ids = state.vocab_ids
+    assert numeric.ranges() == [(ids.data_ptr(), ids.data_ptr() + ids.nbytes)]
+    assert ids.dtype == torch.int64
+    assert torch.equal(ids, torch.arange(16, dtype=torch.int64))
