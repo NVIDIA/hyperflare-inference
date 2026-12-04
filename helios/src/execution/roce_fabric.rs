@@ -293,6 +293,11 @@ impl Shape {
         }
     }
 
+    /// Whether this shape routes multi-hop peers through intermediate NIC hardware hairpinning.
+    pub fn is_hairpin(self) -> bool {
+        matches!(self, Shape::HairpinRing | Shape::HairpinChain)
+    }
+
     /// Whether the native proxy relays writes between ranks that hold no direct link.
     pub fn relays(self) -> bool {
         matches!(self, Shape::Ring | Shape::Chain)
@@ -1022,6 +1027,7 @@ fn hairpin_equal_arc_pair(
     ccw_b: &[u32],
     rails: usize,
 ) -> Result<Vec<(u32, u32)>> {
+    debug_assert!(rails <= 2, "equal-arc hairpin pairing expects at most 2 rails");
     if rails == 1 {
         return Ok(vec![(cw_a[0], ccw_b[0])]);
     }

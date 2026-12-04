@@ -352,11 +352,15 @@ tests additionally exercise changing
 message sizes, buffer ownership, and proxy failures during replay. Recovery
 from a failed ring neighbor is unsupported; stop and restart all ranks together.
 
-Ring transport is experimental. Qualified: GLM-5.3 Flash TP4 on four DGX
-Sparks cabled as a physical ring, covering preparation, export, native serving,
-fabric TCP checkpoint and export transfer, signed-core verification, and
-coordinated shutdown. Not qualified: other recipes, other rank counts,
-`--roce-chain`, and x86_64 hosts.
+Ring transport is experimental. Qualified on four DGX Sparks cabled as a
+physical ring: GLM-5.3 Flash TP4 (host CPU proxy, `--roce-ring --roce-proxy`,
+covering preparation, export, native serving, fabric TCP checkpoint and export
+transfer, signed-core verification, and coordinated shutdown) and
+Qwen3.8-27B-NVFP4 / DeepSeek-V4.1-Flash TP4 (ConnectX-7 hardware hairpin with
+128 KiB multi-hop pacing, default `--roce-ring`, requiring `mode legacy` with
+an out-of-band sending-host TX Ethertype tagger scoped to multi-hop transit
+destinations only; see [hardware validation](#hardware-validation)). Not
+qualified: other recipes, other rank counts, `--roce-chain`, and x86_64 hosts.
 
 ## Protocol model and runtime checks
 
@@ -474,8 +478,10 @@ Before running model traffic, confirm:
    UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc` ingress sees
    them even when `tc` reports `in_hw`. Bypassing RDMA RX steering in `mode
    legacy` requires two halves: an out-of-band TX Ethertype tagger on the
-   sending host (for example, `mlx5dv_dr` RDMA TX steering rewriting transit
-   frames to a non-`0x0800` Ethertype such as `0x88b5`/`0x88b8`) paired with
+   sending host (for example, `mlx5dv_dr` RDMA TX steering rewriting only
+   multi-hop transit destination frames to a non-`0x0800` Ethertype such as
+   `0x88b5`/`0x88b8` — direct 1-hop peers share the same QPs and have no
+   destination untag rule, so 1-hop frames must remain `0x0800`) paired with
    `scripts/setup_cx7_hairpin_ring.sh --transit-ethertype 0x88b5` on the
    intermediate host to match that Ethertype and restore `0x0800` before
    `mirred egress redirect`. Running the script without `--transit-ethertype`
@@ -527,9 +533,9 @@ Before running model traffic, confirm:
     (CPU proxy) vs. `86.82 / 130.66 / 168.21 tok/s` (paced hairpin).
 - **Limitations:** `Shape::HairpinChain` uses the same direct-QP hardware-hairpin
   and multi-hop pacing mechanism and is covered by route-planning unit tests,
-  with live physical chain validation pending. `roce_proxy.c` pacing requires
-  the matching FlashInfer `_roce_proxy.c` update to preserve vendored byte
-  parity (`tests/preparation/test_roce_proxy_parity.py`).
+  with live physical chain validation pending. Vendored `helios/native/roce_proxy.c`
+  matches the pinned FlashInfer dependency byte-for-byte after its provenance
+  header (`tests/preparation/test_roce_proxy_parity.py`).
 
 ## Failures
 

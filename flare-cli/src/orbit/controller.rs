@@ -233,6 +233,13 @@ pub struct LaunchOptions {
     pub roce_proxy: bool,
 }
 
+fn validate_roce_proxy(roce_ring: bool, roce_chain: bool, roce_proxy: bool) -> Result<(), Failure> {
+    if roce_proxy && !roce_ring && !roce_chain {
+        return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
+    }
+    Ok(())
+}
+
 /// A `flare orbit run` core argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreReference {
@@ -779,13 +786,12 @@ impl Controller {
                 (
                     s.roce_ring,
                     s.roce_chain,
-                    (s.roce_ring || s.roce_chain) && !s.roce_hairpin,
+                    crate::cluster::Shape::from_flags(s.roce_ring, s.roce_chain, !s.roce_hairpin)
+                        .relays(),
                 )
             })
         };
-        if roce_proxy && !roce_ring && !roce_chain {
-            return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
-        }
+        validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -955,7 +961,8 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
-                roce_hairpin: (roce_ring || roce_chain) && !roce_proxy,
+                roce_hairpin: crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy)
+                    .is_hairpin(),
                 executable: options
                     .executable
                     .as_deref()
@@ -1383,9 +1390,7 @@ impl Controller {
                 format!("{} placements for {world} ranks", options.placements.len()).into(),
             );
         }
-        if options.roce_proxy && !options.roce_ring && !options.roce_chain {
-            return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
-        }
+        validate_roce_proxy(options.roce_ring, options.roce_chain, options.roce_proxy)?;
         if (options.roce_ring || options.roce_chain)
             && !(core.needs.multi_host && (2..=16).contains(&world))
         {
@@ -1458,7 +1463,12 @@ impl Controller {
             String::new()
         };
 
-        let roce_hairpin = (options.roce_ring || options.roce_chain) && !options.roce_proxy;
+        let roce_hairpin = crate::cluster::Shape::from_flags(
+            options.roce_ring,
+            options.roce_chain,
+            options.roce_proxy,
+        )
+        .is_hairpin();
         let (issued, expires) = grant_window();
         let transfer_fabric = if world > 1
             && (options.stage_only
