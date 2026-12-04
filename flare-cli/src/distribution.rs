@@ -389,7 +389,7 @@ fn root_on(
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
         args.roce_ring,
         args.roce_chain,
-        args.roce_proxy,
+        (args.roce_ring || args.roce_chain) && !args.roce_proxy,
         args.serving.roce_switch_only,
     )?;
     let relay = source
@@ -588,7 +588,8 @@ fn peer_on(
     if args.roce_chain && !plan.topology.chain {
         return Err("rank zero did not select --roce-chain".into());
     }
-    if args.roce_proxy && !plan.topology.proxy {
+    let plan_proxy = (plan.topology.ring || plan.topology.chain) && !plan.topology.hairpin;
+    if args.roce_proxy && !plan_proxy {
         return Err("rank zero did not select --roce-proxy".into());
     }
     if args.serving.roce_switch_only && !plan.topology.switch_only {
@@ -599,7 +600,7 @@ fn peer_on(
     }
     args.roce_ring = plan.topology.ring;
     args.roce_chain = plan.topology.chain;
-    args.roce_proxy = plan.topology.proxy;
+    args.roce_proxy = plan_proxy;
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;

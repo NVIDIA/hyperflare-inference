@@ -420,8 +420,9 @@ without NIC hardware hairpin configured.
   14 and existing exported cores unmodified without re-export.
 - Direct physical neighbors use their point-to-point cable links, matching
   `--roce-proxy`.
-- Multi-hop transit peers (where `topology.direct[peer] == false`) are marked
-  at startup via `roce_set_hairpin_peers`. Small `KIND_ONESHOT` decode/verify
+- Multi-hop transit peers (where `peer != rank` and the peer is not a 1-hop
+  neighbor in `Shape::Ring` / `Shape::Chain`) are marked at startup via
+  `roce_set_hairpin_peers`. Small `KIND_ONESHOT` decode/verify
   collectives and 4-byte credits run unpaced at wire speed. Multi-MB pipelined
   (`run_pipe_op`) and variable-length (`run_varlen_op`) collectives post 1-hop
   neighbors first, then interleave multi-hop writes across rails in `<= 64 KiB`
@@ -471,9 +472,15 @@ Before running model traffic, confirm:
    cross-PF `mirred` offload fails and RDMA shifts off port 1). In `mode
    legacy`, ConnectX-7 RDMA RX steering intercepts standard IPv4 (`0x0800`)
    UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc` ingress sees
-   them even when `tc` reports `in_hw`; bypass RDMA RX steering on transit hops
-   by tagging transit frames on TX with a non-`0x0800` Ethertype (such as
-   `0x88b5`/`0x88b8`) and restoring `0x0800` in `tc` before egress.
+   them even when `tc` reports `in_hw`. Bypassing RDMA RX steering in `mode
+   legacy` requires two halves: an out-of-band TX Ethertype tagger on the
+   sending host (for example, `mlx5dv_dr` RDMA TX steering rewriting transit
+   frames to a non-`0x0800` Ethertype such as `0x88b5`/`0x88b8`) paired with
+   `scripts/setup_cx7_hairpin_ring.sh --transit-ethertype 0x88b5` on the
+   intermediate host to match that Ethertype and restore `0x0800` before
+   `mirred egress redirect`. Running the script without `--transit-ethertype`
+   configures plain `0x0800` `tc` rules only and does not install TX Ethertype
+   tagging.
 2. Every intermediate node's transit filter reports `in_hw` (and not
    `not_in_hw`) in `tc -s filter show dev <if> ingress pref 100`.
 3. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 -F --report_gbits <remote_mgmt_ip>`)

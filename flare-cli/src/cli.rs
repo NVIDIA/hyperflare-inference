@@ -1230,19 +1230,7 @@ impl ServingOptions {
         if let Some(limit) = self.pool_ram {
             options.push(format!("--pool-ram={limit}"));
         }
-        match shape {
-            Shape::Mesh => {}
-            Shape::HairpinRing => options.push("--roce-ring".into()),
-            Shape::Ring => {
-                options.push("--roce-ring".into());
-                options.push("--roce-proxy".into());
-            }
-            Shape::HairpinChain => options.push("--roce-chain".into()),
-            Shape::Chain => {
-                options.push("--roce-chain".into());
-                options.push("--roce-proxy".into());
-            }
-        }
+        options.extend(shape.flags().iter().map(|&flag| flag.into()));
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
         }

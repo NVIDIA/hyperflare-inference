@@ -229,7 +229,7 @@ pub struct LaunchOptions {
     pub stage_only: bool,
     /// Serve over a chain in rank order (exclusive with roce_ring).
     pub roce_chain: bool,
-    /// Serve over a hardware-hairpin ring in rank order (exclusive with roce_ring and roce_chain).
+    /// Use host CPU proxy relaying for `roce_ring` or `roce_chain` instead of hardware hairpin.
     pub roce_proxy: bool,
 }
 
@@ -775,8 +775,13 @@ impl Controller {
                 .map_or((false, false), |s| (s.roce_ring, s.roce_chain));
             (ring, chain, true)
         } else {
-            spec.as_ref()
-                .map_or((false, false, false), |s| (s.roce_ring, s.roce_chain, s.roce_proxy))
+            spec.as_ref().map_or((false, false, false), |s| {
+                (
+                    s.roce_ring,
+                    s.roce_chain,
+                    (s.roce_ring || s.roce_chain) && !s.roce_hairpin,
+                )
+            })
         };
         if roce_proxy && !roce_ring && !roce_chain {
             return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
@@ -950,7 +955,7 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
-                roce_proxy,
+                roce_hairpin: (roce_ring || roce_chain) && !roce_proxy,
                 executable: options
                     .executable
                     .as_deref()
@@ -1453,6 +1458,7 @@ impl Controller {
             String::new()
         };
 
+        let roce_hairpin = (options.roce_ring || options.roce_chain) && !options.roce_proxy;
         let (issued, expires) = grant_window();
         let transfer_fabric = if world > 1
             && (options.stage_only
@@ -1474,7 +1480,7 @@ impl Controller {
                 &records,
                 options.roce_ring,
                 options.roce_chain,
-                options.roce_proxy,
+                roce_hairpin,
                 switch_only,
             )?)
         } else {
@@ -1516,7 +1522,7 @@ impl Controller {
             transfer_fabric,
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
-            roce_proxy: options.roce_proxy,
+            roce_hairpin,
             issued,
             expires,
         };

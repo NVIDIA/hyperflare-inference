@@ -237,7 +237,7 @@ impl RoceTransport {
         let enabled = match topology.shape {
             Shape::Mesh => 0,
             Shape::HairpinRing | Shape::HairpinChain => {
-                let transit = hairpin_transit_mask(spec.rank, &topology.direct);
+                let transit = hairpin_transit_mask(topology.shape, spec.rank, spec.world);
                 unsafe { roce_set_hairpin_peers(context, transit.as_ptr(), transit.len() as c_int) }
             }
             Shape::Ring => unsafe { roce_enable_ring(context) },
@@ -374,11 +374,14 @@ fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
     Ok(())
 }
 
-fn hairpin_transit_mask(rank: usize, direct: &[bool]) -> Vec<u8> {
-    direct
-        .iter()
-        .enumerate()
-        .map(|(peer, &is_direct)| u8::from(peer != rank && !is_direct))
+fn hairpin_transit_mask(shape: Shape, rank: usize, world: usize) -> Vec<u8> {
+    let direct_shape = match shape {
+        Shape::HairpinRing => Shape::Ring,
+        Shape::HairpinChain => Shape::Chain,
+        _ => return vec![0; world],
+    };
+    (0..world)
+        .map(|peer| u8::from(peer != rank && !direct_shape.linked(rank, peer, world)))
         .collect()
 }
 
@@ -629,13 +632,20 @@ mod tests {
     fn hairpin_transit_mask_paces_only_multihop_peers_and_rejects_null_context() {
         // 4-rank ring from rank 1: ranks 0 and 2 are 1-hop direct, rank 3 is 2-hop diagonal.
         assert_eq!(
-            hairpin_transit_mask(1, &[true, false, true, false]),
+            hairpin_transit_mask(Shape::HairpinRing, 1, 4),
             vec![0, 0, 0, 1]
         );
+        // 2-rank ring has only a 1-hop neighbor and needs no multi-hop pacing.
+        assert_eq!(hairpin_transit_mask(Shape::HairpinRing, 0, 2), vec![0, 0]);
         // 4-rank open chain from rank 0: rank 1 is 1-hop direct, ranks 2 and 3 are multi-hop.
         assert_eq!(
-            hairpin_transit_mask(0, &[false, true, false, false]),
+            hairpin_transit_mask(Shape::HairpinChain, 0, 4),
             vec![0, 0, 1, 1]
+        );
+        // 4-rank open chain from interior rank 1: ranks 0 and 2 are 1-hop, rank 3 is 2-hop.
+        assert_eq!(
+            hairpin_transit_mask(Shape::HairpinChain, 1, 4),
+            vec![0, 0, 0, 1]
         );
         let mask = [0u8, 0, 0, 1];
         // SAFETY: NULL context is rejected immediately before dereferencing either pointer.

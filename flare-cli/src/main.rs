@@ -199,7 +199,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         || args.roce_ring
         || args.roce_chain
         || args.prestaged
-        || args.roce_proxy
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
@@ -279,10 +278,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 return Err("--rendezvous applies only to a multi-host core".into());
             }
             (None, None) => {
-                if args.roce_ring || args.roce_chain || args.roce_proxy {
+                if args.roce_ring || args.roce_chain {
                     return Err(
-                        "--roce-ring, --roce-chain, and --roce-proxy require a multi-host core"
-                            .into(),
+                        "--roce-ring and --roce-chain require a multi-host core".into(),
                     );
                 }
                 (authorized, None)

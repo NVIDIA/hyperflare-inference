@@ -272,6 +272,17 @@ impl Shape {
         }
     }
 
+    /// The command-line flags that round-trip through [`Shape::from_flags`].
+    pub fn flags(self) -> &'static [&'static str] {
+        match self {
+            Shape::Mesh => &[],
+            Shape::HairpinRing => &["--roce-ring"],
+            Shape::Ring => &["--roce-ring", "--roce-proxy"],
+            Shape::HairpinChain => &["--roce-chain"],
+            Shape::Chain => &["--roce-chain", "--roce-proxy"],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Shape::Mesh => "mesh",
@@ -2693,6 +2704,27 @@ mod tests {
                     .collect();
                 assert_eq!(shared_links(local_devs.iter().copied()), 0);
             }
+        }
+    }
+
+    #[test]
+    fn shape_flags_round_trip_through_from_flags() {
+        for shape in [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ] {
+            let flags = shape.flags();
+            assert_eq!(
+                Shape::from_flags(
+                    flags.contains(&"--roce-ring"),
+                    flags.contains(&"--roce-chain"),
+                    flags.contains(&"--roce-proxy"),
+                ),
+                shape
+            );
         }
     }
 }

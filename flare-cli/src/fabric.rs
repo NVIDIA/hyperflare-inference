@@ -30,7 +30,7 @@ pub struct Topology {
     #[serde(default)]
     pub chain: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub proxy: bool,
+    pub hairpin: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch_only: bool,
     pub links: Vec<Vec<Vec<Link>>>,
@@ -52,26 +52,23 @@ impl Topology {
         Self::plan_shape(records, ports, ring, false, false, false)
     }
 
-    /// Plans direct, ring, or chain links; `ring` and `chain` exclude each other, and `proxy`
-    /// selects host CPU proxy relaying for `ring` or `chain` (TCP core distribution always uses
-    /// neighbor-relayed links in ring and chain modes so ConnectX-7 hardware hairpin filters need
-    /// only forward RoCEv2 traffic). Each edge uses the devices the RDMA transport routes between
-    /// the same two ranks, planned over every rank's endpoints: a cabled partner over its cable,
-    /// other peers over the switch, and with `switch_only` every peer over subnets that every rank
-    /// holds.
+    /// Plans direct, ring, or chain links; `ring` and `chain` exclude each other, and `hairpin`
+    /// selects NIC hardware hairpinning for `ring` or `chain` (omitted or `false` preserves legacy
+    /// host CPU proxy relaying; TCP core distribution always uses neighbor-relayed links in ring
+    /// and chain modes so ConnectX-7 hardware hairpin filters need only forward RoCEv2 traffic).
+    /// Each edge uses the devices the RDMA transport routes between the same two ranks, planned
+    /// over every rank's endpoints: a cabled partner over its cable, other peers over the switch,
+    /// and with `switch_only` every peer over subnets that every rank holds.
     pub fn plan_shape(
         records: &[Vec<u8>],
         ports: &[u16],
         ring: bool,
         chain: bool,
-        proxy: bool,
+        hairpin: bool,
         switch_only: bool,
     ) -> Result<Self, Failure> {
         if ring && chain {
             return Err("fabric transfers select at most one of ring or chain".into());
-        }
-        if proxy && !ring && !chain {
-            return Err("fabric proxy mode requires ring or chain".into());
         }
         let world = records.len();
         if !(2..=16).contains(&world) || ports.len() != world || ports.contains(&0) {
@@ -122,7 +119,7 @@ impl Topology {
         let topology = Self {
             ring,
             chain,
-            proxy,
+            hairpin,
             switch_only,
             links,
         };
@@ -138,8 +135,8 @@ impl Topology {
         if self.ring && self.chain {
             return Err("fabric topology selects both ring and chain".into());
         }
-        if self.proxy && !self.ring && !self.chain {
-            return Err("fabric topology proxy mode requires ring or chain".into());
+        if self.hairpin && !self.ring && !self.chain {
+            return Err("fabric topology hardware hairpin requires ring or chain".into());
         }
         for from in 0..world {
             for to in 0..world {
@@ -377,10 +374,10 @@ mod tests {
         assert!(Topology::plan_shape(&records, &[29900; 4], true, true, false, false).is_err());
         assert!(Topology::plan_shape(&records, &[29900; 4], true, false, true, false).is_err());
         assert!(Topology::plan_shape(&records, &[29900; 4], false, false, true, false).is_err());
-        let chain_proxy =
+        let chain_hairpin =
             Topology::plan_shape(&records, &[29900; 4], false, true, true, false).unwrap();
-        assert!(chain_proxy.chain && chain_proxy.proxy && !chain_proxy.ring);
-        assert_eq!(chain_proxy.links, topology.links);
+        assert!(chain_hairpin.chain && chain_hairpin.hairpin && !chain_hairpin.ring);
+        assert_eq!(chain_hairpin.links, topology.links);
         let mut both = topology.clone();
         both.ring = true;
         assert!(both.validate().is_err());
@@ -404,14 +401,16 @@ mod tests {
                 .into_bytes()
             })
             .collect();
-        let ring = Topology::plan_shape(&records, &[29900; 4], true, false, false, false).unwrap();
-        let proxy = Topology::plan_shape(&records, &[29900; 4], true, false, true, false).unwrap();
-        assert!(ring.ring && !ring.proxy && !ring.chain);
-        assert!(proxy.ring && proxy.proxy && !proxy.chain);
-        assert_eq!(ring.links, proxy.links);
-        assert_eq!(proxy.path(0, 2).unwrap(), vec![0, 1, 2]);
-        assert_eq!(proxy.path(0, 3).unwrap(), vec![0, 3]);
-        assert!(proxy.links[0][2].is_empty());
-        assert_eq!(proxy.links[0][1].len(), 2);
+        let ring_proxy =
+            Topology::plan_shape(&records, &[29900; 4], true, false, false, false).unwrap();
+        let ring_hairpin =
+            Topology::plan_shape(&records, &[29900; 4], true, false, true, false).unwrap();
+        assert!(ring_proxy.ring && !ring_proxy.hairpin && !ring_proxy.chain);
+        assert!(ring_hairpin.ring && ring_hairpin.hairpin && !ring_hairpin.chain);
+        assert_eq!(ring_proxy.links, ring_hairpin.links);
+        assert_eq!(ring_hairpin.path(0, 2).unwrap(), vec![0, 1, 2]);
+        assert_eq!(ring_hairpin.path(0, 3).unwrap(), vec![0, 3]);
+        assert!(ring_hairpin.links[0][2].is_empty());
+        assert_eq!(ring_hairpin.links[0][1].len(), 2);
     }
 }
