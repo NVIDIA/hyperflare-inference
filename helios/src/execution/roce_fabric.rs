@@ -246,13 +246,15 @@ pub enum Shape {
 
 impl Shape {
     /// The shape three command-line flags select; mutually exclusive flags are checked by the CLI.
-    pub fn from_flags(ring: bool, chain: bool, hairpin: bool) -> Self {
+    /// `--roce-ring` defaults to hardware-hairpin ring (`Shape::HairpinRing`); `--roce-ring-proxy`
+    /// selects the host CPU proxy relay (`Shape::Ring`).
+    pub fn from_flags(ring: bool, chain: bool, ring_proxy: bool) -> Self {
         if chain {
             Shape::Chain
-        } else if hairpin {
-            Shape::HairpinRing
-        } else if ring {
+        } else if ring_proxy {
             Shape::Ring
+        } else if ring {
+            Shape::HairpinRing
         } else {
             Shape::Mesh
         }
@@ -982,8 +984,10 @@ fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u3
 
 /// Pair rails for two opposite ranks (`dist_cw == dist_ccw`) in a hardware-hairpin ring.
 /// Rail 0 rides the clockwise arc from `a` to `b`; when a second rail is present, Rail 1 rides
-/// the opposite counter-clockwise arc, preferring distinct devices, PCIe links, and physical ports
-/// at both ends. Callers pass `a < b` and mirror pairs when `rank > peer` so both ends agree.
+/// the opposite counter-clockwise arc. Searches all clockwise and counter-clockwise rail slots so
+/// hybrid topologies never emit duplicate HCAs (`l0 == l1` or `r0 == r1`), preferring distinct
+/// PCIe links and physical ports at both ends. Callers pass `a < b` and mirror pairs when
+/// `rank > peer` so both ends agree.
 fn hairpin_equal_arc_pair(
     endpoints: &[Vec<Endpoint>],
     a: usize,
@@ -993,32 +997,34 @@ fn hairpin_equal_arc_pair(
     cw_b: &[u32],
     ccw_b: &[u32],
     rails: usize,
-) -> Vec<(u32, u32)> {
-    let l0 = cw_a[0];
-    let r0 = ccw_b[0];
-    let mut pairs = vec![(l0, r0)];
+) -> Result<Vec<(u32, u32)>> {
     if rails == 1 {
-        return pairs;
+        return Ok(vec![(cw_a[0], ccw_b[0])]);
     }
-    let mut best: Option<((usize, usize, usize, usize, usize), (u32, u32))> = None;
-    for j in 0..rails {
-        let l1 = ccw_a[j];
-        let r1 = cw_b[j];
-        let dup_dev = usize::from(l1 == l0) + usize::from(r1 == r0);
-        let shared_link = shared_links([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
-            + shared_links([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
-        let shared_port = shared_ports([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
-            + shared_ports([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
-        let same_slot = usize::from(j == 0);
-        let score = (dup_dev, shared_link, shared_port, same_slot, j);
-        if best.as_ref().is_none_or(|(current, _)| score < *current) {
-            best = Some((score, (l1, r1)));
+    let mut best: Option<((usize, usize, usize, usize, usize), [(u32, u32); 2])> = None;
+    for i in 0..rails {
+        let (l0, r0) = (cw_a[i], ccw_b[i]);
+        for j in 0..rails {
+            let (l1, r1) = (ccw_a[j], cw_b[j]);
+            if l0 == l1 || r0 == r1 {
+                continue;
+            }
+            let shared_link = shared_links([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
+                + shared_links([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
+            let shared_port = shared_ports([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
+                + shared_ports([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
+            let same_slot = usize::from(i == j);
+            let score = (shared_link, shared_port, same_slot, i, j);
+            if best.as_ref().is_none_or(|(current, _)| score < *current) {
+                best = Some((score, [(l0, r0), (l1, r1)]));
+            }
         }
     }
-    if let Some((_, pair)) = best {
-        pairs.push(pair);
-    }
-    pairs
+    best.map(|(_, pairs)| pairs.to_vec()).ok_or_else(|| {
+        failure(format!(
+            "ranks {a} and {b} lack distinct RoCE devices across equal-arc hairpin rails"
+        ))
+    })
 }
 
 /// Plan direct all-to-all routes for a hardware-hairpin ring: direct neighbors use their physical
@@ -1079,7 +1085,7 @@ fn plan_hairpin_ring_routes(
             };
             let mut pairs = hairpin_equal_arc_pair(
                 endpoints, a, b, &cw_out[a], &ccw_out[a], &cw_out[b], &ccw_out[b], rails,
-            );
+            )?;
             if rank > peer {
                 for pair in &mut pairs {
                     *pair = (pair.1, pair.0);
@@ -2457,5 +2463,61 @@ mod tests {
         assert!(plan_shape_routes(&[], 0, 2, Shape::HairpinRing, Links::All).is_err());
         let single = vec![vec![endpoint("f0", "10.0.0.1/30")]; 4];
         assert!(plan_shape_routes(&single, 0, 2, Shape::HairpinRing, Links::All).is_err());
+    }
+
+    #[test]
+    fn hairpin_equal_arc_pair_searches_all_cw_slots_to_avoid_duplicate_hcas() {
+        // Hybrid 2-rail case where cw slot 0 collides at rank 0 (j=0) and at rank 2 (j=1),
+        // while cw slot 1 paired with ccw slot 0 gives distinct HCAs at both ends.
+        let endpoints = vec![
+            vec![
+                endpoint("d0", "10.1.0.1/24"),
+                endpoint("d1", "10.1.1.1/24"),
+                endpoint("d2", "10.1.2.1/24"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.2/24"),
+                endpoint("d1", "10.1.1.2/24"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.3/24"),
+                endpoint("d1", "10.1.1.3/24"),
+                endpoint("d2", "10.1.2.3/24"),
+            ],
+        ];
+        let pairs = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            2,
+            &[0, 1],
+            &[0, 2],
+            &[0, 2],
+            &[2, 1],
+            2,
+        )
+        .unwrap();
+        assert_eq!(pairs, vec![(1, 1), (0, 0)]);
+        assert_ne!(pairs[0].0, pairs[1].0);
+        assert_ne!(pairs[0].1, pairs[1].1);
+    }
+
+    #[test]
+    fn hairpin_equal_arc_pair_rejects_topology_with_no_distinct_hca_pair() {
+        let endpoints = vec![
+            vec![endpoint("d0", "10.1.0.1/24"), endpoint("d1", "10.1.1.1/24")],
+            vec![endpoint("d0", "10.1.0.2/24"), endpoint("d1", "10.1.1.2/24")],
+        ];
+        let err = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            1,
+            &[0, 1],
+            &[0, 1],
+            &[1, 0],
+            &[0, 1],
+            2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("distinct RoCE devices"), "{err}");
     }
 }

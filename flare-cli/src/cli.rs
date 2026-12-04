@@ -525,9 +525,9 @@ pub struct OrbitPush {
     #[arg(long, conflicts_with = "roce_ring")]
     pub roce_chain: bool,
 
-    /// Stream core data through fabric interfaces in hardware-hairpin ring order.
+    /// Stream core data through fabric interfaces in CPU-proxy ring order.
     #[arg(long, conflicts_with_all = ["roce_ring", "roce_chain"])]
-    pub roce_hairpin: bool,
+    pub roce_ring_proxy: bool,
 
     /// Parallel TCP streams per destination file over the fabric [default: 8].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64))]
@@ -548,7 +548,7 @@ impl OrbitPush {
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
-            roce_hairpin: self.roce_hairpin,
+            roce_ring_proxy: self.roce_ring_proxy,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -621,8 +621,9 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PATH")]
     pub executable: Option<PathBuf>,
 
-    /// Experimental ring in rank order: only neighbor RoCE QPs connect;
-    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
+    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
+    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
+    /// proxy relaying. Use --roce-ring-proxy for host CPU proxy relaying instead.
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_ring: bool,
 
@@ -630,8 +631,8 @@ pub struct OrbitRun {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=64), help_heading = "Multi-host options")]
     pub transfer_streams: Option<u8>,
 
-    /// Experimental chain in rank order: like --roce-ring, with no link between the first and
-    /// last rank; hosts cabled directly as a chain.
+    /// Experimental chain in rank order: only neighbor RoCE QPs connect with no link between the
+    /// first and last rank; native CPU relays forward non-neighbor traffic along the chain.
     #[arg(
         long,
         conflicts_with = "roce_ring",
@@ -639,15 +640,14 @@ pub struct OrbitRun {
     )]
     pub roce_chain: bool,
 
-    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
-    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
-    /// proxy relaying.
+    /// Experimental CPU-proxy relay ring in rank order: only neighbor RoCE QPs connect;
+    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
     #[arg(
         long,
         conflicts_with_all = ["roce_ring", "roce_chain"],
         help_heading = "Multi-host options"
     )]
-    pub roce_hairpin: bool,
+    pub roce_ring_proxy: bool,
 
     /// IP address for rank zero's HTTP server [default: saved group or 127.0.0.1].
     #[arg(long, value_name = "ADDR", help_heading = "Serving options")]
@@ -755,7 +755,7 @@ impl OrbitRun {
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
-            roce_hairpin: self.roce_hairpin,
+            roce_ring_proxy: self.roce_ring_proxy,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -827,13 +827,14 @@ pub struct Run {
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
 
-    /// Experimental ring in rank order: only neighbor RoCE QPs connect;
-    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
+    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
+    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
+    /// proxy relaying. Use --roce-ring-proxy for host CPU proxy relaying instead.
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_ring: bool,
 
-    /// Experimental chain in rank order: like --roce-ring, with no link between the first and
-    /// last rank; hosts cabled directly as a chain.
+    /// Experimental chain in rank order: only neighbor RoCE QPs connect with no link between the
+    /// first and last rank; native CPU relays forward non-neighbor traffic along the chain.
     #[arg(
         long,
         conflicts_with = "roce_ring",
@@ -841,15 +842,14 @@ pub struct Run {
     )]
     pub roce_chain: bool,
 
-    /// Experimental hardware-hairpin ring in rank order: hosts cabled in a ring with ConnectX-7
-    /// NIC-level hardware hairpin (`skip_sw` `in_hw`); all ranks open direct RoCE QPs without CPU
-    /// proxy relaying.
+    /// Experimental CPU-proxy relay ring in rank order: only neighbor RoCE QPs connect;
+    /// native CPU relays forward non-neighbor traffic. Also emulates a ring on a switch.
     #[arg(
         long,
         conflicts_with_all = ["roce_ring", "roce_chain"],
         help_heading = "Multi-host options"
     )]
-    pub roce_hairpin: bool,
+    pub roce_ring_proxy: bool,
 
     /// Rank zero's rendezvous address: where rank zero listens, or on a peer, where it joins rank zero.
     #[arg(long, value_name = "HOST:PORT", help_heading = "Multi-host options")]
@@ -1200,7 +1200,7 @@ impl Run {
         self.serving.rank_options(Shape::from_flags(
             self.roce_ring,
             self.roce_chain,
-            self.roce_hairpin,
+            self.roce_ring_proxy,
         ))
     }
 
@@ -1233,9 +1233,9 @@ impl ServingOptions {
         }
         match shape {
             Shape::Mesh => {}
-            Shape::Ring => options.push("--roce-ring".into()),
+            Shape::HairpinRing => options.push("--roce-ring".into()),
+            Shape::Ring => options.push("--roce-ring-proxy".into()),
             Shape::Chain => options.push("--roce-chain".into()),
-            Shape::HairpinRing => options.push("--roce-hairpin".into()),
         }
         if self.roce_switch_only {
             options.push(ROCE_SWITCH_ONLY.into());
@@ -1979,20 +1979,26 @@ mod tests {
     }
 
     #[test]
-    fn hairpin_flag_is_forwarded_and_excludes_ring_and_chain() {
-        let args = run(&["flare", "run", "model.safetensors", "--roce-hairpin"]);
-        assert!(args.roce_hairpin && !args.roce_ring && !args.roce_chain);
-        assert_eq!(args.rank_options(), vec!["--roce-hairpin"]);
+    fn ring_proxy_flag_is_forwarded_and_excludes_ring_and_chain() {
+        let args = run(&["flare", "run", "model.safetensors", "--roce-ring-proxy"]);
+        assert!(args.roce_ring_proxy && !args.roce_ring && !args.roce_chain);
+        assert_eq!(args.rank_options(), vec!["--roce-ring-proxy"]);
         assert!(
-            Cli::try_parse_from(["flare", "run", "m.safetensors", "--roce-hairpin", "--roce-ring"])
-                .is_err()
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "m.safetensors",
+                "--roce-ring-proxy",
+                "--roce-ring",
+            ])
+            .is_err()
         );
         assert!(
             Cli::try_parse_from([
                 "flare",
                 "run",
                 "m.safetensors",
-                "--roce-hairpin",
+                "--roce-ring-proxy",
                 "--roce-chain",
             ])
             .is_err()
@@ -2003,7 +2009,7 @@ mod tests {
                 "orbit",
                 "run",
                 "m.safetensors",
-                "--roce-hairpin",
+                "--roce-ring-proxy",
                 "--roce-ring",
             ])
             .is_err()

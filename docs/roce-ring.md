@@ -26,11 +26,12 @@ authenticated agent sessions and signed grants. See
 [core transfers](orbit.md#core-transfers-through-fabric-interfaces).
 
 The ring can run over a switch or hosts cabled directly to their neighbors.
-With `--roce-ring` or `--roce-chain`, forwarding runs on host CPUs through the
-native proxy. With `--roce-hairpin`, every rank opens direct RoCEv2 queue pairs
-to every peer without CPU proxy relaying, relying on ConnectX-7 NIC-level
-hardware hairpin (`skip_sw` `in_hw`) configured on intermediate hosts to forward
-non-neighbor RoCEv2 packets between physical ports.
+With `--roce-ring` (default ring mode for native serving), every rank opens
+direct RoCEv2 queue pairs to every peer without CPU proxy relaying, relying on
+ConnectX-7 NIC-level hardware hairpin (`skip_sw` `in_hw`) configured on
+intermediate hosts to forward non-neighbor RoCEv2 packets between physical
+ports. With `--roce-ring-proxy` or `--roce-chain`, forwarding runs on host CPUs
+through the native proxy.
 
 ## Rank order and routes
 
@@ -401,12 +402,15 @@ and reserves zero as the healthy error sentinel. It applies to mesh and ring
 routing, independently of the number of model steps or requests. Sequence wrap
 is unsupported; restarting the proxy thread alone does not reset the runtime.
 
-## Hardware-hairpin ring (`--roce-hairpin`)
+## Hardware-hairpin ring (default `--roce-ring`)
 
-`--roce-hairpin` (mutually exclusive with `--roce-ring` and `--roce-chain`)
-targets switchless physical rings whose intermediate ConnectX-7 NICs forward
-non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
-`in_hw`), bypassing host CPU and PCIe relay hops.
+`--roce-ring` (mutually exclusive with `--roce-ring-proxy` and `--roce-chain`)
+defaults to hardware-hairpin ring routing (`Shape::HairpinRing`) for switchless
+physical rings whose intermediate ConnectX-7 NICs forward non-neighbor RoCEv2
+UDP/4791 packets directly in hardware (`tc flower skip_sw` `in_hw`), bypassing
+host CPU and PCIe relay hops. Pass `--roce-ring-proxy` to select the host CPU
+proxy relay ring (`Shape::Ring`) on rings without NIC hardware hairpin
+configured.
 
 ### Route planning and proxy behavior
 
@@ -414,7 +418,7 @@ non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
   with `relays() == false`), using the unmodified native RoCE proxy ABI and
   existing exported cores without re-export.
 - Direct ring neighbors (`(rank + 1) % N` and `(rank + N - 1) % N`) use their
-  physical point-to-point cable links, matching `--roce-ring`.
+  physical point-to-point cable links, matching `--roce-ring-proxy`.
 - Non-neighbor peers pair each rank's arc-entry device with the peer's arc-exit
   device along the shorter arc around the cycle.
 - On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a 4-Spark ring),
@@ -428,7 +432,9 @@ non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
 
 Flare does not modify host NIC switchdev mode, `tc` offload filters, static
 routes, or ARP tables. Configure and verify hardware hairpin on each ring node
-before launching `flare run --roce-hairpin` or `flare orbit run --roce-hairpin`.
+before launching `flare run --roce-ring` or `flare orbit run --roce-ring` (or
+pass `--roce-ring-proxy` to use the host CPU proxy relay without NIC hairpin
+rules).
 
 [scripts/setup_cx7_hairpin_ring.sh](../scripts/setup_cx7_hairpin_ring.sh)
 generates (dry-run by default), applies (`--apply`), verifies (`--verify`), or
@@ -438,16 +444,50 @@ routes and permanent neighbor entries for a 4-node ring.
 
 Before running model traffic, confirm:
 
-1. Every intermediate node's transit filter reports `in_hw` in
-   `tc -s filter show dev <if> ingress` (no software fallback).
-2. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 <remote_ip>`)
+1. **Eswitch mode (`switchdev` vs. `legacy`):** On ConnectX-7 in
+   `devlink dev eswitch mode legacy`, RDMA RX steering intercepts standard IPv4
+   (`0x0800`) UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc`
+   ingress sees them, even when `tc` reports `in_hw`. Either place transit ports
+   in `mode switchdev` (`scripts/setup_cx7_hairpin_ring.sh` fails closed on
+   `--apply` and `--verify` unless `mode switchdev` is active) or tag transit
+   frames with a non-`0x0800` Ethertype on TX (such as `0x88b5`/`0x88b8`) and
+   restore `0x0800` in `tc` before egress.
+2. Every intermediate node's transit filter reports `in_hw` (and not
+   `not_in_hw`) in `tc -s filter show dev <if> ingress pref 100`.
+3. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 -F --report_gbits <remote_mgmt_ip>`)
    succeeds across both diagonal pairs (`0 <-> 2` and `1 <-> 3`) on both arcs
-   with zero dropped or retransmitted packets.
-3. Priority flow control (PFC) on TC 0 remains active on all ring ports.
+   with zero dropped or retransmitted packets. Pass the remote host's management
+   IP for the TCP handshake because hairpin filters forward RoCEv2 UDP/4791
+   only, not TCP.
+4. Priority flow control (PFC) on TC 0 remains active on all ring ports. Monitor
+   both `rx_discards_phy` and `rx_out_of_buffer` on intermediate ports: serving
+   traffic runs without drops, pauses, or errors, while sustained bidirectional
+   `208 Gb/s` `ib_write_bw -b` under TC 0 PFC can accumulate `rx_out_of_buffer`
+   on intermediate hairpin receive queues.
 
-Physical switchless 4-Spark hardware validation of `--roce-hairpin` is pending;
-unit tests cover route symmetry, PCIe-link and physical-port separation, proxy
-preflight, CLI forwarding, and Orbit grant validation.
+### Hardware validation
+
+- **Conditions:** Physical 4-node switchless dual-rail ConnectX-7 (`200 GbE`, FW
+  `28.45.4028`, `MTU 9000`, `GID 3`, NVIDIA GB10) ring in `devlink eswitch mode
+  legacy` using Ethertype-tagged transit frames; unmodified ABI 14
+  `Qwen3.8-27B-NVFP4` TP4 core; `530` speculative rounds (`2,601` tokens,
+  `acc+1 = 4.908`, `6` prompts), single boot per arm comparing CPU proxy relay
+  (`Shape::Ring`, `--roce-ring-proxy`) against hardware hairpin
+  (`Shape::HairpinRing`, default `--roce-ring`).
+- **Measurements:**
+  - Pure-GPU step: `41.234 ms/round` (CPU proxy) vs. `39.321 ms/round`
+    (hardware hairpin, `-1.913 ms` / `-4.64%`).
+  - Aggregate E2E throughput: `114.39 tok/s` vs. `119.90 tok/s` (`+5.51 tok/s`
+    / `+4.82%`).
+  - Mean TTFT: `148.78 ms` vs. `143.90 ms` (`-4.88 ms` / `-3.28%`).
+  - 2-hop `ib_write_lat` / `ib_write_bw`: `2.26–2.54 µs` / `202–214 Gb/s`
+    (vs. `1.46 µs` 1-hop, `0` software packets).
+  - ASIC transit across all 8 ring ports: `54.44 GB` (`16.74M` packets), `0`
+    drops, `0` pauses, `0` errors.
+- **Limitations:** `scripts/setup_cx7_hairpin_ring.sh` enforces `mode switchdev`
+  for untagged `0x0800` UDP/4791 transit rules and has not yet been tested live
+  under `mode switchdev` (hardware validation used Ethertype-tagged transit in
+  `mode legacy`).
 
 ## Failures
 

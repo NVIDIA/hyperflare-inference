@@ -4,7 +4,7 @@
 #
 # Configure, verify, or tear down ConnectX-7 ASIC hardware hairpin (`skip_sw`
 # `in_hw`) on one node of a switchless 4-node physical RoCEv2 ring (0-1-2-3-0)
-# for `flare run --roce-hairpin`.
+# for `flare run --roce-ring`.
 #
 # Default mode is dry-run: commands are printed without modifying the host.
 # Pass --apply to configure, --verify to inspect `in_hw` offload state, or
@@ -31,11 +31,19 @@
 #   R0_CCW0_DEV=enp1s0f1np1  R0_CCW0_IP=10.4.0.2  R0_CCW0_MAC=aa:bb:cc:dd:00:03
 #   R0_CCW1_DEV=enP2p1s0f1np1 R0_CCW1_IP=10.4.1.2 R0_CCW1_MAC=aa:bb:cc:dd:00:04
 #   ... (same for R1_*, R2_*, R3_*)
+#   # Optional: management IPs for `ib_write_lat` TCP control handshake hints:
+#   R0_MGMT_IP=192.168.1.10 R1_MGMT_IP=192.168.1.11 R2_MGMT_IP=192.168.1.12 R3_MGMT_IP=192.168.1.13
 #   # Optional: RDMA HCA names for `ib_write_lat` verification hints:
 #   R0_CW0_HCA=rocep1s0f0 R0_CW1_HCA=roceP2p1s0f0 R0_CCW0_HCA=rocep1s0f1 R0_CCW1_HCA=roceP2p1s0f1
 #   # Optional: RoCEv2 GID index (default 3 on DGX Spark) and UDP port (default 4791)
 #   GID_INDEX=3
 #   ROCE_UDP_PORT=4791
+#
+# Note: standard IPv4 (0x0800) UDP/4791 hardware hairpin requires `devlink dev
+# eswitch` `mode switchdev` on transit ports. In `mode legacy`, ConnectX-7 RDMA
+# RX steering intercepts UDP/4791 transit frames into `rx_icrc_encapsulated`
+# before `tc` ingress sees them even when `tc` reports `in_hw`. `--apply` and
+# `--verify` fail closed unless transit ports are in `mode switchdev`.
 
 set -euo pipefail
 
@@ -45,7 +53,7 @@ RANK=""
 PRIO_BASE=100
 
 usage() {
-    sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -177,24 +185,85 @@ else
     TR_CCW_NH_MAC="$CCW_NEIGH_CW1_MAC"
 fi
 
+check_switchdev_mode() {
+    local dev="$1"
+    if [[ "$MODE" == "dry-run" ]]; then
+        echo "[dry-run] require 'mode switchdev' from devlink dev eswitch show pci/\$(basename \$(readlink -f /sys/class/net/${dev}/device))"
+        return 0
+    fi
+    if [[ ! -e "/sys/class/net/${dev}/device" ]]; then
+        echo "FAIL: netdev '${dev}' not found under /sys/class/net" >&2
+        return 1
+    fi
+    local pci out
+    pci=$(basename "$(readlink -f "/sys/class/net/${dev}/device")")
+    out=$(devlink dev eswitch show "pci/${pci}" 2>&1) || {
+        echo "FAIL: devlink dev eswitch show pci/${pci} (${dev}) failed: ${out}" >&2
+        return 1
+    }
+    echo "$out"
+    if ! grep -qw 'mode switchdev' <<<"$out"; then
+        echo "FAIL: ${dev} (pci/${pci}) is not in 'mode switchdev' (got: ${out})." >&2
+        echo "      In 'mode legacy', ConnectX-7 RDMA RX steering intercepts standard 0x0800 UDP/${ROCE_UDP_PORT}" >&2
+        echo "      transit frames into rx_icrc_encapsulated before tc ingress sees them even when tc reports in_hw." >&2
+        echo "      Switch transit ports to switchdev mode (devlink dev eswitch set pci/${pci} mode switchdev)" >&2
+        echo "      or configure out-of-band Ethertype-tagged transit rules for legacy mode." >&2
+        return 1
+    fi
+    return 0
+}
+
+verify_tc_rule() {
+    local dev="$1"
+    local expected_ip="$2"
+    local out
+    out=$(tc -s filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+        return 1
+    }
+    echo "$out"
+    if [[ -z "$out" ]]; then
+        echo "FAIL: no tc ingress filter on ${dev} at pref ${PRIO_BASE}" >&2
+        return 1
+    fi
+    if ! grep -q "dst_ip ${expected_ip}" <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing dst_ip ${expected_ip}" >&2
+        return 1
+    fi
+    if grep -qw 'not_in_hw' <<<"$out" || ! grep -qw 'in_hw' <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} is not offloaded in_hw" >&2
+        return 1
+    fi
+    return 0
+}
+
 if [[ "$MODE" == "verify" ]]; then
     echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
-    for dev in "$TR_CCW_DEV" "$TR_CW_DEV"; do
-        echo "--- devlink eswitch ($dev) ---"
-        pci=$(basename "$(readlink -f "/sys/class/net/${dev}/device")")
-        devlink dev eswitch show "pci/${pci}" || true
-        echo "--- tc ingress filters ($dev) ---"
-        tc -s filter show dev "$dev" ingress | sed -n '1,40p'
-    done
+    failures=0
+    echo "--- devlink eswitch & tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> dst $TR_CW_DST_IP) ---"
+    check_switchdev_mode "$TR_CCW_DEV" || failures=$((failures + 1))
+    verify_tc_rule "$TR_CCW_DEV" "$TR_CW_DST_IP" || failures=$((failures + 1))
+    echo "--- devlink eswitch & tc ingress pref $PRIO_BASE ($TR_CW_DEV -> dst $TR_CCW_DST_IP) ---"
+    check_switchdev_mode "$TR_CW_DEV" || failures=$((failures + 1))
+    verify_tc_rule "$TR_CW_DEV" "$TR_CCW_DST_IP" || failures=$((failures + 1))
     echo "--- static routes & neighbors to opposite rank $OPP_PEER ---"
-    ip route get "$R0_DST_IP" || true
-    ip neigh show to "$R0_DST_IP" dev "$R0_LOC_DEV" || true
-    ip route get "$R1_DST_IP" || true
-    ip neigh show to "$R1_DST_IP" dev "$R1_LOC_DEV" || true
-    echo "--- 2-hop RDMA latency smoke test (run server on rank $OPP_PEER, client on rank $RANK) ---"
-    echo "  Rail 0 target IP: $R0_DST_IP (egress dev $R0_LOC_DEV, GID index $GID_INDEX)"
-    echo "  Rail 1 target IP: $R1_DST_IP (egress dev $R1_LOC_DEV, GID index $GID_INDEX)"
-    echo "  Example: ib_write_lat -d <local_hca> -x $GID_INDEX -F --report_gbits $R0_DST_IP"
+    ip route get "$R0_DST_IP" || failures=$((failures + 1))
+    ip neigh show to "$R0_DST_IP" dev "$R0_LOC_DEV" || failures=$((failures + 1))
+    ip route get "$R1_DST_IP" || failures=$((failures + 1))
+    ip neigh show to "$R1_DST_IP" dev "$R1_LOC_DEV" || failures=$((failures + 1))
+    opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
+    opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
+    echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
+    echo "  Use management IP (${opp_mgmt_ip}) for the TCP handshake; RDMA data rides the RoCE hairpin path:"
+    echo "  Rail 0 target RoCE IP: $R0_DST_IP (egress dev $R0_LOC_DEV, GID index $GID_INDEX)"
+    echo "  Rail 1 target RoCE IP: $R1_DST_IP (egress dev $R1_LOC_DEV, GID index $GID_INDEX)"
+    echo "  Server (rank $OPP_PEER): ib_write_lat -d <opp_hca> -x $GID_INDEX -F --report_gbits"
+    echo "  Client (rank $RANK):     ib_write_lat -d <local_hca> -x $GID_INDEX -F --report_gbits ${opp_mgmt_ip}"
+    if (( failures > 0 )); then
+        echo "VERIFICATION FAILED (${failures} check(s) failed)." >&2
+        exit 1
+    fi
+    echo "VERIFICATION PASSED."
     exit 0
 fi
 
@@ -210,6 +279,8 @@ if [[ "$MODE" == "teardown" ]]; then
 fi
 
 echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
+check_switchdev_mode "$TR_CCW_DEV"
+check_switchdev_mode "$TR_CW_DEV"
 echo "# Endpoint routes to opposite rank $OPP_PEER:"
 echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
 echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
@@ -223,7 +294,7 @@ run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
 run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
 
 # Transit CCW -> CW (e.g. rank 0 -> rank 2 via rank 1)
-run_cmd tc filter replace dev "$TR_CCW_DEV" ingress protocol ip pref "$PRIO_BASE" \
+run_cmd tc filter replace dev "$TR_CCW_DEV" ingress protocol ip pref "$PRIO_BASE" handle 1 \
     flower skip_sw ip_proto udp dst_port "$ROCE_UDP_PORT" dst_ip "${TR_CW_DST_IP}/32" \
     action pedit ex \
         munge eth dst set "$TR_CW_NH_MAC" \
@@ -231,7 +302,7 @@ run_cmd tc filter replace dev "$TR_CCW_DEV" ingress protocol ip pref "$PRIO_BASE
     pipe action mirred egress redirect dev "$TR_CW_DEV"
 
 # Transit CW -> CCW (e.g. rank 2 -> rank 0 via rank 1)
-run_cmd tc filter replace dev "$TR_CW_DEV" ingress protocol ip pref "$PRIO_BASE" \
+run_cmd tc filter replace dev "$TR_CW_DEV" ingress protocol ip pref "$PRIO_BASE" handle 1 \
     flower skip_sw ip_proto udp dst_port "$ROCE_UDP_PORT" dst_ip "${TR_CCW_DST_IP}/32" \
     action pedit ex \
         munge eth dst set "$TR_CCW_NH_MAC" \

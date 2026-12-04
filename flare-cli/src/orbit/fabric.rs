@@ -15,7 +15,7 @@ pub fn plan(
     records: &[Vec<u8>],
     ring: bool,
     chain: bool,
-    hairpin: bool,
+    ring_proxy: bool,
     switch_only: bool,
 ) -> Result<Topology, Failure> {
     let ports = nodes
@@ -29,7 +29,7 @@ pub fn plan(
                 .map_err(Into::into)
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    Topology::plan_shape(records, &ports, ring, chain, hairpin, switch_only)
+    Topology::plan_shape(records, &ports, ring, chain, ring_proxy, switch_only)
 }
 
 pub fn topology(grant: &Grant) -> Result<&Topology, Failure> {
@@ -41,7 +41,7 @@ pub fn topology(grant: &Grant) -> Result<&Topology, Failure> {
     if topology.links.len() != grant.members.len()
         || topology.ring != grant.roce_ring
         || topology.chain != grant.roce_chain
-        || topology.hairpin != grant.roce_hairpin
+        || topology.ring_proxy != grant.roce_ring_proxy
     {
         return Err("fabric topology differs from the launch membership".into());
     }
@@ -104,9 +104,9 @@ mod tests {
                 assert_ne!(link.from.ip(), link.to.ip());
             }
         }
-        let hairpin = plan(&nodes, &records, false, false, true, false).unwrap();
-        assert!(hairpin.hairpin && !hairpin.ring && !hairpin.chain);
-        assert_eq!(hairpin.links, ring.links);
+        let proxy = plan(&nodes, &records, false, false, true, false).unwrap();
+        assert!(proxy.ring_proxy && !proxy.ring && !proxy.chain);
+        assert_eq!(proxy.links, ring.links);
         let mut broken = records.clone();
         broken[2] = b"a 192.168.0.1/24 -\n".to_vec();
         assert!(plan(&nodes, &broken, true, false, false, false).is_err());
