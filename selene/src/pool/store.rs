@@ -33,7 +33,7 @@ use super::{
     cascade::Cascade,
     client::PoolClient,
     exporter::HostPin,
-    lookup::{LookupState, LookupTicket},
+    lookup::{AnnounceTicket, LookupState, LookupTicket},
     shared::{FetchPart, PoolEvent, PoolFetch, PutOutcome, PutRequest},
     types::{PoolCandidate, SourceRef},
 };
@@ -55,6 +55,10 @@ pub trait PoolPort {
     fn export_refused(&mut self, export: ExportId, reason: ExportRefusal);
     /// Whether a put can be accepted now: the session is open and the manager ready.
     fn ready(&self) -> bool;
+    /// Ordered barrier confirming preceding notices reached the pool manager index.
+    fn announce_barrier(&self) -> AnnounceTicket {
+        AnnounceTicket::unconfirmed()
+    }
     fn close(&mut self) -> Result<()>;
 }
 
@@ -97,6 +101,9 @@ impl PoolPort for PoolClient {
     }
     fn ready(&self) -> bool {
         PoolClient::status(self) == super::shared::PoolStatus::Ready
+    }
+    fn announce_barrier(&self) -> AnnounceTicket {
+        PoolClient::announce_barrier(self)
     }
     fn close(&mut self) -> Result<()> {
         PoolClient::close(self)
@@ -222,6 +229,20 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     }
 
     // ---- publication -----------------------------------------------------------
+
+    fn gpu_index_entry(&self, checkpoint: &PublishedCheckpoint) -> IndexEntry {
+        IndexEntry {
+            key: checkpoint.key,
+            parent: checkpoint.parent(),
+            bucket: checkpoint.bucket,
+            tail_pages: checkpoint.tail_pages as u32,
+            row: true,
+            tier: Tier::Gpu,
+            bytes: checkpoint.tail_pages as u64 * self.page_record_bytes + self.row_record_bytes,
+            packed: false,
+            required_profiles: Vec::new(),
+        }
+    }
 
     /// Queue a copy into the first host tier, bounded by the copy queue.
     fn copy_out(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
@@ -609,23 +630,17 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         inner.and(pool)
     }
 
+    fn announce_gpu(&mut self, checkpoint: &PublishedCheckpoint) {
+        PoolPort::saved(&self.pool, self.gpu_index_entry(checkpoint));
+    }
+
+    fn announce_barrier(&mut self) -> Option<AnnounceTicket> {
+        Some(PoolPort::announce_barrier(&self.pool))
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         // Announce the GPU holding before starting its host copy.
-        PoolPort::saved(
-            &self.pool,
-            IndexEntry {
-                key: checkpoint.key,
-                parent: checkpoint.parent(),
-                bucket: checkpoint.bucket,
-                tail_pages: checkpoint.tail_pages as u32,
-                row: true,
-                tier: Tier::Gpu,
-                bytes: checkpoint.tail_pages as u64 * self.page_record_bytes
-                    + self.row_record_bytes,
-                packed: false,
-                required_profiles: Vec::new(),
-            },
-        );
+        self.announce_gpu(checkpoint);
         self.copy_out(checkpoint)
     }
 
@@ -691,17 +706,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             &self.pool,
             key,
             Tier::Gpu,
-            heir.map(|heir| IndexEntry {
-                key: heir.key,
-                parent: heir.parent(),
-                bucket: heir.bucket,
-                tail_pages: heir.tail_pages as u32,
-                row: true,
-                tier: Tier::Gpu,
-                bytes: heir.tail_pages as u64 * self.page_record_bytes + self.row_record_bytes,
-                packed: false,
-                required_profiles: Vec::new(),
-            }),
+            heir.map(|heir| self.gpu_index_entry(heir)),
         );
     }
 }

@@ -9,7 +9,7 @@ use crate::shared::Tier;
 
 use crate::{
     CheckpointId, History, PageId, PrefixKey, Result, StateSlotId, index,
-    pool::{Announcer, HostPin, LookupTicket, Tier as PoolTier},
+    pool::{AnnounceTicket, Announcer, HostPin, LookupTicket, Tier as PoolTier},
 };
 
 /// Identifies one transfer or disk job issued by a store. Memory and disk
@@ -335,6 +335,12 @@ pub trait HostStore {
     /// Copy a published checkpoint. Only Queued promises an event and retains
     /// its GPU copy-out pin until Stored or Deferred.
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome>;
+    /// Announce a GPU holding to the shared pool without starting a host copy-out.
+    fn announce_gpu(&mut self, _checkpoint: &PublishedCheckpoint) {}
+    /// Ordered barrier confirming preceding GPU announcements reached the pool index.
+    fn announce_barrier(&mut self) -> Option<AnnounceTicket> {
+        None
+    }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}

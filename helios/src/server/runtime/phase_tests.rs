@@ -213,6 +213,7 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            prefill_only: false,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
@@ -239,6 +240,7 @@ impl Fixture {
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
+                prefill_ready: std::cell::Cell::new(None),
                 cancelled: cancelled.clone(),
                 failure: failure.clone(),
                 metrics: self.metrics.clone(),
@@ -261,6 +263,7 @@ impl Fixture {
                 _capacity: None,
                 admission: admitted,
                 first_token: first_token_ready,
+                prefill_ready: None,
                 cancelled,
                 failure,
                 enqueue_ns: None,
@@ -2564,6 +2567,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            prefill_only: false,
         })
         .unwrap();
     worker.scheduler.cancel(handle).unwrap();
@@ -4292,6 +4296,7 @@ fn exercise_text_preemption(
                 max_new_tokens: 1,
                 growable_output: false,
                 preserve_message_anchor: false,
+                prefill_only: false,
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -6073,6 +6078,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     prompt_logprobs: false,
                     growable_output: true,
                     preserve_message_anchor: false,
+                    prefill_only: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -6814,6 +6820,7 @@ fn unpinned_checkpoint(
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        prefill_only: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -6976,6 +6983,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        prefill_only: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -7150,6 +7158,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            prefill_only: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -7413,6 +7422,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        prefill_only: false,
     };
     let running = worker
         .active
@@ -10087,6 +10097,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     conditioning: vec![],
                     grammar_constrained: false,
                     prompt_logprobs: false,
+                    prefill_only: false,
                 })
                 .unwrap();
             worker.scheduler.cancel(pressure).unwrap();
@@ -10365,4 +10376,115 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
         assert_eq!(worker.scheduler.free_page_count(), initial_pages);
         assert!(worker.admissions.iter().all(Option::is_none));
     }
+}
+
+#[test]
+fn prefill_only_announces_before_barrier_and_finishes_with_checkpoint_key() {
+    use flare_selene::{
+        History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint,
+        Result as StoreResult, StoreEvent, StoreOutcome, StoreStats, memory::MemoryStore,
+        pool::AnnounceTicket,
+    };
+
+    struct BarrierRecordingStore {
+        inner: MemoryStore,
+        calls: mpsc::Sender<(&'static str, Option<PrefixKey>)>,
+        confirm: bool,
+    }
+
+    impl HostStore for BarrierRecordingStore {
+        fn lookup(&mut self, h: &dyn History, r: u64, b: u64) -> Option<HostHit> {
+            self.inner.lookup(h, r, b)
+        }
+        fn fetch(&mut self, h: HostHit, t: InboundTicket) -> StoreResult<()> {
+            self.inner.fetch(h, t)
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> StoreResult<()> {
+            self.inner.poll(events)
+        }
+        fn stats(&self) -> StoreStats {
+            self.inner.stats()
+        }
+        fn close(&mut self) -> StoreResult<()> {
+            self.inner.close()
+        }
+        fn store(&mut self, p: &PublishedCheckpoint) -> StoreResult<StoreOutcome> {
+            self.calls.send(("store", Some(p.key))).unwrap();
+            self.inner.store(p)
+        }
+        fn announce_gpu(&mut self, p: &PublishedCheckpoint) {
+            self.calls.send(("announce_gpu", Some(p.key))).unwrap();
+        }
+        fn announce_barrier(&mut self) -> Option<AnnounceTicket> {
+            self.calls.send(("barrier", None)).unwrap();
+            Some(if self.confirm {
+                AnnounceTicket::confirmed()
+            } else {
+                AnnounceTicket::unconfirmed()
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (log, calls) = mpsc::channel();
+    let mut worker = prompt_capture_worker(&fixture, receiver);
+    worker.attach_store(Some(Box::new(BarrierRecordingStore {
+        inner: two_prompt_store(fixture.config.identity),
+        calls: log,
+        confirm: true,
+    })));
+
+    let (mut incoming, mut generation) = fixture.incoming(vec![3; 64], 1);
+    incoming.prompt.prefill_only = true;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    incoming.prefill_ready.set(Some(ready_tx));
+    generation.prefill_ready = Some(ready_rx);
+
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    assert!(worker.publish().unwrap());
+    assert!(
+        generation.events.try_recv().is_err(),
+        "Finished must wait until service_store and barrier submission complete"
+    );
+    assert!(worker.service_store().unwrap());
+    assert!(worker.complete_prefill_finishes());
+    assert_eq!(
+        calls.try_iter().map(|(op, _)| op).collect::<Vec<_>>(),
+        vec!["store", "barrier"]
+    );
+
+    let checkpoint = generation
+        .take_prefill_checkpoint()
+        .expect("prefill checkpoint must be ready before Finished");
+    assert_eq!(
+        checkpoint.key.as_ref().map(String::len),
+        Some(32),
+        "checkpoint key must be a 32-char lowercase hex digest"
+    );
+    assert_eq!(
+        checkpoint.announce.unwrap().state(),
+        flare_selene::pool::AnnounceState::Confirmed
+    );
+
+    let event = generation.events.try_recv().unwrap();
+    assert!(matches!(
+        event,
+        GenerationEvent::Finished {
+            prompt_tokens: 64,
+            generated_tokens: 0,
+            reused_prompt_tokens: 0,
+            reason: "prefill",
+            ..
+        }
+    ));
+    assert!(
+        generation.events.try_recv().is_err(),
+        "prefill-only request must emit no generated token events"
+    );
 }

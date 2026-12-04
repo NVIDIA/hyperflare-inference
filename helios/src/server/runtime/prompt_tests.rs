@@ -54,6 +54,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         grammar: None, grammar_reasoning: None, ignore_eos: false, logprobs: false,
                         logprob_token_ids: vec![], prompt_logprobs: scored,
                         preserve_message_anchor: false,
+                        prefill_only: false,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

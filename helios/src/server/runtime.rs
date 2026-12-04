@@ -50,6 +50,9 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Anchor checkpoint capture at the prompt endpoint and defer completion until
+    /// host-store announcement and pool barrier submission finish.
+    pub prefill_only: bool,
 }
 
 #[derive(Clone)]
@@ -109,6 +112,20 @@ pub enum GenerationEvent {
     Error(Error),
 }
 
+pub struct PrefillCheckpoint {
+    pub key: Option<String>,
+    pub announce: Option<flare_selene::pool::AnnounceTicket>,
+}
+
+fn format_prefix_key(key: flare_selene::PrefixKey) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(key.digest.len() * 2);
+    for byte in key.digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 pub struct Generation {
     pub events: async_mpsc::Receiver<GenerationEvent>,
     // Finished responses still consume host admission capacity until their reader
@@ -117,6 +134,7 @@ pub struct Generation {
     admission: oneshot::Receiver<Result<()>>,
     /// Completes before stop matching or decoding can hide the first token.
     first_token: oneshot::Receiver<Result<()>>,
+    prefill_ready: Option<oneshot::Receiver<PrefillCheckpoint>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
     pub(super) enqueue_ns: Option<u64>,
@@ -164,6 +182,12 @@ impl Generation {
             .unwrap_or_else(|_| Err(self.failure()))
     }
 
+    pub(super) fn take_prefill_checkpoint(&mut self) -> Option<PrefillCheckpoint> {
+        self.prefill_ready
+            .as_mut()
+            .and_then(|rx| rx.try_recv().ok())
+    }
+
     pub fn failure(&self) -> Error {
         self.failure
             .lock()
@@ -191,6 +215,7 @@ struct Incoming {
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<()>>>>,
+    prefill_ready: std::cell::Cell<Option<oneshot::Sender<PrefillCheckpoint>>>,
     cancelled: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<Error>>>,
     metrics: Arc<super::metrics::Metrics>,
@@ -378,6 +403,7 @@ impl Incoming {
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            prefill_only: self.prompt.prefill_only,
         }
     }
 
@@ -1079,6 +1105,12 @@ impl ModelRuntime {
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
+            let (prefill_ready_tx, prefill_ready_rx) = if prompt.prefill_only {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let incoming = Incoming {
@@ -1091,6 +1123,7 @@ impl ModelRuntime {
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
+                prefill_ready: std::cell::Cell::new(prefill_ready_tx),
                 cancelled: cancelled.clone(),
                 failure: failure.clone(),
                 metrics: self.metrics.clone(),
@@ -1115,6 +1148,7 @@ impl ModelRuntime {
                 _capacity: Some(capacity.clone()),
                 admission: admitted,
                 first_token: first_token_ready,
+                prefill_ready: prefill_ready_rx,
                 cancelled,
                 failure,
                 enqueue_ns,
@@ -1247,6 +1281,13 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+struct PendingPrefillFinish {
+    incoming: Incoming,
+    prompt_tokens: usize,
+    reused_prompt_tokens: u64,
+    checkpoint_key: Option<flare_selene::PrefixKey>,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1265,6 +1306,7 @@ struct Worker<'a> {
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
+    pending_prefill_finishes: Vec<PendingPrefillFinish>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -1323,6 +1365,7 @@ impl<'a> Worker<'a> {
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
+            pending_prefill_finishes: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -1352,6 +1395,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
+            progress |= self.complete_prefill_finishes();
             let (step, planned) = self.plan()?;
             progress |= planned;
             if let Some(step) = step {
@@ -2073,6 +2117,9 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                if request.incoming.prompt.prefill_only {
+                    continue;
+                }
                 let speculative_grammar = request.incoming.speculative_grammar_reasoning();
                 if speculative_grammar {
                     let allowed = match request
@@ -2381,6 +2428,24 @@ impl<'a> Worker<'a> {
                         request
                             .incoming
                             .fail(ExecutionError::Device { code: error }.into());
+                    } else if request.incoming.prompt.prefill_only {
+                        let checkpoint_key = live
+                            .prefix()
+                            .and_then(|id| self.scheduler.checkpoint_key(id))
+                            .filter(|key| key.consumed_tokens == prompt_tokens as u64);
+                        self.metrics.completed.fetch_add(1, Ordering::Relaxed);
+                        let handle = request.request;
+                        self.scheduler.finish(handle)?;
+                        if let Some(active) = self.clear_active_slot(slot) {
+                            self.pending_prefill_finishes.push(PendingPrefillFinish {
+                                incoming: active.incoming,
+                                prompt_tokens,
+                                reused_prompt_tokens: reused,
+                                checkpoint_key,
+                            });
+                        }
+                        progress = true;
+                        continue;
                     } else {
                         let mut budget_stop = false;
                         if request.incoming.prompt.reasoning_cut.is_some()
@@ -2972,6 +3037,7 @@ impl<'a> Worker<'a> {
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
                 if !deferred_copyouts.contains(&publication.id) {
+                    store.announce_gpu(&publication);
                     self.metrics.copyout_headroom_deferrals.fetch_add(1, Ordering::Relaxed);
                     progress = true;
                 }
@@ -3033,6 +3099,32 @@ impl<'a> Worker<'a> {
             self.requeue(handle, false);
         }
         Ok(progress)
+    }
+
+    fn complete_prefill_finishes(&mut self) -> bool {
+        if self.pending_prefill_finishes.is_empty() {
+            return false;
+        }
+        for finish in self.pending_prefill_finishes.drain(..) {
+            let announce = finish
+                .checkpoint_key
+                .and_then(|_| self.store.as_mut().and_then(|store| store.announce_barrier()));
+            if let Some(sender) = finish.incoming.prefill_ready.take() {
+                let _ = sender.send(PrefillCheckpoint {
+                    key: finish.checkpoint_key.map(format_prefix_key),
+                    announce,
+                });
+            }
+            finish.incoming.emit(GenerationEvent::Finished {
+                prompt_tokens: finish.prompt_tokens,
+                generated_tokens: 0,
+                reused_prompt_tokens: finish.reused_prompt_tokens,
+                reason: "prefill",
+                termination: crate::output::Termination::OutputLimit,
+                stop_sequence: None,
+            });
+        }
+        true
     }
 
     /// Reuse the ordinary admission path when an answer beats the first prefill.
@@ -3140,6 +3232,9 @@ impl<'a> Worker<'a> {
     }
 
     fn fail_all(&self, error: &Error) {
+        for finish in &self.pending_prefill_finishes {
+            finish.incoming.fail(error.clone());
+        }
         for request in self.active.iter().flatten() {
             request.incoming.fail(error.clone());
         }
@@ -3817,6 +3912,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            prefill_only: false,
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -3903,10 +3999,12 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 preserve_message_anchor: false,
+                prefill_only: false,
             },
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
+            prefill_ready: std::cell::Cell::new(None),
             cancelled: cancelled.clone(),
             failure: failure.clone(),
             metrics: Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16)),
@@ -3931,6 +4029,7 @@ mod tests {
                 _capacity: None,
                 admission: admitted,
                 first_token: first_token_ready,
+                prefill_ready: None,
                 cancelled,
                 failure,
                 enqueue_ns: None,
@@ -4090,6 +4189,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            prefill_only: false,
         }
     }
 
@@ -4592,6 +4692,7 @@ mod tests {
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
+            prefill_only: false,
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();

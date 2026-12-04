@@ -2244,3 +2244,107 @@ fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
     assert_eq!(released.len(), 1);
     assert_eq!((released[0].claim_id, released[0].index), (1, 1));
 }
+
+#[test]
+fn announce_barrier_flushes_notices_first_and_resolves_without_pausing_lookups() {
+    use crate::pool::lookup::AnnounceState;
+
+    let mut rig = Rig::new();
+    rig.open();
+
+    // Queue a GPU announcement notice and issue a barrier command.
+    rig.announce.saved(IndexEntry {
+        key: key(64, 1),
+        parent: None,
+        bucket: [1; 16],
+        tail_pages: 1,
+        row: true,
+        tier: Tier::Gpu,
+        bytes: PAGE + ROW,
+        packed: false,
+        required_profiles: Vec::new(),
+    });
+    let ticket = rig.shared.begin_announce_barrier();
+    assert_eq!(ticket.state(), AnnounceState::Pending);
+    let commands = rig.shared.take_commands();
+    assert_eq!(commands.len(), 1);
+    let Command::AnnounceBarrier { id: wire_id } = commands[0] else {
+        panic!("expected AnnounceBarrier command");
+    };
+    let out = rig.command(Command::AnnounceBarrier { id: wire_id });
+    let notice_pos = out
+        .iter()
+        .position(|m| matches!(m.m, Some(Out::Notices(_))))
+        .expect("NoticeBatch must be flushed");
+    let lookup_pos = out
+        .iter()
+        .position(|m| {
+            matches!(
+                &m.m,
+                Some(Out::Lookup(req))
+                    if req.lookup_id == wire_id && req.boundaries.is_empty()
+            )
+        })
+        .expect("empty-boundary Lookup must be emitted");
+    assert!(
+        notice_pos < lookup_pos,
+        "NoticeBatch must precede barrier Lookup on the ordered stream"
+    );
+
+    // LookupOk confirms the barrier.
+    let _ = rig.send(In::LookupReply(wire::LookupReply {
+        lookup_id: wire_id,
+        status: wire::LookupStatus::LookupOk as i32,
+        candidates: Vec::new(),
+        retry_after_ms: 0,
+    }));
+    assert_eq!(ticket.state(), AnnounceState::Confirmed);
+
+    // A rejected barrier resolves Unconfirmed without triggering pause_lookups.
+    let ticket2 = rig.shared.begin_announce_barrier();
+    let Command::AnnounceBarrier { id: wire_id2 } = rig.shared.take_commands().remove(0) else {
+        panic!("expected second AnnounceBarrier command");
+    };
+    let _ = rig.command(Command::AnnounceBarrier { id: wire_id2 });
+    let _ = rig.send(In::LookupReply(wire::LookupReply {
+        lookup_id: wire_id2,
+        status: wire::LookupStatus::LookupOverloaded as i32,
+        candidates: Vec::new(),
+        retry_after_ms: 500,
+    }));
+    assert_eq!(ticket2.state(), AnnounceState::Unconfirmed);
+
+    let normal_lookup = rig.shared.begin_lookup(rig.now, vec![key(0, 1)], 128, 0);
+    assert!(
+        matches!(
+            normal_lookup.state(),
+            crate::pool::lookup::LookupState::Pending
+        ),
+        "failed announce barrier must not pause normal lookups"
+    );
+    drop(normal_lookup);
+    let _ = rig.shared.take_commands();
+
+    // Timeout and session loss both resolve pending barriers Unconfirmed.
+    let ticket3 = rig.shared.begin_announce_barrier();
+    let Command::AnnounceBarrier { id: wire_id3 } = rig.shared.take_commands().remove(0) else {
+        panic!();
+    };
+    let _ = rig.command(Command::AnnounceBarrier { id: wire_id3 });
+    let expired = rig.tick(super::ANNOUNCE_BARRIER_TIMEOUT + Duration::from_millis(1));
+    assert!(expired.iter().any(|m| {
+        matches!(
+            m.m,
+            Some(Out::LookupCancel(wire::LookupCancel { lookup_id })) if lookup_id == wire_id3
+        )
+    }));
+    assert_eq!(ticket3.state(), AnnounceState::Unconfirmed);
+
+    let ticket4 = rig.shared.begin_announce_barrier();
+    let Command::AnnounceBarrier { id: wire_id4 } = rig.shared.take_commands().remove(0) else {
+        panic!();
+    };
+    let _ = rig.command(Command::AnnounceBarrier { id: wire_id4 });
+    rig.engine.session_lost(rig.now);
+    assert_eq!(ticket4.state(), AnnounceState::Unconfirmed);
+}

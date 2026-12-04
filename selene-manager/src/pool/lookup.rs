@@ -361,15 +361,20 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    #[test]
-    fn a_manager_chain_with_disk_pages_is_priced_as_nvme() {
-        let (mut core, _handle, _events) = Core::new(
+    fn open_test_core() -> (
+        Core,
+        u64,
+        crate::pool::core::PoolHandle,
+        mpsc::Receiver<crate::pool::core::Event>,
+        mpsc::Receiver<v2::ServerMessage>,
+    ) {
+        let (mut core, handle, events) = Core::new(
             PoolConfig::default(),
             v2::SharedMemory::default(),
             Arena::new(1 << 20).unwrap(),
             None,
         );
-        let (tx, _rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(64);
         let sid = core
             .open(
                 OpenPeer {
@@ -401,6 +406,12 @@ mod tests {
                 tx,
             )
             .unwrap();
+        (core, sid, handle, events, rx)
+    }
+
+    #[test]
+    fn a_manager_chain_with_disk_pages_is_priced_as_nvme() {
+        let (mut core, sid, _handle, _events, _rx) = open_test_core();
         let parent = Key {
             consumed_tokens: 128,
             digest: [3; 16],
@@ -447,5 +458,13 @@ mod tests {
         assert_eq!(candidate.nodes.len(), 2);
         assert_eq!(candidate.level, v2::Level::HostNvme as i32);
         assert_eq!(candidate.tier, v2::Tier::Dram as i32);
+    }
+
+    #[test]
+    fn empty_boundary_lookup_succeeds_as_ordered_barrier() {
+        let (mut core, sid, _handle, _events, _rx) = open_test_core();
+        let (status, candidates) = core.answer_lookup(sid, v2::LookupRequest::default());
+        assert_eq!(status, v2::LookupStatus::LookupOk);
+        assert!(candidates.is_empty());
     }
 }

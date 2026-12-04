@@ -1191,6 +1191,45 @@ encoding must be identity (or absent); compressed multipart returns HTTP 415.
 JSON supports the usual compressed encodings. Box,
 audio/video and custom question types are unsupported.
 
+## Prefill-only requests
+
+Setting the `X-Flare-Prefill-Only: true` (or `1`) request header on
+`POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/messages`, or
+`POST /v1/responses` renders and prefills the prompt, publishes an anchor
+checkpoint at the full prompt endpoint, waits for any attached Selene pool
+instance to confirm queued index announcements through an ordered barrier, and
+returns without emitting generated tokens or response-stream events.
+
+Valid header values are `true`, `1`, `false`, and `0` (case-insensitive, sent at
+most once); any other value or enabling prefill-only (`true`/`1`) on
+`POST /v1/messages/count_tokens` or on a multi-prompt `/v1/completions` batch
+returns HTTP 400. Requests with `"stream": true` still return HTTP 200 JSON:
+
+```json
+{
+  "id": "chatcmpl-...",
+  "object": "prefill",
+  "created": 1700000000,
+  "model": "local",
+  "usage": {
+    "prompt_tokens": 1024,
+    "prompt_tokens_details": {"cached_tokens": 0}
+  },
+  "checkpoint": {
+    "tokens": 1024,
+    "key": "0123456789abcdef0123456789abcdef",
+    "announced": true
+  }
+}
+```
+
+Responses carry `X-Request-Id`, `X-Flare-Pool-Announced` (`true` or `false`),
+and `X-Flare-Checkpoint-Key` when a prompt-endpoint checkpoint is published
+(otherwise `checkpoint.key` is `null` and `X-Flare-Checkpoint-Key` is omitted).
+`X-Flare-Pool-Announced` is `false` when no prompt-endpoint checkpoint was
+published, when no Selene pool is attached, or when the manager could not confirm
+the barrier within its 5-second window.
+
 ## Decisions
 
 `POST /v1/decisions` adapts the System One scorer to the concrete vLLM Decisions

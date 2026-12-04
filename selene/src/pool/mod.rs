@@ -48,7 +48,7 @@ pub use agent::{AgentConfig, RankAgent, RankRecords};
 pub use announce::{Announcer, IndexEntry, Notice, Snapshot};
 pub use client::{PoolAddress, PoolClient, PoolConfig, STARTUP_WAIT};
 pub use exporter::{Checksums, HostChain, HostPin, HostRecord, HostWindow, PutBytes};
-pub use lookup::{Answer, LookupState, LookupTicket};
+pub use lookup::{AnnounceState, AnnounceTicket, Answer, LookupState, LookupTicket};
 pub use net::Roots;
 pub use peers::{PoolOffer, PoolPeers, pool_rank_zero, pool_peer};
 pub use pins::{FilePin, MemoryPin};

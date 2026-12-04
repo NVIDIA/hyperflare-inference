@@ -158,6 +158,9 @@ pub struct RequestSpec {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split.
     pub preserve_message_anchor: bool,
+    /// Anchor checkpoint capture at the full prompt endpoint so another worker can
+    /// reuse the prefilled state immediately after completion.
+    pub prefill_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,6 +232,7 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    pub prefill_only: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -1868,6 +1872,7 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            prefill_only: spec.prefill_only,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -2048,6 +2053,10 @@ impl RequestScheduler {
     /// Takes all completion refreshes since the previous drain, in retirement order.
     pub fn take_reused(&mut self) -> Vec<PrefixKey> {
         std::mem::take(&mut self.reused)
+    }
+
+    pub fn checkpoint_key(&self, id: CheckpointId) -> Option<PrefixKey> {
+        self.cache.checkpoint(id).ok().map(|cp| cp.prefix())
     }
 
     pub(crate) fn publication(&self, id: CheckpointId) -> Option<PublishedCheckpoint> {

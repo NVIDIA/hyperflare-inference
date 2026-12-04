@@ -137,6 +137,152 @@ enum Delivery {
     Failed(Error, Frame),
 }
 
+fn parse_prefill_only_header(
+    headers: &axum::http::HeaderMap,
+) -> std::result::Result<bool, &'static str> {
+    let mut values = headers.get_all("x-flare-prefill-only").iter();
+    let Some(value) = values.next() else {
+        return Ok(false);
+    };
+    if values.next().is_some() {
+        return Err("x-flare-prefill-only must appear at most once");
+    }
+    let text = value
+        .to_str()
+        .map_err(|_| "x-flare-prefill-only must be true or false")?
+        .trim();
+    if text.eq_ignore_ascii_case("true") || text == "1" {
+        Ok(true)
+    } else if text.eq_ignore_ascii_case("false") || text == "0" {
+        Ok(false)
+    } else {
+        Err("x-flare-prefill-only must be true or false")
+    }
+}
+
+fn next_request_id(state: &HttpState, protocol: Protocol) -> String {
+    let prefix = match protocol {
+        Protocol::Chat => "chatcmpl",
+        Protocol::Completions => "cmpl",
+        Protocol::Messages => "msg",
+        Protocol::Responses => "resp",
+    };
+    format!(
+        "{prefix}-{:016x}-{}",
+        state.run,
+        state.ids.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn prefill_http_response(
+    id: &str,
+    model: &str,
+    created: u64,
+    prompt_tokens: usize,
+    reused_prompt_tokens: u64,
+    key: Option<&str>,
+    announced: bool,
+) -> Response {
+    let body = json!({
+        "id": id,
+        "object": "prefill",
+        "created": created,
+        "model": model,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": reused_prompt_tokens,
+            },
+        },
+        "checkpoint": {
+            "tokens": prompt_tokens,
+            "key": key,
+            "announced": announced,
+        },
+    });
+    let mut response = with_request_id(Json(body).into_response(), id);
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-flare-pool-announced",
+        if announced { "true" } else { "false" }.parse().unwrap(),
+    );
+    if let Some(key) = key
+        && let Ok(value) = key.parse()
+    {
+        headers.insert("x-flare-checkpoint-key", value);
+    }
+    response
+}
+
+async fn execute_prefill_only(
+    state: Arc<HttpState>,
+    protocol: Protocol,
+    _ingress: Arc<OwnedSemaphorePermit>,
+    _extra: Option<OwnedSemaphorePermit>,
+    mut prompt: runtime::Prompt,
+) -> Response {
+    prompt.prefill_only = true;
+    prompt.max_new_tokens = 1;
+    prompt.ignore_eos = true;
+    prompt.stop_sequences.clear();
+    prompt.stop_strings.clear();
+    prompt.reasoning_cut = None;
+    prompt.grammar = None;
+    prompt.grammar_reasoning = None;
+    prompt.logprobs = false;
+    prompt.logprob_token_ids.clear();
+    prompt.prompt_logprobs = false;
+
+    let id = next_request_id(&state, protocol);
+    let mut generation = match state.model.generate_many(vec![prompt]) {
+        Ok(g) => g,
+        Err(e) => return rejection(&state, protocol, &id, "admission", e),
+    };
+    if let Err(e) = runtime::await_admission(&mut generation).await {
+        return rejection(&state, protocol, &id, "admission", e);
+    }
+    let mut active_generation = generation.remove(0);
+    let mut finished = None;
+    while let Some(event) = active_generation.events.recv().await {
+        match event {
+            GenerationEvent::Finished {
+                prompt_tokens,
+                reused_prompt_tokens,
+                ..
+            } => {
+                finished = Some((prompt_tokens, reused_prompt_tokens));
+                break;
+            }
+            GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
+                return rejection(&state, protocol, &id, "generation", e);
+            }
+            _ => {}
+        }
+    }
+    let Some((prompt_tokens, reused_prompt_tokens)) = finished else {
+        return rejection(&state, protocol, &id, "generation", active_generation.failure());
+    };
+    let checkpoint = active_generation.take_prefill_checkpoint();
+    let key = checkpoint.as_ref().and_then(|c| c.key.clone());
+    let announced = match checkpoint.and_then(|c| c.announce) {
+        Some(ticket) => ticket.wait(Duration::from_secs(5)).await,
+        None => false,
+    };
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    prefill_http_response(
+        &id,
+        &state.response_model,
+        created,
+        prompt_tokens,
+        reused_prompt_tokens,
+        key.as_deref(),
+        announced,
+    )
+}
+
 pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
@@ -170,6 +316,17 @@ pub(super) async fn generate(
             protocol,
             StatusCode::BAD_REQUEST,
             "anthropic-version must be 2023-06-01",
+        );
+    }
+    let prefill_only = match parse_prefill_only_header(request.headers()) {
+        Ok(value) => value,
+        Err(message) => return error(protocol, StatusCode::BAD_REQUEST, message),
+    };
+    if prefill_only && count {
+        return error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "x-flare-prefill-only is not supported on count_tokens",
         );
     }
     let encoding = request
@@ -294,6 +451,21 @@ pub(super) async fn generate(
     if count {
         return Json(json!({"input_tokens":prepared[0].prompt.tokens.len()})).into_response();
     }
+    if prefill_only {
+        if prepared.len() > decoded.request.choices {
+            return error(
+                protocol,
+                StatusCode::BAD_REQUEST,
+                "x-flare-prefill-only requires a single prompt",
+            );
+        }
+        let prompt = prepared.into_iter().next().unwrap().prompt;
+        let response = execute_prefill_only(state, protocol, ingress, extra, prompt).await;
+        if response.status().is_success() {
+            first_response.output();
+        }
+        return response;
+    }
     let prompt_usage = prepared
         .iter()
         .step_by(decoded.request.choices)
@@ -328,17 +500,7 @@ pub(super) async fn generate(
             prompts.push(p.prompt);
         }
     }
-    let prefix = match protocol {
-        Protocol::Chat => "chatcmpl",
-        Protocol::Completions => "cmpl",
-        Protocol::Messages => "msg",
-        Protocol::Responses => "resp",
-    };
-    let id = format!(
-        "{prefix}-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = next_request_id(&state, protocol);
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else if continuous_usage {
@@ -804,5 +966,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prefill_only_header_parsing_and_response_format() {
+        let empty = axum::http::HeaderMap::new();
+        assert!(!parse_prefill_only_header(&empty).unwrap());
+
+        for (raw, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            (" 1 ", true),
+            ("false", false),
+            ("False", false),
+            ("0", false),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-flare-prefill-only", raw.parse().unwrap());
+            assert_eq!(parse_prefill_only_header(&headers).unwrap(), expected);
+        }
+
+        let mut bad = axum::http::HeaderMap::new();
+        bad.insert("x-flare-prefill-only", "maybe".parse().unwrap());
+        assert!(parse_prefill_only_header(&bad).is_err());
+
+        let mut dup = axum::http::HeaderMap::new();
+        dup.append("x-flare-prefill-only", "true".parse().unwrap());
+        dup.append("x-flare-prefill-only", "false".parse().unwrap());
+        assert!(parse_prefill_only_header(&dup).is_err());
+
+        let resp = prefill_http_response(
+            "chatcmpl-1-2",
+            "model-a",
+            100,
+            1024,
+            512,
+            Some("0123456789abcdef0123456789abcdef"),
+            true,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-request-id").unwrap().to_str().unwrap(),
+            "chatcmpl-1-2"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-flare-pool-announced")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-flare-checkpoint-key")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
     }
 }

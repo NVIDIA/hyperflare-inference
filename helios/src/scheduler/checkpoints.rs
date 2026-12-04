@@ -116,6 +116,9 @@ fn cheaper(work: usize, nanos: u64, best: Option<(usize, u64)>) -> bool {
 
 impl LiveRequest {
     pub(super) fn checkpoint_anchor(&self) -> usize {
+        if self.prefill_only {
+            return self.prompt_tokens;
+        }
         self.message_boundaries
             .iter()
             .rev()
@@ -5516,5 +5519,70 @@ mod tests {
             scheduler.estimate_prefill_delta_ns(1400, 0, 1024, false, &[], &multi_chunk_images),
             Some(60_000_000)
         );
+    }
+
+    #[test]
+    fn prefill_only_anchors_at_prompt_end_even_without_snapshot_cost_or_extra_work_budget() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        scheduler.enable_publications();
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Notice we intentionally do NOT measure GraphKind::Snapshot or GraphKind::Prefill,
+        // and we supply an interior message boundary. `prefill_only` must still anchor at prompt end.
+        let mut spec = super::super::tests::spec(512, 1);
+        spec.message_boundaries = vec![256];
+        spec.prefill_only = true;
+        let handle = scheduler.admit(spec).unwrap();
+        let req = scheduler.request(handle).unwrap();
+        assert_eq!(req.checkpoint_anchor(), 512);
+        let (sel, _, _) = scheduler.checkpoint_selection(req);
+        assert_eq!(sel.cuts.len(), 1);
+        assert_eq!(sel.cuts[0].endpoint, 512);
+        assert_eq!(sel.cuts[0].role, RetentionRole::Anchor);
+
+        let mut fence = 1u64;
+        while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        let req = scheduler.request(handle).unwrap();
+        let cp_id = req.prefix().expect("prompt endpoint must be published");
+        assert_eq!(req.prefix_tokens, 512);
+        let key = scheduler.checkpoint_key(cp_id).expect("key must exist");
+        assert_eq!(key.consumed_tokens, 512);
+        let pubs = scheduler.take_publications();
+        assert!(pubs.iter().any(|p| p.id == cp_id));
+        scheduler.finish(handle).unwrap();
+        scheduler.assert_idle().unwrap();
+
+        // Second identical `prefill_only` request reuses all 512 tokens cleanly with zero duplicate snapshots.
+        let mut repeat = super::super::tests::spec(512, 1);
+        repeat.message_boundaries = vec![256];
+        repeat.prefill_only = true;
+        let repeat_handle = scheduler.admit(repeat).unwrap();
+        assert_eq!(
+            scheduler.request(repeat_handle).unwrap().reused_prompt_tokens(),
+            512
+        );
+        while scheduler.request(repeat_handle).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        let repeat_req = scheduler.request(repeat_handle).unwrap();
+        assert_eq!(repeat_req.prefix(), Some(cp_id));
+        assert_eq!(repeat_req.prefix_tokens, 512);
+        assert_eq!(scheduler.checkpoint_key(cp_id), Some(key));
+        scheduler.finish(repeat_handle).unwrap();
+        scheduler.assert_idle().unwrap();
     }
 }

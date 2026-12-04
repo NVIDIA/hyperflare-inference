@@ -28,7 +28,7 @@ use super::{
     engine::{Engine, Settings},
     exporter::HostPin,
     identity::{self, Scope},
-    lookup::LookupTicket,
+    lookup::{AnnounceTicket, LookupTicket},
     rank::RankSet,
     shared::{Command, PoolEvent, PoolFetch, PoolStatus, PutRequest, Shared},
     startup::{Approve, RegisteredRegion, Startup},
@@ -230,6 +230,11 @@ impl PoolClient {
 
     pub fn saved(&self, entry: IndexEntry) {
         self.announce.saved(entry);
+    }
+
+    /// Ordered barrier confirming preceding announcement notices reached the manager index.
+    pub fn announce_barrier(&self) -> AnnounceTicket {
+        self.shared.begin_announce_barrier()
     }
 
     /// Eviction notices were lost: forget the GPU holdings and resync.

@@ -22,7 +22,7 @@ use crate::{Error, ExportChain, ExportId, ExportRefusal, PageId, PrefixKey, Resu
 
 use super::{
     exporter::{HostPin, PutBytes},
-    lookup::{Answer, LookupState, LookupTicket, TicketInner},
+    lookup::{AnnounceState, AnnounceTicket, Answer, BarrierInner, LookupState, LookupTicket, TicketInner},
     types::{PoolCandidate, SourceRef},
 };
 
@@ -192,6 +192,10 @@ pub(crate) struct LookupSend {
 pub(crate) enum Command {
     Lookup(LookupSend),
     CancelLookup(u64),
+    AnnounceBarrier {
+        id: u64,
+    },
+    CancelBarrier(u64),
     Fetch(PoolFetch),
     Put {
         id: u64,
@@ -216,6 +220,7 @@ pub(crate) enum Command {
 struct Registry {
     next_wire: u64,
     entries: HashMap<u64, Arc<TicketInner>>,
+    barriers: HashMap<u64, Arc<BarrierInner>>,
 }
 
 pub(crate) struct Shared {
@@ -405,6 +410,64 @@ impl Shared {
             .collect();
         for wire in wires {
             self.complete_lookup(wire, None);
+        }
+        self.fail_barriers();
+    }
+
+    pub(crate) fn begin_announce_barrier(self: &Arc<Self>) -> AnnounceTicket {
+        if self.status() != PoolStatus::Ready {
+            return AnnounceTicket::unconfirmed();
+        }
+        let inner = BarrierInner::new(AnnounceState::Pending);
+        let mut registry = self.registry.lock().unwrap();
+        if registry.barriers.len() >= COMMAND_BOUND {
+            return AnnounceTicket::unconfirmed();
+        }
+        registry.next_wire += 1;
+        let wire = registry.next_wire;
+        if !self.push_command(Command::AnnounceBarrier { id: wire }, false) {
+            return AnnounceTicket::unconfirmed();
+        }
+        registry.barriers.insert(wire, inner.clone());
+        drop(registry);
+        let shared = self.clone();
+        AnnounceTicket::new(inner, Box::new(move || shared.withdraw_barrier(wire)))
+    }
+
+    fn withdraw_barrier(&self, wire: u64) {
+        if self
+            .registry
+            .lock()
+            .unwrap()
+            .barriers
+            .remove(&wire)
+            .is_some()
+        {
+            self.push_command(Command::CancelBarrier(wire), true);
+        }
+    }
+
+    pub(crate) fn complete_barrier(&self, wire: u64, ok: bool) {
+        if let Some(ticket) = self.registry.lock().unwrap().barriers.remove(&wire) {
+            ticket.set(if ok {
+                AnnounceState::Confirmed
+            } else {
+                AnnounceState::Unconfirmed
+            });
+        }
+    }
+
+    pub(crate) fn fail_barriers(&self) {
+        let wires: Vec<u64> = self
+            .registry
+            .lock()
+            .unwrap()
+            .barriers
+            .keys()
+            .copied()
+            .collect();
+        for wire in wires {
+            self.complete_barrier(wire, false);
         }
     }
 

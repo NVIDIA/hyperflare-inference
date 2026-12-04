@@ -450,6 +450,7 @@ pub(super) fn prepare_validated_inference(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            prefill_only: false,
         },
         output,
         rendered_prompt: rendered.text,

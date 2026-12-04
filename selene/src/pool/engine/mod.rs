@@ -47,6 +47,8 @@ pub(crate) use ranks::Ranks;
 pub const PROTOCOL: u32 = 2;
 /// How long a lookup may wait for its reply.
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long an announcement barrier may wait for its ordered reply.
+pub const ANNOUNCE_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Setup allowance asked of the manager; it adds time for the claimed bytes.
 pub const CLAIM_DEADLINE_MS: u32 = 10_000;
 /// Restore setup allowance, in addition to time for its bytes.
@@ -153,6 +155,7 @@ pub(crate) struct Engine {
     jobs: HashMap<JobId, Owner>,
     pending: VecDeque<(Job, Owner)>,
     lookups: HashMap<u64, Instant>,
+    barriers: HashMap<u64, Instant>,
     pub(crate) requester: requester::State,
     pub(crate) source: source::State,
     pub(crate) writer: writer::State,
@@ -197,6 +200,7 @@ impl Engine {
             jobs: HashMap::new(),
             pending: VecDeque::new(),
             lookups: HashMap::new(),
+            barriers: HashMap::new(),
             requester: Default::default(),
             source: Default::default(),
             writer: Default::default(),
@@ -351,6 +355,7 @@ impl Engine {
             self.draining.push(regions);
         }
         for (_, _) in self.lookups.drain() {}
+        self.barriers.clear();
         self.shared.fail_lookups();
         self.requester_lost();
         self.source_lost();
@@ -450,10 +455,14 @@ impl Engine {
     }
 
     fn on_lookup_reply(&mut self, now: Instant, reply: wire::LookupReply) {
+        let ok = reply.status == wire::LookupStatus::LookupOk as i32;
+        if self.barriers.remove(&reply.lookup_id).is_some() {
+            self.shared.complete_barrier(reply.lookup_id, ok);
+            return;
+        }
         if self.lookups.remove(&reply.lookup_id).is_none() {
             return;
         }
-        let ok = reply.status == wire::LookupStatus::LookupOk as i32;
         if !ok {
             let retry = Duration::from_millis(u64::from(reply.retry_after_ms).max(100));
             self.shared.pause_lookups(now + retry);
@@ -482,6 +491,12 @@ impl Engine {
             Command::Lookup(lookup) => self.send_lookup(now, lookup),
             Command::CancelLookup(id) => {
                 if self.lookups.remove(&id).is_some() {
+                    self.emit(Out::LookupCancel(wire::LookupCancel { lookup_id: id }));
+                }
+            }
+            Command::AnnounceBarrier { id } => self.send_announce_barrier(now, id),
+            Command::CancelBarrier(id) => {
+                if self.barriers.remove(&id).is_some() {
                     self.emit(Out::LookupCancel(wire::LookupCancel { lookup_id: id }));
                 }
             }
@@ -519,6 +534,34 @@ impl Engine {
         self.emit(Out::Lookup(request));
     }
 
+    fn send_announce_barrier(&mut self, now: Instant, id: u64) {
+        let ready = self
+            .sess
+            .as_ref()
+            .is_some_and(|s| s.installed && s.ready && s.resync.is_none())
+            && !self.announce.overflowed();
+        if !ready {
+            self.shared.complete_barrier(id, false);
+            return;
+        }
+        let max = self
+            .sess
+            .as_ref()
+            .map_or(1, |s| s.limits.max_notices_per_batch.max(1) as usize);
+        while let Some(notices) = self.announce.take_batch(max) {
+            self.emit(Out::Notices(wire::NoticeBatch {
+                notices: notices.iter().map(codec::notice_to).collect(),
+            }));
+        }
+        self.barriers.insert(id, now + ANNOUNCE_BARRIER_TIMEOUT);
+        self.emit(Out::Lookup(wire::LookupRequest {
+            lookup_id: id,
+            boundaries: Vec::new(),
+            before_tokens: 0,
+            resident_tokens: 0,
+        }));
+    }
+
     // ---- time and pumping -------------------------------------------------
 
     /// Advance timers and the copier, then flush what is queued.
@@ -534,6 +577,17 @@ impl Engine {
             self.emit(Out::LookupCancel(wire::LookupCancel { lookup_id: id }));
             self.shared.pause_lookups(now + Duration::from_millis(500));
             self.shared.complete_lookup(id, None);
+        }
+        let expired_barriers: Vec<u64> = self
+            .barriers
+            .iter()
+            .filter(|(_, deadline)| now >= **deadline)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired_barriers {
+            self.barriers.remove(&id);
+            self.emit(Out::LookupCancel(wire::LookupCancel { lookup_id: id }));
+            self.shared.complete_barrier(id, false);
         }
         self.requester_tick(now);
         self.source_tick(now);
@@ -784,6 +838,7 @@ impl Engine {
             self.ranks_off = Some(message.to_string());
             self.shared
                 .set_status(PoolStatus::Disabled(message.to_string()));
+            self.barriers.clear();
             self.shared.fail_lookups();
             return;
         }
@@ -798,6 +853,7 @@ impl Engine {
     pub(crate) fn begin_close(&mut self, now: Instant) {
         self.closing = true;
         self.lookups.clear();
+        self.barriers.clear();
         self.shared.fail_lookups();
         self.requester_close();
         self.source_close();
