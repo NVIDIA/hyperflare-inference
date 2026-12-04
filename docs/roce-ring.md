@@ -416,10 +416,21 @@ without NIC hardware hairpin configured.
 ### Route planning and proxy behavior
 
 - Every rank opens direct RC queue pairs to every peer (`Shape::HairpinRing`
-  and `Shape::HairpinChain` both have `relays() == false`), using the unmodified
-  native RoCE proxy ABI and existing exported cores without re-export.
+  and `Shape::HairpinChain` both have `relays() == false`), keeping proxy ABI
+  14 and existing exported cores unmodified without re-export.
 - Direct physical neighbors use their point-to-point cable links, matching
   `--roce-proxy`.
+- Multi-hop transit peers (where `topology.direct[peer] == false`) are marked
+  at startup via `roce_set_hairpin_peers`. Small `KIND_ONESHOT` decode/verify
+  collectives and 4-byte credits run unpaced at wire speed. Multi-MB pipelined
+  (`run_pipe_op`) and variable-length (`run_varlen_op`) collectives post 1-hop
+  neighbors first, then interleave multi-hop writes across rails in `<= 64 KiB`
+  signaled segments capped at `128 KiB` in flight per `(HCA, peer)` across all
+  lanes (with the 4-byte readiness `seq` flag chained inline onto each rail's
+  final segment). Keeping per-`(HCA, peer)` transit occupancy strictly below
+  ConnectX-7's `512 KiB` internal hairpin RQ SRAM eliminates `rx_out_of_buffer`
+  drops during multi-MB 2:1 incast on stock `mode legacy` with factory Global
+  Pause—requiring no PFC, DSCP, `switchdev`, or host CPU relay buffers.
 - In a ring (`Shape::HairpinRing`), non-neighbor peers pair each rank's
   arc-entry device with the peer's arc-exit device along the shorter arc around
   the cycle. On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a
@@ -437,7 +448,7 @@ without NIC hardware hairpin configured.
 
 ### Host setup and verification
 
-Flare does not modify host NIC switchdev mode, `tc` offload filters, static
+Flare does not modify host NIC eswitch mode, `tc` offload filters, static
 routes, or ARP tables. Configure and verify hardware hairpin on each node
 before launching `flare run --roce-ring`, `flare run --roce-chain`, or the
 corresponding `flare orbit run` command (or add `--roce-proxy` to use the host
@@ -447,18 +458,22 @@ CPU proxy relay without NIC hairpin rules).
 generates (dry-run by default), applies (`--apply`), verifies (`--verify`), or
 removes (`--teardown`) the per-node ConnectX-7 `tc flower skip_sw` L3 hairpin
 rules (`pedit` MAC rewrite plus `mirred egress redirect`) and static `/32`
-routes and permanent neighbor entries for a 4-node ring.
+routes and permanent neighbor entries for a 4-node ring. On `--apply`, it
+deletes existing hairpin priorities down to `refcnt = 0` before re-adding them
+so a link or port bounce cannot leave `mlx5e_hairpin_entry` pinned to a stale
+SQ.
 
 Before running model traffic, confirm:
 
-1. **Eswitch mode (`switchdev` vs. `legacy`):** On ConnectX-7 in
-   `devlink dev eswitch mode legacy`, RDMA RX steering intercepts standard IPv4
-   (`0x0800`) UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc`
-   ingress sees them, even when `tc` reports `in_hw`. Either place transit ports
-   in `mode switchdev` (`scripts/setup_cx7_hairpin_ring.sh` fails closed on
-   `--apply` and `--verify` unless `mode switchdev` is active) or tag transit
-   frames with a non-`0x0800` Ethertype on TX (such as `0x88b5`/`0x88b8`) and
-   restore `0x0800` in `tc` before egress.
+1. **Dual-PF ConnectX-7 `mode legacy` and Ethertype tagging:** Keep dual-PF
+   ConnectX-7 ports in `devlink dev eswitch mode legacy` with factory IEEE
+   802.3x Global Pause (do not switch dual-PF ports to `mode switchdev`, where
+   cross-PF `mirred` offload fails and RDMA shifts off port 1). In `mode
+   legacy`, ConnectX-7 RDMA RX steering intercepts standard IPv4 (`0x0800`)
+   UDP/4791 transit frames into `rx_icrc_encapsulated` before `tc` ingress sees
+   them even when `tc` reports `in_hw`; bypass RDMA RX steering on transit hops
+   by tagging transit frames on TX with a non-`0x0800` Ethertype (such as
+   `0x88b5`/`0x88b8`) and restoring `0x0800` in `tc` before egress.
 2. Every intermediate node's transit filter reports `in_hw` (and not
    `not_in_hw`) in `tc -s filter show dev <if> ingress pref 100`.
 3. Direct 2-hop RDMA latency (`ib_write_lat -d <local_hca> -x 3 -F --report_gbits <remote_mgmt_ip>`)
@@ -466,26 +481,17 @@ Before running model traffic, confirm:
    with zero dropped or retransmitted packets. Pass the remote host's management
    IP for the TCP handshake because hairpin filters forward RoCEv2 UDP/4791
    only, not TCP.
-4. **Lossless flow control (`--trust dscp` + TC 0 PFC + RX buffer):** Flare's
-   RoCEv2 queue pairs default to `traffic_class = 0` (untagged IPv4 DSCP 0,
-   mapping to TC 0). With default `mlnx_qos --trust pcp`, untagged IPv4 RoCEv2
-   does not trigger link pause (`tx_pause = 0`), so sustained 2:1 egress incast
-   during multi-MB prefill collectives can overflow intermediate receive queues
-   (`rx_out_of_buffer`, `packet_seq_err`, `roce_adp_retrans`). Pass
-   `--lossless-qos` to `scripts/setup_cx7_hairpin_ring.sh` to enable
-   `mlnx_qos --trust dscp --pfc 1,0,0,0,0,0,0,0` and raise the TC 0 receive
-   buffer (default `1,966,080` bytes within ConnectX-7's `2,039 KiB` pool) on
-   all ring ports. Monitor `rx_discards_phy`, `rx_out_of_buffer`,
-   `packet_seq_err`, and `roce_adp_retrans` on intermediate ports.
+4. Monitor `rx_discards_phy`, `rx_out_of_buffer`, `packet_seq_err`, and
+   `roce_adp_retrans` on intermediate ports to confirm zero drops under load.
 
 ### Hardware validation
 
 - **Conditions:** Physical 4-node switchless dual-rail ConnectX-7 (`200 GbE`, FW
   `28.45.4028`, `MTU 9000`, `GID 3`, NVIDIA GB10) ring in `devlink eswitch mode
-  legacy` using Ethertype-tagged transit frames and default `mlnx_qos --trust
-  pcp` (`523 KiB` RX buffer, `tx_pause = 0`), single boot per arm comparing CPU
-  proxy relay (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware
-  hairpin (`Shape::HairpinRing`, default `--roce-ring`).
+  legacy` using Ethertype-tagged transit frames and factory IEEE 802.3x Global
+  Pause (no PFC, DSCP, or `switchdev`), single boot per arm comparing CPU proxy
+  relay (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware hairpin
+  (`Shape::HairpinRing`, default `--roce-ring`).
 - **Dense `Qwen3.8-27B-NVFP4` TP4 core** (`530` speculative rounds, `2,601`
   tokens, `acc+1 = 4.908`, `6` prompts):
   - Pure-GPU step: `41.234 ms/round` (CPU proxy) vs. `39.321 ms/round`
@@ -497,26 +503,26 @@ Before running model traffic, confirm:
     (vs. `1.46 µs` 1-hop, `0` software packets).
   - ASIC transit across all 8 ring ports: `54.44 GB` (`16.74M` packets), `0`
     drops, `0` pauses, `0` errors.
-- **MoE `DeepSeek-V4.1-Flash` TP4 core** (`C=1`/`C=4`/`C=8`,
-  `max_concurrency=16`, `55.46 GB` / `17.62M` packets hairpinned, `0` failed
-  requests):
-  - Pure-GPU decode step: `-1.59%` at `batch=1` (`35.586 → 35.022 ms/rd`, `C=1`
-    E2E `+1.47%`), `-6.45%` at `batch=8` (`84.877 → 79.402 ms/rd`), `-4.71%` at
-    `batch=12`, and `-6.43%` at `batch=16`, with `0` `rx_out_of_buffer` and `0`
-    RDMA sequence errors in cached decode.
-  - Multi-MB prefill and concurrent bursts in `mode legacy` + `--trust pcp`:
-    `C=1` mean TTFT regressed `225.2 → 314.3 ms` (`+89.2 ms`) and `C=4`/`C=8`
-    E2E regressed `-0.68%`/`-4.20%` due to intermediate `mlx5e` hairpin RQ
-    overflow (`47,547` `rx_out_of_buffer`, `3,393` `packet_seq_err`, `92`
-    `roce_adp_retrans`) with `tx_pause = 0` under 2:1 egress incast.
-- **Limitations:** `scripts/setup_cx7_hairpin_ring.sh` enforces `mode switchdev`
-  for untagged `0x0800` UDP/4791 transit rules and provides `--lossless-qos`
-  (`--trust dscp`, TC 0 PFC, raised RX buffer); neither `mode switchdev` FDB
-  offload nor `--lossless-qos` has yet been re-measured live on the MoE prefill
-  workload (both hardware runs above used `mode legacy` with `--trust pcp`).
-  `Shape::HairpinChain` uses the same direct-QP hardware-hairpin mechanism and
-  is covered by route-planning unit tests, with live physical chain validation
-  pending.
+- **MoE `DeepSeek-V4.1-Flash` TP4 core with `128 KiB` 2-hop diagonal pacing**
+  (`C=1`/`C=4`/`C=8` streaming suite plus `temp=0.0` 4-stage phase probe,
+  unmodified ABI 14 core, `62.83 GB` `100%` ASIC-forwarded with `SW = 0`):
+  - Intermediate drops & RDMA errors: `0` `rx_out_of_buffer`, `0`
+    `out_of_sequence`, `0` `packet_seq_err`, `0` `roce_adp_retrans` (down from
+    `467,077` `rx_out_of_buffer` and `2,706` retransmissions when unpaced).
+  - `C=1` mean TTFT (`6` prompts): `211.79 ms` (CPU proxy) vs. `207.59 ms`
+    (paced hairpin, `-4.20 ms`); total non-spec prefill GPU time `4,162.00 ms`
+    vs. `4,107.44 ms` (`-54.56 ms`).
+  - Isolated cached decode (`128` tokens, `temp=0.0`): `1,388.92 ms` vs.
+    `1,277.91 ms` (`-7.99%`).
+  - `C=4` burst `batch=4` GPU step: `67.692 ms/rd` vs. `57.870 ms/rd`
+    (`-14.51%`).
+  - `C=1` / `C=4` / `C=8` E2E throughput: `85.65 / 125.90 / 167.61 tok/s`
+    (CPU proxy) vs. `86.82 / 130.66 / 168.21 tok/s` (paced hairpin).
+- **Limitations:** `Shape::HairpinChain` uses the same direct-QP hardware-hairpin
+  and multi-hop pacing mechanism and is covered by route-planning unit tests,
+  with live physical chain validation pending. `roce_proxy.c` pacing requires
+  the matching FlashInfer `_roce_proxy.c` update to preserve vendored byte
+  parity (`tests/preparation/test_roce_proxy_parity.py`).
 
 ## Failures
 

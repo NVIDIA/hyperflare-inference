@@ -22,7 +22,7 @@
 #
 # Example (rank 1 forwarding 0 <-> 2 on Rail 0, and sending to rank 3):
 #   ./scripts/setup_cx7_hairpin_ring.sh \
-#     --config /path/to/ring4.env --rank 1 [--lossless-qos] [--apply|--verify|--teardown]
+#     --config /path/to/ring4.env --rank 1 [--apply|--verify|--teardown]
 #
 # Config file format (sourced shell variables for ranks 0..3, rails 0..1):
 #   # Netdev names on each rank r for clockwise (CW) and counter-clockwise (CCW) rails:
@@ -35,41 +35,42 @@
 #   R0_MGMT_IP=192.168.1.10 R1_MGMT_IP=192.168.1.11 R2_MGMT_IP=192.168.1.12 R3_MGMT_IP=192.168.1.13
 #   # Optional: RDMA HCA names for `ib_write_lat` verification hints:
 #   R0_CW0_HCA=rocep1s0f0 R0_CW1_HCA=roceP2p1s0f0 R0_CCW0_HCA=rocep1s0f1 R0_CCW1_HCA=roceP2p1s0f1
-#   # Optional: RoCEv2 GID index (default 3 on DGX Spark), UDP port (default 4791),
-#   # and TC 0 RX buffer size in bytes for --lossless-qos (default 1966080, within CX-7 2039 KiB max)
+#   # Optional: RoCEv2 GID index (default 3 on DGX Spark) and UDP port (default 4791)
 #   GID_INDEX=3
 #   ROCE_UDP_PORT=4791
-#   ROCE_RX_BUFFER_BYTES=1966080
 #
-# Options:
-#   --lossless-qos  Configure DSCP trust + TC 0 PFC (`mlnx_qos --trust dscp --pfc 1,0,0,0,0,0,0,0`)
-#                   and raise TC 0 RX buffer size on all 4 ring ports so untagged IPv4 RoCEv2
-#                   (`traffic_class=0` / DSCP 0) throttles senders instead of overflowing
-#                   intermediate receive queues (`rx_out_of_buffer`) during multi-MB 2:1 incast.
-#
-# Note: standard IPv4 (0x0800) UDP/4791 hardware hairpin requires `devlink dev
-# eswitch` `mode switchdev` on transit ports. In `mode legacy`, ConnectX-7 RDMA
-# RX steering intercepts UDP/4791 transit frames into `rx_icrc_encapsulated`
-# before `tc` ingress sees them even when `tc` reports `in_hw`. `--apply` and
-# `--verify` fail closed unless transit ports are in `mode switchdev`.
+# Notes for dual-PF ConnectX-7 (`mode legacy`, factory IEEE 802.3x Global Pause):
+#   - Do not switch dual-PF ConnectX-7 ports to `mode switchdev`: cross-PF
+#     `tc flower skip_sw ... mirred` fails (`devices are not the same uplink`)
+#     and RDMA shifts off port 1.
+#   - In `mode legacy`, ConnectX-7 RDMA RX steering intercepts standard IPv4
+#     (`0x0800`) UDP/4791 transit frames into `rx_icrc_encapsulated` before
+#     `tc` ingress sees them even when `tc` reports `in_hw`. Hosts in `mode
+#     legacy` bypass RDMA RX steering on transit hops via non-`0x0800` TX
+#     Ethertype tagging (e.g. `0x88b5`/`0x88b8`) restored to `0x0800` on
+#     hairpin egress.
+#   - `--apply` deletes any existing hairpin filters at `pref 100` before
+#     re-adding them so `mlx5e_hairpin_entry` `refcnt` drops to 0 and allocates
+#     a fresh RQ->SQ pair cleanly after link or port bounces.
+#   - No PFC or DSCP QoS changes are required: Flare's native RoCE proxy paces
+#     multi-hop pipelined/varlen writes to 128 KiB in-flight per (HCA, peer),
+#     keeping intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
 
 set -euo pipefail
 
 MODE="dry-run"
 CONFIG=""
 RANK=""
-LOSSLESS_QOS=0
 PRIO_BASE=100
 
 usage() {
-    sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,59p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)       CONFIG="${2:?missing path}"; shift 2 ;;
         --rank)         RANK="${2:?missing rank}"; shift 2 ;;
-        --lossless-qos) LOSSLESS_QOS=1; shift ;;
         --apply)        MODE="apply"; shift ;;
         --verify)       MODE="verify"; shift ;;
         --teardown)     MODE="teardown"; shift ;;
@@ -97,7 +98,6 @@ source "$CONFIG"
 
 GID_INDEX="${GID_INDEX:-3}"
 ROCE_UDP_PORT="${ROCE_UDP_PORT:-4791}"
-ROCE_RX_BUFFER_BYTES="${ROCE_RX_BUFFER_BYTES:-1966080}"
 
 get_var() {
     local name="$1"
@@ -164,16 +164,7 @@ else
     R1_DST_IP=$(get_var "R${OPP_PEER}_CCW1_IP")
 fi
 
-# Transit flows hairpinned BY this rank between CCW_PEER and CW_PEER:
-#   1) CCW_PEER -> CW_PEER on Rail 0 (arrives on L_CCW0_DEV, exits L_CW0_DEV):
-#      Destination IP is CW_PEER's CCW0 (when CCW_PEER < CW_PEER) or CW0 (reverse).
-#      Actually both directions of a diagonal pair (CCW_PEER <-> CW_PEER) transit this rank!
-#      - If CCW_PEER < CW_PEER (this rank is 1 handling 0<->2 on Rail 0, or rank 2 handling 1<->3 on Rail 0):
-#        Forward  (CCW_PEER -> CW_PEER): in L_CCW0_DEV, dst_ip = CW_PEER_CCW0_IP -> out L_CW0_DEV (dst MAC CW_NEIGH_CCW0_MAC)
-#        Reverse  (CW_PEER -> CCW_PEER): in L_CW0_DEV,  dst_ip = CCW_PEER_CW0_IP -> out L_CCW0_DEV (dst MAC CCW_NEIGH_CW0_MAC)
-#      - If CCW_PEER > CW_PEER (this rank is 3 handling 2<->0 on Rail 1, or rank 0 handling 3<->1 on Rail 1):
-#        Forward  (CW_PEER -> CCW_PEER): in L_CW1_DEV,  dst_ip = CCW_PEER_CW1_IP -> out L_CCW1_DEV (dst MAC CCW_NEIGH_CW1_MAC)
-#        Reverse  (CCW_PEER -> CW_PEER): in L_CCW1_DEV, dst_ip = CW_PEER_CCW1_IP -> out L_CW1_DEV (dst MAC CW_NEIGH_CCW1_MAC)
+# Transit flows hairpinned BY this rank between CCW_PEER and CW_PEER.
 if (( CCW_PEER < CW_PEER )); then
     TR_RAIL=0
     TR_CCW_DEV="$L_CCW0_DEV"
@@ -195,34 +186,6 @@ else
     TR_CCW_DST_IP=$(get_var "R${CCW_PEER}_CW1_IP")
     TR_CCW_NH_MAC="$CCW_NEIGH_CW1_MAC"
 fi
-
-check_switchdev_mode() {
-    local dev="$1"
-    if [[ "$MODE" == "dry-run" ]]; then
-        echo "[dry-run] require 'mode switchdev' from devlink dev eswitch show pci/\$(basename \$(readlink -f /sys/class/net/${dev}/device))"
-        return 0
-    fi
-    if [[ ! -e "/sys/class/net/${dev}/device" ]]; then
-        echo "FAIL: netdev '${dev}' not found under /sys/class/net" >&2
-        return 1
-    fi
-    local pci out
-    pci=$(basename "$(readlink -f "/sys/class/net/${dev}/device")")
-    out=$(devlink dev eswitch show "pci/${pci}" 2>&1) || {
-        echo "FAIL: devlink dev eswitch show pci/${pci} (${dev}) failed: ${out}" >&2
-        return 1
-    }
-    echo "$out"
-    if ! grep -qw 'mode switchdev' <<<"$out"; then
-        echo "FAIL: ${dev} (pci/${pci}) is not in 'mode switchdev' (got: ${out})." >&2
-        echo "      In 'mode legacy', ConnectX-7 RDMA RX steering intercepts standard 0x0800 UDP/${ROCE_UDP_PORT}" >&2
-        echo "      transit frames into rx_icrc_encapsulated before tc ingress sees them even when tc reports in_hw." >&2
-        echo "      Switch transit ports to switchdev mode (devlink dev eswitch set pci/${pci} mode switchdev)" >&2
-        echo "      or configure out-of-band Ethertype-tagged transit rules for legacy mode." >&2
-        return 1
-    fi
-    return 0
-}
 
 verify_tc_rule() {
     local dev="$1"
@@ -248,58 +211,18 @@ verify_tc_rule() {
     return 0
 }
 
-apply_lossless_qos() {
-    local dev="$1"
-    # Flare QPs default to traffic_class=0 (untagged IPv4 DSCP 0 -> priority 0 / TC 0).
-    # Switching trust mode from pcp to dscp enables hardware PFC on untagged RoCEv2,
-    # and raising buffer 0 absorbs multi-MB 2:1 incast before xoff engages.
-    run_cmd mlnx_qos -i "$dev" --trust dscp --pfc 1,0,0,0,0,0,0,0
-    run_cmd mlnx_qos -i "$dev" --buffer_size "${ROCE_RX_BUFFER_BYTES},0,0,0,0,0,0,0"
-}
-
-verify_lossless_qos() {
-    local dev="$1"
-    if ! command -v mlnx_qos >/dev/null 2>&1; then
-        echo "FAIL: mlnx_qos not found; cannot verify --lossless-qos on ${dev}" >&2
-        return 1
-    fi
-    local out
-    out=$(mlnx_qos -i "$dev" 2>&1) || {
-        echo "FAIL: mlnx_qos -i ${dev} failed: ${out}" >&2
-        return 1
-    }
-    if ! grep -qi 'trust state:[[:space:]]*dscp' <<<"$out"; then
-        echo "FAIL: ${dev} QoS trust state is not dscp (untagged RoCEv2 will not trigger PFC)" >&2
-        return 1
-    fi
-    if ! awk '/enabled/{flag=1; next} flag && $1 == "1" {ok=1; exit} flag{exit} END{exit !ok}' <<<"$out"; then
-        echo "FAIL: ${dev} PFC is not enabled on TC 0" >&2
-        return 1
-    fi
-    echo "OK: ${dev} trust=dscp, PFC TC 0 enabled"
-    return 0
-}
-
 if [[ "$MODE" == "verify" ]]; then
     echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
     failures=0
-    echo "--- devlink eswitch & tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> dst $TR_CW_DST_IP) ---"
-    check_switchdev_mode "$TR_CCW_DEV" || failures=$((failures + 1))
+    echo "--- tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> dst $TR_CW_DST_IP) ---"
     verify_tc_rule "$TR_CCW_DEV" "$TR_CW_DST_IP" || failures=$((failures + 1))
-    echo "--- devlink eswitch & tc ingress pref $PRIO_BASE ($TR_CW_DEV -> dst $TR_CCW_DST_IP) ---"
-    check_switchdev_mode "$TR_CW_DEV" || failures=$((failures + 1))
+    echo "--- tc ingress pref $PRIO_BASE ($TR_CW_DEV -> dst $TR_CCW_DST_IP) ---"
     verify_tc_rule "$TR_CW_DEV" "$TR_CCW_DST_IP" || failures=$((failures + 1))
     echo "--- static routes & neighbors to opposite rank $OPP_PEER ---"
     ip route get "$R0_DST_IP" || failures=$((failures + 1))
     ip neigh show to "$R0_DST_IP" dev "$R0_LOC_DEV" || failures=$((failures + 1))
     ip route get "$R1_DST_IP" || failures=$((failures + 1))
     ip neigh show to "$R1_DST_IP" dev "$R1_LOC_DEV" || failures=$((failures + 1))
-    if (( LOSSLESS_QOS == 1 )); then
-        echo "--- lossless RoCEv2 QoS (DSCP trust + TC 0 PFC) ---"
-        for dev in "$L_CW0_DEV" "$L_CW1_DEV" "$L_CCW0_DEV" "$L_CCW1_DEV"; do
-            verify_lossless_qos "$dev" || failures=$((failures + 1))
-        done
-    fi
     opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
     opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
     echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
@@ -328,14 +251,6 @@ if [[ "$MODE" == "teardown" ]]; then
 fi
 
 echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
-check_switchdev_mode "$TR_CCW_DEV"
-check_switchdev_mode "$TR_CW_DEV"
-if (( LOSSLESS_QOS == 1 )); then
-    echo "# Lossless RoCEv2 QoS (DSCP trust + TC 0 PFC + ${ROCE_RX_BUFFER_BYTES} B RX buffer):"
-    for dev in "$L_CW0_DEV" "$L_CW1_DEV" "$L_CCW0_DEV" "$L_CCW1_DEV"; do
-        apply_lossless_qos "$dev"
-    done
-fi
 echo "# Endpoint routes to opposite rank $OPP_PEER:"
 echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
 echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
@@ -347,6 +262,11 @@ run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud 
 echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"
 run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
 run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
+
+# Delete existing hairpin priorities down to refcnt = 0 before re-adding so a
+# port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ.
+run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
+run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
 
 # Transit CCW -> CW (e.g. rank 0 -> rank 2 via rank 1)
 run_cmd tc filter replace dev "$TR_CCW_DEV" ingress protocol ip pref "$PRIO_BASE" handle 1 \

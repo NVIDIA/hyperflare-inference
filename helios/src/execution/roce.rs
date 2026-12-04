@@ -61,6 +61,7 @@ unsafe extern "C" {
     ) -> *mut Context;
     fn roce_enable_ring(c: *mut Context) -> c_int;
     fn roce_enable_ring_open(c: *mut Context) -> c_int;
+    fn roce_set_hairpin_peers(c: *mut Context, peers: *const u8, n: c_int) -> c_int;
     fn roce_local_blob(c: *mut Context, out: *mut c_void, out_len: u64) -> c_int;
     fn roce_connect(
         c: *mut Context,
@@ -178,6 +179,13 @@ impl RoceTransport {
                 )));
             }
         }
+        if topology.direct.len() != spec.world {
+            return Err(failure(format!(
+                "RoCE topology has {} direct-link flags for {} ranks",
+                topology.direct.len(),
+                spec.world
+            )));
+        }
         if topology.gid_indices.len() != topology.hcas.len() {
             return Err(failure(format!(
                 "RoCE topology has {} GID indices for {} HCAs",
@@ -227,7 +235,11 @@ impl RoceTransport {
             return Err(failure(format!("RoCE transport setup failed: {text}")));
         }
         let enabled = match topology.shape {
-            Shape::Mesh | Shape::HairpinRing | Shape::HairpinChain => 0,
+            Shape::Mesh => 0,
+            Shape::HairpinRing | Shape::HairpinChain => {
+                let transit = hairpin_transit_mask(spec.rank, &topology.direct);
+                unsafe { roce_set_hairpin_peers(context, transit.as_ptr(), transit.len() as c_int) }
+            }
             Shape::Ring => unsafe { roce_enable_ring(context) },
             Shape::Chain => unsafe { roce_enable_ring_open(context) },
         };
@@ -362,6 +374,14 @@ fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
     Ok(())
 }
 
+fn hairpin_transit_mask(rank: usize, direct: &[bool]) -> Vec<u8> {
+    direct
+        .iter()
+        .enumerate()
+        .map(|(peer, &is_direct)| u8::from(peer != rank && !is_direct))
+        .collect()
+}
+
 impl Drop for RoceTransport {
     fn drop(&mut self) {
         // Stops the posting thread before releasing queue pairs and memory registrations.
@@ -468,7 +488,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..11 {
+        for case in 0..12 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -486,6 +506,9 @@ mod tests {
                 9 => topology.routes[3][1].0 = 2,
                 10 => {
                     topology.gid_indices.pop();
+                }
+                11 => {
+                    topology.direct.pop();
                 }
                 _ => unreachable!(),
             }
@@ -600,5 +623,25 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn hairpin_transit_mask_paces_only_multihop_peers_and_rejects_null_context() {
+        // 4-rank ring from rank 1: ranks 0 and 2 are 1-hop direct, rank 3 is 2-hop diagonal.
+        assert_eq!(
+            hairpin_transit_mask(1, &[true, false, true, false]),
+            vec![0, 0, 0, 1]
+        );
+        // 4-rank open chain from rank 0: rank 1 is 1-hop direct, ranks 2 and 3 are multi-hop.
+        assert_eq!(
+            hairpin_transit_mask(0, &[false, true, false, false]),
+            vec![0, 0, 1, 1]
+        );
+        let mask = [0u8, 0, 0, 1];
+        // SAFETY: NULL context is rejected immediately before dereferencing either pointer.
+        assert_eq!(
+            unsafe { roce_set_hairpin_peers(std::ptr::null_mut(), mask.as_ptr(), 4) },
+            -1
+        );
     }
 }

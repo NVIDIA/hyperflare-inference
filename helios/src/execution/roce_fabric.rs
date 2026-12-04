@@ -2457,7 +2457,7 @@ mod tests {
         assert_eq!(plans[3][1], vec![(2, 0), (1, 3)]);
         for rank in 0..4 {
             let fabric = Fabric {
-                gid_index: 3,
+                gid_indices: vec![3; endpoints[rank].len()],
                 traffic_class: 0,
                 endpoints: endpoints[rank].clone(),
             };
@@ -2671,7 +2671,7 @@ mod tests {
         assert_eq!(plans[3][0], vec![(0, 0), (1, 1)]);
         for rank in 0..4 {
             let fabric = Fabric {
-                gid_index: 3,
+                gid_indices: vec![3; endpoints[rank].len()],
                 traffic_class: 0,
                 endpoints: endpoints[rank].clone(),
             };
