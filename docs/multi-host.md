@@ -69,8 +69,9 @@ zero alone advertises non-loopback HTTP listeners over mDNS unless `--no-adverti
 Route planning ([`helios/src/execution/roce_fabric.rs`](../helios/src/execution/roce_fabric.rs))
 is independent of the preparation fabric:
 
-- Each rank discovers up to 4 active RoCEv2 devices and plans up to 2 rails per peer; core
-  distribution and `orbit push` use those same devices.
+- Each rank discovers up to 4 active RoCEv2 devices, limited to those its
+  [`[roce] devices`](#roce-devices-and-traffic-class) names, and plans up to 2 rails per peer;
+  core distribution and `orbit push` use those same devices.
 - Index pairing (`rail h` -> `device h`) applies only when every shared subnet spans all
   ranks, no LLDP direct cable exists, and rail devices sit on distinct PCIe links and
   physical ports.
@@ -86,6 +87,42 @@ is independent of the preparation fabric:
   on disagreement during transport connect.
 - `Connect RoCE transport` logs local rail devices and an inferred `direct` marker per peer
   based on subnet/LLDP evidence, not verified reachability.
+
+### RoCE devices and traffic class
+
+A host's `[roce]` configuration section restricts which RDMA devices its ranks use and sets the
+IP traffic class of their queue pairs:
+
+```toml
+[roce]
+devices = ["rocep1s0f1", "roceP2p1s0f1"]
+traffic_class = 106
+```
+
+- **`devices`:** at most four RDMA device names; absent, every device whose port is active and
+  holds a RoCEv2 IPv4 GID is eligible. A listed device that does not exist, whose port is not
+  active, or that has no RoCEv2 IPv4 GID stops startup with an error naming it. List devices
+  when an active port must not carry model collectives, such as a port cabled to a separate
+  best-effort network for bulk file transfers: when every rank holds an address there, the
+  planner treats it like the RoCE switch's subnets and can place one rail of every peer on it.
+- **`traffic_class`:** the IP traffic class byte of every packet the queue pairs send (DSCP in
+  the upper six bits, ECN in the lower two); absent, 0 (best effort). A switch carrying RoCE
+  losslessly on one priority needs the class mapped to it, for example 106 for DSCP 26 with an
+  ECN-capable transport. Flare does not configure DSCP mapping, PFC, or ECN.
+- **Per host:** device names belong to the host and ranks exchange only the selected endpoints,
+  so every rank plans over the same restricted lists. Neither `--hosts` nor Orbit forwards the
+  section; each rank's `flare run` reads its own host's file. Ranks exchange traffic classes
+  during `Connect RoCE transport` and stop, naming the rank, when they differ, since mismatched
+  ranks would carry each link's two directions in different switch priorities. The startup
+  line reports a nonzero class, e.g. `2 rails per peer, traffic class 106: rank 1 ...`.
+- **Distribution and preparation:** the same devices carry core distribution and Orbit
+  prestaging (an agent reads the section at start; restart it after a change). Ignition
+  preparation opens only the listed devices for RoCEnante collectives and checkpoint and export
+  transfers; when the section sets `traffic_class`, preparation sets b12x's
+  `B12X_ROCE_TRAFFIC_CLASS` from it, replacing the recipe's value and an inherited
+  `B12X_ROCE_TRAFFIC_CLASS` or `NCCL_IB_TC`. A core does not record the fabric it was prepared
+  on, so changing the section needs no re-export. [`flare doctor`](cli-design.md#54-flare-doctor)
+  reports the selected devices, the active devices the section excludes, and the class.
 
 ## Manual and agent-assisted serving
 
@@ -187,7 +224,7 @@ Key preparation constraints:
   observes a stable inode.
 - **Cross-host forward cache keys:** `ForwardCache` keys compiled forwards on
   execution-relevant `B12X_*` settings and excludes host-local cache directories, worker
-  counts, RDMA selectors, and logging flags so distinct hosts share identical relative keys
+  counts, RDMA device and traffic class selectors, and logging flags so distinct hosts share identical relative keys
   (see [tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
 
 ## RoCE ring and chain transport
@@ -351,6 +388,8 @@ together.
 | --- | --- |
 | `core RoCE kernels use proxy ABI ...` | Align preparation FlashInfer pin and serving build; runtime loads ABI 9, 10, 11, or 14. |
 | `RoCE endpoint record has no PCIe link field` | Run matching builds with the same route planner on every rank. |
+| `selected RoCE device NAME ...` | The host's `[roce] devices` names a device that does not exist, whose port is not active, or that has no RoCEv2 IPv4 GID; compare with `flare doctor`. |
+| `rank R selected RoCE transport shape ... traffic-class N ...` | Set the same `[roce] traffic_class` on every host. |
 | `RoCE rails have a link to rank ...` or missing GID | Check active ports, IPv4 RoCEv2 GIDs, rank order, and neighbor subnets (link-local needs LLDP; switches need configured subnets). |
 | `rank R selected RoCE transport shape ...` or `rank zero did not select --roce-ring` | Pass `--roce-ring` or `--roce-chain` on rank zero with matching builds. |
 | Preparation auth failed or source changed | Use identical `checkpoint_token_file` contents (mode `0600`) and keep source files immutable during load. |

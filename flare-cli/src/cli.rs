@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use flare_helios::execution::roce_fabric::Shape;
+use flare_helios::execution::roce_fabric::{Selection, Shape};
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
@@ -1139,6 +1139,12 @@ pub struct ServingOptions {
     /// alone, leaving direct cables between ranks unused.
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_switch_only: bool,
+
+    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
+    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
+    /// host, and ranks exchange the resulting endpoints instead.
+    #[arg(skip)]
+    pub roce: Selection,
 
     /// Maximum simultaneous requests [default: model/default configuration, then core setting].
     #[arg(long, value_name = "N", help_heading = "Serving options")]

@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flare_helios::core::cache::{self as helios_cache, Entry as CacheEntry, Root as CacheRoot};
+use flare_helios::execution::roce_fabric::Selection;
 use flare_helios::runtime_core::{CoreFormat, NativeResources, Publisher, VerifiedCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -624,6 +625,8 @@ pub struct Agent {
     pub name: String,
     /// Host-local Hugging Face cache from this agent's configuration; never from a controller.
     hub_cache: Option<PathBuf>,
+    /// The RoCE devices this agent's configuration admits for fabric transfers.
+    roce: Selection,
     /// The executable running this agent, also used for serving unless RUN overrides it.
     executable: PathBuf,
     pins: Pins,
@@ -827,6 +830,7 @@ impl Agent {
             core_cache,
             name: super::hostname(),
             hub_cache: None,
+            roce: Selection::default(),
             executable: std::env::current_exe()?,
             pins: Pins::default(),
             groups: Mutex::new(Vec::new()),
@@ -1026,6 +1030,13 @@ impl Agent {
     /// Select the host-local Hugging Face cache from the agent process's own configuration.
     fn with_hub_cache(mut self, hub_cache: Option<PathBuf>) -> Self {
         self.hub_cache = hub_cache;
+        self
+    }
+
+    /// Select the RoCE devices for fabric transfers from the agent process's own configuration,
+    /// the devices serving ranks on this host route over.
+    fn with_roce(mut self, roce: Selection) -> Self {
+        self.roce = roce;
         self
     }
 
@@ -1254,13 +1265,15 @@ pub fn serve(
     cache: PathBuf,
     core_cache: PathBuf,
     hub_cache: PathBuf,
+    roce: Selection,
 ) -> Result<(), Failure> {
     let listener =
         TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     let agent = Arc::new(
         Agent::new(dir, cache)?
             .with_core_cache(core_cache)?
-            .with_hub_cache(Some(hub_cache)),
+            .with_hub_cache(Some(hub_cache))
+            .with_roce(roce),
     );
     eprintln!(
         "flare agent {} ({}) listening on {}; core cache {}; {}",
@@ -1437,7 +1450,7 @@ fn session(
                     session.ok(endpoints)?;
                     continue;
                 }
-                super::fabric::discover()
+                super::fabric::discover(&agent.roce)
             }
             frame::METRICS => {
                 session.read_body(length, FRAME_LIMIT)?;

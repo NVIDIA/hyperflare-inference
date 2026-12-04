@@ -77,16 +77,23 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
-    # Each host uses the HCAs and per-device GID indices native serving discovers for it.
+    # Each host uses the HCAs and per-device GID indices native serving discovers for it, within
+    # the devices its `[roce] devices` configuration admits.
     import inspect
 
+    from ignition.cli import environment
+
+    selected = environment.roce_devices()
     roce_devices = getattr(flare_heliopause, "roce_devices", None)
     gid_kwargs: dict[str, object]
     if roce_devices is None:
+        if selected:
+            raise RuntimeError("[roce] devices requires a flare_heliopause build whose roce_devices selects devices")
         gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
     else:
-        devices = roce_devices()
-        if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
+        devices = roce_devices(list(selected)) if selected else roce_devices()
+        parameters = inspect.signature(roce.AllReduce.__init__).parameters
+        if "gid_indices" in parameters:
             gid_kwargs = {
                 "hca_names": [name for name, _ in devices],
                 "gid_indices": [gid for _, gid in devices],
@@ -99,6 +106,15 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                     "update the pinned FlashInfer dependency to a revision supporting per-HCA gid_indices"
                 )
             gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
+            if selected:
+                # Without hca_names this AllReduce opens every RDMA device on the host, including
+                # the ones `[roce] devices` excludes.
+                if "hca_names" not in parameters:
+                    raise RuntimeError(
+                        "[roce] devices requires a b12x AllReduce that accepts hca_names; "
+                        "update the pinned FlashInfer dependency"
+                    )
+                gid_kwargs["hca_names"] = [name for name, _ in devices]
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
                              **gid_kwargs,

@@ -375,12 +375,17 @@ below; additional optional keys are accepted when added manually:
 | `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
+| `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
-`[models.<name>] max_concurrency`, `[prefix_cache]`, and `[paths]`
-(`prefix_cache`, `core_cache`, read-only `hub_cache`), ignoring unused keys
-everywhere except `[prefix_cache]`, which enforces `deny_unknown_fields`.
+`[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
+(`prefix_cache`, `core_cache`, read-only `hub_cache`), and `[roce]`, ignoring unused
+keys everywhere except `[prefix_cache]` and `[roce]`, which enforce
+`deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core
+distribution, the agent's fabric transfers, `flare doctor`, and Ignition
+preparation on the host; it has no command-line flag and is never forwarded to
+other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
 filename or `--served-model-name` (conflicts error unless `--max-concurrency`
 overrides). On `orbit run`, host `[memory] reserve` applies when neither flags
@@ -396,6 +401,7 @@ definitions. Sampling defaults and bounds come from core metadata (only
 | Context, KV & prefix cache | Smaller of prepared ceiling and physical KV pool (after fixed memory, reserves, `--kv-cache-limit`, virtual extents); GPU prefix cache borrows KV backing on demand under extra-work allowance |
 | Headroom & margin | Prep: `1 GiB` (`128 MiB` if all GPUs `<= 16 GiB` Linux integrated SoCs) + `128 KiB`/token above `4,096`; serving margin: `64 MiB` |
 | Live state, buckets & tuning | One null row + recipe rows/slot; `1..=max_concurrency` rounded to recipe buckets; recipe defaults overridden by `--prefill-chunk-size`, `--no-mtp`, `--mtp-*`, `--compile-workers`, `--autotune-effort`, `--tuning-gpus` |
+| RoCE devices & traffic class | Each host's `[roce] devices` and `traffic_class`; otherwise every eligible device and class 0. Ranks must agree on the class |
 | Toolkit, API key & sampling | `[paths] cuda` else non-Windows `CUDA_HOME` -> `/usr/local/cuda`; `--api-key-file` > `[server] api_key` (excluded from cores); recipe defaults + optional clamping ranges |
 
 ## 5. Command behavior
@@ -448,7 +454,9 @@ via NVML without creating a CUDA context:
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,
   `/0` or `/32`, network/broadcast addresses, overlapping non-link-local
   subnets, or link-local IPv4 without LLDP-confirmed direct peer; MTU 9000
-  direct vs 1500 ring/switched).
+  direct vs 1500 ring/switched). Applies the host's `[roce] devices` as serving
+  does, naming the active devices it excludes and warning on a listed device
+  serving cannot use, and states the `[roce] traffic_class` of the queue pairs.
 - **Output.** JSON statuses `pass`, `fail`, `warn`, `unverified`,
   `not_applicable`; only `fail` exits nonzero. Non-Linux hosts report
   `not_applicable` and exit 0.

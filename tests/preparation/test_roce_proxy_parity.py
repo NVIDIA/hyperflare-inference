@@ -141,3 +141,68 @@ def test_create_roce_runtime_forwards_per_hca_gids_and_rejects_silent_mixed_fall
         gather_bytes=128,
     )
     assert recorded["legacy_gid_index"] == 5
+
+
+def test_create_roce_runtime_opens_the_devices_the_host_configuration_selects(monkeypatch):
+    import sys
+
+    from ignition.cli import environment
+    from ignition.preparation import collectives
+
+    recorded = {}
+    requests = []
+
+    class _AllReduce:
+        def __init__(self, *, hca_names=None, gid_indices=None, **kwargs):
+            recorded.update(hca_names=hca_names, gid_indices=gid_indices)
+
+    def roce_devices(devices=None):
+        requests.append(devices)
+        every = [("roceP2p1s0f0", 3), ("roceP2p1s0f1", 3), ("rocep1s0f1", 3)]
+        return [device for device in every if devices is None or device[0] in devices]
+
+    fake_roce_pkg = SimpleNamespace(AllReduce=_AllReduce)
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(roce_devices=roce_devices))
+    monkeypatch.setitem(sys.modules, "b12x.comm", SimpleNamespace(roce=fake_roce_pkg))
+    monkeypatch.setitem(sys.modules, "b12x.comm.roce", fake_roce_pkg)
+    capacities = dict(group=None, device="cpu", max_tokens=16, pipe_tokens=16, hidden_size=128, gather_bytes=128)
+
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    collectives.create_roce_runtime(**capacities)
+    assert requests == [None]
+    assert recorded["hca_names"] == ["roceP2p1s0f0", "roceP2p1s0f1", "rocep1s0f1"]
+
+    monkeypatch.setattr(environment, "_roce_devices", ("rocep1s0f1", "roceP2p1s0f1"))
+    collectives.create_roce_runtime(**capacities)
+    assert requests[-1] == ["rocep1s0f1", "roceP2p1s0f1"]
+    assert recorded == {"hca_names": ["roceP2p1s0f1", "rocep1s0f1"], "gid_indices": [3, 3]}
+
+    # A FlashInfer AllReduce without per-HCA GIDs still opens only the selected devices...
+    class _AllReduceSingleGid:
+        def __init__(self, *, hca_names=None, gid_index=None, **kwargs):
+            recorded.clear()
+            recorded.update(hca_names=hca_names, gid_index=gid_index)
+
+    fake_roce_pkg.AllReduce = _AllReduceSingleGid
+    collectives.create_roce_runtime(**capacities)
+    assert recorded == {"hca_names": ["roceP2p1s0f1", "rocep1s0f1"], "gid_index": 3}
+
+    # ...and one that cannot name devices refuses a selection rather than open every device.
+    class _AllReduceAnyDevice:
+        def __init__(self, *, gid_index=None, **kwargs):
+            recorded.clear()
+            recorded.update(gid_index=gid_index)
+
+    fake_roce_pkg.AllReduce = _AllReduceAnyDevice
+    with pytest.raises(RuntimeError, match=r"\[roce\] devices requires a b12x AllReduce"):
+        collectives.create_roce_runtime(**capacities)
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    collectives.create_roce_runtime(**capacities)
+    assert recorded == {"gid_index": 3}
+    monkeypatch.setattr(environment, "_roce_devices", ("rocep1s0f1", "roceP2p1s0f1"))
+    fake_roce_pkg.AllReduce = _AllReduce
+
+    # A Heliopause build that cannot select devices must not open every device instead.
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(roce_gid_index=lambda: 3))
+    with pytest.raises(RuntimeError, match=r"\[roce\] devices"):
+        collectives.create_roce_runtime(**capacities)

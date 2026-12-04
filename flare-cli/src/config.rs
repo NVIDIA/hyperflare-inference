@@ -133,6 +133,7 @@ impl Configuration {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
                         .map(|path| expand(home, Path::new(path)));
                 }
+                serving.roce = self.roce_selection();
                 serving.hub.core_cache.get_or_insert(cache);
                 serving.hub.hub_cache = Some(hub_cache.clone());
             }
@@ -221,6 +222,7 @@ impl Configuration {
 mod tests {
     use super::*;
     use clap::{CommandFactory, FromArgMatches, Parser};
+    use flare_helios::execution::roce_fabric::Selection;
     use std::{fs, num::NonZeroUsize};
 
     fn configured(text: &str, arguments: &[&str], names: &[&str]) -> (Configuration, cli::Run) {
@@ -598,6 +600,44 @@ namespace = "publisher"
             assert_eq!(peer.prefix_cache_memory, root.prefix_cache_memory);
             assert_eq!(peer.prefix_cache_disk, root.prefix_cache_disk);
             assert_eq!(peer.prefix_cache_disk_limit, root.prefix_cache_disk_limit);
+        }
+    }
+
+    #[test]
+    fn roce_devices_and_traffic_class_configure_this_host_only() {
+        let args = ["flare", "run", "model"];
+        let (_, run) = configured("", &args, &[]);
+        assert_eq!(run.roce, Selection::default());
+        let text = "[roce]\ndevices = ['rocep1s0f1', 'roceP2p1s0f1']\ntraffic_class = 106";
+        let (_, root) = configured(text, &args, &[]);
+        assert_eq!(
+            root.roce,
+            Selection {
+                devices: vec!["rocep1s0f1".into(), "roceP2p1s0f1".into()],
+                traffic_class: 106,
+            }
+        );
+        // Device names belong to each host, so peers started from rank zero's options keep their
+        // own configuration's selection.
+        let mut argv = vec!["flare".to_owned(), "run".into(), "--rank".into(), "1".into()];
+        argv.extend(root.rank_options());
+        let cli::Command::Run(peer) = cli::Cli::try_parse_from(argv).unwrap().command else {
+            panic!()
+        };
+        assert_eq!(peer.roce, Selection::default());
+        for invalid in [
+            "[roce]\ntraffic_class = 256",
+            "[roce]\ntraffic_class = -1",
+            "[roce]\ntraffic_class = '106'",
+            "[roce]\ndevices = 'rocep1s0f1'",
+            "[roce]\ndevices = ['']",
+            "[roce]\ndevices = [' rocep1s0f1']",
+            "[roce]\ndevices = ['../rocep1s0f1']",
+            "[roce]\ndevices = ['rocep1s0f1', 'rocep1s0f1']",
+            "[roce]\ndevices = ['a', 'b', 'c', 'd', 'e']",
+            "[roce]\ndevice = ['rocep1s0f1']",
+        ] {
+            assert!(Configuration::parse(invalid).is_err(), "{invalid}");
         }
     }
 
