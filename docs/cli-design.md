@@ -1949,13 +1949,14 @@ cannot honor the settings reports a capacity error in the section 6 form.
 ### Experimental RoCE ring configuration
 
 `ignition export` and `ignition debug-serve` accept `--roce-ring` or `--roce-chain` with `--ranks N`;
-`flare run`, `flare orbit run`, and `flare orbit push` accept `--roce-ring`, `--roce-ring-proxy`, or
-`--roce-chain` with a multi-host core (mutually exclusive). `--roce-ring` defaults to hardware-hairpin
-ring routing (`Shape::HairpinRing`), opening direct all-to-all RoCEv2 queue pairs over a switchless
-physical ring configured with ConnectX-7 NIC-level hardware hairpin (`skip_sw` `in_hw`), without
-native CPU proxy relaying, while keeping neighbor-relayed TCP paths for core distribution.
-`--roce-ring-proxy` selects the host CPU proxy relay ring (`Shape::Ring`) for rings without NIC
-hardware hairpin configured. Rank
+`flare run`, `flare orbit run`, and `flare orbit push` accept `--roce-ring` or `--roce-chain`
+(mutually exclusive) with an optional `--roce-proxy` modifier for multi-host cores. Both
+`--roce-ring` and `--roce-chain` default to hardware-hairpin routing (`Shape::HairpinRing` /
+`Shape::HairpinChain`), opening direct all-to-all RoCEv2 queue pairs over a switchless physical
+ring or open chain configured with ConnectX-7 NIC-level hardware hairpin (`skip_sw` `in_hw`),
+without native CPU proxy relaying, while keeping neighbor-relayed TCP paths for core distribution.
+Combining `--roce-ring` or `--roce-chain` with `--roce-proxy` selects the host CPU proxy relay
+(`Shape::Ring` / `Shape::Chain`) for rings or chains without NIC hardware hairpin configured. Rank
 order defines the ring, including the cluster's node order when agents launch
 ranks. The transport accepts 2..16
 ranks, while recipe validation retains each model's supported TP sizes. This

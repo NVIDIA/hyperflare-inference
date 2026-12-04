@@ -30,7 +30,7 @@ pub struct Topology {
     #[serde(default)]
     pub chain: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ring_proxy: bool,
+    pub proxy: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch_only: bool,
     pub links: Vec<Vec<Vec<Link>>>,
@@ -52,25 +52,27 @@ impl Topology {
         Self::plan_shape(records, ports, ring, false, false, false)
     }
 
-    /// Plans direct, hardware-hairpin ring (`ring`), chain (`chain`), or CPU-proxy ring
-    /// (`ring_proxy`) links; at most one of `ring`, `chain`, and `ring_proxy` is set. Both ring
-    /// modes keep neighbor-relayed TCP links for core distribution so ConnectX-7 hardware hairpin
-    /// filters need only forward RoCEv2 traffic. Each edge uses the devices the RDMA transport
-    /// routes between the same two ranks, planned over every rank's endpoints: a cabled partner
-    /// over its cable, other peers over the switch, and with `switch_only` every peer over subnets
-    /// that every rank holds.
+    /// Plans direct, ring, or chain links; `ring` and `chain` exclude each other, and `proxy`
+    /// selects host CPU proxy relaying for `ring` or `chain` (TCP core distribution always uses
+    /// neighbor-relayed links in ring and chain modes so ConnectX-7 hardware hairpin filters need
+    /// only forward RoCEv2 traffic). Each edge uses the devices the RDMA transport routes between
+    /// the same two ranks, planned over every rank's endpoints: a cabled partner over its cable,
+    /// other peers over the switch, and with `switch_only` every peer over subnets that every rank
+    /// holds.
     pub fn plan_shape(
         records: &[Vec<u8>],
         ports: &[u16],
         ring: bool,
         chain: bool,
-        ring_proxy: bool,
+        proxy: bool,
         switch_only: bool,
     ) -> Result<Self, Failure> {
-        if usize::from(ring) + usize::from(chain) + usize::from(ring_proxy) > 1 {
-            return Err("fabric transfers select at most one of ring, chain, or ring-proxy".into());
+        if ring && chain {
+            return Err("fabric transfers select at most one of ring or chain".into());
         }
-        let ring_links = ring || ring_proxy;
+        if proxy && !ring && !chain {
+            return Err("fabric proxy mode requires ring or chain".into());
+        }
         let world = records.len();
         if !(2..=16).contains(&world) || ports.len() != world || ports.contains(&0) {
             return Err("fabric transfers need 2..16 ranks and their listener ports".into());
@@ -83,7 +85,7 @@ impl Topology {
         let mut links = vec![vec![Vec::new(); world]; world];
         for from in 0..world {
             for to in from + 1..world {
-                if ring_links && to != from + 1 && !(from == 0 && to == world - 1) {
+                if ring && to != from + 1 && !(from == 0 && to == world - 1) {
                     continue;
                 }
                 if chain && to != from + 1 {
@@ -120,7 +122,7 @@ impl Topology {
         let topology = Self {
             ring,
             chain,
-            ring_proxy,
+            proxy,
             switch_only,
             links,
         };
@@ -133,14 +135,16 @@ impl Topology {
         if !(2..=16).contains(&world) || self.links.iter().any(|row| row.len() != world) {
             return Err("invalid fabric topology dimensions".into());
         }
-        if usize::from(self.ring) + usize::from(self.chain) + usize::from(self.ring_proxy) > 1 {
-            return Err("fabric topology selects more than one of ring, chain, or ring-proxy".into());
+        if self.ring && self.chain {
+            return Err("fabric topology selects both ring and chain".into());
         }
-        let ring_links = self.ring || self.ring_proxy;
+        if self.proxy && !self.ring && !self.chain {
+            return Err("fabric topology proxy mode requires ring or chain".into());
+        }
         for from in 0..world {
             for to in 0..world {
                 let connected = from != to
-                    && (!ring_links || to == (from + 1) % world || from == (to + 1) % world);
+                    && (!self.ring || to == (from + 1) % world || from == (to + 1) % world);
                 let connected = connected && (!self.chain || from.abs_diff(to) == 1);
                 let links = &self.links[from][to];
                 if connected != !links.is_empty() || links.len() > roce_fabric::MAX_RAILS {
@@ -180,7 +184,7 @@ impl Topology {
                 (destination..=source).rev().collect()
             });
         }
-        if !(self.ring || self.ring_proxy) {
+        if !self.ring {
             return Ok(vec![source, destination]);
         }
         let clockwise = (destination + world - source) % world;
@@ -372,8 +376,11 @@ mod tests {
         assert!(Topology::plan(&records, &[29900; 4], true).is_err());
         assert!(Topology::plan_shape(&records, &[29900; 4], true, true, false, false).is_err());
         assert!(Topology::plan_shape(&records, &[29900; 4], true, false, true, false).is_err());
-        assert!(Topology::plan_shape(&records, &[29900; 4], false, true, true, false).is_err());
         assert!(Topology::plan_shape(&records, &[29900; 4], false, false, true, false).is_err());
+        let chain_proxy =
+            Topology::plan_shape(&records, &[29900; 4], false, true, true, false).unwrap();
+        assert!(chain_proxy.chain && chain_proxy.proxy && !chain_proxy.ring);
+        assert_eq!(chain_proxy.links, topology.links);
         let mut both = topology.clone();
         both.ring = true;
         assert!(both.validate().is_err());
@@ -398,9 +405,9 @@ mod tests {
             })
             .collect();
         let ring = Topology::plan_shape(&records, &[29900; 4], true, false, false, false).unwrap();
-        let proxy = Topology::plan_shape(&records, &[29900; 4], false, false, true, false).unwrap();
-        assert!(ring.ring && !ring.ring_proxy && !ring.chain);
-        assert!(proxy.ring_proxy && !proxy.ring && !proxy.chain);
+        let proxy = Topology::plan_shape(&records, &[29900; 4], true, false, true, false).unwrap();
+        assert!(ring.ring && !ring.proxy && !ring.chain);
+        assert!(proxy.ring && proxy.proxy && !proxy.chain);
         assert_eq!(ring.links, proxy.links);
         assert_eq!(proxy.path(0, 2).unwrap(), vec![0, 1, 2]);
         assert_eq!(proxy.path(0, 3).unwrap(), vec![0, 3]);

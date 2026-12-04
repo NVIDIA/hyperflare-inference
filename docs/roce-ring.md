@@ -25,13 +25,14 @@ authenticated agent sessions and signed grants. See
 [checkpoint range reads](multi-host.md) and
 [core transfers](orbit.md#core-transfers-through-fabric-interfaces).
 
-The ring can run over a switch or hosts cabled directly to their neighbors.
-With `--roce-ring` (default ring mode for native serving), every rank opens
-direct RoCEv2 queue pairs to every peer without CPU proxy relaying, relying on
-ConnectX-7 NIC-level hardware hairpin (`skip_sw` `in_hw`) configured on
-intermediate hosts to forward non-neighbor RoCEv2 packets between physical
-ports. With `--roce-ring-proxy` or `--roce-chain`, forwarding runs on host CPUs
-through the native proxy.
+The ring or chain can run over a switch or hosts cabled directly to their
+neighbors. With `--roce-ring` or `--roce-chain` (default modes for native
+serving), every rank opens direct RoCEv2 queue pairs to every peer without CPU
+proxy relaying, relying on ConnectX-7 NIC-level hardware hairpin (`skip_sw`
+`in_hw`) configured on intermediate hosts to forward non-neighbor RoCEv2 packets
+between physical ports. Adding `--roce-proxy` (`--roce-ring --roce-proxy` or
+`--roce-chain --roce-proxy`) runs forwarding on host CPUs through the native
+proxy.
 
 ## Rank order and routes
 
@@ -402,39 +403,45 @@ and reserves zero as the healthy error sentinel. It applies to mesh and ring
 routing, independently of the number of model steps or requests. Sequence wrap
 is unsupported; restarting the proxy thread alone does not reset the runtime.
 
-## Hardware-hairpin ring (default `--roce-ring`)
+## Hardware-hairpin ring and chain (default `--roce-ring` / `--roce-chain`)
 
-`--roce-ring` (mutually exclusive with `--roce-ring-proxy` and `--roce-chain`)
-defaults to hardware-hairpin ring routing (`Shape::HairpinRing`) for switchless
-physical rings whose intermediate ConnectX-7 NICs forward non-neighbor RoCEv2
-UDP/4791 packets directly in hardware (`tc flower skip_sw` `in_hw`), bypassing
-host CPU and PCIe relay hops. Pass `--roce-ring-proxy` to select the host CPU
-proxy relay ring (`Shape::Ring`) on rings without NIC hardware hairpin
-configured.
+Both `--roce-ring` and `--roce-chain` (mutually exclusive) default to
+hardware-hairpin routing (`Shape::HairpinRing` and `Shape::HairpinChain`) for
+switchless physical topologies whose intermediate ConnectX-7 NICs forward
+non-neighbor RoCEv2 UDP/4791 packets directly in hardware (`tc flower skip_sw`
+`in_hw`), bypassing host CPU and PCIe relay hops. Add `--roce-proxy` to select
+host CPU proxy relaying (`Shape::Ring` / `Shape::Chain`) on rings or chains
+without NIC hardware hairpin configured.
 
 ### Route planning and proxy behavior
 
 - Every rank opens direct RC queue pairs to every peer (`Shape::HairpinRing`
-  with `relays() == false`), using the unmodified native RoCE proxy ABI and
-  existing exported cores without re-export.
-- Direct ring neighbors (`(rank + 1) % N` and `(rank + N - 1) % N`) use their
-  physical point-to-point cable links, matching `--roce-ring-proxy`.
-- Non-neighbor peers pair each rank's arc-entry device with the peer's arc-exit
-  device along the shorter arc around the cycle.
-- On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a 4-Spark ring),
-  a two-rail topology splits traffic across both arcs: Rail 0 crosses the
-  clockwise arc and Rail 1 crosses the counter-clockwise arc, choosing rail
-  slots that keep PCIe links and physical ports disjoint at both ends.
+  and `Shape::HairpinChain` both have `relays() == false`), using the unmodified
+  native RoCE proxy ABI and existing exported cores without re-export.
+- Direct physical neighbors use their point-to-point cable links, matching
+  `--roce-proxy`.
+- In a ring (`Shape::HairpinRing`), non-neighbor peers pair each rank's
+  arc-entry device with the peer's arc-exit device along the shorter arc around
+  the cycle. On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a
+  4-Spark ring), a two-rail topology splits traffic across both arcs: Rail 0
+  crosses the clockwise arc and Rail 1 crosses the counter-clockwise arc,
+  searching all clockwise/counter-clockwise rail slots to keep HCAs, PCIe
+  links, and physical ports disjoint at both ends.
+- In an open chain (`Shape::HairpinChain`, no closing link between rank `0` and
+  rank `N-1`), every non-neighbor pair routes along the single chain path
+  (`right_out[rank][h] -> left_out[peer - 1][h]` for `peer > rank`, mirrored
+  for `peer < rank`), using distinct HCAs, PCIe links, and physical ports across
+  all rails.
 - Bulk TCP core distribution (`flare-cli/src/fabric.rs`) retains neighbor-relayed
-  ring paths so NIC hairpin rules need only offload RoCEv2 traffic.
+  ring and chain paths so NIC hairpin rules need only offload RoCEv2 traffic.
 
 ### Host setup and verification
 
 Flare does not modify host NIC switchdev mode, `tc` offload filters, static
-routes, or ARP tables. Configure and verify hardware hairpin on each ring node
-before launching `flare run --roce-ring` or `flare orbit run --roce-ring` (or
-pass `--roce-ring-proxy` to use the host CPU proxy relay without NIC hairpin
-rules).
+routes, or ARP tables. Configure and verify hardware hairpin on each node
+before launching `flare run --roce-ring`, `flare run --roce-chain`, or the
+corresponding `flare orbit run` command (or add `--roce-proxy` to use the host
+CPU proxy relay without NIC hairpin rules).
 
 [scripts/setup_cx7_hairpin_ring.sh](../scripts/setup_cx7_hairpin_ring.sh)
 generates (dry-run by default), applies (`--apply`), verifies (`--verify`), or
@@ -472,7 +479,7 @@ Before running model traffic, confirm:
   legacy` using Ethertype-tagged transit frames; unmodified ABI 14
   `Qwen3.8-27B-NVFP4` TP4 core; `530` speculative rounds (`2,601` tokens,
   `acc+1 = 4.908`, `6` prompts), single boot per arm comparing CPU proxy relay
-  (`Shape::Ring`, `--roce-ring-proxy`) against hardware hairpin
+  (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware hairpin
   (`Shape::HairpinRing`, default `--roce-ring`).
 - **Measurements:**
   - Pure-GPU step: `41.234 ms/round` (CPU proxy) vs. `39.321 ms/round`
@@ -487,7 +494,9 @@ Before running model traffic, confirm:
 - **Limitations:** `scripts/setup_cx7_hairpin_ring.sh` enforces `mode switchdev`
   for untagged `0x0800` UDP/4791 transit rules and has not yet been tested live
   under `mode switchdev` (hardware validation used Ethertype-tagged transit in
-  `mode legacy`).
+  `mode legacy`). `Shape::HairpinChain` uses the same direct-QP hardware-hairpin
+  mechanism and is covered by route-planning unit tests, with live physical
+  chain validation pending.
 
 ## Failures
 

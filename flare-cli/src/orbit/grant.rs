@@ -133,9 +133,10 @@ pub struct Grant {
     /// Serve over a chain in rank order; a grant without the field is not a chain.
     #[serde(default)]
     pub roce_chain: bool,
-    /// Serve over a CPU-proxy relay ring in rank order; a grant without the field is not one.
+    /// Use host CPU proxy relaying for `roce_ring` or `roce_chain` instead of hardware hairpin;
+    /// a grant without the field uses hardware hairpin when a ring or chain is selected.
     #[serde(default)]
-    pub roce_ring_proxy: bool,
+    pub roce_proxy: bool,
     pub issued: u64,
     pub expires: u64,
 }
@@ -262,7 +263,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
-            roce_ring_proxy: false,
+            roce_proxy: false,
             issued: 100,
             expires: 700,
         }

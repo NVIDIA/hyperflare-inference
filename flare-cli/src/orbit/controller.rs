@@ -202,7 +202,7 @@ pub struct RunOptions {
     pub roce_ring: bool,
     pub transfer_streams: Option<u8>,
     pub roce_chain: bool,
-    pub roce_ring_proxy: bool,
+    pub roce_proxy: bool,
     /// An executable to upload; absent means each node uses its installed agent executable.
     pub executable: Option<PathBuf>,
     /// Return once every rank has started instead of following the group.
@@ -227,10 +227,10 @@ pub struct LaunchOptions {
     /// Place and verify the core on the members without sending the executable or
     /// starting ranks; the returned launch then has no rank sessions.
     pub stage_only: bool,
-    /// Serve over a chain in rank order (exclusive with roce_ring and roce_ring_proxy).
+    /// Serve over a chain in rank order (exclusive with roce_ring).
     pub roce_chain: bool,
     /// Serve over a hardware-hairpin ring in rank order (exclusive with roce_ring and roce_chain).
-    pub roce_ring_proxy: bool,
+    pub roce_proxy: bool,
 }
 
 /// A `flare orbit run` core argument.
@@ -740,9 +740,9 @@ impl Controller {
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
         // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
-        // `spec.serving` so overriding `--roce-ring`, `--roce-chain`, and `--roce-ring-proxy` never conflicts.
+        // `spec.serving` so overriding `--roce-ring`, `--roce-chain`, and `--roce-proxy` never conflicts.
         serving.retain(|arg| {
-            arg != "--roce-ring" && arg != "--roce-chain" && arg != "--roce-ring-proxy"
+            arg != "--roce-ring" && arg != "--roce-chain" && arg != "--roce-proxy"
         });
         // Keep only the last `--tensor-parallel` so CLI overrides replace a saved group's value
         // rather than appending into clap's `Vec<u32>`, and feed it to `resolve_core` when the
@@ -767,18 +767,20 @@ impl Controller {
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
         // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
-        let (roce_ring, roce_chain, roce_ring_proxy) =
-            if options.roce_ring || options.roce_chain || options.roce_ring_proxy {
-                (
-                    options.roce_ring,
-                    options.roce_chain,
-                    options.roce_ring_proxy,
-                )
-            } else {
-                spec.as_ref().map_or((false, false, false), |s| {
-                    (s.roce_ring, s.roce_chain, s.roce_ring_proxy)
-                })
-            };
+        let (roce_ring, roce_chain, roce_proxy) = if options.roce_ring || options.roce_chain {
+            (options.roce_ring, options.roce_chain, options.roce_proxy)
+        } else if options.roce_proxy {
+            let (ring, chain) = spec
+                .as_ref()
+                .map_or((false, false), |s| (s.roce_ring, s.roce_chain));
+            (ring, chain, true)
+        } else {
+            spec.as_ref()
+                .map_or((false, false, false), |s| (s.roce_ring, s.roce_chain, s.roce_proxy))
+        };
+        if roce_proxy && !roce_ring && !roce_chain {
+            return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
+        }
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -948,7 +950,7 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
-                roce_ring_proxy,
+                roce_proxy,
                 executable: options
                     .executable
                     .as_deref()
@@ -994,7 +996,7 @@ impl Controller {
                 transfer_streams,
                 stage_only: false,
                 roce_chain,
-                roce_ring_proxy,
+                roce_proxy,
             },
         )?;
         eprintln!(
@@ -1043,7 +1045,7 @@ impl Controller {
             stage_only: true,
             roce_ring: run_args.roce_ring,
             roce_chain: run_args.roce_chain,
-            roce_ring_proxy: run_args.roce_ring_proxy,
+            roce_proxy: run_args.roce_proxy,
             transfer_streams,
             ..LaunchOptions::default()
         };
@@ -1061,9 +1063,9 @@ impl Controller {
             );
             return Ok(());
         }
-        if run_args.roce_ring || run_args.roce_chain || run_args.roce_ring_proxy {
+        if run_args.roce_ring || run_args.roce_chain {
             return Err(
-                "--roce-ring, --roce-chain, and --roce-ring-proxy push require one target node per core rank, in rank order"
+                "--roce-ring and --roce-chain push require one target node per core rank, in rank order"
                     .into(),
             );
         }
@@ -1376,12 +1378,14 @@ impl Controller {
                 format!("{} placements for {world} ranks", options.placements.len()).into(),
             );
         }
-        if (options.roce_ring || options.roce_chain || options.roce_ring_proxy)
+        if options.roce_proxy && !options.roce_ring && !options.roce_chain {
+            return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
+        }
+        if (options.roce_ring || options.roce_chain)
             && !(core.needs.multi_host && (2..=16).contains(&world))
         {
             return Err(
-                "--roce-ring, --roce-chain, and --roce-ring-proxy require a multi-host core with 2..16 ranks"
-                    .into(),
+                "--roce-ring and --roce-chain require a multi-host core with 2..16 ranks".into(),
             );
         }
         // Parallel streams require the signed fabric plan. A transfer from a source outside the
@@ -1470,7 +1474,7 @@ impl Controller {
                 &records,
                 options.roce_ring,
                 options.roce_chain,
-                options.roce_ring_proxy,
+                options.roce_proxy,
                 switch_only,
             )?)
         } else {
@@ -1512,7 +1516,7 @@ impl Controller {
             transfer_fabric,
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
-            roce_ring_proxy: options.roce_ring_proxy,
+            roce_proxy: options.roce_proxy,
             issued,
             expires,
         };
@@ -3754,7 +3758,7 @@ mod tests {
                     transfer_streams: Some(8),
                     stage_only: false,
                     roce_chain: false,
-                    roce_ring_proxy: false,
+                    roce_proxy: false,
                 },
             )
             .unwrap();
