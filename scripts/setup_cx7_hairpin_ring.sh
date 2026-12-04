@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Configure, verify, or tear down ConnectX-7 ASIC hardware hairpin (`skip_sw`
+# `in_hw`) on one node of a switchless 4-node physical RoCEv2 ring (0-1-2-3-0)
+# for `flare run --roce-ring`.
+#
+# Default mode is dry-run: commands are printed without modifying the host.
+# Pass --apply to configure, --verify to inspect `in_hw` offload, routes, and
+# permanent neighbors, or --teardown to remove the hairpin rules and routes.
+#
+# Ring wiring model (per rail, two rails per 4-Spark ring):
+#   Rank r's clockwise port (CW_DEV) connects to rank (r+1)%4's counter-clockwise
+#   port (CCW_DEV) on subnet 10.<link>.<rail>.0/30.
+#
+# Diagonal RoCEv2 traffic (0 <-> 2 and 1 <-> 3):
+#   - Rail 0 uses the clockwise arc:     0 --CW--> 1 (hairpin CCW->CW) --CW--> 2
+#                                        1 --CW--> 2 (hairpin CCW->CW) --CW--> 3
+#   - Rail 1 uses the counter-clockwise: 0 --CCW-> 3 (hairpin CW->CCW) --CCW-> 2
+#                                        1 --CCW-> 0 (hairpin CW->CCW) --CCW-> 3
+#
+# Example (rank 1 forwarding 0 <-> 2 on Rail 0, and sending to rank 3):
+#   ./scripts/setup_cx7_hairpin_ring.sh \
+#     --config /path/to/ring4.env --rank 1 [--transit-ethertype 0x88b5] \
+#     [--apply|--verify|--teardown]
+#
+# Config file format (sourced shell variables for ranks 0..3, rails 0..1):
+#   # Netdev names on each rank r for clockwise (CW) and counter-clockwise (CCW) rails:
+#   R0_CW0_DEV=enp1s0f0np0   R0_CW0_IP=10.1.0.1   R0_CW0_MAC=aa:bb:cc:dd:00:01
+#   R0_CW1_DEV=enP2p1s0f0np0 R0_CW1_IP=10.1.1.1   R0_CW1_MAC=aa:bb:cc:dd:00:02
+#   R0_CCW0_DEV=enp1s0f1np1  R0_CCW0_IP=10.4.0.2  R0_CCW0_MAC=aa:bb:cc:dd:00:03
+#   R0_CCW1_DEV=enP2p1s0f1np1 R0_CCW1_IP=10.4.1.2 R0_CCW1_MAC=aa:bb:cc:dd:00:04
+#   ... (same for R1_*, R2_*, R3_*)
+#   # Optional: management IPs for `ib_write_lat` TCP control handshake hints:
+#   R0_MGMT_IP=192.168.1.10 R1_MGMT_IP=192.168.1.11 R2_MGMT_IP=192.168.1.12 R3_MGMT_IP=192.168.1.13
+#   # Optional: RoCEv2 GID index (default 3), UDP port (default 4791), tc pref (default 100),
+#   # and optional non-0x0800 transit Ethertype (e.g. 0x88b5) for mode legacy RX bypass:
+#   GID_INDEX=3
+#   ROCE_UDP_PORT=4791
+#   PRIO_BASE=100
+#   TRANSIT_ETHERTYPE=
+#
+# Notes for dual-PF ConnectX-7 (`mode legacy`, factory IEEE 802.3x Global Pause):
+#   - Do not switch dual-PF ConnectX-7 ports to `mode switchdev`: cross-PF
+#     `tc flower skip_sw ... mirred` fails (`devices are not the same uplink`)
+#     and RDMA shifts off port 1.
+#   - IMPORTANT (`mode legacy` RDMA RX steering): ConnectX-7 in `mode legacy`
+#     intercepts standard IPv4 (`0x0800`) UDP/4791 transit frames into
+#     `rx_icrc_encapsulated` before `tc` ingress sees them even when `tc`
+#     reports `in_hw`. This script alone does NOT install the sending host's
+#     out-of-band TX Ethertype tagger (e.g. `mlx5dv_dr` RDMA TX steering).
+#     The TX tagger must rewrite multi-hop transit destination frames only
+#     (1-hop direct peers share the same QPs and have no destination untag
+#     rule, so 1-hop frames must remain `0x0800`). When using an external TX
+#     tagger, pass `--transit-ethertype 0x88b5` (or `0x88b8`) so this script
+#     matches the tagged Ethertype on transit ingress and restores `0x0800`
+#     before `mirred egress redirect`.
+#   - `--apply` deletes any existing hairpin filters at `pref $PRIO_BASE`
+#     before re-adding them so `mlx5e_hairpin_entry` `refcnt` drops to 0 and
+#     allocates a fresh RQ->SQ pair cleanly after link or port bounces.
+#   - No PFC or DSCP QoS changes are required: Flare's native RoCE proxy paces
+#     multi-hop pipelined/varlen writes to 128 KiB in-flight per (HCA, peer),
+#     keeping intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
+
+set -euo pipefail
+
+MODE="dry-run"
+CONFIG=""
+RANK=""
+PRIO_BASE=""
+TRANSIT_ETHERTYPE_CLI=""
+
+usage() {
+    awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { sub(/^# ?/, ""); print }' "$0"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --config)            CONFIG="${2:?missing path}"; shift 2 ;;
+        --rank)              RANK="${2:?missing rank}"; shift 2 ;;
+        --transit-ethertype) TRANSIT_ETHERTYPE_CLI="${2:?missing hex ethertype}"; shift 2 ;;
+        --apply)             MODE="apply"; shift ;;
+        --verify)            MODE="verify"; shift ;;
+        --teardown)          MODE="teardown"; shift ;;
+        --dry-run)           MODE="dry-run"; shift ;;
+        -h|--help)           usage; exit 0 ;;
+        *)                   echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ -z "$CONFIG" || -z "$RANK" ]]; then
+    echo "error: --config PATH and --rank 0..3 are required" >&2
+    exit 2
+fi
+if [[ ! -f "$CONFIG" ]]; then
+    echo "error: config file not found: $CONFIG" >&2
+    exit 2
+fi
+if ! [[ "$RANK" =~ ^[0-3]$ ]]; then
+    echo "error: --rank must be 0, 1, 2, or 3 (got '$RANK')" >&2
+    exit 2
+fi
+
+# shellcheck disable=SC1090
+source "$CONFIG"
+
+GID_INDEX="${GID_INDEX:-3}"
+ROCE_UDP_PORT="${ROCE_UDP_PORT:-4791}"
+PRIO_BASE="${PRIO_BASE:-100}"
+TRANSIT_ETHERTYPE="${TRANSIT_ETHERTYPE_CLI:-${TRANSIT_ETHERTYPE:-}}"
+
+if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
+    if ! [[ "$TRANSIT_ETHERTYPE" =~ ^0x[0-9a-fA-F]{4}$ ]] || [[ "${TRANSIT_ETHERTYPE,,}" == "0x0800" ]]; then
+        echo "error: --transit-ethertype must be a non-0x0800 16-bit hex Ethertype (e.g. 0x88b5), got '$TRANSIT_ETHERTYPE'" >&2
+        exit 2
+    fi
+fi
+
+get_var() {
+    local name="$1"
+    if [[ -z "${!name:-}" ]]; then
+        echo "error: missing required config variable: $name" >&2
+        exit 2
+    fi
+    printf '%s' "${!name}"
+}
+
+run_cmd() {
+    if [[ "$MODE" == "apply" || "$MODE" == "teardown" ]]; then
+        echo "+ $*"
+        "$@"
+    else
+        echo "[dry-run] $*"
+    fi
+}
+
+CW_PEER=$(( (RANK + 1) % 4 ))
+OPP_PEER=$(( (RANK + 2) % 4 ))
+CCW_PEER=$(( (RANK + 3) % 4 ))
+
+# Local interfaces on this rank
+L_CW0_DEV=$(get_var "R${RANK}_CW0_DEV")
+L_CW0_MAC=$(get_var "R${RANK}_CW0_MAC")
+L_CW1_DEV=$(get_var "R${RANK}_CW1_DEV")
+L_CW1_MAC=$(get_var "R${RANK}_CW1_MAC")
+L_CCW0_DEV=$(get_var "R${RANK}_CCW0_DEV")
+L_CCW0_MAC=$(get_var "R${RANK}_CCW0_MAC")
+L_CCW1_DEV=$(get_var "R${RANK}_CCW1_DEV")
+L_CCW1_MAC=$(get_var "R${RANK}_CCW1_MAC")
+
+# Direct neighbor facing interfaces
+CW_NEIGH_CCW0_MAC=$(get_var "R${CW_PEER}_CCW0_MAC")
+CW_NEIGH_CCW1_MAC=$(get_var "R${CW_PEER}_CCW1_MAC")
+CCW_NEIGH_CW0_MAC=$(get_var "R${CCW_PEER}_CW0_MAC")
+CCW_NEIGH_CW1_MAC=$(get_var "R${CCW_PEER}_CW1_MAC")
+
+# Opposite peer endpoints reached from this rank:
+#   - Rail 0 (CW arc through CW_PEER):   local CW0  <-> opposite CCW0
+#   - Rail 1 (CCW arc through CCW_PEER): local CCW1 <-> opposite CW1
+# For RANK < OPP_PEER (0->2, 1->3):
+#   Rail 0 = CW0 -> OPP CCW0 (via CW_PEER)
+#   Rail 1 = CCW1 -> OPP CW1 (via CCW_PEER)
+# For RANK > OPP_PEER (2->0, 3->1), the exact mirror uses the same physical arcs:
+#   Rail 0 = CCW0 -> OPP CW0 (via CCW_PEER)
+#   Rail 1 = CW1  -> OPP CCW1 (via CW_PEER)
+if (( RANK < OPP_PEER )); then
+    R0_LOC_DEV="$L_CW0_DEV"
+    R0_NH_MAC="$CW_NEIGH_CCW0_MAC"
+    R0_DST_IP=$(get_var "R${OPP_PEER}_CCW0_IP")
+
+    R1_LOC_DEV="$L_CCW1_DEV"
+    R1_NH_MAC="$CCW_NEIGH_CW1_MAC"
+    R1_DST_IP=$(get_var "R${OPP_PEER}_CW1_IP")
+else
+    R0_LOC_DEV="$L_CCW0_DEV"
+    R0_NH_MAC="$CCW_NEIGH_CW0_MAC"
+    R0_DST_IP=$(get_var "R${OPP_PEER}_CW0_IP")
+
+    R1_LOC_DEV="$L_CW1_DEV"
+    R1_NH_MAC="$CW_NEIGH_CCW1_MAC"
+    R1_DST_IP=$(get_var "R${OPP_PEER}_CCW1_IP")
+fi
+
+# Transit flows hairpinned BY this rank between CCW_PEER and CW_PEER.
+if (( CCW_PEER < CW_PEER )); then
+    TR_RAIL=0
+    TR_CCW_DEV="$L_CCW0_DEV"
+    TR_CCW_MAC="$L_CCW0_MAC"
+    TR_CW_DEV="$L_CW0_DEV"
+    TR_CW_MAC="$L_CW0_MAC"
+    TR_CW_DST_IP=$(get_var "R${CW_PEER}_CCW0_IP")
+    TR_CW_NH_MAC="$CW_NEIGH_CCW0_MAC"
+    TR_CCW_DST_IP=$(get_var "R${CCW_PEER}_CW0_IP")
+    TR_CCW_NH_MAC="$CCW_NEIGH_CW0_MAC"
+else
+    TR_RAIL=1
+    TR_CCW_DEV="$L_CCW1_DEV"
+    TR_CCW_MAC="$L_CCW1_MAC"
+    TR_CW_DEV="$L_CW1_DEV"
+    TR_CW_MAC="$L_CW1_MAC"
+    TR_CW_DST_IP=$(get_var "R${CW_PEER}_CCW1_IP")
+    TR_CW_NH_MAC="$CW_NEIGH_CCW1_MAC"
+    TR_CCW_DST_IP=$(get_var "R${CCW_PEER}_CW1_IP")
+    TR_CCW_NH_MAC="$CCW_NEIGH_CW1_MAC"
+fi
+
+warn_plain_ethertype() {
+    if [[ -z "$TRANSIT_ETHERTYPE" ]]; then
+        echo "NOTE: plain protocol ip (0x0800) selected without --transit-ethertype."
+        echo "      On dual-PF ConnectX-7 in mode legacy, RDMA RX steering intercepts 0x0800"
+        echo "      UDP/4791 into rx_icrc_encapsulated unless an external sending-host TX"
+        echo "      Ethertype tagger (tagging multi-hop transit destinations only) is paired"
+        echo "      with --transit-ethertype."
+    fi
+}
+
+install_hairpin_rule() {
+    local in_dev="$1"
+    local in_mac="$2"
+    local dst_ip="$3"
+    local out_dev="$4"
+    local nh_mac="$5"
+    local out_mac="$6"
+    if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
+        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TRANSIT_ETHERTYPE" pref "$PRIO_BASE" handle 1 \
+            flower skip_sw dst_mac "$in_mac" \
+            action pedit ex \
+                munge eth type set 0x0800 \
+                munge eth dst set "$nh_mac" \
+                munge eth src set "$out_mac" \
+            pipe action mirred egress redirect dev "$out_dev"
+    else
+        run_cmd tc filter replace dev "$in_dev" ingress protocol ip pref "$PRIO_BASE" handle 1 \
+            flower skip_sw ip_proto udp dst_port "$ROCE_UDP_PORT" dst_ip "${dst_ip}/32" \
+            action pedit ex \
+                munge eth dst set "$nh_mac" \
+                munge eth src set "$out_mac" \
+            pipe action mirred egress redirect dev "$out_dev"
+    fi
+}
+
+verify_tc_rule() {
+    local dev="$1"
+    local expected_in_mac="$2"
+    local expected_ip="$3"
+    local out_dev="$4"
+    local expected_dst_mac="$5"
+    local expected_src_mac="$6"
+    local out dst_hex src_hex dst_w0 dst_w1 src_w0 src_w1
+    out=$(tc -s filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+        return 1
+    }
+    echo "$out"
+    if [[ -z "$out" ]]; then
+        echo "FAIL: no tc ingress filter on ${dev} at pref ${PRIO_BASE}" >&2
+        return 1
+    fi
+    if ! grep -qw 'skip_sw' <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing skip_sw" >&2
+        return 1
+    fi
+    if grep -qw 'not_in_hw' <<<"$out" || ! grep -qw 'in_hw' <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} is not offloaded in_hw" >&2
+        return 1
+    fi
+    if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
+        local etype_hex="${TRANSIT_ETHERTYPE#0x}"
+        etype_hex="${etype_hex,,}"
+        if ! grep -qiE "eth_type (0x)?${etype_hex}\\b" <<<"$out"; then
+            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing eth_type ${TRANSIT_ETHERTYPE}" >&2
+            return 1
+        fi
+        if ! grep -qi "dst_mac ${expected_in_mac}" <<<"$out"; then
+            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing dst_mac ${expected_in_mac}" >&2
+            return 1
+        fi
+        if ! grep -qiE 'at eth\+12:[[:space:]]*val 08000000 mask 0000ffff' <<<"$out"; then
+            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing pedit eth type restore to 0x0800 (at eth+12)" >&2
+            return 1
+        fi
+    else
+        if ! grep -qw 'ip_proto udp' <<<"$out" || ! grep -qw "dst_port ${ROCE_UDP_PORT}" <<<"$out" || ! grep -q "dst_ip ${expected_ip}" <<<"$out"; then
+            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing udp/${ROCE_UDP_PORT} dst_ip ${expected_ip}" >&2
+            return 1
+        fi
+    fi
+    if ! grep -qi "Egress Redirect to device ${out_dev}" <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing mirred Egress Redirect to device ${out_dev}" >&2
+        return 1
+    fi
+    # Standard iproute2 renders `pedit ex munge eth dst/src set <mac>` as raw
+    # 32-bit offset/val/mask keys at eth+0, eth+4, and eth+8.
+    dst_hex="${expected_dst_mac//:/}"
+    dst_hex="${dst_hex,,}"
+    src_hex="${expected_src_mac//:/}"
+    src_hex="${src_hex,,}"
+    dst_w0="${dst_hex:0:8}"
+    dst_w1="${dst_hex:8:4}0000"
+    src_w0="0000${src_hex:0:4}"
+    src_w1="${src_hex:4:8}"
+    if ! grep -qiE "at eth\+0:[[:space:]]*val ${dst_w0} mask 00000000" <<<"$out" \
+        || ! grep -qiE "at eth\+4:[[:space:]]*val ${dst_w1} mask 0000ffff" <<<"$out" \
+        || ! grep -qiE "at eth\+4:[[:space:]]*val ${src_w0} mask ffff0000" <<<"$out" \
+        || ! grep -qiE "at eth\+8:[[:space:]]*val ${src_w1} mask 00000000" <<<"$out"; then
+        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing pedit eth dst/src MAC rewrites (${expected_dst_mac}, ${expected_src_mac})" >&2
+        return 1
+    fi
+    return 0
+}
+
+verify_route_and_neigh() {
+    local dst_ip="$1"
+    local loc_dev="$2"
+    local nh_mac="$3"
+    local route_out neigh_out
+    route_out=$(ip route get "$dst_ip" 2>&1) || {
+        echo "FAIL: ip route get ${dst_ip} failed: ${route_out}" >&2
+        return 1
+    }
+    echo "$route_out"
+    if ! grep -qw "dev ${loc_dev}" <<<"$route_out"; then
+        echo "FAIL: route to ${dst_ip} does not egress via dev ${loc_dev}" >&2
+        return 1
+    fi
+    neigh_out=$(ip neigh show to "$dst_ip" dev "$loc_dev" 2>&1) || {
+        echo "FAIL: ip neigh show for ${dst_ip} on ${loc_dev} failed: ${neigh_out}" >&2
+        return 1
+    }
+    echo "$neigh_out"
+    if [[ -z "$neigh_out" ]] || ! grep -qi "lladdr ${nh_mac}" <<<"$neigh_out" || ! grep -qw 'PERMANENT' <<<"$neigh_out"; then
+        echo "FAIL: missing PERMANENT neighbor ${dst_ip} lladdr ${nh_mac} on ${loc_dev}" >&2
+        return 1
+    fi
+    return 0
+}
+
+if [[ "$MODE" == "verify" ]]; then
+    echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
+    failures=0
+    echo "--- tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> $TR_CW_DEV, dst $TR_CW_DST_IP) ---"
+    verify_tc_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC" || failures=$((failures + 1))
+    echo "--- tc ingress pref $PRIO_BASE ($TR_CW_DEV -> $TR_CCW_DEV, dst $TR_CCW_DST_IP) ---"
+    verify_tc_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC" || failures=$((failures + 1))
+    echo "--- static routes & permanent neighbors to opposite rank $OPP_PEER ---"
+    verify_route_and_neigh "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC" || failures=$((failures + 1))
+    verify_route_and_neigh "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC" || failures=$((failures + 1))
+    warn_plain_ethertype
+    opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
+    opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
+    echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
+    echo "  Use management IP (${opp_mgmt_ip}) for the TCP handshake; RDMA data rides the RoCE hairpin path:"
+    echo "  Rail 0 target RoCE IP: $R0_DST_IP (egress dev $R0_LOC_DEV, GID index $GID_INDEX)"
+    echo "  Rail 1 target RoCE IP: $R1_DST_IP (egress dev $R1_LOC_DEV, GID index $GID_INDEX)"
+    echo "  Server (rank $OPP_PEER): ib_write_lat -d <opp_hca> -x $GID_INDEX -F --report_gbits"
+    echo "  Client (rank $RANK):     ib_write_lat -d <local_hca> -x $GID_INDEX -F --report_gbits ${opp_mgmt_ip}"
+    if (( failures > 0 )); then
+        echo "VERIFICATION FAILED (${failures} check(s) failed)." >&2
+        exit 1
+    fi
+    echo "VERIFICATION PASSED."
+    exit 0
+fi
+
+if [[ "$MODE" == "teardown" ]]; then
+    echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
+    run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
+    run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
+    run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
+    run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
+    run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
+    run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
+    exit 0
+fi
+
+echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
+echo "# Endpoint routes to opposite rank $OPP_PEER:"
+echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
+echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
+run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
+run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
+run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
+run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
+
+echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"
+run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
+run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
+
+# Delete existing hairpin priorities down to refcnt = 0 before re-adding so a
+# port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ.
+run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
+run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
+
+# Transit CCW -> CW and CW -> CCW
+install_hairpin_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC"
+install_hairpin_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC"
+
+if [[ "$MODE" == "apply" ]]; then
+    warn_plain_ethertype
+    echo "Applied. Run with --verify to confirm 'in_hw' offload, routes, and permanent neighbors."
+fi

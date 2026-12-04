@@ -238,6 +238,8 @@ pub fn root(
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
         args.roce_ring,
         args.roce_chain,
+        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+            .is_hairpin(),
         args.serving.roce_switch_only,
     )?;
     let relay = Relay::start(0, streams, topology.clone(), network, source.port)?;
@@ -396,6 +398,15 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     if args.roce_chain && !plan.topology.chain {
         return Err("rank zero did not select --roce-chain".into());
     }
+    let plan_proxy = crate::cluster::Shape::from_flags(
+        plan.topology.ring,
+        plan.topology.chain,
+        !plan.topology.hairpin,
+    )
+    .relays();
+    if args.roce_proxy && !plan_proxy {
+        return Err("rank zero did not select --roce-proxy".into());
+    }
     if args.serving.roce_switch_only && !plan.topology.switch_only {
         return Err("rank zero did not select --roce-switch-only".into());
     }
@@ -404,6 +415,7 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     }
     args.roce_ring = plan.topology.ring;
     args.roce_chain = plan.topology.chain;
+    args.roce_proxy = plan_proxy;
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;

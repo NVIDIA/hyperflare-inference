@@ -169,6 +169,7 @@ pub struct RunOptions {
     pub roce_ring: bool,
     pub transfer_streams: Option<u8>,
     pub roce_chain: bool,
+    pub roce_proxy: bool,
     /// An executable to upload; absent means each node uses its installed agent executable.
     pub executable: Option<PathBuf>,
     /// Return once every rank has started instead of following the group.
@@ -195,6 +196,15 @@ pub struct LaunchOptions {
     pub stage_only: bool,
     /// Serve over a chain in rank order (exclusive with roce_ring).
     pub roce_chain: bool,
+    /// Use host CPU proxy relaying for `roce_ring` or `roce_chain` instead of hardware hairpin.
+    pub roce_proxy: bool,
+}
+
+fn validate_roce_proxy(roce_ring: bool, roce_chain: bool, roce_proxy: bool) -> Result<(), Failure> {
+    if roce_proxy && !roce_ring && !roce_chain {
+        return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
+    }
+    Ok(())
 }
 
 /// A `flare orbit run` core argument.
@@ -689,8 +699,10 @@ impl Controller {
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
         // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
-        // `spec.serving` so overriding `--roce-ring` <-> `--roce-chain` never conflicts.
-        serving.retain(|arg| arg != "--roce-ring" && arg != "--roce-chain");
+        // `spec.serving` so overriding `--roce-ring`, `--roce-chain`, and `--roce-proxy` never conflicts.
+        serving.retain(|arg| {
+            arg != "--roce-ring" && arg != "--roce-chain" && arg != "--roce-proxy"
+        });
         // Keep only the last `--tensor-parallel` so CLI overrides replace a saved group's value
         // rather than appending into clap's `Vec<u32>`, and feed it to `resolve_core` when the
         // command line omitted it.
@@ -714,12 +726,24 @@ impl Controller {
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
         // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
-        let (roce_ring, roce_chain) = if options.roce_ring || options.roce_chain {
-            (options.roce_ring, options.roce_chain)
+        let (roce_ring, roce_chain, roce_proxy) = if options.roce_ring || options.roce_chain {
+            (options.roce_ring, options.roce_chain, options.roce_proxy)
+        } else if options.roce_proxy {
+            let (ring, chain) = spec
+                .as_ref()
+                .map_or((false, false), |s| (s.roce_ring, s.roce_chain));
+            (ring, chain, true)
         } else {
-            spec.as_ref()
-                .map_or((false, false), |s| (s.roce_ring, s.roce_chain))
+            spec.as_ref().map_or((false, false, false), |s| {
+                (
+                    s.roce_ring,
+                    s.roce_chain,
+                    crate::cluster::Shape::from_flags(s.roce_ring, s.roce_chain, !s.roce_hairpin)
+                        .relays(),
+                )
+            })
         };
+        validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -876,6 +900,8 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
+                roce_hairpin: crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy)
+                    .is_hairpin(),
                 executable: options
                     .executable
                     .as_deref()
@@ -920,6 +946,7 @@ impl Controller {
                 transfer_streams,
                 stage_only: false,
                 roce_chain,
+                roce_proxy,
             },
         )?;
         eprintln!(
@@ -968,6 +995,7 @@ impl Controller {
             stage_only: true,
             roce_ring: run_args.roce_ring,
             roce_chain: run_args.roce_chain,
+            roce_proxy: run_args.roce_proxy,
             transfer_streams,
             ..LaunchOptions::default()
         };
@@ -1262,6 +1290,7 @@ impl Controller {
                 format!("{} placements for {world} ranks", options.placements.len()).into(),
             );
         }
+        validate_roce_proxy(options.roce_ring, options.roce_chain, options.roce_proxy)?;
         if (options.roce_ring || options.roce_chain)
             && !(core.needs.multi_host && (2..=16).contains(&world))
         {
@@ -1334,6 +1363,12 @@ impl Controller {
             String::new()
         };
 
+        let roce_hairpin = crate::cluster::Shape::from_flags(
+            options.roce_ring,
+            options.roce_chain,
+            options.roce_proxy,
+        )
+        .is_hairpin();
         let issued = now();
         let transfer_fabric = if world > 1
             && (options.stage_only
@@ -1355,6 +1390,7 @@ impl Controller {
                 &records,
                 options.roce_ring,
                 options.roce_chain,
+                roce_hairpin,
                 switch_only,
             )?)
         } else {
@@ -1395,6 +1431,7 @@ impl Controller {
             transfer_fabric,
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
+            roce_hairpin,
             issued,
             expires: issued + GRANT_SECONDS,
         };
@@ -3071,6 +3108,7 @@ mod tests {
                     transfer_streams: Some(8),
                     stage_only: false,
                     roce_chain: false,
+                    roce_proxy: false,
                 },
             )
             .unwrap();

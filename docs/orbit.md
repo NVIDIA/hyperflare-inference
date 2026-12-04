@@ -429,9 +429,11 @@ nodes = ["maxwell", "hertz"]
 when the command names none, puts the group's `serving` words before the
 command line's serving options so the command line overrides them, and puts the
 group's `rank_zero` words before explicit command-line HTTP options. It takes
-`nodes`, `gpus`, `roce_ring`, `roce_chain`, `transfer_streams`, `executable`,
-`publisher_keys`, and `trust_store`
-as constraints when the command line gives none. `nodes` lists candidate
+`nodes`, `gpus`, `roce_ring`, `roce_chain`, `roce_hairpin`, `transfer_streams`,
+`executable`, `publisher_keys`, and `trust_store`
+as constraints when the command line gives none (`roce_hairpin` defaults to
+`false` when absent in pre-existing records so saved ring/chain groups keep
+host CPU proxy relaying unless updated). `nodes` lists candidate
 nodes in rank order; `gpus` lists the NVML indices every member uses on its
 node. A group without them is placed from the whole orbit.
 
@@ -728,6 +730,7 @@ serving bytes to another node.
   },
   "single_host": false,
   "roce_chain": false,
+  "roce_hairpin": false,
   "issued": 1792420200,
   "expires": 1792420800
 }
