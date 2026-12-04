@@ -286,7 +286,7 @@ fn seal_resident_seals(file: &File, seals: i32) -> Result<()> {
     unreachable!()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn seal_resident(file: &File) -> Result<()> {
     seal_resident_seals(file, RESIDENT_SEALS)
 }
