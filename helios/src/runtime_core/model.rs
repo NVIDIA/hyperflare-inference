@@ -956,7 +956,9 @@ impl NativeModel {
             if !engram.is_empty() {
                 let progress_total = (resident_bytes != 0).then_some(resident_bytes);
                 let phase = progress.phase("Prepare embedding tables", progress_total);
-                phase.advance_bytes(0);
+                if resident_bytes != 0 {
+                    phase.advance_bytes(0);
+                }
                 let storage = options.embedding_table_storage.unwrap_or_default();
                 let group_budget = embedding_table_cache_bytes / engram.len() as u64;
                 // Open direct-I/O handles only for containers that actually carry embedding
@@ -1055,11 +1057,16 @@ impl NativeModel {
                 } else {
                     ""
                 };
+                let resident_detail = if resident_bytes == 0 {
+                    String::new()
+                } else {
+                    format!("{:.1} GiB · ", resident_bytes as f64 / (1u64 << 30) as f64)
+                };
                 phase.finish(if cache_bytes == 0 {
-                    label.to_owned()
+                    format!("{resident_detail}{label}")
                 } else {
                     format!(
-                        "{label} · {:.0} MiB row cache{prefetch_note}",
+                        "{resident_detail}{label} · {:.0} MiB row cache{prefetch_note}",
                         cache_bytes as f64 / (1u64 << 20) as f64
                     )
                 });
