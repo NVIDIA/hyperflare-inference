@@ -83,11 +83,32 @@ impl Core {
     }
 
     /// Total source bytes read from storage by `strided_initializers`.
+    #[cfg(test)]
     pub(super) fn strided_read_bytes(&self) -> u64 {
         let mut total = 0u64;
         for strided in &self.strided_initializers {
             let bytes = (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
             total = total.saturating_add(bytes);
+        }
+        total
+    }
+
+    /// Total source bytes read from storage by `strided_initializers` that populate allocations in
+    /// `memory`.
+    pub(super) fn strided_read_bytes_for(&self, memory: Memory) -> u64 {
+        let mut total = 0u64;
+        for strided in &self.strided_initializers {
+            let matches_tier = strided.fields.iter().any(|field| {
+                self.allocations
+                    .iter()
+                    .find(|a| a.name == field.allocation)
+                    .is_some_and(|a| a.memory == memory)
+            });
+            if matches_tier {
+                let bytes =
+                    (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
+                total = total.saturating_add(bytes);
+            }
         }
         total
     }
@@ -106,7 +127,7 @@ pub(super) struct Reservation {
     pub nbytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Memory {
     #[default]
     Device,

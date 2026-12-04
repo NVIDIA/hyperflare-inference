@@ -800,6 +800,28 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn population_mode_allows_nonblocking_thp_prefault(mode: PopulationMode) -> bool {
+    matches!(
+        mode,
+        PopulationMode::EagerHugepage | PopulationMode::KernelDefaultOpportunistic
+    )
+}
+
+/// Reports whether Linux transparent huge page faults are non-blocking and active on this host,
+/// meaning eager hugepage-strided pre-faulting can populate PMDs without triggering synchronous
+/// direct reclaim or compaction stalls. Always returns `false` on non-Linux targets.
+pub fn thp_prefault_is_nonblocking() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        population_mode_allows_nonblocking_thp_prefault(detect_thp_policy().mode)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Advise Linux `MADV_HUGEPAGE` on `[address, address + bytes)` only when
 /// Linux THP `defrag` is non-blocking (`defer` or `never`) and THP is not
 /// disabled for this mapping kind.
@@ -1711,6 +1733,29 @@ VmFlags: rd wr mr mw me ac hg sd
                 "shmem_denied={shmem_denied}, defrag={defrag:?}"
             );
         }
+    }
+
+    #[test]
+    fn thp_prefault_is_nonblocking_only_for_nonblocking_hugepage_modes() {
+        assert!(population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::EagerHugepage
+        ));
+        assert!(population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::KernelDefaultOpportunistic
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::BasePages
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::AdaptiveHugepage {
+                fallback_needs_nohugepage: false,
+            }
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::AdaptiveHugepage {
+                fallback_needs_nohugepage: true,
+            }
+        ));
     }
 
     #[cfg(target_os = "linux")]

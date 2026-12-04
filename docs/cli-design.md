@@ -413,7 +413,12 @@ definitions. Sampling defaults and bounds come from core metadata (only
   mDNS. On Linux single-process `TP > 1`, right after GPU init and before
   allocation, it checks `/proc/driver/nvidia/params` and IOMMU (not ACS);
   failures on non-NVLink pairs abort directing the operator to `flare doctor`
-  unless `--bypass-performance-check` is passed.
+  unless `--bypass-performance-check` is passed. When mapped-host VMA setup
+  overlaps with device weight uploads, `Allocate model memory` appends
+  `(overlapping)` to its host-size summary; kernel, graph, embedding, cache,
+  and prefix-cache stages that run alongside mapped-host weight loading replay
+  in canonical stage order after `Load weights` completes with a
+  ` · overlapped` detail suffix and their original measured elapsed times.
 
 ### 5.3 `flare inspect`
 

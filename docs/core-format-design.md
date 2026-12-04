@@ -493,9 +493,13 @@ triggering downloads or TP materialization.
 
 Loading resolves selected signed rank metadata, validates allocations and
 initializers, preflights open-file limits, pins all required file handles, and
-schedules payload slices through process-wide bounded pinned staging (16 MiB
-total across ranks). Format dispatch is explicit: `FORMAT_VERSION` 2 for
-payload cores and `ProtectedIndex` versions 4 and 6 for legacy cores.
+streams `Device` payload slices through runtime-sized process-wide bounded
+pinned staging (`16–128 MiB` total across ranks, scaled down under low
+available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
+into mapped host allocations (with per-worker aligned bounce buffers for
+unaligned edges and strided initializers). Format dispatch is explicit:
+`FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
+legacy cores.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`
 hardlinked as direct siblings of the legacy primary (never moved into

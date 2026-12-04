@@ -506,12 +506,39 @@ once (failing load if single-dimension reduction cannot fit).
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on
-integrated GPUs). Payload loading opens files with `O_DIRECT` using four reader
-threads per rank and four pinned staging buffers of `4 MiB / rank_count`
-(16 MiB total process-wide plus at most one 4 KiB alignment block per buffer),
-accepting a partial final 4 KiB block when it covers the requested payload and
-draining all async uploads before relocations or module loads. Loader tests
-verify via `/proc/self/maps` that the serving process embeds no Python runtime.
+integrated GPUs). Payload loading opens files with `O_DIRECT` and selects a
+runtime `IoPlan` per memory tier (`Device` and `MappedHost`) from CPU count,
+rank count, Linux block-device `optimal_io_size` when available, and available
+host memory: each rank runs `clamp(cpus / ranks, 4, 8)` file-reader threads,
+and device-tier pinned staging double-buffers up to `2 * readers` slots per
+rank within a process-wide cap of `min(128 MiB, max(16 MiB, MemAvailable / 200))`
+(defaulting to `128 MiB` when available memory is unreadable), starting chunk
+size at up to `8 MiB / ranks` (aligned to 4 KiB and, within budget, to
+`optimal_io_size`) and shrinking so `ranks * slots * (chunk_bytes + 8 KiB)`
+stays within the cap. Reads cover complete 4 KiB blocks (accepting a partial
+final block that covers the requested payload) and write only declared bytes.
+
+Each rank uploads device chunks asynchronously on its own CUDA stream with
+completion events guarding staging reuse. Host-resident `MappedHost` spans whose
+file and destination offsets share 4 KiB alignment read directly into mapped
+host memory via `O_DIRECT` without CUDA staging; unaligned edges,
+alignment-mismatched spans, and strided initializers read through per-worker
+4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
+`cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
+mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
+device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
+pre-faulting run only when Linux transparent huge page policy is non-blocking
+(matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
+coordinated through `RegistrationGate` so `MappedHost` readers stream into each
+chunk as soon as it is registered. Once registration completes, kernel loading,
+graph preparation, embedding-table setup, cache allocation, and host
+prefix-cache setup overlap with remaining `MappedHost` reads (except when
+`Memory::Peer` allocations require host-payload peer-table scanning before
+graph preparation). Readers join and uploads drain before relocations,
+async-transfer setup, or graph execution. On single-process non-clustered
+loads, frontend tokenizer and chat-template loading also runs on a background
+CPU thread and is reused at session start. Loader tests verify via
+`/proc/self/maps` that the serving process embeds no Python runtime.
 
 ## 5. Flare CLI
 

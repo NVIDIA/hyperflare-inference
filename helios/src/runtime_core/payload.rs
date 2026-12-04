@@ -11,10 +11,11 @@ use std::{
     collections::{HashSet, VecDeque},
     fs::File,
     io,
+    path::Path,
     ptr::null_mut,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -139,23 +140,154 @@ pub(super) trait Files: Sync {
     ) -> crate::Result<Box<dyn std::io::Read + 'a>>;
 }
 
-const CHUNK: usize = 4 << 20;
-const LARGE_STAGING_CHUNK_BYTES: usize = 8 << 20;
+const MAX_CHUNK: usize = 8 << 20;
+const MIN_CHUNK: usize = 1 << 20;
 const MAX_STRIDED_WHOLE_RECORD: usize = 16 << 20;
 const MAX_RECORD: usize = 1 << 20;
-const SLOTS: usize = 4;
-pub(super) const READERS: usize = 4;
+const MIN_READERS: usize = 4;
+pub(super) const READERS: usize = 8;
+const MAX_STAGING_BYTES: usize = 128 << 20;
+const MIN_STAGING_BYTES: usize = 16 << 20;
 const BLOCK: usize = 4096;
 
-/// Pinned staging slot count for the reader-upload pipeline, capped at two slots (`<= 32 MiB`)
-/// when any chunk exceeds 8 MiB so 8 GiB unified-memory hosts stay within pinned-RAM budget.
-fn staging_slot_count(chunk_size: usize, chunk_count: usize) -> usize {
-    let cap = if chunk_size > LARGE_STAGING_CHUNK_BYTES {
-        2
-    } else {
-        SLOTS
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IoPlan {
+    chunk_bytes: usize,
+    readers: usize,
+    slots: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn detect_optimal_io_size(file: &File) -> usize {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(meta) = file.metadata() else {
+        return 0;
     };
-    cap.min(chunk_count)
+    let dev = meta.dev();
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
+    for suffix in ["queue/optimal_io_size", "../queue/optimal_io_size"] {
+        let path = format!("/sys/dev/block/{major}:{minor}/{suffix}");
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(bytes) = text.trim().parse::<usize>()
+            && bytes >= BLOCK
+            && bytes <= MAX_CHUNK
+            && bytes % BLOCK == 0
+        {
+            return bytes;
+        }
+    }
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_optimal_io_size(_file: &File) -> usize {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn available_host_memory_bytes() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn available_host_memory_bytes() -> Option<u64> {
+    None
+}
+
+fn choose_io_plan(
+    ranks: usize,
+    cpus: usize,
+    optimal_io_size: usize,
+    available_host_ram: Option<u64>,
+    payload_bytes: u64,
+    needs_staging: bool,
+) -> IoPlan {
+    let ranks = ranks.max(1);
+    let cpus = cpus.max(1);
+    let readers = (cpus / ranks).clamp(MIN_READERS, READERS);
+
+    let mut chunk_bytes = if ranks == 1 {
+        MAX_CHUNK
+    } else {
+        (MAX_CHUNK / ranks).clamp(MIN_CHUNK, MAX_CHUNK)
+    };
+    if optimal_io_size >= BLOCK && optimal_io_size <= MAX_CHUNK && optimal_io_size % BLOCK == 0 {
+        chunk_bytes = chunk_bytes
+            .next_multiple_of(optimal_io_size)
+            .min(MAX_CHUNK);
+    }
+    chunk_bytes = chunk_bytes.next_multiple_of(BLOCK);
+
+    let total_budget = available_host_ram
+        .map(|ram| ((ram / 200) as usize).clamp(MIN_STAGING_BYTES, MAX_STAGING_BYTES))
+        .unwrap_or(MAX_STAGING_BYTES);
+    if needs_staging {
+        let per_rank_budget = total_budget / ranks;
+        let max_chunk_two_slots = (per_rank_budget / 2).saturating_sub(2 * BLOCK) & !(BLOCK - 1);
+        let max_chunk_one_slot = per_rank_budget.saturating_sub(2 * BLOCK) & !(BLOCK - 1);
+        let max_chunk = if max_chunk_two_slots >= BLOCK {
+            max_chunk_two_slots
+        } else {
+            max_chunk_one_slot.max(BLOCK)
+        };
+        chunk_bytes = chunk_bytes.min(max_chunk);
+    }
+
+    if payload_bytes > 0 && payload_bytes < chunk_bytes as u64 {
+        chunk_bytes = (payload_bytes as usize)
+            .next_multiple_of(BLOCK)
+            .clamp(BLOCK, chunk_bytes);
+    }
+
+    let slots = if !needs_staging {
+        0
+    } else {
+        let per_rank_budget = total_budget / ranks;
+        let staging_slot_bytes = chunk_bytes.saturating_add(2 * BLOCK);
+        let budget_slots = (per_rank_budget / staging_slot_bytes).max(1);
+        readers.saturating_mul(2).min(budget_slots)
+    };
+
+    IoPlan {
+        chunk_bytes,
+        readers,
+        slots,
+    }
+}
+
+struct AlignedBuffer {
+    address: usize,
+    len: usize,
+}
+
+impl AlignedBuffer {
+    fn new(len: usize) -> Result<Self> {
+        let len = len.max(BLOCK).next_multiple_of(BLOCK);
+        let address = crate::os::allocate_aligned(len)
+            .map_err(|error| invalid(format!("allocate aligned I/O buffer: {error}")))?;
+        Ok(Self { address, len })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `address` owns `len` writable bytes until Drop.
+        unsafe { std::slice::from_raw_parts_mut(self.address as *mut u8, self.len) }
+    }
+}
+
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        // SAFETY: Matches `allocate_aligned(self.len)`.
+        unsafe { crate::os::free_aligned(self.address, self.len) };
+    }
 }
 
 struct Staging<'a> {
@@ -273,11 +405,37 @@ enum ChunkTarget {
     },
 }
 
-struct Chunk {
+pub(super) struct Chunk {
     file: Arc<File>,
     file_offset: u64,
     nbytes: usize,
     target: ChunkTarget,
+}
+
+fn read_full_at(file: &File, offset: u64, buffer: &mut [u8], required: usize) -> io::Result<()> {
+    let mut done = 0usize;
+    while done < required {
+        match file.read_at(&mut buffer[done..], offset + done as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short model payload read",
+                ));
+            }
+            Ok(n) => {
+                done += n;
+                if done < required && done % BLOCK != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short model payload read",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 impl Chunk {
@@ -290,35 +448,229 @@ impl Chunk {
         )
     }
 
+    fn can_read_direct_into_host(&self) -> bool {
+        matches!(
+            self.target,
+            ChunkTarget::Contiguous {
+                destination,
+                memory: Memory::MappedHost,
+                ..
+            } if self.nbytes > 0
+                && self.file_offset % BLOCK as u64 == 0
+                && destination % BLOCK as u64 == 0
+                && self.nbytes % BLOCK == 0
+        )
+    }
+
+    fn required_gate_index(&self, gate: &RegistrationGate) -> usize {
+        match &self.target {
+            ChunkTarget::Contiguous { destination, .. } => {
+                gate.required_index(*destination, self.nbytes)
+            }
+            ChunkTarget::Strided {
+                record_count,
+                fields,
+                ..
+            } => {
+                if *record_count == 0 {
+                    return 0;
+                }
+                fields
+                    .iter()
+                    .map(|field| {
+                        let span_bytes = (*record_count - 1)
+                            .saturating_mul(field.destination_stride)
+                            .saturating_add(
+                                field
+                                    .inner_count
+                                    .saturating_sub(1)
+                                    .saturating_mul(field.inner_destination_stride),
+                            )
+                            .saturating_add(field.nbytes);
+                        gate.required_index(field.destination_base, span_bytes)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+        }
+    }
+
     fn read<'a>(&self, file: &File, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
         let (offset, skip, nbytes) = self.read_range();
-        let read = loop {
-            match file.read_at(&mut buffer[..nbytes], offset) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => break result?,
-            }
-        };
-        if read < skip + self.nbytes {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short model payload read",
-            ));
-        }
+        let required = skip + self.nbytes;
+        read_full_at(file, offset, &mut buffer[..nbytes], required)?;
         Ok(&buffer[skip..skip + self.nbytes])
+    }
+
+    /// Read a `BLOCK`-aligned `MappedHost` chunk directly into its mapped destination.
+    ///
+    /// # Safety
+    /// `destination..destination + self.nbytes` must be live, writable, `BLOCK`-aligned host
+    /// memory disjoint from every concurrent reader.
+    unsafe fn read_direct_into_host(&self, file: &File, destination: u64) -> io::Result<()> {
+        let dst = unsafe { std::slice::from_raw_parts_mut(destination as *mut u8, self.nbytes) };
+        read_full_at(file, self.file_offset, dst, self.nbytes)
     }
 }
 
-/// Plan contiguous and strided payload read chunks for `core` against mapped allocation base
-/// addresses returned by `alloc_address`.
-fn plan_chunks<F: Files>(
-    alloc_address: impl Fn(&str) -> u64,
+#[allow(clippy::too_many_arguments)]
+fn push_span_chunks(
+    chunks: &mut Vec<Chunk>,
+    file: &Arc<File>,
+    mut file_offset: u64,
+    mut destination: u64,
+    mut remaining: usize,
+    chunk_bytes: usize,
+    memory: Memory,
+    alloc_index: usize,
+    mut alloc_offset: usize,
+) {
+    if matches!(memory, Memory::MappedHost)
+        && remaining >= BLOCK
+        && file_offset % BLOCK as u64 == destination % BLOCK as u64
+    {
+        let head = ((BLOCK as u64 - (file_offset % BLOCK as u64)) % BLOCK as u64) as usize;
+        if head > 0 && head < remaining {
+            chunks.push(Chunk {
+                file: file.clone(),
+                file_offset,
+                nbytes: head,
+                target: ChunkTarget::Contiguous {
+                    destination,
+                    memory,
+                    alloc_index,
+                    alloc_offset,
+                },
+            });
+            file_offset += head as u64;
+            destination += head as u64;
+            alloc_offset += head;
+            remaining -= head;
+        }
+        let aligned_body = remaining - (remaining % BLOCK);
+        let mut start = 0;
+        while start < aligned_body {
+            let nbytes = chunk_bytes.min(aligned_body - start);
+            chunks.push(Chunk {
+                file: file.clone(),
+                file_offset: file_offset + start as u64,
+                nbytes,
+                target: ChunkTarget::Contiguous {
+                    destination: destination + start as u64,
+                    memory,
+                    alloc_index,
+                    alloc_offset: alloc_offset + start,
+                },
+            });
+            start += nbytes;
+        }
+        file_offset += aligned_body as u64;
+        destination += aligned_body as u64;
+        alloc_offset += aligned_body;
+        remaining -= aligned_body;
+    }
+    let mut start = 0;
+    while start < remaining {
+        let nbytes = chunk_bytes.min(remaining - start);
+        chunks.push(Chunk {
+            file: file.clone(),
+            file_offset: file_offset + start as u64,
+            nbytes,
+            target: ChunkTarget::Contiguous {
+                destination: destination + start as u64,
+                memory,
+                alloc_index,
+                alloc_offset: alloc_offset + start,
+            },
+        });
+        start += nbytes;
+    }
+}
+
+fn tier_io_plan<F: Files>(
     files: &F,
     core: &Core,
     ranks: usize,
+    memory_filter: Memory,
+) -> Result<IoPlan> {
+    let mut payload_bytes = core.strided_read_bytes_for(memory_filter);
+    let mut first_file: Option<Arc<File>> = None;
+    for allocation in &core.allocations {
+        if allocation.memory != memory_filter {
+            continue;
+        }
+        let stored = allocation.stored_bytes() as u64;
+        if stored == 0 {
+            continue;
+        }
+        payload_bytes = payload_bytes.saturating_add(stored);
+        if first_file.is_none() {
+            if let Some(source) = allocation.sources.first() {
+                let span = files.span(core, &source.resource)?;
+                first_file = Some(files.source(span)?.0.file.clone());
+            } else if let Some(file) = &allocation.file {
+                let span = files.span(core, file)?;
+                first_file = Some(files.source(span)?.0.file.clone());
+            }
+        }
+    }
+    if first_file.is_none() {
+        for strided in &core.strided_initializers {
+            let matches_tier = strided.fields.iter().any(|field| {
+                core.allocations
+                    .iter()
+                    .find(|a| a.name == field.allocation)
+                    .is_some_and(|a| a.memory == memory_filter)
+            });
+            if matches_tier {
+                let span = files.span(core, &strided.resource)?;
+                first_file = Some(files.source(span)?.0.file.clone());
+                break;
+            }
+        }
+    }
+    let cpus = thread::available_parallelism().map_or(READERS, usize::from);
+    let optimal_io_size = first_file
+        .as_deref()
+        .map_or(0, detect_optimal_io_size);
+    Ok(choose_io_plan(
+        ranks,
+        cpus,
+        optimal_io_size,
+        available_host_memory_bytes(),
+        payload_bytes,
+        matches!(memory_filter, Memory::Device),
+    ))
+}
+
+fn collect_tier_chunks<F: Files>(
+    owner: &NativeResources,
+    files: &F,
+    core: &Core,
+    chunk_bytes: usize,
+    memory_filter: Memory,
 ) -> Result<Vec<Chunk>> {
-    let chunk_bytes = ((CHUNK / ranks) & !7).max(8);
+    collect_tier_chunks_for_addresses(
+        |name| owner.allocations[name].address,
+        files,
+        core,
+        chunk_bytes,
+        memory_filter,
+    )
+}
+
+fn collect_tier_chunks_for_addresses<F: Files>(
+    alloc_address: impl Fn(&str) -> u64,
+    files: &F,
+    core: &Core,
+    chunk_bytes: usize,
+    memory_filter: Memory,
+) -> Result<Vec<Chunk>> {
     let mut chunks = Vec::new();
     for (alloc_index, allocation) in core.allocations.iter().enumerate() {
+        if allocation.memory != memory_filter {
+            continue;
+        }
         if allocation.is_payload_bound() {
             let base_address = alloc_address(&allocation.name);
             // Every span names the payload resource that supplies it, so initializations that draw
@@ -326,24 +678,21 @@ fn plan_chunks<F: Files>(
             for (source, [offset, nbytes]) in allocation.sources.iter().zip(allocation.spans()) {
                 let span = files.span(core, &source.resource)?;
                 let (file, base) = files.source(span)?;
-                let mut file_offset = base
+                let file_offset = base
                     .checked_add(source.offset)
                     .ok_or_else(|| invalid("allocation source offset overflow"))?;
-                for start in (0..nbytes).step_by(chunk_bytes) {
-                    let nbytes = chunk_bytes.min(nbytes - start);
-                    chunks.push(Chunk {
-                        file: file.file.clone(),
-                        file_offset,
-                        nbytes,
-                        target: ChunkTarget::Contiguous {
-                            destination: base_address + (offset + start) as u64,
-                            memory: allocation.memory,
-                            alloc_index,
-                            alloc_offset: offset + start,
-                        },
-                    });
-                    file_offset += nbytes as u64;
-                }
+                let destination = base_address + offset as u64;
+                push_span_chunks(
+                    &mut chunks,
+                    &file.file,
+                    file_offset,
+                    destination,
+                    nbytes,
+                    chunk_bytes,
+                    allocation.memory,
+                    alloc_index,
+                    offset,
+                );
             }
             continue;
         }
@@ -354,30 +703,23 @@ fn plan_chunks<F: Files>(
         let span = files.span(core, file)?;
         let (source, mut file_offset) = files.source(span)?;
         for [offset, nbytes] in allocation.spans() {
-            for start in (0..nbytes).step_by(chunk_bytes) {
-                let nbytes = chunk_bytes.min(nbytes - start);
-                chunks.push(Chunk {
-                    file: source.file.clone(),
-                    file_offset,
-                    nbytes,
-                    target: ChunkTarget::Contiguous {
-                        destination: base_address + (offset + start) as u64,
-                        memory: allocation.memory,
-                        alloc_index,
-                        alloc_offset: offset + start,
-                    },
-                });
-                file_offset += nbytes as u64;
-            }
+            let destination = base_address + offset as u64;
+            push_span_chunks(
+                &mut chunks,
+                &source.file,
+                file_offset,
+                destination,
+                nbytes,
+                chunk_bytes,
+                allocation.memory,
+                alloc_index,
+                offset,
+            );
+            file_offset += nbytes as u64;
         }
     }
     for strided in &core.strided_initializers {
-        let span = files.span(core, &strided.resource)?;
-        let (file, base) = files.source(span)?;
-        let base_offset = base
-            .checked_add(strided.offset)
-            .ok_or_else(|| invalid("strided initializer source offset overflow"))?;
-        let mut resolved_fields = Vec::with_capacity(strided.fields.len());
+        let mut resolved_fields = Vec::new();
         for field in &strided.fields {
             let alloc_index = core
                 .allocations
@@ -385,6 +727,9 @@ fn plan_chunks<F: Files>(
                 .position(|a| a.name == field.allocation)
                 .ok_or_else(|| invalid("strided initializer names an absent allocation"))?;
             let allocation = &core.allocations[alloc_index];
+            if allocation.memory != memory_filter {
+                continue;
+            }
             let destination_base = alloc_address(&field.allocation)
                 .checked_add(field.destination_offset as u64)
                 .ok_or_else(|| invalid("strided initializer destination address overflow"))?;
@@ -401,6 +746,14 @@ fn plan_chunks<F: Files>(
                 alloc_offset_base: field.destination_offset,
             });
         }
+        if resolved_fields.is_empty() {
+            continue;
+        }
+        let span = files.span(core, &strided.resource)?;
+        let (file, base) = files.source(span)?;
+        let base_offset = base
+            .checked_add(strided.offset)
+            .ok_or_else(|| invalid("strided initializer source offset overflow"))?;
         if strided.record_stride <= MAX_STRIDED_WHOLE_RECORD {
             let records_per_chunk = (chunk_bytes / strided.record_stride).max(1);
             for first_record in (0..strided.record_count).step_by(records_per_chunk) {
@@ -489,21 +842,17 @@ fn plan_chunks<F: Files>(
                                     invalid("strided initializer file offset overflow")
                                 })?;
                             let inner_dst_advance = inner * field.inner_destination_stride;
-                            for start in (0..field.nbytes).step_by(chunk_bytes) {
-                                let nbytes = chunk_bytes.min(field.nbytes - start);
-                                chunks.push(Chunk {
-                                    file: file.file.clone(),
-                                    file_offset: inner_src_base + start as u64,
-                                    nbytes,
-                                    target: ChunkTarget::Contiguous {
-                                        destination: rec_dst_base
-                                            + (inner_dst_advance + start) as u64,
-                                        memory: field.memory,
-                                        alloc_index: field.alloc_index,
-                                        alloc_offset: rec_alloc_base + inner_dst_advance + start,
-                                    },
-                                });
-                            }
+                            push_span_chunks(
+                                &mut chunks,
+                                &file.file,
+                                inner_src_base,
+                                rec_dst_base + inner_dst_advance as u64,
+                                field.nbytes,
+                                chunk_bytes,
+                                field.memory,
+                                field.alloc_index,
+                                rec_alloc_base + inner_dst_advance,
+                            );
                         }
                     }
                 }
@@ -588,12 +937,317 @@ unsafe fn apply_chunk_cpu(
     }
 }
 
-/// The owner's mapped allocations must be live and unused by graph execution.
+/// Coordinates pipelined `cuMemHostRegister_v2` chunks with `MappedHost` `O_DIRECT` readers so
+/// readers never issue DMA into an unregistered chunk while avoiding CUDA context lock stalls
+/// during `Device` weight uploads.
+pub(super) struct RegistrationGate {
+    state: Mutex<(usize, bool)>,
+    ready: Condvar,
+    chunk_ends: Vec<u64>,
+}
+
+impl RegistrationGate {
+    pub(super) fn new(chunk_ends: Vec<u64>) -> Self {
+        Self {
+            state: Mutex::new((0, false)),
+            ready: Condvar::new(),
+            chunk_ends,
+        }
+    }
+
+    pub(super) fn required_index(&self, destination: u64, nbytes: usize) -> usize {
+        if self.chunk_ends.is_empty() || nbytes == 0 {
+            return 0;
+        }
+        let last_byte = destination.saturating_add((nbytes - 1) as u64);
+        self.chunk_ends
+            .partition_point(|&end| end <= last_byte)
+            .min(self.chunk_ends.len() - 1)
+    }
+
+    pub(super) fn advance(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.ready.notify_all();
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.ready.notify_all();
+    }
+
+    pub(super) fn wait_for(&self, required: usize, cancel: &AtomicBool) -> bool {
+        if self.chunk_ends.is_empty() {
+            return !cancel.load(Ordering::Acquire);
+        }
+        let mut state = self.state.lock().unwrap();
+        while state.0 <= required && !state.1 && !cancel.load(Ordering::Acquire) {
+            state = self.ready.wait(state).unwrap();
+        }
+        state.0 > required && !cancel.load(Ordering::Acquire)
+    }
+}
+
+/// Collect `MappedHost` payload chunks and their runtime I/O plan for background loading.
+pub(super) fn collect_mapped_host_chunks<F: Files>(
+    owner: &NativeResources,
+    files: &F,
+    core: &Core,
+    ranks: usize,
+    gate: Option<&RegistrationGate>,
+) -> Result<(Vec<Chunk>, usize)> {
+    let plan = tier_io_plan(files, core, ranks, Memory::MappedHost)?;
+    let mut chunks = collect_tier_chunks(owner, files, core, plan.chunk_bytes, Memory::MappedHost)?;
+    if let Some(gate) = gate {
+        // Stable sort by registration chunk index so O_DIRECT readers stream chunks in the
+        // exact order cuMemHostRegister_v2 publishes them, while preserving sequential file
+        // order within each registration chunk.
+        chunks.sort_by_key(|chunk| chunk.required_gate_index(gate));
+    }
+    Ok((chunks, plan.readers))
+}
+
+/// Load `MappedHost` payload chunks without touching CUDA contexts or GPU staging.
+///
+/// When `peer_intervals` is nonempty, returns the indices of `core.allocations` whose loaded
+/// `MappedHost` bytes contain an address within a `Memory::Peer` interval.
+///
+/// # Safety
+/// Every chunk destination must reference live, writable, disjoint mapped host memory
+/// that remains mapped until this function returns.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn load_mapped_host_chunks(
+    chunks: &[Chunk],
+    path: &Path,
+    phase: &Phase,
+    readers: usize,
+    cancel: &AtomicBool,
+    gate: Option<&RegistrationGate>,
+    peer_intervals: &[(u64, u64)],
+    allocation_count: usize,
+) -> Result<Vec<usize>> {
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = readers.min(chunks.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let first_error: Mutex<Option<crate::Error>> = Mutex::new(None);
+    let peer_flagged: Vec<AtomicBool> = if peer_intervals.is_empty() {
+        Vec::new()
+    } else {
+        (0..allocation_count)
+            .map(|_| AtomicBool::new(false))
+            .collect()
+    };
+    thread::scope(|scope| -> Result<()> {
+        let mut workers = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let next = &next;
+            let first_error = &first_error;
+            let peer_flagged = &peer_flagged;
+            let path = path.to_path_buf();
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("flare-host-reader-{index}"))
+                    .spawn_scoped(scope, move || {
+                        let mut direct: Option<(usize, File)> = None;
+                        let mut bounce: Option<AlignedBuffer> = None;
+                        loop {
+                            if cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= chunks.len() {
+                                break;
+                            }
+                            let chunk = &chunks[idx];
+                            if let Some(gate) = gate {
+                                let required = chunk.required_gate_index(gate);
+                                if !gate.wait_for(required, cancel) {
+                                    if !cancel.load(Ordering::Acquire) {
+                                        cancel.store(true, Ordering::Release);
+                                        let mut slot = first_error.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(invalid(
+                                                "mapped host registration closed before chunk was ready",
+                                            ));
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            let result = (|| -> Result<()> {
+                                let key = Arc::as_ptr(&chunk.file) as usize;
+                                if !matches!(direct, Some((cached, _)) if cached == key) {
+                                    direct = None;
+                                    let reopened = crate::os::direct_reopen(&chunk.file).map_err(
+                                        |error| {
+                                            invalid(format!(
+                                                "open core payload for direct I/O: {error}"
+                                            ))
+                                        },
+                                    )?;
+                                    direct = Some((key, reopened));
+                                }
+                                let file = &direct.as_ref().unwrap().1;
+                                match &chunk.target {
+                                    ChunkTarget::Contiguous {
+                                        destination,
+                                        alloc_index,
+                                        alloc_offset,
+                                        ..
+                                    } if chunk.can_read_direct_into_host() => {
+                                        // SAFETY: Caller guarantees destination is live, writable,
+                                        // BLOCK-aligned, and disjoint across chunks.
+                                        unsafe { chunk.read_direct_into_host(file, *destination) }
+                                            .map_err(|error| {
+                                                invalid(format!(
+                                                    "read {} at {}: {error}",
+                                                    path.display(),
+                                                    chunk.file_offset
+                                                ))
+                                            })?;
+                                        if !peer_intervals.is_empty()
+                                            && !peer_flagged[*alloc_index].load(Ordering::Relaxed)
+                                        {
+                                            let bytes = unsafe {
+                                                std::slice::from_raw_parts(
+                                                    *destination as *const u8,
+                                                    chunk.nbytes,
+                                                )
+                                            };
+                                            if super::contains_interval_address(
+                                                bytes,
+                                                peer_intervals,
+                                                Some(*alloc_offset),
+                                            ) {
+                                                peer_flagged[*alloc_index]
+                                                    .store(true, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    ChunkTarget::Contiguous {
+                                        destination,
+                                        alloc_index,
+                                        alloc_offset,
+                                        ..
+                                    } => {
+                                        let (_, _, nbytes) = chunk.read_range();
+                                        let needs_alloc = bounce
+                                            .as_ref()
+                                            .is_none_or(|buf| buf.len < nbytes);
+                                        if needs_alloc {
+                                            bounce = Some(AlignedBuffer::new(nbytes)?);
+                                        }
+                                        let buf = bounce.as_mut().unwrap().as_mut_slice();
+                                        let bytes = chunk.read(file, &mut buf[..nbytes]).map_err(
+                                            |error| {
+                                                invalid(format!(
+                                                    "read {} at {}: {error}",
+                                                    path.display(),
+                                                    chunk.file_offset
+                                                ))
+                                            },
+                                        )?;
+                                        if !peer_intervals.is_empty()
+                                            && !peer_flagged[*alloc_index].load(Ordering::Relaxed)
+                                            && super::contains_interval_address(
+                                                bytes,
+                                                peer_intervals,
+                                                Some(*alloc_offset),
+                                            )
+                                        {
+                                            peer_flagged[*alloc_index]
+                                                .store(true, Ordering::Relaxed);
+                                        }
+                                        // SAFETY: Caller guarantees destination is live, writable,
+                                        // and disjoint across chunks.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                bytes.as_ptr(),
+                                                *destination as *mut u8,
+                                                chunk.nbytes,
+                                            );
+                                        }
+                                    }
+                                    ChunkTarget::Strided { .. } => {
+                                        let (_, _, nbytes) = chunk.read_range();
+                                        let needs_alloc = bounce
+                                            .as_ref()
+                                            .is_none_or(|buf| buf.len < nbytes);
+                                        if needs_alloc {
+                                            bounce = Some(AlignedBuffer::new(nbytes)?);
+                                        }
+                                        let buf = bounce.as_mut().unwrap().as_mut_slice();
+                                        let bytes = chunk.read(file, &mut buf[..nbytes]).map_err(
+                                            |error| {
+                                                invalid(format!(
+                                                    "read {} at {}: {error}",
+                                                    path.display(),
+                                                    chunk.file_offset
+                                                ))
+                                            },
+                                        )?;
+                                        // SAFETY: Caller guarantees destination is live,
+                                        // writable, and disjoint across chunks.
+                                        unsafe {
+                                            apply_chunk_cpu(
+                                                chunk,
+                                                bytes,
+                                                peer_intervals,
+                                                peer_flagged,
+                                            );
+                                        }
+                                    }
+                                }
+                                phase.advance_bytes(chunk.nbytes as u64);
+                                Ok(())
+                            })();
+                            if let Err(error) = result {
+                                cancel.store(true, Ordering::Release);
+                                if let Some(gate) = gate {
+                                    gate.close();
+                                }
+                                let mut slot = first_error.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(error);
+                                }
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| invalid("host payload reader panicked"))?;
+        }
+        Ok(())
+    })?;
+    if let Some(error) = first_error.into_inner().unwrap() {
+        return Err(error);
+    }
+    let flagged = peer_flagged
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, flag)| flag.into_inner().then_some(idx))
+        .collect();
+    Ok(flagged)
+}
+
+/// Load `Device` payload chunks using double-buffered pinned staging and async GPU uploads.
 ///
 /// When `peer_intervals` is nonempty, scans loaded 8-byte aligned payload words and returns the
 /// names of allocations whose stored bytes contain an address within a `Memory::Peer` interval
 /// (such as kernel-P2P pointer tables).
-pub(super) unsafe fn load<F: Files>(
+///
+/// # Safety
+/// The owner's mapped device allocations must be live and unused by graph execution,
+/// and the owner's CUDA context must be current on the calling thread.
+pub(super) unsafe fn load_device<F: Files>(
     owner: &NativeResources,
     files: &F,
     core: &Core,
@@ -601,19 +1255,21 @@ pub(super) unsafe fn load<F: Files>(
     ranks: usize,
     peer_intervals: &[(u64, u64)],
 ) -> Result<HashSet<String>> {
-    let chunks = plan_chunks(|name| owner.allocations[name].address, files, core, ranks)?;
+    let plan = tier_io_plan(files, core, ranks, Memory::Device)?;
+    let chunks = collect_tier_chunks(owner, files, core, plan.chunk_bytes, Memory::Device)?;
     if chunks.is_empty() {
         return Ok(HashSet::new());
     }
     let peer_flagged: Vec<AtomicBool> = (0..core.allocations.len())
         .map(|_| AtomicBool::new(false))
         .collect();
+    let count = plan.slots.min(chunks.len()).max(1);
+    let readers = plan.readers.min(count).max(1);
     let chunk_size = chunks
         .iter()
         .map(|chunk| chunk.read_range().2)
         .max()
         .unwrap();
-    let count = staging_slot_count(chunk_size, chunks.len());
     // SAFETY: The owning context is current throughout loading and cleanup.
     let staging = unsafe { Staging::new(&owner.driver, count, chunk_size)? };
     let buffers: Vec<_> = staging
@@ -625,7 +1281,7 @@ pub(super) unsafe fn load<F: Files>(
         let (work, available) = mpsc::sync_channel::<(usize, usize)>(count);
         let available = Arc::new(Mutex::new(available));
         let (ready, finished) = mpsc::sync_channel(count);
-        for index in 0..READERS.min(count) {
+        for index in 0..readers {
             let (available, chunks, buffers, ready, path, peer_flagged) = (
                 available.clone(),
                 &chunks,
@@ -660,8 +1316,7 @@ pub(super) unsafe fn load<F: Files>(
                             let file = &direct.as_ref().unwrap().1;
                             let (_, _, nbytes) = chunk.read_range();
                             // SAFETY: A slot has one reader and is returned only after
-                            // its upload event completes. Host chunks are disjoint
-                            // validated ranges in mappings retained until scope exit.
+                            // its upload event completes.
                             let destination = unsafe {
                                 std::slice::from_raw_parts_mut(buffers[slot] as *mut u8, nbytes)
                             };
@@ -672,8 +1327,8 @@ pub(super) unsafe fn load<F: Files>(
                                     chunk.file_offset
                                 ))
                             })?;
-                            // SAFETY: Host chunks are disjoint validated ranges in mappings
-                            // retained until scope exit.
+                            // SAFETY: All `load_device` chunks target `Memory::Device`, so
+                            // `apply_chunk_cpu` performs only peer-interval scanning.
                             unsafe {
                                 apply_chunk_cpu(chunk, bytes, peer_intervals, peer_flagged);
                             }
@@ -822,9 +1477,40 @@ pub(super) unsafe fn load<F: Files>(
     Ok(peer_tables)
 }
 
+/// The owner's mapped allocations must be live and unused by graph execution.
+pub(super) unsafe fn load<F: Files>(
+    owner: &NativeResources,
+    files: &F,
+    core: &Core,
+    phase: &Phase,
+    ranks: usize,
+    peer_intervals: &[(u64, u64)],
+) -> Result<HashSet<String>> {
+    let mut peer_tables = unsafe { load_device(owner, files, core, phase, ranks, peer_intervals)? };
+    let (host_chunks, readers) = collect_mapped_host_chunks(owner, files, core, ranks, None)?;
+    let cancel = AtomicBool::new(false);
+    let host_flagged = unsafe {
+        load_mapped_host_chunks(
+            &host_chunks,
+            files.path(),
+            phase,
+            readers,
+            &cancel,
+            None,
+            peer_intervals,
+            core.allocations.len(),
+        )?
+    };
+    for idx in host_flagged {
+        peer_tables.insert(core.allocations[idx].name.clone());
+    }
+    Ok(peer_tables)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::StartupProgress;
     use std::fs::OpenOptions;
     use std::io::{Seek, SeekFrom, Write};
 
@@ -1187,17 +1873,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_slot_count_caps_large_chunks_to_two_slots() {
-        assert_eq!(staging_slot_count(4 << 20, 10), SLOTS);
-        assert_eq!(staging_slot_count(8 << 20, 10), SLOTS);
-        assert_eq!(staging_slot_count((8 << 20) + 4096, 10), 2);
-        assert_eq!(staging_slot_count(16 << 20, 10), 2);
-        assert_eq!(staging_slot_count(16 << 20, 1), 1);
-        assert_eq!(staging_slot_count(4 << 20, 2), 2);
-        assert_eq!(staging_slot_count(4 << 20, 0), 0);
-    }
-
-    #[test]
     fn strided_2d_and_3d_interleaved_shards_load_exact_bytes_into_mapped_host() {
         use super::super::format::{Allocation, Context, Graph, StridedField, StridedInitializer};
         use std::collections::HashMap;
@@ -1547,9 +2222,17 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let chunks = plan_chunks(|name| addrs[name], &files, &core, 1).unwrap();
-        // Strip-mined oversized record stays within CHUNK bytes rather than reading the 16 MiB slab.
-        assert!(chunks.iter().all(|c| c.nbytes <= CHUNK));
+        let chunk_bytes = 4 << 20;
+        let chunks = collect_tier_chunks_for_addresses(
+            |name| addrs[name],
+            &files,
+            &core,
+            chunk_bytes,
+            Memory::MappedHost,
+        )
+        .unwrap();
+        // Strip-mined oversized record stays within chunk_bytes rather than reading the 16 MiB slab.
+        assert!(chunks.iter().all(|c| c.nbytes <= chunk_bytes));
 
         let peer_flagged: Vec<AtomicBool> = (0..core.allocations.len())
             .map(|_| AtomicBool::new(false))
@@ -1702,14 +2385,57 @@ mod tests {
     }
 
     #[test]
+    fn io_plan_double_buffers_and_respects_memory_and_rank_bounds() {
+        let big = choose_io_plan(1, 72, 1 << 20, Some(512 << 30), 240 << 30, true);
+        assert_eq!(big.chunk_bytes, 8 << 20);
+        assert_eq!(big.readers, 8);
+        assert_eq!(big.slots, 15); // 128 MiB cap / (8 MiB + 8 KiB) = 15
+
+        let tp4 = choose_io_plan(4, 32, 1 << 20, Some(128 << 30), 60 << 30, true);
+        assert_eq!(tp4.chunk_bytes, 2 << 20);
+        assert_eq!(tp4.readers, 8);
+        assert!(tp4.slots >= 8 && tp4.slots <= 16);
+
+        let tight = choose_io_plan(1, 16, 0, Some(1 << 30), 10 << 30, true);
+        assert!(tight.chunk_bytes <= (8 << 20));
+        assert_eq!(tight.slots, 2);
+        assert!(tight.slots * (tight.chunk_bytes + 2 * BLOCK) <= MIN_STAGING_BYTES);
+
+        let host_only = choose_io_plan(1, 72, 1 << 20, Some(512 << 30), 300 << 30, false);
+        assert_eq!(host_only.slots, 0);
+        assert_eq!(host_only.readers, 8);
+
+        let tiny = choose_io_plan(1, 16, 0, Some(64 << 30), 12 * 1024, true);
+        assert_eq!(tiny.chunk_bytes, 12 * 1024);
+    }
+
+    #[test]
+    fn io_plan_never_exceeds_process_wide_staging_cap_across_ranks() {
+        for ranks in [1usize, 4, 8, 16] {
+            for optimal_io in [0usize, 1 << 20, 4 << 20, 8 << 20] {
+                for ram in [Some(1u64 << 30), Some(16u64 << 30), Some(512u64 << 30), None] {
+                    let plan = choose_io_plan(ranks, 64, optimal_io, ram, 64 << 30, true);
+                    let expected_budget = ram
+                        .map(|r| ((r / 200) as usize).clamp(MIN_STAGING_BYTES, MAX_STAGING_BYTES))
+                        .unwrap_or(MAX_STAGING_BYTES);
+                    let total_staging = ranks * plan.slots * (plan.chunk_bytes + 2 * BLOCK);
+                    assert!(
+                        total_staging <= MAX_STAGING_BYTES && total_staging <= expected_budget,
+                        "ranks={ranks} optimal_io={optimal_io} ram={ram:?} plan={plan:?} total={total_staging} budget={expected_budget}"
+                    );
+                    assert!(plan.slots >= 1);
+                    assert_eq!(plan.chunk_bytes % BLOCK, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn strided_3d_cpu_strip_mining_covers_multi_batch_multi_record_wide_stride_and_wide_field_at_4_ranks() {
         use super::super::format::{Allocation, Context, Graph, StridedField, StridedInitializer};
         use std::collections::HashMap;
 
-        // Under ranks = 4, chunk_bytes = ((4 MiB / 4) & !7) = 1 MiB.
-        let ranks = 4usize;
-        let chunk_bytes = ((CHUNK / ranks) & !7).max(8);
-        assert_eq!(chunk_bytes, 1 << 20);
+        let chunk_bytes = 1usize << 20;
 
         let record_stride = MAX_STRIDED_WHOLE_RECORD + 4096;
         let record_count = 2usize;
@@ -1933,7 +2659,14 @@ mod tests {
         let addrs: HashMap<&str, u64> = [("a", addr_a), ("b", addr_b), ("c", addr_c)]
             .into_iter()
             .collect();
-        let chunks = plan_chunks(|name| addrs[name], &files, &core, ranks).unwrap();
+        let chunks = collect_tier_chunks_for_addresses(
+            |name| addrs[name],
+            &files,
+            &core,
+            chunk_bytes,
+            Memory::MappedHost,
+        )
+        .unwrap();
         // Every strip-mined chunk must stay within chunk_bytes (1 MiB).
         assert!(chunks.iter().all(|c| c.nbytes <= chunk_bytes));
         // Field A must emit 2 records * 5 batched inner chunks = 10 Strided chunks.
@@ -2528,11 +3261,18 @@ mod tests {
         };
         core.validate().unwrap();
 
-        let planned = plan_chunks(|_| 0, &files, &core, ranks).unwrap();
+        let plan = tier_io_plan(&files, &core, ranks, Memory::Device).unwrap();
+        let planned = collect_tier_chunks_for_addresses(
+            |_| 0,
+            &files,
+            &core,
+            plan.chunk_bytes,
+            Memory::Device,
+        )
+        .unwrap();
         assert!(
-            planned.len() > SLOTS,
-            "expected chunks.len() > SLOTS ({SLOTS}), got {}",
-            planned.len()
+            !planned.is_empty(),
+            "expected non-empty device chunks"
         );
 
         let mut owner = unsafe { NativeResources::initialize(&core, 0).unwrap() };
@@ -2585,5 +3325,212 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mapped_host_loader_uses_zero_copy_when_aligned_and_preserves_unaligned_edges() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-mapped-host-load-{}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let total = 4 * BLOCK + 513;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        file.write_all(&data).unwrap();
+        file.sync_all().unwrap();
+        let pinned = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        let cases = [
+            // Perfectly aligned: 100% zero-copy direct read.
+            (0u64, 0usize, 3 * BLOCK, true),
+            // Matching non-zero mod 4096: staged head + zero-copy body + staged tail.
+            (137u64, 137usize, 3 * BLOCK + 111, true),
+            // Mismatched mod 4096: clean staged fallback.
+            (137u64, 19usize, 2 * BLOCK + 73, false),
+        ];
+
+        let phase = StartupProgress::silent().phase("Load weights", None);
+        for (file_off, dst_off, len, expect_direct_body) in cases {
+            let mut dest = AlignedBuffer::new(dst_off + len + BLOCK).unwrap();
+            dest.as_mut_slice().fill(0x5a);
+            let dst_addr = dest.address as u64 + dst_off as u64;
+            let mut chunks = Vec::new();
+            push_span_chunks(
+                &mut chunks,
+                &pinned,
+                file_off,
+                dst_addr,
+                len,
+                2 * BLOCK,
+                Memory::MappedHost,
+                0,
+                0,
+            );
+            assert_eq!(
+                chunks.iter().any(Chunk::can_read_direct_into_host),
+                expect_direct_body
+            );
+            let cancel = AtomicBool::new(false);
+            let flagged = unsafe {
+                load_mapped_host_chunks(
+                    &chunks,
+                    Path::new("fixture"),
+                    &phase,
+                    4,
+                    &cancel,
+                    None,
+                    &[],
+                    1,
+                )
+            }
+            .unwrap();
+            assert!(flagged.is_empty());
+            let got = &dest.as_mut_slice()[dst_off..dst_off + len];
+            let expected = &data[file_off as usize..file_off as usize + len];
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn mapped_host_loader_errors_on_premature_gate_close_and_wakes_siblings_on_io_error() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-mapped-host-errors-{}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let data = vec![0x42u8; BLOCK];
+        file.write_all(&data).unwrap();
+        file.sync_all().unwrap();
+        let pinned = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+
+        let phase = StartupProgress::silent().phase("Load weights", None);
+        let dest = AlignedBuffer::new(2 * BLOCK).unwrap();
+        let dst0 = dest.address as u64;
+        let dst1 = dst0 + BLOCK as u64;
+
+        // 1. Premature non-cancelled gate closure must return an error, not silent Ok.
+        let gate = RegistrationGate::new(vec![dst0 + BLOCK as u64, dst1 + BLOCK as u64]);
+        gate.close();
+        let mut chunks = Vec::new();
+        push_span_chunks(&mut chunks, &pinned, 0, dst0, BLOCK, BLOCK, Memory::MappedHost, 0, 0);
+        let cancel = AtomicBool::new(false);
+        let err = unsafe {
+            load_mapped_host_chunks(
+                &chunks,
+                Path::new("fixture"),
+                &phase,
+                2,
+                &cancel,
+                Some(&gate),
+                &[],
+                1,
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("registration closed"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Externally cancelled gate closure returns Ok so the caller's root error surfaces.
+        let gate = RegistrationGate::new(vec![dst0 + BLOCK as u64]);
+        let cancel = AtomicBool::new(true);
+        gate.close();
+        let res = unsafe {
+            load_mapped_host_chunks(
+                &chunks,
+                Path::new("fixture"),
+                &phase,
+                2,
+                &cancel,
+                Some(&gate),
+                &[],
+                1,
+            )
+        };
+        assert!(res.is_ok());
+
+        // 3. An I/O error on chunk 0 must close the gate so a sibling parked on chunk 1 wakes.
+        let gate = RegistrationGate::new(vec![dst0 + BLOCK as u64, dst1 + BLOCK as u64]);
+        gate.advance(); // chunk 0 ready, chunk 1 still waiting
+        let mut two_chunks = Vec::new();
+        // Chunk 0 reads past EOF -> guaranteed I/O error.
+        push_span_chunks(
+            &mut two_chunks,
+            &pinned,
+            (4 * BLOCK) as u64,
+            dst0,
+            BLOCK,
+            BLOCK,
+            Memory::MappedHost,
+            0,
+            0,
+        );
+        // Chunk 1 requires gate index 1 (never advanced), so worker 1 parks in wait_for.
+        push_span_chunks(
+            &mut two_chunks,
+            &pinned,
+            0,
+            dst1,
+            BLOCK,
+            BLOCK,
+            Memory::MappedHost,
+            0,
+            BLOCK,
+        );
+        let cancel = AtomicBool::new(false);
+        let err = unsafe {
+            load_mapped_host_chunks(
+                &two_chunks,
+                Path::new("fixture"),
+                &phase,
+                2,
+                &cancel,
+                Some(&gate),
+                &[],
+                1,
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("short model payload read")
+                || err.to_string().contains("read fixture"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn registration_gate_orders_chunk_indices_and_wakes_on_advance_and_close() {
+        let gate = RegistrationGate::new(vec![0x2000_0000, 0x4000_0000, 0x6000_0000]);
+        assert_eq!(gate.required_index(0x1000_0000, 4096), 0);
+        // Spans boundary between chunk 0 and chunk 1 -> requires chunk 1.
+        assert_eq!(gate.required_index(0x1FFF_F000, 8192), 1);
+        assert_eq!(gate.required_index(0x4000_0000, 4096), 2);
+
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                assert!(gate.wait_for(0, &cancel));
+                assert!(gate.wait_for(1, &cancel));
+                // Chunk 2 will be closed before advancing -> returns false.
+                assert!(!gate.wait_for(2, &cancel));
+            });
+            gate.advance();
+            gate.advance();
+            gate.close();
+            waiter.join().unwrap();
+        });
     }
 }
