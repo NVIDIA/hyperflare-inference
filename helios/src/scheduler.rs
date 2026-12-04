@@ -433,9 +433,40 @@ impl ScheduledStep {
         } else if self.draft_tokens != 0 {
             return Err("proposal depth belongs only to speculative steps".into());
         }
-        if self.packed_token_capacity != 0 && (self.kind != GraphKind::Speculative
-            || self.packed_token_capacity < self.batch_capacity
-            || self.packed_token_capacity > self.batch_capacity.saturating_mul(self.token_capacity)) {
+        if matches!(self.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && self.batch_capacity >= 2
+        {
+            if !crate::execution::valid_packed_prefill_geometry(
+                self.batch_capacity,
+                self.token_capacity,
+                self.packed_token_capacity,
+                REQUEST_LANES,
+                None,
+            ) || self.lanes.is_empty()
+                || self.lanes.len() > self.batch_capacity
+                || self
+                    .lanes
+                    .iter()
+                    .any(|lane| lane.tokens == 0 || lane.tokens > self.token_capacity)
+                || self
+                    .lanes
+                    .iter()
+                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
+                    .is_none_or(|sum| sum > self.packed_token_capacity)
+                || self.lanes.iter().enumerate().any(|(i, lane)| {
+                    self.lanes[..i]
+                        .iter()
+                        .any(|other| other.request.slot == lane.request.slot)
+                })
+            {
+                return Err("packed prefill lanes exceed their captured geometry".into());
+            }
+        } else if self.packed_token_capacity != 0
+            && (self.kind != GraphKind::Speculative
+                || self.packed_token_capacity < self.batch_capacity
+                || self.packed_token_capacity
+                    > self.batch_capacity.saturating_mul(self.token_capacity))
+        {
             return Err("speculative physical token capacity is invalid".into());
         }
         match &self.mixed {
@@ -667,6 +698,7 @@ pub struct RequestScheduler {
     terminal_prefill_catalog: Vec<usize>,
     terminal_prefill_window: usize,
     scored_prefill_catalog: Vec<usize>,
+    packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
@@ -764,6 +796,7 @@ impl RequestScheduler {
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
+            packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
@@ -853,6 +886,37 @@ impl RequestScheduler {
         Ok(())
     }
 
+    pub fn packed_prefill_graphs(
+        &mut self,
+        shapes: &[(GraphKind, usize, usize, usize)],
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("packed prefill graphs must be selected before admission".into());
+        }
+        let mut catalog = shapes.to_vec();
+        catalog.sort_unstable_by_key(|&(kind, batch, width, packed)| {
+            (kind as u8, batch, width, packed)
+        });
+        if catalog.iter().any(|&(kind, batch, width, packed)| {
+            !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                || !crate::execution::valid_packed_prefill_geometry(
+                    batch,
+                    width,
+                    packed,
+                    self.limits.request_slots,
+                    Some(self.limits.prefill_chunk_size),
+                )
+        }) || catalog.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(
+                "packed prefill shapes must be distinct aligned multi-request capacities within the chunk size"
+                    .into(),
+            );
+        }
+        self.packed_prefill_catalog = catalog;
+        Ok(())
+    }
+
     fn recompute_terminal_prefill_window(&mut self) {
         self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
             0
@@ -868,6 +932,27 @@ impl RequestScheduler {
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
         kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
+    }
+
+    pub(super) fn is_non_terminal_prefill_step(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        capacity: usize,
+        packed: usize,
+    ) -> bool {
+        if batch <= 1 {
+            self.is_non_terminal_prefill(kind, capacity)
+        } else {
+            kind == GraphKind::Prefill
+                && self
+                    .packed_prefill_catalog
+                    .binary_search_by_key(
+                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),
+                        |&(k, b, w, p)| (k as u8, b, w, p),
+                    )
+                    .is_ok()
+        }
     }
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
@@ -2527,6 +2612,9 @@ impl RequestScheduler {
                 return Err("execution plan has stale request state".into());
             }
         }
+        if step.lanes.len() > step.batch_capacity {
+            return Err("scheduled step exceeds batch capacity".into());
+        }
         let mut needed = Vec::new();
         for lane in &step.lanes {
             let request = self.request(lane.request)?;
@@ -2579,7 +2667,12 @@ impl RequestScheduler {
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
-        let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
+        let non_terminal_prefill = self.is_non_terminal_prefill_step(
+            step.kind,
+            step.batch_capacity,
+            step.token_capacity,
+            step.packed_token_capacity,
+        );
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)

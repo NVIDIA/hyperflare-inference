@@ -462,7 +462,9 @@ def debug_serve(args) -> int:
             **preparation_options)
     if plan.speculation is not None and plan.speculation.packed_verification:
         local_model = prepared.model if hasattr(prepared, "model") else prepared
-        if not any(signature.packed_token_capacity for signature in local_model.signatures.values()):
+        if not any(
+                signature.kind == "speculative" and signature.packed_token_capacity
+                for signature in local_model.signatures.values()):
             prepared.close()
             raise UsageError("this prepared recipe does not declare packed verification capacities")
         if plan.speculation.draft_prefix_selection == "gpu" and not any(

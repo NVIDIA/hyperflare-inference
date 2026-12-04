@@ -261,8 +261,14 @@ A mixed graph has a batch capacity from 2 through the request
 storage capacity, W from 1 through T, and a `prefill_capacity` that is a positive
 multiple of 64. It binds the `int32[1]` `prefill_row` input. Every other kind
 sets `prefill_capacity` to zero.
-Prefill, terminal prefill, and scored prefill have batch capacity 1. Their token capacities are 1,
-16, or a positive multiple of 64. The model configuration separately requires the captured
+A `prefill` or `terminal_prefill` graph may optionally declare packed
+multi-request execution with batch capacity B from 2 through the request storage
+capacity, per-request token capacity W (`1 <= W <= P`), `draft_tokens == 0`, and
+64-aligned `packed_token_capacity` P (`max(64, B) <= P <= B × W`,
+`P <= prefill_chunk_size`). Single-request `prefill`, `terminal_prefill`, and
+`scored_prefill` graphs have batch capacity 1, `packed_token_capacity == 0`, and
+token capacities of 1, 16, or a positive multiple of 64. The model configuration
+separately requires the captured
 catalog for its `prefill_chunk_size`; transport validation does not infer a
 scheduling policy or substitute a missing graph.
 State operations

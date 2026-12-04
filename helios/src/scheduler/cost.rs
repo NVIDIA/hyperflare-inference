@@ -578,7 +578,7 @@ impl ActionCosts {
         }
         estimate.observed_at_ns = self.now_ns;
         self.refresh_packed_durations();
-        if key.kind.is_prefill() {
+        if key.kind.is_prefill() && key.batch == 1 {
             self.refresh_prefill_context_slopes();
         }
     }
@@ -603,7 +603,8 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
-                    prefill: key.kind.is_prefill().then(|| PrefillCostModel::new(key.tokens)),
+                    prefill: (key.kind.is_prefill() && key.batch == 1)
+                        .then(|| PrefillCostModel::new(key.tokens)),
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
                 },
@@ -638,6 +639,23 @@ impl ActionCosts {
 
     pub fn duration(&self, kind: GraphKind, batch: usize, tokens: usize) -> Option<u64> {
         self.shape_duration(kind, batch, tokens, 0)
+    }
+
+    pub fn packed_prefill_duration(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> Option<u64> {
+        self.duration_key(Key {
+            drafts: 0,
+            kind,
+            batch,
+            tokens: width,
+            prefill: 0,
+            packed,
+        })
     }
 
     pub fn prefill_duration(
@@ -948,7 +966,7 @@ impl ActionCosts {
             }
             estimate.observed_at_ns = self.now_ns;
             self.refresh_packed_durations();
-            if key.kind.is_prefill() {
+            if key.kind.is_prefill() && key.batch == 1 {
                 self.refresh_prefill_context_slopes();
             }
         }

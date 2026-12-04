@@ -15,7 +15,7 @@ import threading
 MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
 PRINT_LOCK = threading.Lock()
-TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
+TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
@@ -182,7 +182,7 @@ def check_observations(output, directory, java, jar, module, prefix, width, *, j
 def run_observed_checks(test_bin, directory, java, jar, jobs):
     def run_rust(check):
         module, test, prefix, width = check
-        exact = ["--exact"] if test == TEST else []
+        exact = ["--exact"] if test == TEST and not test.endswith("::") else []
         output = run([str(test_bin), test] + exact + ["--nocapture"])
         return module, parse_observations(output, module, prefix, width)
 
@@ -252,7 +252,7 @@ def check_mutations(cargo, source, test, mutations):
                 raise RuntimeError(f"update the {name} mutation for {source}")
             source.write_text(original.replace(needle, replacement, 1))
             try:
-                run(cargo + [test, "--"] + (["--exact"] if test == TEST else []))
+                run(cargo + [test, "--"] + (["--exact"] if test == TEST and not test.endswith("::") else []))
             except subprocess.CalledProcessError as failure:
                 if expected not in failure.output:
                     raise RuntimeError(f"{name} failed for an unexpected reason") from failure
@@ -745,6 +745,60 @@ def main():
                  "        op.faulted = true;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }\n        let completion_slot = op.completion_slot;",
                  "faulted DMA must retain inflight and bounce ownership"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill image lane bypass",
+                     "                if live.image_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject image-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill aggregate token cap bypass",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none_or(|sum| sum > self.packed_token_capacity)",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none()",
+                     "packed prefill must enforce aggregate packed token capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::lifecycle_tests::packed_prefill_scheduler_matches_lifecycle_model",
+                [
+                    ("packed prefill non-terminal classification bypass",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            kind == GraphKind::Prefill\n"
+                     "                && self\n"
+                     "                    .packed_prefill_catalog\n"
+                     "                    .binary_search_by_key(\n"
+                     "                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),\n"
+                     "                        |&(k, b, w, p)| (k as u8, b, w, p),\n"
+                     "                    )\n"
+                     "                    .is_ok()\n"
+                     "        }",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        }",
+                     "missing packed-prefill lifecycle coverage"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

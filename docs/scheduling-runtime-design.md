@@ -18,9 +18,11 @@ only for decode rounds, and it estimates graph costs with a 7/8 moving average
 that reverts to unmeasured after 30 seconds. The duration estimates, funded
 refresh, and acceptance learning specified below describe Helios alone.
 
-The native catalog contains prefill, terminal prefill, scored prefill, ordinary
-decode, complete speculative generation, mixed prefill/generation, vision, and
-state operations.
+The native catalog contains solo and optional packed multi-request prefill,
+terminal prefill, scored prefill, ordinary decode, complete speculative
+generation, mixed prefill/generation, vision, and state operations (see
+[`packed-prefill-design.md`](packed-prefill-design.md) for packed multi-request
+prefill).
 A complete speculative graph contains proposal generation, optional confidence
 and prefix allocation, target verification, and accepted-state commit. Proposal
 and verification are internal stages, not independently scheduled operations.
@@ -453,8 +455,9 @@ cancellation paths preserve fenced resource ownership regardless of utility.
 Each prepared graph descriptor has one `estimated_duration_ns` field. Native
 estimates start at zero, including descriptors supplied with a nonzero value.
 Zero means indeterminate. Physical graph kind, batch capacity, token capacity,
-proposal depth, mixed prefill capacity, and packed verification capacity identify
-a cost entry; active row count does not change its identity.
+proposal depth, mixed prefill capacity, and packed token capacity (packed
+verification or packed multi-request prefill) identify a cost entry; active row
+count does not change its identity.
 
 Every selected complete speculative program enters the cost catalog with its
 actual B/D/W/P. A smaller captured producer is a distinct physical program;
@@ -463,10 +466,13 @@ metadata must not relabel it as a deeper producer.
 The first positive device observation sets the estimate. For non-prefill
 graphs, further valid samples while fresh use the median of the last nine
 replay observations, averaging the middle pair when fewer than nine samples give
-an even count. For pure prefill graphs (`PREFILL`, `TERMINAL_PREFILL`, and
-`SCORED_PREFILL`), samples are stratified across six fill-ratio and KV-context
-depth buckets (`u <= 0.5` vs `u > 0.5` crossed with `< 4096`, `4096..32768`,
-and `>= 32768` starting tokens), each retaining a nine-sample rolling median.
+an even count. For solo (`batch == 1`) pure prefill graphs (`PREFILL`,
+`TERMINAL_PREFILL`, and `SCORED_PREFILL`), samples are stratified across six
+fill-ratio and KV-context depth buckets (`u <= 0.5` vs `u > 0.5` crossed with
+`< 4096`, `4096..32768`, and `>= 32768` starting tokens), each retaining a
+nine-sample rolling median. Packed multi-request prefill graphs (`batch >= 2`)
+use the same flat nine-sample rolling median as non-prefill graphs rather than
+single-lane context stratification.
 Predictions fit a three-parameter nonnegative linear model
 `theta_0 + theta_1 * u + theta_2 * u * (start_position / 4096)` by exact
 relative-error-weighted nonnegative least squares over populated stratum

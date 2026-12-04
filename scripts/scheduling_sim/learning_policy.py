@@ -165,7 +165,8 @@ class LearningScheduler:
     def _graph(self, spec: GraphSpec, duration: float | None) -> Graph:
         # Unknown descriptors carry geometry only; their placeholder never enters a rate.
         return Graph(spec.name, duration if duration is not None else 1.0,
-                     spec.prefill_capacity, spec.decode_capacity, spec.width)
+                     spec.prefill_capacity, spec.decode_capacity, spec.width,
+                     spec.prefill_batch_capacity, spec.packed_token_capacity)
 
     def _unknown_lane_value(self, lane: Lane) -> float:
         value = self.utility.lane_value(lane)
@@ -185,10 +186,11 @@ class LearningScheduler:
         result = []
         for action in actions:
             graph = action.graph
-            if costs[graph.name] is None and graph.prefill_capacity:
+            if costs[graph.name] is None and graph.prefill_capacity and graph.prefill_batch_capacity == 1:
                 prompt = next((lane for lane in action.lanes if lane.prefill), None)
                 remaining = next((v.remaining_prefill for v in views if prompt and v.name == prompt.name), 0)
-                if any(g.prefill_capacity and g.prefill_capacity < graph.prefill_capacity
+                if any(g.prefill_capacity and g.prefill_batch_capacity == 1
+                       and g.prefill_capacity < graph.prefill_capacity
                        and g.decode_capacity == graph.decode_capacity and g.width == graph.width
                        and (prompt is None or min(remaining, g.prefill_capacity) == prompt.prefill)
                        for g in self.catalog):
@@ -199,14 +201,14 @@ class LearningScheduler:
     def _natural_fit_prefill_capacity(self, remaining: int) -> int | None:
         best = None
         for graph in self.catalog:
-            if graph.prefill_capacity and not graph.decode_capacity:
+            if graph.prefill_capacity and not graph.decode_capacity and graph.prefill_batch_capacity == 1:
                 work = min(remaining, graph.prefill_capacity)
                 if work and (best is None or work > best[0] or (work == best[0] and graph.prefill_capacity < best[1])):
                     best = (work, graph.prefill_capacity)
         return best[1] if best is not None else None
 
     def _interpolated_prefill_duration(self, target: GraphSpec, means: dict[str, float | None]) -> float | None:
-        if not target.prefill_capacity or target.decode_capacity:
+        if not target.prefill_capacity or target.decode_capacity or target.prefill_batch_capacity >= 2:
             return None
         lo = hi = decode_floor = None
         for graph in self.catalog:
@@ -216,7 +218,9 @@ class LearningScheduler:
             if graph.decode_capacity and not graph.prefill_capacity:
                 decode_floor = duration if decode_floor is None else min(decode_floor, duration)
                 continue
-            if not graph.prefill_capacity or graph.decode_capacity or graph.prefill_capacity == target.prefill_capacity:
+            if (not graph.prefill_capacity or graph.decode_capacity
+                    or graph.prefill_batch_capacity >= 2
+                    or graph.prefill_capacity == target.prefill_capacity):
                 continue
             cap = graph.prefill_capacity
             if cap > target.prefill_capacity:
@@ -240,13 +244,15 @@ class LearningScheduler:
     def _rank_key(self, action: Action, clocks: dict[str, float]):
         return (-self.utility.score(action), action.graph.duration_ms,
                 min(clocks[lane.name] for lane in action.lanes),
-                action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
+                (action.graph.packed_token_capacity or action.graph.prefill_capacity)
+                + action.graph.decode_capacity * action.graph.width,
                 action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _bootstrap_key(self, action: Action, clocks: dict[str, float]):
         return (-sum(self._unknown_lane_value(lane) for lane in action.lanes),
                 min(clocks[lane.name] for lane in action.lanes),
-                action.graph.prefill_capacity + action.graph.decode_capacity * action.graph.width,
+                (action.graph.packed_token_capacity or action.graph.prefill_capacity)
+                + action.graph.decode_capacity * action.graph.width,
                 action.graph.name, tuple(lane.name for lane in action.lanes))
 
     def _ensure_estimates(self, names: set[str], means: dict[str, float | None],
@@ -307,13 +313,15 @@ class LearningScheduler:
                            for v in views if v.remaining_prefill}
                 raw_native_names = {a.graph.name for a in raw_native}
                 for graph in self.catalog:
-                    if graph.name in raw_native_names and graph.prefill_capacity and not graph.decode_capacity:
+                    if (graph.name in raw_native_names and graph.prefill_capacity
+                            and not graph.decode_capacity and graph.prefill_batch_capacity == 1):
                         estimate = self._interpolated_prefill_duration(graph, means)
                         if estimate is not None:
                             interpolated[graph.name] = estimate
                 for action in raw_native:
                     graph = action.graph
-                    if graph.prefill_capacity and not graph.decode_capacity:
+                    if (graph.prefill_capacity and not graph.decode_capacity
+                            and graph.prefill_batch_capacity == 1):
                         if graph.name in interpolated:
                             continue
                         if graph.prefill_capacity != nat_fit.get(action.lanes[0].name):
