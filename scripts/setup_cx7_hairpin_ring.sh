@@ -22,7 +22,7 @@
 #
 # Example (rank 1 forwarding 0 <-> 2 on Rail 0, and sending to rank 3):
 #   ./scripts/setup_cx7_hairpin_ring.sh \
-#     --config /path/to/ring4.env --rank 1 [--apply|--verify|--teardown]
+#     --config /path/to/ring4.env --rank 1 [--lossless-qos] [--apply|--verify|--teardown]
 #
 # Config file format (sourced shell variables for ranks 0..3, rails 0..1):
 #   # Netdev names on each rank r for clockwise (CW) and counter-clockwise (CCW) rails:
@@ -35,9 +35,17 @@
 #   R0_MGMT_IP=192.168.1.10 R1_MGMT_IP=192.168.1.11 R2_MGMT_IP=192.168.1.12 R3_MGMT_IP=192.168.1.13
 #   # Optional: RDMA HCA names for `ib_write_lat` verification hints:
 #   R0_CW0_HCA=rocep1s0f0 R0_CW1_HCA=roceP2p1s0f0 R0_CCW0_HCA=rocep1s0f1 R0_CCW1_HCA=roceP2p1s0f1
-#   # Optional: RoCEv2 GID index (default 3 on DGX Spark) and UDP port (default 4791)
+#   # Optional: RoCEv2 GID index (default 3 on DGX Spark), UDP port (default 4791),
+#   # and TC 0 RX buffer size in bytes for --lossless-qos (default 1966080, within CX-7 2039 KiB max)
 #   GID_INDEX=3
 #   ROCE_UDP_PORT=4791
+#   ROCE_RX_BUFFER_BYTES=1966080
+#
+# Options:
+#   --lossless-qos  Configure DSCP trust + TC 0 PFC (`mlnx_qos --trust dscp --pfc 1,0,0,0,0,0,0,0`)
+#                   and raise TC 0 RX buffer size on all 4 ring ports so untagged IPv4 RoCEv2
+#                   (`traffic_class=0` / DSCP 0) throttles senders instead of overflowing
+#                   intermediate receive queues (`rx_out_of_buffer`) during multi-MB 2:1 incast.
 #
 # Note: standard IPv4 (0x0800) UDP/4791 hardware hairpin requires `devlink dev
 # eswitch` `mode switchdev` on transit ports. In `mode legacy`, ConnectX-7 RDMA
@@ -50,22 +58,24 @@ set -euo pipefail
 MODE="dry-run"
 CONFIG=""
 RANK=""
+LOSSLESS_QOS=0
 PRIO_BASE=100
 
 usage() {
-    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --config)   CONFIG="${2:?missing path}"; shift 2 ;;
-        --rank)     RANK="${2:?missing rank}"; shift 2 ;;
-        --apply)    MODE="apply"; shift ;;
-        --verify)   MODE="verify"; shift ;;
-        --teardown) MODE="teardown"; shift ;;
-        --dry-run)  MODE="dry-run"; shift ;;
-        -h|--help)  usage; exit 0 ;;
-        *)          echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+        --config)       CONFIG="${2:?missing path}"; shift 2 ;;
+        --rank)         RANK="${2:?missing rank}"; shift 2 ;;
+        --lossless-qos) LOSSLESS_QOS=1; shift ;;
+        --apply)        MODE="apply"; shift ;;
+        --verify)       MODE="verify"; shift ;;
+        --teardown)     MODE="teardown"; shift ;;
+        --dry-run)      MODE="dry-run"; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
@@ -87,6 +97,7 @@ source "$CONFIG"
 
 GID_INDEX="${GID_INDEX:-3}"
 ROCE_UDP_PORT="${ROCE_UDP_PORT:-4791}"
+ROCE_RX_BUFFER_BYTES="${ROCE_RX_BUFFER_BYTES:-1966080}"
 
 get_var() {
     local name="$1"
@@ -237,6 +248,38 @@ verify_tc_rule() {
     return 0
 }
 
+apply_lossless_qos() {
+    local dev="$1"
+    # Flare QPs default to traffic_class=0 (untagged IPv4 DSCP 0 -> priority 0 / TC 0).
+    # Switching trust mode from pcp to dscp enables hardware PFC on untagged RoCEv2,
+    # and raising buffer 0 absorbs multi-MB 2:1 incast before xoff engages.
+    run_cmd mlnx_qos -i "$dev" --trust dscp --pfc 1,0,0,0,0,0,0,0
+    run_cmd mlnx_qos -i "$dev" --buffer_size "${ROCE_RX_BUFFER_BYTES},0,0,0,0,0,0,0"
+}
+
+verify_lossless_qos() {
+    local dev="$1"
+    if ! command -v mlnx_qos >/dev/null 2>&1; then
+        echo "FAIL: mlnx_qos not found; cannot verify --lossless-qos on ${dev}" >&2
+        return 1
+    fi
+    local out
+    out=$(mlnx_qos -i "$dev" 2>&1) || {
+        echo "FAIL: mlnx_qos -i ${dev} failed: ${out}" >&2
+        return 1
+    }
+    if ! grep -qi 'trust state:[[:space:]]*dscp' <<<"$out"; then
+        echo "FAIL: ${dev} QoS trust state is not dscp (untagged RoCEv2 will not trigger PFC)" >&2
+        return 1
+    fi
+    if ! awk '/enabled/{flag=1; next} flag && $1 == "1" {ok=1; exit} flag{exit} END{exit !ok}' <<<"$out"; then
+        echo "FAIL: ${dev} PFC is not enabled on TC 0" >&2
+        return 1
+    fi
+    echo "OK: ${dev} trust=dscp, PFC TC 0 enabled"
+    return 0
+}
+
 if [[ "$MODE" == "verify" ]]; then
     echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
     failures=0
@@ -251,6 +294,12 @@ if [[ "$MODE" == "verify" ]]; then
     ip neigh show to "$R0_DST_IP" dev "$R0_LOC_DEV" || failures=$((failures + 1))
     ip route get "$R1_DST_IP" || failures=$((failures + 1))
     ip neigh show to "$R1_DST_IP" dev "$R1_LOC_DEV" || failures=$((failures + 1))
+    if (( LOSSLESS_QOS == 1 )); then
+        echo "--- lossless RoCEv2 QoS (DSCP trust + TC 0 PFC) ---"
+        for dev in "$L_CW0_DEV" "$L_CW1_DEV" "$L_CCW0_DEV" "$L_CCW1_DEV"; do
+            verify_lossless_qos "$dev" || failures=$((failures + 1))
+        done
+    fi
     opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
     opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
     echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
@@ -281,6 +330,12 @@ fi
 echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
 check_switchdev_mode "$TR_CCW_DEV"
 check_switchdev_mode "$TR_CW_DEV"
+if (( LOSSLESS_QOS == 1 )); then
+    echo "# Lossless RoCEv2 QoS (DSCP trust + TC 0 PFC + ${ROCE_RX_BUFFER_BYTES} B RX buffer):"
+    for dev in "$L_CW0_DEV" "$L_CW1_DEV" "$L_CCW0_DEV" "$L_CCW1_DEV"; do
+        apply_lossless_qos "$dev"
+    done
+fi
 echo "# Endpoint routes to opposite rank $OPP_PEER:"
 echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
 echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"

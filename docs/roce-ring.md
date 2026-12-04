@@ -466,22 +466,28 @@ Before running model traffic, confirm:
    with zero dropped or retransmitted packets. Pass the remote host's management
    IP for the TCP handshake because hairpin filters forward RoCEv2 UDP/4791
    only, not TCP.
-4. Priority flow control (PFC) on TC 0 remains active on all ring ports. Monitor
-   both `rx_discards_phy` and `rx_out_of_buffer` on intermediate ports: serving
-   traffic runs without drops, pauses, or errors, while sustained bidirectional
-   `208 Gb/s` `ib_write_bw -b` under TC 0 PFC can accumulate `rx_out_of_buffer`
-   on intermediate hairpin receive queues.
+4. **Lossless flow control (`--trust dscp` + TC 0 PFC + RX buffer):** Flare's
+   RoCEv2 queue pairs default to `traffic_class = 0` (untagged IPv4 DSCP 0,
+   mapping to TC 0). With default `mlnx_qos --trust pcp`, untagged IPv4 RoCEv2
+   does not trigger link pause (`tx_pause = 0`), so sustained 2:1 egress incast
+   during multi-MB prefill collectives can overflow intermediate receive queues
+   (`rx_out_of_buffer`, `packet_seq_err`, `roce_adp_retrans`). Pass
+   `--lossless-qos` to `scripts/setup_cx7_hairpin_ring.sh` to enable
+   `mlnx_qos --trust dscp --pfc 1,0,0,0,0,0,0,0` and raise the TC 0 receive
+   buffer (default `1,966,080` bytes within ConnectX-7's `2,039 KiB` pool) on
+   all ring ports. Monitor `rx_discards_phy`, `rx_out_of_buffer`,
+   `packet_seq_err`, and `roce_adp_retrans` on intermediate ports.
 
 ### Hardware validation
 
 - **Conditions:** Physical 4-node switchless dual-rail ConnectX-7 (`200 GbE`, FW
   `28.45.4028`, `MTU 9000`, `GID 3`, NVIDIA GB10) ring in `devlink eswitch mode
-  legacy` using Ethertype-tagged transit frames; unmodified ABI 14
-  `Qwen3.8-27B-NVFP4` TP4 core; `530` speculative rounds (`2,601` tokens,
-  `acc+1 = 4.908`, `6` prompts), single boot per arm comparing CPU proxy relay
-  (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware hairpin
-  (`Shape::HairpinRing`, default `--roce-ring`).
-- **Measurements:**
+  legacy` using Ethertype-tagged transit frames and default `mlnx_qos --trust
+  pcp` (`523 KiB` RX buffer, `tx_pause = 0`), single boot per arm comparing CPU
+  proxy relay (`Shape::Ring`, `--roce-ring --roce-proxy`) against hardware
+  hairpin (`Shape::HairpinRing`, default `--roce-ring`).
+- **Dense `Qwen3.8-27B-NVFP4` TP4 core** (`530` speculative rounds, `2,601`
+  tokens, `acc+1 = 4.908`, `6` prompts):
   - Pure-GPU step: `41.234 ms/round` (CPU proxy) vs. `39.321 ms/round`
     (hardware hairpin, `-1.913 ms` / `-4.64%`).
   - Aggregate E2E throughput: `114.39 tok/s` vs. `119.90 tok/s` (`+5.51 tok/s`
@@ -491,12 +497,26 @@ Before running model traffic, confirm:
     (vs. `1.46 µs` 1-hop, `0` software packets).
   - ASIC transit across all 8 ring ports: `54.44 GB` (`16.74M` packets), `0`
     drops, `0` pauses, `0` errors.
+- **MoE `DeepSeek-V4.1-Flash` TP4 core** (`C=1`/`C=4`/`C=8`,
+  `max_concurrency=16`, `55.46 GB` / `17.62M` packets hairpinned, `0` failed
+  requests):
+  - Pure-GPU decode step: `-1.59%` at `batch=1` (`35.586 → 35.022 ms/rd`, `C=1`
+    E2E `+1.47%`), `-6.45%` at `batch=8` (`84.877 → 79.402 ms/rd`), `-4.71%` at
+    `batch=12`, and `-6.43%` at `batch=16`, with `0` `rx_out_of_buffer` and `0`
+    RDMA sequence errors in cached decode.
+  - Multi-MB prefill and concurrent bursts in `mode legacy` + `--trust pcp`:
+    `C=1` mean TTFT regressed `225.2 → 314.3 ms` (`+89.2 ms`) and `C=4`/`C=8`
+    E2E regressed `-0.68%`/`-4.20%` due to intermediate `mlx5e` hairpin RQ
+    overflow (`47,547` `rx_out_of_buffer`, `3,393` `packet_seq_err`, `92`
+    `roce_adp_retrans`) with `tx_pause = 0` under 2:1 egress incast.
 - **Limitations:** `scripts/setup_cx7_hairpin_ring.sh` enforces `mode switchdev`
-  for untagged `0x0800` UDP/4791 transit rules and has not yet been tested live
-  under `mode switchdev` (hardware validation used Ethertype-tagged transit in
-  `mode legacy`). `Shape::HairpinChain` uses the same direct-QP hardware-hairpin
-  mechanism and is covered by route-planning unit tests, with live physical
-  chain validation pending.
+  for untagged `0x0800` UDP/4791 transit rules and provides `--lossless-qos`
+  (`--trust dscp`, TC 0 PFC, raised RX buffer); neither `mode switchdev` FDB
+  offload nor `--lossless-qos` has yet been re-measured live on the MoE prefill
+  workload (both hardware runs above used `mode legacy` with `--trust pcp`).
+  `Shape::HairpinChain` uses the same direct-QP hardware-hairpin mechanism and
+  is covered by route-planning unit tests, with live physical chain validation
+  pending.
 
 ## Failures
 
