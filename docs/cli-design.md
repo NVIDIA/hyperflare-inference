@@ -1606,7 +1606,9 @@ Completed stages show `[    OK    ]`; a failed stage shows `[  FAILED  ]`.
 A narrow terminal truncates the description while preserving status and timing.
 Redirected output contains plain start and completion lines without animation.
 After startup, a usable terminal switches to the live metrics dashboard.
-Shutdown restores the terminal after draining active execution.
+The final `Startup complete` row reports elapsed time from `StartupProgress`
+construction, after configuration and API-key resolution, not full process wall
+time. Shutdown restores the terminal after draining active execution.
 
 ### 5.3 `flare inspect`
 

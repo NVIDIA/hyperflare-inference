@@ -14,7 +14,7 @@ use super::{
     protection::FilesRef,
     protobuf,
 };
-use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
+use crate::{Result, execution::ExecutionManifest, os::ThpAdvice, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::{collections::HashSet, thread};
 
@@ -777,6 +777,16 @@ impl NativeModel {
                         .checked_add(plane.resident_bytes()? as u64)
                         .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
                 })?;
+            // Decide the shmem THP policy once for all groups so concurrent loaders
+            // cannot each spend the same free-PMD supply.
+            #[cfg(target_os = "linux")]
+            let embedding_thp = if resident_bytes == 0 {
+                ThpAdvice::Default
+            } else {
+                crate::os::shmem_thp_advice(resident_bytes as usize)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let embedding_thp = ThpAdvice::Default;
             let embedding_table_cache_bytes = options.embedding_cache_bytes(
                 !engram.is_empty(),
                 model.ranks.iter().any(|rank| rank.integrated),
@@ -882,7 +892,11 @@ impl NativeModel {
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
-                let phase = progress.phase("Prepare embedding tables", None);
+                let progress_total = (resident_bytes != 0).then_some(resident_bytes);
+                let phase = progress.phase("Prepare embedding tables", progress_total);
+                if resident_bytes != 0 {
+                    phase.advance_bytes(0);
+                }
                 let storage = options.embedding_table_storage.unwrap_or_default();
                 let group_budget = embedding_table_cache_bytes / engram.len() as u64;
                 // Open direct-I/O handles only for containers that actually carry embedding
@@ -910,26 +924,63 @@ impl NativeModel {
                     .iter()
                     .flat_map(|(index, _)| &index.tables)
                     .any(|table| table.prefetch.is_some());
+                // Shard groups are independent. Load them concurrently, then join in
+                // group order so binding order and final state remain deterministic.
                 let mut bindings = Vec::new();
-                for ((index, ranks), tokens) in engram.into_iter().zip(engram_tokens) {
-                    let first = ranks[0];
-                    let shared = crate::engram::Shared::new(
-                        index,
-                        &direct_files,
-                        ranks.len(),
-                        tokens,
-                        model.ranks[first].context as usize,
-                        devices[first],
-                        storage,
-                        group_budget,
-                        options.embedding_workers(),
-                        embedding_table_resident_scales,
-                        embedding_table_prefetch,
-                    )?;
-                    for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                        bindings.push((local, shared.clone(), delivery_rank));
+                let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
+                let direct_files = &direct_files;
+                let embedding_workers = options.embedding_workers();
+                let phase_ref = &phase;
+                thread::scope(|scope| -> Result<()> {
+                    let mut handles = Vec::with_capacity(groups.len());
+                    for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                        let first = ranks[0];
+                        let context = model.ranks[first].context as usize;
+                        let device = devices[first];
+                        handles.push(
+                            thread::Builder::new()
+                                .name(format!("flare-engram-rank-{group}"))
+                                .spawn_scoped(scope, move || {
+                                    crate::engram::Shared::new(
+                                        index,
+                                        direct_files,
+                                        ranks.len(),
+                                        tokens,
+                                        context,
+                                        device,
+                                        storage,
+                                        group_budget,
+                                        embedding_workers,
+                                        embedding_table_resident_scales,
+                                        embedding_table_prefetch,
+                                        embedding_thp,
+                                        Some(phase_ref),
+                                    )
+                                    .map(|shared| (ranks, shared))
+                                })
+                                .map_err(|error| {
+                                    invalid(format!("start Engram rank loader: {error}"))
+                                })?,
+                        );
                     }
-                }
+                    // Join every loader before propagating an error. Leaving a
+                    // panicked scoped handle unjoined makes `thread::scope` panic.
+                    let results = handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .map_err(|_| invalid("Engram rank loader panicked"))
+                        })
+                        .collect::<Vec<_>>();
+                    for result in results {
+                        let (ranks, shared) = result??;
+                        for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                            bindings.push((local, shared.clone(), delivery_rank));
+                        }
+                    }
+                    Ok(())
+                })?;
                 bindings.sort_by_key(|(local, _, _)| *local);
                 model.engram = bindings
                     .into_iter()
@@ -953,11 +1004,16 @@ impl NativeModel {
                 } else {
                     ""
                 };
+                let resident_detail = if resident_bytes == 0 {
+                    String::new()
+                } else {
+                    format!("{:.1} GiB · ", resident_bytes as f64 / (1u64 << 30) as f64)
+                };
                 phase.finish(if cache_bytes == 0 {
-                    label.to_owned()
+                    format!("{resident_detail}{label}")
                 } else {
                     format!(
-                        "{label} · {:.0} MiB row cache{prefetch_note}",
+                        "{resident_detail}{label} · {:.0} MiB row cache{prefetch_note}",
                         cache_bytes as f64 / (1u64 << 20) as f64
                     )
                 });
