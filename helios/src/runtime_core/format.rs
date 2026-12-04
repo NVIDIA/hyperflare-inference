@@ -48,7 +48,7 @@ pub(super) struct Reservation {
     pub nbytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Memory {
     #[default]
     Device,
