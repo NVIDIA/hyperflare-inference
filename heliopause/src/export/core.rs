@@ -3909,7 +3909,19 @@ mod payload_export_tests {
     fn reuse_engram_hardlinks_shared_and_partitioned_embedding_planes() -> Result<()> {
         use crate::export::{CaptureRequest, WeightPayloadGroup, WeightPayloadSources};
         use helios_core::core::cache::Root;
-        for (partitioned, bf16) in [(false, false), (true, false), (false, true), (true, true)] {
+        let cases = [
+            (false, wire::engram_table::Encoding::Nvfp4E4m3Global),
+            (true, wire::engram_table::Encoding::Nvfp4E4m3Global),
+            (false, wire::engram_table::Encoding::Bf16),
+            (true, wire::engram_table::Encoding::Bf16),
+            (false, wire::engram_table::Encoding::Fp8E4m3Global),
+            (true, wire::engram_table::Encoding::Fp8E4m3Global),
+        ];
+        for (partitioned, encoding) in cases {
+            let single_plane = matches!(
+                encoding,
+                wire::engram_table::Encoding::Bf16 | wire::engram_table::Encoding::Fp8E4m3Global
+            );
             let directory = tempfile::tempdir()?;
             let stages = directory.path().join("stages");
             fs::create_dir_all(&stages)?;
@@ -3927,49 +3939,70 @@ mod payload_export_tests {
                     ..Default::default()
                 });
             }
-            let mut table = if bf16 {
-                wire::EngramTable {
-                    layer: 0,
-                    rows: world as u64,
-                    embedding_width: 8,
-                    scale_block: 0,
-                    hash: Some(wire::EngramHash {
-                        method: wire::engram_hash::Method::Identity as i32,
+            let (mut table, plane_specs): (wire::EngramTable, &[(&str, usize)]) = match encoding {
+                wire::engram_table::Encoding::Bf16 => (
+                    wire::EngramTable {
+                        layer: 0,
+                        rows: world as u64,
+                        embedding_width: 8,
+                        scale_block: 0,
+                        hash: Some(wire::EngramHash {
+                            method: wire::engram_hash::Method::Identity as i32,
+                            ..Default::default()
+                        }),
+                        weight_buffer: "weights".into(),
+                        scale_buffer: String::new(),
+                        hash_buffer: "hashes".into(),
+                        request_buffer: "requests".into(),
+                        ready_event: "ready".into(),
+                        encoding: encoding as i32,
+                        global_scale: 0.0,
                         ..Default::default()
-                    }),
-                    weight_buffer: "weights".into(),
-                    scale_buffer: String::new(),
-                    hash_buffer: "hashes".into(),
-                    request_buffer: "requests".into(),
-                    ready_event: "ready".into(),
-                    encoding: wire::engram_table::Encoding::Bf16 as i32,
-                    global_scale: 0.0,
-                    ..Default::default()
-                }
-            } else {
-                wire::EngramTable {
-                    layer: 1,
-                    rows: world as u64,
-                    embedding_width: 160,
-                    scale_block: 16,
-                    hash: Some(wire::EngramHash {
-                        method: wire::engram_hash::Method::EosXorModulo as i32,
+                    },
+                    &[("weights", 16)],
+                ),
+                wire::engram_table::Encoding::Fp8E4m3Global => (
+                    wire::EngramTable {
+                        layer: 0,
+                        rows: world as u64,
+                        embedding_width: 16,
+                        scale_block: 0,
+                        hash: Some(wire::EngramHash {
+                            method: wire::engram_hash::Method::Identity as i32,
+                            ..Default::default()
+                        }),
+                        weight_buffer: "weights".into(),
+                        scale_buffer: String::new(),
+                        hash_buffer: "hashes".into(),
+                        request_buffer: "requests".into(),
+                        ready_event: "ready".into(),
+                        encoding: encoding as i32,
+                        global_scale: 0.25,
                         ..Default::default()
-                    }),
-                    weight_buffer: "weights".into(),
-                    scale_buffer: "scales".into(),
-                    hash_buffer: "hashes".into(),
-                    request_buffer: "requests".into(),
-                    ready_event: "ready".into(),
-                    encoding: wire::engram_table::Encoding::Nvfp4E4m3Global as i32,
-                    global_scale: 1.0,
-                    ..Default::default()
-                }
-            };
-            let plane_specs: &[(&str, usize)] = if bf16 {
-                &[("weights", 16)]
-            } else {
-                &[("weights", 80), ("scales", 10)]
+                    },
+                    &[("weights", 16)],
+                ),
+                _ => (
+                    wire::EngramTable {
+                        layer: 1,
+                        rows: world as u64,
+                        embedding_width: 160,
+                        scale_block: 16,
+                        hash: Some(wire::EngramHash {
+                            method: wire::engram_hash::Method::EosXorModulo as i32,
+                            ..Default::default()
+                        }),
+                        weight_buffer: "weights".into(),
+                        scale_buffer: "scales".into(),
+                        hash_buffer: "hashes".into(),
+                        request_buffer: "requests".into(),
+                        ready_event: "ready".into(),
+                        encoding: encoding as i32,
+                        global_scale: 1.0,
+                        ..Default::default()
+                    },
+                    &[("weights", 80), ("scales", 10)],
+                ),
             };
             let mut cursor = 12288;
             for shard in 0..world {
@@ -4007,8 +4040,8 @@ mod payload_export_tests {
             }
             rank.index.engram = Some(wire::Engram {
                 token_map: vec![],
-                pad_token_id: if bf16 { 0 } else { 1 },
-                compressed_vocabulary: if bf16 { world } else { 100 },
+                pad_token_id: if single_plane { 0 } else { 1 },
+                compressed_vocabulary: if single_plane { world } else { 100 },
                 tables: vec![table],
             });
             let mut ranks = vec![rank.clone()];
@@ -4060,7 +4093,7 @@ mod payload_export_tests {
                 .unwrap()
                 .engram(&request, &rank, &data)?;
             assert_eq!(reused.tables[0].weight_buffer, "rebound_weights");
-            if bf16 {
+            if single_plane {
                 assert!(reused.tables[0].scales.is_none());
                 assert!(reused.tables[0].shards.iter().all(|s| s.scales.is_none()));
             }
@@ -4412,6 +4445,9 @@ mod payload_export_tests {
         let bf16_shared_weights = vec![0x77; 32];
         let bf16_shard0_weights = vec![0x88; 16];
         let bf16_shard1_weights = vec![0x99; 16];
+        let fp8_shared_weights = vec![0xaa; 16];
+        let fp8_shard0_weights = vec![0xbb; 8];
+        let fp8_shard1_weights = vec![0xcc; 8];
         for (name, bytes) in [
             ("shared-w.bin", &shared_weights),
             ("shared-s.bin", &shared_scales),
@@ -4422,6 +4458,9 @@ mod payload_export_tests {
             ("bf16-shared-w.bin", &bf16_shared_weights),
             ("bf16-shard0-w.bin", &bf16_shard0_weights),
             ("bf16-shard1-w.bin", &bf16_shard1_weights),
+            ("fp8-shared-w.bin", &fp8_shared_weights),
+            ("fp8-shard0-w.bin", &fp8_shard0_weights),
+            ("fp8-shard1-w.bin", &fp8_shard1_weights),
         ] {
             fs::write(sources.join(name), bytes).unwrap();
         }
@@ -4553,6 +4592,43 @@ mod payload_export_tests {
                     ],
                     ..Default::default()
                 },
+                wire::EngramTable {
+                    layer: 5,
+                    rows: 2,
+                    embedding_width: 8,
+                    global_scale: 0.005126953125,
+                    weights: Some(wire::Span { offset: 13064, nbytes: fp8_shared_weights.len() as u64, ..Default::default() }),
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "fp8_shared_weights".into(),
+                    hash_buffer: "fp8_shared_hashes".into(),
+                    ready_event: "fp8_shared_ready".into(),
+                    encoding: wire::engram_table::Encoding::Fp8E4m3Global as i32,
+                    request_buffer: "fp8_shared_requests".into(),
+                    ..Default::default()
+                },
+                wire::EngramTable {
+                    layer: 6,
+                    rows: 2,
+                    embedding_width: 8,
+                    global_scale: 0.005126953125,
+                    hash: Some(wire::EngramHash { method: wire::engram_hash::Method::XorModulo as i32, ..Default::default() }),
+                    weight_buffer: "fp8_part_weights".into(),
+                    hash_buffer: "fp8_part_hashes".into(),
+                    ready_event: "fp8_part_ready".into(),
+                    encoding: wire::engram_table::Encoding::Fp8E4m3Global as i32,
+                    request_buffer: "fp8_part_requests".into(),
+                    shards: vec![
+                        wire::EngramTableShard {
+                            rank: 0, first_row: 0, rows: 1, scales: None,
+                            weights: Some(wire::Span { offset: 13080, nbytes: fp8_shard0_weights.len() as u64, ..Default::default() }),
+                        },
+                        wire::EngramTableShard {
+                            rank: 1, first_row: 1, rows: 1, scales: None,
+                            weights: Some(wire::Span { offset: 13088, nbytes: fp8_shard1_weights.len() as u64, ..Default::default() }),
+                        },
+                    ],
+                    ..Default::default()
+                },
             ],
         });
         for (offset, name, nbytes) in [
@@ -4565,6 +4641,9 @@ mod payload_export_tests {
             (13000, "bf16-shared-w.bin", bf16_shared_weights.len()),
             (13032, "bf16-shard0-w.bin", bf16_shard0_weights.len()),
             (13048, "bf16-shard1-w.bin", bf16_shard1_weights.len()),
+            (13064, "fp8-shared-w.bin", fp8_shared_weights.len()),
+            (13080, "fp8-shard0-w.bin", fp8_shard0_weights.len()),
+            (13088, "fp8-shard1-w.bin", fp8_shard1_weights.len()),
         ] {
             rank.payload.push(FilePart {
                 offset,
@@ -4589,18 +4668,18 @@ mod payload_export_tests {
             &mut leases,
         )
         .unwrap();
-        assert_eq!(installed.len(), 9);
+        assert_eq!(installed.len(), 12);
         assert_eq!(fs::read_dir(&assembly).unwrap().count(), 0);
         for payload in &installed {
             assert_eq!(payload.source.digest().unwrap(), payload.id);
         }
-        for bad_idx in [2usize, 3usize] {
+        for bad_idx in [2usize, 3usize, 4usize, 5usize] {
             let mut bad_engram = rank.index.engram.clone().unwrap();
-            if bad_idx == 2 {
-                bad_engram.tables[2].scales = bad_engram.tables[2].weights.clone();
+            if bad_idx % 2 == 0 {
+                bad_engram.tables[bad_idx].scales = bad_engram.tables[bad_idx].weights.clone();
             } else {
-                bad_engram.tables[3].shards[0].scales =
-                    bad_engram.tables[3].shards[0].weights.clone();
+                bad_engram.tables[bad_idx].shards[0].scales =
+                    bad_engram.tables[bad_idx].shards[0].weights.clone();
             }
             assert!(core_engram(&bad_engram, &rank.payload, &assembly, "gb202-tp2-bad", &mut Vec::new(), None, &mut BTreeMap::new()).is_err());
         }
@@ -4616,7 +4695,7 @@ mod payload_export_tests {
         let deployment = pwire::DeploymentBody::decode(envelope.deployments[0].body.as_slice())
             .unwrap();
         let engram = deployment.engram.unwrap();
-        assert_eq!(engram.tables.len(), 4);
+        assert_eq!(engram.tables.len(), 6);
         let shared = &engram.tables[0];
         assert!(shared.weights.is_some() && shared.scales.is_some());
         assert!(shared.shards.is_empty());
@@ -4638,6 +4717,15 @@ mod payload_export_tests {
         assert!(bf16_part.weights.is_none() && bf16_part.scales.is_none());
         assert_eq!(bf16_part.shards.len(), 2);
         assert!(bf16_part.shards.iter().all(|s| s.scales.is_none()));
+        let fp8_shared = &engram.tables[4];
+        assert!(fp8_shared.weights.is_some() && fp8_shared.scales.is_none());
+        assert!(fp8_shared.shards.is_empty());
+        assert_eq!(fp8_shared.global_scale, 0.005126953125);
+        let fp8_part = &engram.tables[5];
+        assert!(fp8_part.weights.is_none() && fp8_part.scales.is_none());
+        assert_eq!(fp8_part.shards.len(), 2);
+        assert!(fp8_part.shards.iter().all(|s| s.scales.is_none()));
+        assert_eq!(fp8_part.global_scale, 0.005126953125);
 
         let read_use = |use_: &pwire::PayloadUse| -> Vec<u8> {
             assert_eq!(use_.role, pwire::PayloadRole::Weights as i32);
@@ -4698,6 +4786,18 @@ mod payload_export_tests {
         assert_eq!(
             read_use(bf16_part.shards[1].weights.as_ref().unwrap()),
             bf16_shard1_weights
+        );
+        assert_eq!(
+            read_use(fp8_shared.weights.as_ref().unwrap()),
+            fp8_shared_weights
+        );
+        assert_eq!(
+            read_use(fp8_part.shards[0].weights.as_ref().unwrap()),
+            fp8_shard0_weights
+        );
+        assert_eq!(
+            read_use(fp8_part.shards[1].weights.as_ref().unwrap()),
+            fp8_shard1_weights
         );
         let _ = fs::remove_dir_all(&base);
     }
