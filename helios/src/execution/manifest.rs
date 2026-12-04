@@ -854,13 +854,31 @@ impl ExecutionManifest {
         for graph in &self.graphs {
             if graph.kind == GraphKind::Speculative {
                 if graph.packed_token_capacity < graph.batch_capacity
-                    || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)
+                    || graph.packed_token_capacity
+                        > graph.batch_capacity.saturating_mul(graph.token_capacity)
                     || graph.draft_tokens > self.completion_token_capacity - 1
-                    || (graph.token_capacity == 1 && graph.draft_tokens != 0) {
+                    || (graph.token_capacity == 1 && graph.draft_tokens != 0)
+                {
                     return Err("speculative B/D/W/P geometry is invalid".into());
                 }
+            } else if matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && graph.batch_capacity >= 2
+            {
+                if graph.draft_tokens != 0
+                    || graph.packed_token_capacity < graph.batch_capacity
+                    || graph.packed_token_capacity
+                        > graph.batch_capacity.saturating_mul(graph.token_capacity)
+                    || graph.packed_token_capacity < 64
+                    || !graph.packed_token_capacity.is_multiple_of(64)
+                    || graph.packed_token_capacity > i32::MAX as usize
+                {
+                    return Err("packed prefill B/W/P geometry is invalid".into());
+                }
             } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
-                return Err("draft depth and target rows require a speculative operation".into());
+                return Err(
+                    "draft depth and target rows require a speculative or packed prefill operation"
+                        .into(),
+                );
             }
             if graph.confidence_width > 0 {
                 let confidence = self.buffer("proposal_confidence")?;
@@ -897,7 +915,18 @@ impl ExecutionManifest {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && (1..=self.completion_token_capacity).contains(&graph.token_capacity)
                 }
-                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    if graph.batch_capacity == 1 {
+                        [1, 16].contains(&graph.token_capacity)
+                            || (graph.token_capacity >= 64
+                                && graph.token_capacity.is_multiple_of(64))
+                    } else {
+                        (2..=self.request_capacity()).contains(&graph.batch_capacity)
+                            && graph.token_capacity > 0
+                            && graph.token_capacity <= graph.packed_token_capacity
+                    }
+                }
+                GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
                         && ([1, 16].contains(&graph.token_capacity)
                             || (graph.token_capacity >= 64

@@ -75,9 +75,24 @@ class GraphSignature:
                 raise ValueError("draft depth requires a speculation-enabled graph")
         elif self.prefill_capacity:
             raise ValueError("only mixed graphs declare a separate prefill capacity")
-        if (type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0
-                or (self.packed_token_capacity and (self.kind != "speculative"
-                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity))):
+        if type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0:
+            raise ValueError("packed token capacity must be a nonnegative integer")
+        if self.kind in ("prefill", "terminal_prefill") and self.batch_capacity >= 2:
+            if (not 2 <= self.batch_capacity <= MAX_CONCURRENCY
+                    or self.packed_token_capacity < 64
+                    or self.packed_token_capacity % 64
+                    or self.packed_token_capacity >= 1 << 31
+                    or self.token_capacity > self.packed_token_capacity
+                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
+                raise ValueError(
+                    "packed prefill graphs require aligned total token capacity within the batch and per-request bounds"
+                )
+            if any(name in self.inputs for name in (
+                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
+                raise ValueError("packed prefill graphs do not support vision inputs")
+        elif self.packed_token_capacity and (
+                self.kind != "speculative"
+                or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
             raise ValueError("packed verification capacity must fit the batch and per-request prefix bounds")
         if self.kind == "speculative":
             if "speculative_prefix_limits" in self.inputs and (

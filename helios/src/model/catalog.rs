@@ -263,8 +263,26 @@ pub fn select_shape_with_drafts(
                         speculative_shape(config, batch, tokens)
                     }
             }
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                if batch == 1 {
+                    packed == 0
+                        && tokens > 0
+                        && tokens <= config.limits.prefill_chunk_size
+                        && tokens.is_multiple_of(64)
+                } else {
+                    batch >= 2
+                        && tokens > 0
+                        && tokens <= packed
+                        && packed >= batch
+                        && packed <= batch.saturating_mul(tokens)
+                        && packed >= 64
+                        && packed <= config.limits.prefill_chunk_size
+                        && packed.is_multiple_of(64)
+                }
+            }
+            GraphKind::ScoredPrefill => {
                 batch == 1
+                    && packed == 0
                     && tokens > 0
                     && tokens <= config.limits.prefill_chunk_size
                     && tokens.is_multiple_of(64)

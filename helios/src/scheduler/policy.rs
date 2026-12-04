@@ -201,7 +201,7 @@ impl RequestScheduler {
             return short == long;
         }
         if smaller.kind.is_prefill() {
-            return smaller.work == larger.work;
+            return smaller.work == larger.work && smaller.host_lengths == larger.host_lengths;
         }
         if smaller.capacity == larger.capacity && smaller.prefill_capacity == larger.prefill_capacity {
             return true;
@@ -1502,6 +1502,133 @@ impl RequestScheduler {
         for &(batch, width, prefill) in &self.mixed_catalog {
             consider(GraphKind::Mixed, batch, width, prefill);
         }
+        drop(consider);
+        for &(following, batch, width, packed) in &self.packed_prefill_catalog {
+            let Some(ns) = self.costs.packed_prefill_duration(following, batch, width, packed) else {
+                continue;
+            };
+            let horizon = if ns == 0 || duration_ns == 0 {
+                0
+            } else {
+                ns.saturating_add(duration_ns)
+            };
+            let non_terminal = self.is_non_terminal_prefill_step(following, batch, width, packed);
+            let mut offers = [(0usize, 0usize, 0.0f64, false); REQUEST_LANES];
+            let mut n = 0usize;
+            for (slot, entry) in self.slots.iter().enumerate() {
+                let Some(request) = entry.request.as_ref() else {
+                    continue;
+                };
+                if !self.is_text_only_prefill_request(request) {
+                    continue;
+                }
+                let offered = mask & (1 << slot) != 0;
+                let promoted = offered
+                    && !terminal_cleanup(request)
+                    && self.following_kind(request, kind) == Some(GraphKind::Prefill);
+                let ready = !offered
+                    && self.eligible(request)
+                    && self.request_kind(request) == Some(GraphKind::Prefill);
+                if !promoted && !ready {
+                    continue;
+                }
+                let (cut, terminal_only) =
+                    self.prefill_slot_state(&mut prefill_plans[slot], request, age_price);
+                let work = self.prefill_work_through(request, width, cut);
+                if work == 0
+                    || !self.packed_prefill_lane_compatible(
+                        request,
+                        following,
+                        non_terminal,
+                        terminal_only,
+                        work,
+                        cut,
+                    )
+                {
+                    continue;
+                }
+                let val = self.lane_value_for_tokens(request, following, work, horizon, values[slot]);
+                offers[n] = (slot, work, val, promoted);
+                n += 1;
+            }
+            if n < 2 {
+                continue;
+            }
+            let total_ms = horizon as f64 / 1e6;
+            let first_ms = duration_ns as f64 / 1e6;
+            for by_density in [false, true] {
+                let mut order = [0usize; REQUEST_LANES];
+                for (i, item) in order[..n].iter_mut().enumerate() {
+                    *item = i;
+                }
+                order[..n].sort_unstable_by(|&a, &b| {
+                    let (sa, wa, va, _) = offers[a];
+                    let (sb, wb, vb, _) = offers[b];
+                    let primary = if by_density {
+                        (vb / wb as f64).total_cmp(&(va / wa as f64))
+                    } else {
+                        vb.total_cmp(&va)
+                    };
+                    primary.then_with(|| vb.total_cmp(&va)).then_with(|| sa.cmp(&sb))
+                });
+                let mut selected_promoted = 0u64;
+                let mut promoted_count = 0usize;
+                let mut lane_count = 0usize;
+                let mut used_tokens = 0usize;
+                let mut value = 0.0f64;
+                for &idx in &order[..n] {
+                    if lane_count == batch {
+                        break;
+                    }
+                    let (slot, work, val, promoted) = offers[idx];
+                    if used_tokens + work > packed {
+                        continue;
+                    }
+                    if promoted && promoted_count == capacity {
+                        continue;
+                    }
+                    used_tokens += work;
+                    lane_count += 1;
+                    value += val;
+                    if promoted {
+                        selected_promoted |= 1u64 << slot;
+                        promoted_count += 1;
+                    }
+                }
+                if lane_count < 2 || promoted_count == 0 {
+                    continue;
+                }
+                let mut selected = selected_promoted;
+                if promoted_count < capacity {
+                    let mut finishing = [(0usize, 0.0); REQUEST_LANES];
+                    let mut f = 0;
+                    for (other_slot, other_entry) in self.slots.iter().enumerate() {
+                        if mask & (1 << other_slot) == 0 || selected & (1 << other_slot) != 0 {
+                            continue;
+                        }
+                        if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
+                            finishing[f] =
+                                (other_slot, values[other_slot].finish(first_ms, total_ms));
+                            f += 1;
+                        }
+                    }
+                    if f > 0 {
+                        let extra =
+                            best_cohort::<REQUEST_LANES>(&finishing[..f], capacity - promoted_count);
+                        selected |= extra;
+                        value += finishing[..f]
+                            .iter()
+                            .filter(|(s, _)| extra & (1 << s) != 0)
+                            .map(|(_, v)| *v)
+                            .sum::<f64>();
+                    }
+                }
+                let rate = ValueRate::new(horizon, value, age_price);
+                if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                    best = Some((fill(selected), rate));
+                }
+            }
+        }
         let mut terminal = [(0, 0.0); REQUEST_LANES];
         let mut count = 0;
         for slot in
@@ -1705,6 +1832,170 @@ impl RequestScheduler {
         });
     }
 
+    fn is_text_only_prefill_request(&self, r: &LiveRequest) -> bool {
+        !r.prompt_logprobs
+            && r.image_slot.is_none()
+            && r.vision_patches.is_empty()
+            && r.conditioned_windows.is_empty()
+    }
+
+    fn packed_prefill_lane_compatible(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        non_terminal: bool,
+        terminal_only: bool,
+        work: usize,
+        cut: Option<usize>,
+    ) -> bool {
+        if kind == GraphKind::TerminalPrefill {
+            return true;
+        }
+        if r.deferred_prefill {
+            return false;
+        }
+        if !non_terminal {
+            return true;
+        }
+        if terminal_only {
+            return false;
+        }
+        let start = Self::prefill_cursor(r);
+        let next_stop = cut
+            .unwrap_or(r.prompt_tokens)
+            .min(r.prefill_limit())
+            .min(r.prompt_tokens);
+        let end = start.saturating_add(work);
+        let window = self.terminal_prefill_window();
+        !(end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window))
+    }
+
+    fn packed_prefill_candidates(
+        &self,
+        output: &mut Vec<Candidate>,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+    ) {
+        if self.packed_prefill_catalog.is_empty() {
+            return;
+        }
+        for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
+            let Some(duration_ns) = self.costs.packed_prefill_duration(kind, batch, width, packed)
+            else {
+                continue;
+            };
+            let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
+            let mut offers = [(0usize, 0usize, 0.0f64); REQUEST_LANES];
+            let mut count = 0usize;
+            for (slot, entry) in self.slots.iter().enumerate() {
+                let Some(r) = entry
+                    .request
+                    .as_ref()
+                    .filter(|r| {
+                        self.eligible(r)
+                            && self.request_kind(r) == Some(GraphKind::Prefill)
+                            && self.is_text_only_prefill_request(r)
+                    })
+                else {
+                    continue;
+                };
+                let (cut, terminal_only) =
+                    self.prefill_slot_state(&mut prefill_plans[slot], r, age_price);
+                let work = self.prefill_work_through(r, width, cut);
+                if work == 0
+                    || !self.packed_prefill_lane_compatible(
+                        r,
+                        kind,
+                        non_terminal,
+                        terminal_only,
+                        work,
+                        cut,
+                    )
+                {
+                    continue;
+                }
+                let val = self.lane_value_for_tokens(r, kind, work, duration_ns, values[slot]);
+                offers[count] = (slot, work, val);
+                count += 1;
+            }
+            if count < 2 {
+                continue;
+            }
+            let mut best: Option<(u64, [usize; REQUEST_LANES], usize, usize, f64)> = None;
+            for by_density in [false, true] {
+                let mut order = [0usize; REQUEST_LANES];
+                for (i, item) in order[..count].iter_mut().enumerate() {
+                    *item = i;
+                }
+                order[..count].sort_unstable_by(|&a, &b| {
+                    let (sa, wa, va) = offers[a];
+                    let (sb, wb, vb) = offers[b];
+                    let primary = if by_density {
+                        (vb / wb as f64).total_cmp(&(va / wa as f64))
+                    } else {
+                        vb.total_cmp(&va)
+                    };
+                    primary
+                        .then_with(|| vb.total_cmp(&va))
+                        .then_with(|| wa.cmp(&wb))
+                        .then_with(|| sa.cmp(&sb))
+                });
+                let mut mask = 0u64;
+                let mut lengths = [0usize; REQUEST_LANES];
+                let mut selected = 0usize;
+                let mut total_work = 0usize;
+                let mut total_value = 0.0f64;
+                for &idx in &order[..count] {
+                    if selected == batch {
+                        break;
+                    }
+                    let (slot, work, val) = offers[idx];
+                    if total_work + work > packed {
+                        continue;
+                    }
+                    mask |= 1u64 << slot;
+                    lengths[slot] = work;
+                    selected += 1;
+                    total_work += work;
+                    total_value += val;
+                }
+                if selected < 2 {
+                    continue;
+                }
+                let better = best.is_none_or(|(bmask, _, bsel, bwork, bval)| {
+                    total_value
+                        .total_cmp(&bval)
+                        .then_with(|| selected.cmp(&bsel))
+                        .then_with(|| total_work.cmp(&bwork))
+                        .then_with(|| bmask.cmp(&mask))
+                        .is_gt()
+                });
+                if better {
+                    best = Some((mask, lengths, selected, total_work, total_value));
+                }
+            }
+            let Some((mask, lengths, _, total_work, total_value)) = best else {
+                continue;
+            };
+            output.push(Candidate {
+                host_lengths: Some(lengths),
+                draft_tokens: 0,
+                packed_token_capacity: packed,
+                kind,
+                mask,
+                batch,
+                capacity: width,
+                prefill_capacity: 0,
+                prefill_slot: None,
+                work: total_work,
+                duration_ns,
+                rate: ValueRate::new(duration_ns, total_value, age_price),
+                feedback: !kind.pipelines(),
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_candidate(
         &self,
@@ -1788,6 +2079,7 @@ impl RequestScheduler {
         self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
         let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        self.packed_prefill_candidates(output, values, age_price, &mut prefill_plans);
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -2089,17 +2381,49 @@ impl RequestScheduler {
                         return false;
                     }
                     if candidate.kind == GraphKind::Prefill {
-                        let slot = bits(candidate.mask).next().unwrap();
-                        let request = self.slots[slot].request.as_ref().unwrap();
-                        let cut = self.checkpoint_cut(request);
-                        let work = self.prefill_work_through(request, candidate.capacity, cut);
-                        if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
-                            != GraphKind::Prefill
-                            || self.prefill_requires_terminal_completion_for_age(
-                                request, cut, age_price,
-                            )
-                        {
-                            return false;
+                        if candidate.batch == 1 {
+                            let slot = bits(candidate.mask).next().unwrap();
+                            let request = self.slots[slot].request.as_ref().unwrap();
+                            let cut = self.checkpoint_cut(request);
+                            let work = self.prefill_work_through(request, candidate.capacity, cut);
+                            if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
+                                != GraphKind::Prefill
+                                || self.prefill_requires_terminal_completion_for_age(
+                                    request, cut, age_price,
+                                )
+                            {
+                                return false;
+                            }
+                        } else {
+                            let non_terminal = self.is_non_terminal_prefill_step(
+                                candidate.kind,
+                                candidate.batch,
+                                candidate.capacity,
+                                candidate.packed_token_capacity,
+                            );
+                            for slot in bits(candidate.mask) {
+                                let request = self.slots[slot].request.as_ref().unwrap();
+                                let cut = self.checkpoint_cut(request);
+                                let terminal_only = self
+                                    .prefill_requires_terminal_completion_for_age(
+                                        request, cut, age_price,
+                                    );
+                                let work = candidate
+                                    .host_lengths
+                                    .map_or(0, |lengths| lengths[slot]);
+                                if work == 0
+                                    || !self.packed_prefill_lane_compatible(
+                                        request,
+                                        candidate.kind,
+                                        non_terminal,
+                                        terminal_only,
+                                        work,
+                                        cut,
+                                    )
+                                {
+                                    return false;
+                                }
+                            }
                         }
                     }
                     true
@@ -2130,7 +2454,8 @@ impl RequestScheduler {
         log_scale: f64,
         mut origin: PlanOrigin,
     ) -> Option<ScheduledPlan> {
-        if (candidate.kind.is_prefill() || candidate.prefill_slot.is_some())
+        if ((candidate.kind.is_prefill() && candidate.batch == 1)
+            || candidate.prefill_slot.is_some())
             && matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery)
         {
             let slot = candidate.prefill_slot.unwrap_or_else(|| bits(candidate.mask).next().unwrap());
@@ -2270,7 +2595,9 @@ impl RequestScheduler {
             lanes.push(ScheduledLane {
                 request: r.handle,
                 start_position: r.scheduled_consumed,
-                tokens: if kind.is_prefill() {
+                tokens: if let Some(ref host) = lengths {
+                    host[slot]
+                } else if kind.is_prefill() {
                     let capacity = if candidate.kind == GraphKind::Mixed {
                         candidate.prefill_capacity
                     } else {
@@ -2279,9 +2606,7 @@ impl RequestScheduler {
                     let cut = self.checkpoint_cut(r);
                     self.prefill_work_through(r, capacity, cut)
                 } else {
-                    if candidate.packed_token_capacity != 0 {
-                        lengths.as_ref().unwrap()[slot]
-                    } else { self.lane_tokens(r, kind, candidate.capacity) }
+                    self.lane_tokens(r, kind, candidate.capacity)
                 },
             });
         }

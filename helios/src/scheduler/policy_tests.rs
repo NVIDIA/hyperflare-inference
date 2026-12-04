@@ -9974,3 +9974,315 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         );
     }
 }
+
+#[test]
+fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
+    use crate::execution::GraphDescriptor;
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 1024,
+        pages: 2048,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        vocabulary: 32000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 1,
+            patch_capacities: vec![64],
+        },
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: Some(1),
+    };
+    let mut graphs = vec![];
+    for batch in [1usize, 4, 8] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-{batch}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    for cap in [128usize, 256, 512, 1024] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill, GraphKind::ScoredPrefill] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-1-{cap}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    graphs.push(GraphDescriptor {
+        name: "vision-1-64".into(),
+        kind: GraphKind::Vision,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 64,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    let packed_shapes = [
+        (GraphKind::TerminalPrefill, 4, 128, 512),
+        (GraphKind::TerminalPrefill, 4, 256, 512),
+        (GraphKind::TerminalPrefill, 8, 128, 1024),
+    ];
+    for (kind, batch, width, packed) in packed_shapes {
+        graphs.push(GraphDescriptor {
+            name: format!("{kind:?}-{batch}-{width}-{packed}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+
+    let make = || {
+        let mut s = RequestScheduler::new([0; 32], limits, caps.clone()).unwrap();
+        s.prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.terminal_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.scored_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        s.measured_graph_durations(&graphs).unwrap();
+        for batch in [1, 4, 8] {
+            for kind in [
+                GraphKind::Init,
+                GraphKind::Restore,
+                GraphKind::Snapshot,
+                GraphKind::Resume,
+                GraphKind::Decode,
+            ] {
+                set_cost(&mut s, kind, batch, 1, MS);
+            }
+        }
+        set_cost(&mut s, GraphKind::Vision, 1, 64, 2 * MS);
+        for cap in [128, 256, 512, 1024] {
+            let ns = (cap as u64 / 128) * 5 * MS;
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, ns);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, ns);
+            set_cost(&mut s, GraphKind::ScoredPrefill, 1, cap, ns);
+        }
+        for &(kind, batch, width, packed) in &packed_shapes {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, 7 * MS);
+        }
+        s
+    };
+
+    // 1. Solo prompt stays on B == 1 even when packed shapes are faster per token.
+    {
+        let mut s = make();
+        let h = add(&mut s, 1, 96, 16);
+        initialize(&mut s, h);
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.batch_capacity, 1);
+        assert_eq!(plan.packed_token_capacity, 0);
+        assert_eq!(plan.lanes.len(), 1);
+    }
+
+    // 2. Concurrent burst of 4 short prompts packs into TerminalPrefill(4, 128, 512),
+    //    and Init(4) batches them first via continuation valuation.
+    {
+        let mut s = make();
+        let handles: Vec<_> = (0..4).map(|i| add(&mut s, 10 + i, 96, 16)).collect();
+        let init_plan = s.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        assert_eq!(init_plan.lanes.len(), 4);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&init_plan, f1).unwrap();
+        let r1 = completion_records(&s, &init_plan, f1, 0);
+        s.complete(f1, &r1, gpu_time(MS)).unwrap();
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 128);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 4);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 96));
+
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f2).unwrap();
+        let r2 = completion_records(&s, &plan, f2, 77);
+        let tokens = s.complete(f2, &r2, gpu_time(7 * MS)).unwrap();
+        assert_eq!(tokens.len(), 4);
+        for h in handles {
+            let req = s.request(h).unwrap();
+            assert!(
+                matches!(req.phase, RequestPhase::Decode | RequestPhase::Snapshot),
+                "unexpected phase {:?} after packed terminal prefill",
+                req.phase
+            );
+            assert_eq!(req.consumed_tokens, 96);
+        }
+    }
+
+    // 3. Mixed finishing + continuing lanes: lanes 0 (64) & 2 (96) finish while lane 1 (300)
+    //    advances to 256 in (4, 256, 512) and remains in Prefill.
+    {
+        let mut s = make();
+        let h0 = add(&mut s, 20, 64, 16);
+        let h1 = add(&mut s, 21, 300, 16);
+        let h2 = add(&mut s, 22, 96, 16);
+        for h in [h0, h1, h2] {
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 256);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 3);
+        let by_handle = |h| plan.lanes.iter().find(|l| l.request == h).unwrap().tokens;
+        assert_eq!((by_handle(h0), by_handle(h1), by_handle(h2)), (64, 256, 96));
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        let mut recs = completion_records(&s, &plan, f, 42);
+        // Lane 1 did not reach prompt_tokens (256 < 300), so no generated token.
+        recs[h1.slot as usize].generated_tokens = 0;
+        recs[h1.slot as usize].token_id = -1;
+        let tokens = s.complete(f, &recs, gpu_time(7 * MS)).unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert!(matches!(
+            s.request(h0).unwrap().phase,
+            RequestPhase::Decode | RequestPhase::Snapshot
+        ));
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(s.request(h1).unwrap().consumed_tokens, 256);
+        assert!(matches!(
+            s.request(h2).unwrap().phase,
+            RequestPhase::Decode | RequestPhase::Snapshot
+        ));
+    }
+
+    // 4. Budget constraint B*W > P: 4 prompts of 200 tokens with (4, 256, 512) must keep sum <= 512.
+    {
+        let mut s = make();
+        for i in 0..4 {
+            let h = add(&mut s, 30 + i, 200, 16);
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert!(plan.batch_capacity >= 2);
+        let sum: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+        assert!(sum <= plan.packed_token_capacity);
+        assert!(plan.lanes.iter().all(|l| l.tokens <= plan.token_capacity));
+    }
+
+    // 5. Vision and prompt_logprobs requests are excluded from B >= 2 packed prefill.
+    {
+        let mut s = make();
+        let t0 = add(&mut s, 40, 96, 16);
+        let t1 = add(&mut s, 41, 96, 16);
+        let scored = s
+            .admit(RequestSpec {
+                prompt: (1..=96).collect(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: true,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let vision = add(&mut s, 42, 96, 16);
+        for h in [t0, t1, scored, vision] {
+            initialize(&mut s, h);
+        }
+        s.request_mut(vision).unwrap().image_slot = Some(0);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.lanes.len(), 2);
+        assert!(plan.lanes.iter().all(|l| l.request == t0 || l.request == t1));
+    }
+
+    // 6. Unmeasured discovery: prune_padding drops oversized (8, 128, 1024) in favor of (4, 128, 512)
+    //    when 4 short prompts fit cleanly in (4, 128, 512).
+    {
+        let mut s = RequestScheduler::new([0; 32], limits, caps.clone()).unwrap();
+        s.prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.terminal_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        s.measured_graph_durations(&graphs).unwrap();
+        for batch in [1, 4, 8] {
+            set_cost(&mut s, GraphKind::Init, batch, 1, MS);
+            set_cost(&mut s, GraphKind::Decode, batch, 1, MS);
+        }
+        for cap in [128, 256, 512, 1024] {
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, 5 * MS);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, 5 * MS);
+        }
+        for i in 0..4 {
+            let h = add(&mut s, 60 + i, 96, 16);
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 128);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 4);
+    }
+}

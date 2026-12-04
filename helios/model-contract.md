@@ -186,6 +186,29 @@ smaller `PREFILL` graphs execute complete continuation state. When a model
 declares no `TERMINAL_PREFILL` graphs, or omits a capacity from the terminal
 catalog, Helios falls back to `PREFILL` with no contract version change.
 
+### Optional packed multi-request prefill
+
+Under contract version 3, a prepared model may additionally declare multi-request
+`PREFILL` and `TERMINAL_PREFILL` graphs with `batch_capacity` B ≥ 2 (within the
+prepared request capacity), per-request token capacity W (`1 <= W <= P`), and an
+explicit 64-aligned `packed_token_capacity` P (`max(64, B) <= P <= B × W`,
+`P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill graphs
+(`B == 1`) retain `packed_token_capacity == 0`, and `SCORED_PREFILL` remains
+`B == 1`.
+
+Packed prefill graphs are text-only: shared contract validation forbids scalar
+`IMAGE_FEATURE_SLOT` and packed `IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and
+`IMAGE_RIGHT_CONTEXT` bindings when `B >= 2`. `PACKED_TOKEN` inputs cover P
+rows. Shared packing populates per-lane `QUERY_LENGTH` and `SAMPLE_ENABLED`
+(enabling sampling independently for each lane reaching the end of its prompt),
+packs active lane prompt tokens and positions contiguously within P rows, and
+rejects image-conditioned lanes or token sums exceeding P. Helios schedules
+packed prefill through the shared value-rate policy whenever at least two
+text-only prefill requests fit a prepared `(B, W, P)` shape; single-request
+prompts, vision requests, and prompt-logprob requests remain on `B == 1` graphs.
+When a model declares no `B >= 2` prefill graphs, Helios executes single-request
+prefill with no contract version change.
+
 ### Complete speculative generation
 
 `SPECULATIVE` is one complete captured generation operation: proposal generation,

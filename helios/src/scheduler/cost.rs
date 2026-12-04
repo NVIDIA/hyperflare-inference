@@ -666,7 +666,7 @@ impl ActionCosts {
         }
         estimate.observed_at_ns = self.now_ns;
         self.refresh_packed_durations();
-        if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
+        if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
             self.refresh_prefill_context_slopes();
         }
     }
@@ -691,7 +691,7 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
-                    prefill: if key.kind.is_prefill() {
+                    prefill: if key.kind.is_prefill() && key.batch == 1 {
                         Some(PrefillCostModel::new(key.tokens))
                     } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
                         Some(PrefillCostModel::new(key.prefill))
@@ -732,6 +732,23 @@ impl ActionCosts {
 
     pub fn duration(&self, kind: GraphKind, batch: usize, tokens: usize) -> Option<u64> {
         self.shape_duration(kind, batch, tokens, 0)
+    }
+
+    pub fn packed_prefill_duration(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> Option<u64> {
+        self.duration_key(Key {
+            drafts: 0,
+            kind,
+            batch,
+            tokens: width,
+            prefill: 0,
+            packed,
+        })
     }
 
     pub fn prefill_duration(
@@ -1141,7 +1158,7 @@ impl ActionCosts {
             }
             estimate.observed_at_ns = self.now_ns;
             self.refresh_packed_durations();
-            if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
+            if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
             }
         }

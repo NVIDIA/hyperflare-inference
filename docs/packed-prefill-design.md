@@ -1,11 +1,10 @@
-# Packed Multi-Request Prefill Design Proposal
+# Packed Multi-Request Prefill
 
-> [!IMPORTANT]
-> Status: Design proposal awaiting project-owner approval before implementation.
-> Extending `GraphKind::Prefill` and `GraphKind::TerminalPrefill` beyond
-> single-request batches (`batch_capacity == 1`) modifies the prefill operation
-> contract and requires prior approval from the project owner before runtime,
-> manifest, or recipe code changes begin.
+Packed multi-request prefill extends `GraphKind::Prefill` and
+`GraphKind::TerminalPrefill` additively within `ModelContract` version 3 so
+concurrent short or warm-prefix text prompts execute together in one CUDA graph
+replay (`batch_capacity >= 2`). Single-request prefill graphs (`batch_capacity == 1`,
+`packed_token_capacity == 0`) remain unchanged.
 
 ## 1. Problem
 
@@ -35,18 +34,18 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
   single-request prefill serialization inflates p95/p99 time to first token
   (TTFT) by an estimated `3–6×` with no mathematical necessity.
 
-## 2. Single-Request Prefill Constraints
+## 2. Architecture Summary
 
-| Layer | Location | Single-Request Constraint |
+| Layer | Location | Packed Prefill Behavior |
 |---|---|---|
-| Helios catalog | `helios/src/model/catalog.rs` | `GraphKind::Prefill`, `TerminalPrefill`, and `ScoredPrefill` require `batch_capacity == 1`. |
-| Helios scheduler | `helios/src/scheduler/policy.rs`, `helios/src/scheduler/cost.rs` | Prefill graph lookup indexes only single-lane `(kind, batch_capacity = 1, token_capacity)`. |
-| Helios input packing | `helios/src/model/packing.rs` | `ValueSource::ImageFeatureSlot` requires `InputIndexing::Scalar`; packed prefill token extent reads `graph.token_capacity` rather than `graph.packed_token_capacity` when `graph.kind.is_prefill()`. |
-| Recipe batch wrapper | `hyperflare_recipes/components/paged_batch.py` | `PreparedBatch` rejects `mode == "prefill"` when `rows != 1` and validates scalar vision inputs. |
-| Speculative draft capture | `hyperflare_recipes/components/dspark.py` | `PreparedFeedbackCapture` and `PreparedContext` assume `starts.numel() == 1` when `compact_prefill=True`. |
-| DeepSeek V4.1 suffix packing | `hyperflare_recipes/recipes/deepseek41/decoder_prefill.py` | `PreparedDecoderSuffix` requires `metadata.starts.numel() == 1`. |
+| Helios manifest & catalog | `helios/src/execution/manifest.rs`, `helios/src/model/catalog.rs`, `helios/src/runtime_core/selection.rs` | Accepts `GraphKind::Prefill` and `GraphKind::TerminalPrefill` with `B >= 2`, `1 <= W_req <= P`, 64-aligned `P` (`max(64, B) <= P <= B * W_req`, `P <= prefill_chunk_size`, `draft_tokens == 0`), keeping `ScoredPrefill` and `B == 1` prefill unchanged and dropping `B >= 2` graphs when `--max-concurrency 1`. |
+| Helios input packing | `helios/src/model/packing.rs` | Rejects vision bindings (`ImageFeatureSlot`, `ImageFeatureIndex`, `ImageLeftContext`, `ImageRightContext`) on `B >= 2` prefill graphs, sizes `InputIndexing::PackedToken` inputs to `P`, enforces `lane.tokens <= W_req` and `sum(lane.tokens) <= P`, and packs per-lane `QueryLength` and `SampleEnabled`. |
+| Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, packs two or more text-only prefill lanes greedily by marginal value rate (with `Init`/`Restore` continuation valuation and padding pruning), and tracks non-terminal vs. terminal packed steps across checkpoints. |
+| Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
+| Recipe batch & draft components | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
+| DeepSeek V4.1 recipe | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds opt-in `--packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
 
-## 3. Proposed Shared Helios Contract
+## 3. Shared Helios Contract
 
 All runtime, packing, and scheduling behavior is derived strictly from declared
 graph capacities and input bindings. No per-model flags, capability booleans,
@@ -94,13 +93,13 @@ change.
 
 ### 3.3 Shared Scheduler Integration
 
-- Extend `helios/src/scheduler/cost.rs` and `helios/src/scheduler/policy.rs` to
-  index packed prefill shapes `(kind, B, W_req, P)` discovered directly from the
+- `helios/src/scheduler/cost.rs` and `helios/src/scheduler/policy.rs` index
+  packed prefill shapes `(kind, B, W_req, P)` discovered directly from the
   loaded `ExecutionManifest`.
 - When two or more admitted text-prefill requests are runnable (no unresolved
-  vision prerequisite and no prompt-logprobs requirement), construct packed
-  cohorts greedily by marginal value rate subject to `lane_work_i <= W_req` and
-  `sum(lane_work_i) <= P`.
+  vision prerequisite and no prompt-logprobs requirement), the policy constructs
+  packed cohorts greedily by marginal value rate subject to `lane_work_i <= W_req`
+  and `sum(lane_work_i) <= P`.
 - Packed prefill candidates compete on the same age-priced value-rate objective
   against solo `Prefill(1, C)`, `Decode`/`Speculative`, and `Mixed` candidates.
   Single long prompts continue selecting solo `B == 1` prefill chunks, while
@@ -110,60 +109,47 @@ change.
   preemption, and partial cancellation apply identically across every
   participating lane and every supported cache scheme.
 
-## 4. Recipe Integration Outline (DeepSeek V4.1)
+## 4. Recipe Integration (DeepSeek V4.1)
 
 - **Shared batch and draft components (`hyperflare_recipes/components/`):**
-  - Lift the `mode == "prefill" and self.rows != 1` guard in `PreparedBatch`
-    (`paged_batch.py`) for text-only packed graphs, validating per-lane
-    `0 <= lengths[i] <= W_req` and `sum(lengths) <= P`.
-  - In `PreparedFeedbackCapture` and `PreparedContext` (`dspark.py`), retain all
-    `P` rows directly when `rows > 1` and `W_req <= 128`, avoiding single-lane
-    suffix truncation since every lane fits inside the 128-token draft window.
+  - `PreparedBatch` (`paged_batch.py`) supports `mode == "prefill"` with
+    `rows >= 2` for text-only packed graphs (`validate_prefill is None`),
+    validating per-lane `0 < lengths[i] <= W_req` and `sum(lengths) <= P` and
+    committing per-row rotary offsets in `RotaryBatch`.
+  - `PreparedFeedbackCapture` and `PreparedContext` (`dspark.py`) retain all
+    `P` rows directly when `rows > 1`, preserving per-lane feedback without
+    single-lane suffix truncation.
 - **DeepSeek V4.1 (`hyperflare_recipes/recipes/deepseek41/`):**
   - `PreparedCompressor`, `PreparedCompressedMLA` (`mode="extend"`),
     `PreparedMXFP4Indexer` (`mode="prefill"`), `PreparedTableRequests`, and
-    `_commit_window` already index per-lane rows from `starts.numel()`.
+    `_commit_window` index per-lane rows from `starts.numel()`.
   - Restricting packed `TerminalPrefill` shapes to `W_req <= 256` and
     `P <= 2,048` executes all 40 layers directly without `PreparedDecoderSuffix`
-    bounded-replay approximation, preserving exact equivalence with serial solo
+    bounded-replay approximation, preserving numerical parity with serial solo
     prefill.
   - Per-layer `window_cache` allocation scales as `(B, (128 + W_req) * 528)`
     bytes (shared across layers via `layer_buffers.fork()`), requiring `2.16 MiB`
     at `B = 16, W_req = 128`.
-  - Representative compact catalog addition (6 `TerminalPrefill` shapes,
-    controlled by an explicit preparation option): `(B=4, W_req=128, P=512)`,
-    `(4, 256, 1024)`, `(8, 128, 1024)`, `(8, 256, 2048)`, `(16, 128, 1024)`,
-    and `(16, 128, 2048)`.
+  - Enabling `--packed-prefill` prepares up to six text-only `TerminalPrefill`
+    shapes filtered to the configured `max_concurrency` and `prefill_chunk_size`:
+    `(B=4, W_req=128, P=512)`, `(4, 256, 1024)`, `(8, 128, 1024)`,
+    `(8, 256, 2048)`, `(16, 128, 1024)`, and `(16, 128, 2048)` (or `(2, 128, 256)`
+    when `max_concurrency` is 2 or 3).
 
-## 5. Open Design Questions for Approval
+## 5. Compatibility and Validation
 
-1. **Operation-contract approval:** Does extending `GraphKind::Prefill` and
-   `GraphKind::TerminalPrefill` with `(B >= 2, W_req, P)` and binding-derived
-   text-only eligibility satisfy the shared Helios contract boundaries?
-2. **Contract versioning:** Should this extension bump `ModelContract` version,
-   or remain additive within `ModelContract` 3 given that `B == 1` descriptors
-   keep `packed_token_capacity == 0` and older runtimes already reject
-   `batch_capacity != 1` prefill graphs at catalog validation?
-3. **Non-terminal vs. terminal scope:** Should packed prefill support both
-   `GraphKind::Prefill` (multi-chunk) and `GraphKind::TerminalPrefill`, or
-   target `TerminalPrefill` only where short and warm-prefix bursts finish in
-   one step?
-
-## 6. Planned Validation
-
-Implementation will not be considered complete without:
-
-1. **Helios contract and packing tests:** Rejection of malformed `(B, W_req, P)`
-   geometries, rejection of vision requests on packed graphs lacking
-   `ImageFeatureSlot`, unsupported-version rejection if `ModelContract` bumps,
-   and multi-lane completion/cancellation accounting across cache schemes.
-2. **Scheduler policy tests:** Concurrent cold and warm-prefix bursts
-   (`C = 4, 8, 16`), mixed short and long prefills, active-decode contention,
-   and inactive-lane padding.
-3. **GPU numerical parity tests:** Exact equivalence between packed
-   `(B, W_req, P)` replay and `B` serial `(1, C)` replays across inactive lanes,
-   mixed per-lane lengths (`1..W_req`), odd and even starting positions under
-   `ratio = 2` KV compression, Engram commits, and DSpark context commits.
-4. **End-to-end serving benchmarks:** Exported TP4 DeepSeek V4.1 packages run
-   through `flare run` comparing solo vs. packed prefill p50/p95/p99 TTFT and
-   throughput under concurrent shared-prefix bursts.
+- **Additive `ModelContract` version 3:** Single-request prefill descriptors
+  (`B == 1`) retain `packed_token_capacity == 0`. Older runtimes reject
+  `batch_capacity != 1` prefill descriptors at catalog validation, and models
+  without `B >= 2` prefill graphs run single-request prefill unchanged.
+- **Validation coverage:**
+  - Helios manifest, catalog, selection (`--max-concurrency` filtering), input
+    packing (vision binding rejection and multi-lane `QueryLength` /
+    `SampleEnabled` / `PackedToken` layout), and scheduler policy tests
+    (concurrent bursts, solo `B == 1` preservation, mixed finishing and
+    continuing lanes, `B * W_req > P` budget packing, vision and
+    `prompt_logprobs` isolation, unmeasured discovery, and padding pruning).
+  - Ignition `GraphSignature` validation and manifest serialization tests.
+  - Recipe parameter, catalog, `PreparedBatch` / `RotaryBatch` CUDA graph
+    validation, and NVIDIA GB10 multi-lane numerical parity tests against
+    serial solo prefill.

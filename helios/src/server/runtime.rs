@@ -1110,17 +1110,55 @@ impl ModelRuntime {
                         )
                     })
                     .and_then(|()| {
-                        scheduler.scored_prefill_graphs(&executor.manifest().graphs.iter()
-                            .filter(|g| g.kind == GraphKind::ScoredPrefill).map(|g| g.token_capacity).collect::<Vec<_>>())?;
-                        scheduler.terminal_prefill_graphs(&executor.manifest().graphs.iter()
-                            .filter(|g| g.kind == GraphKind::TerminalPrefill).map(|g| g.token_capacity).collect::<Vec<_>>())?;
+                        scheduler.scored_prefill_graphs(
+                            &executor
+                                .manifest()
+                                .graphs
+                                .iter()
+                                .filter(|g| g.kind == GraphKind::ScoredPrefill && g.batch_capacity == 1)
+                                .map(|g| g.token_capacity)
+                                .collect::<Vec<_>>(),
+                        )?;
+                        scheduler.terminal_prefill_graphs(
+                            &executor
+                                .manifest()
+                                .graphs
+                                .iter()
+                                .filter(|g| g.kind == GraphKind::TerminalPrefill && g.batch_capacity == 1)
+                                .map(|g| g.token_capacity)
+                                .collect::<Vec<_>>(),
+                        )?;
                         scheduler.prefill_graphs(
                             &executor
                                 .manifest()
                                 .graphs
                                 .iter()
-                                .filter(|graph| graph.kind == crate::execution::GraphKind::Prefill)
+                                .filter(|graph| {
+                                    graph.kind == crate::execution::GraphKind::Prefill
+                                        && graph.batch_capacity == 1
+                                })
                                 .map(|graph| graph.token_capacity)
+                                .collect::<Vec<_>>(),
+                        )?;
+                        scheduler.packed_prefill_graphs(
+                            &executor
+                                .manifest()
+                                .graphs
+                                .iter()
+                                .filter(|graph| {
+                                    matches!(
+                                        graph.kind,
+                                        GraphKind::Prefill | GraphKind::TerminalPrefill
+                                    ) && graph.batch_capacity >= 2
+                                })
+                                .map(|graph| {
+                                    (
+                                        graph.kind,
+                                        graph.batch_capacity,
+                                        graph.token_capacity,
+                                        graph.packed_token_capacity,
+                                    )
+                                })
                                 .collect::<Vec<_>>(),
                         )
                     })
