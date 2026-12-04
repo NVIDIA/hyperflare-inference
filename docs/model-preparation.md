@@ -250,6 +250,14 @@ floor, 128 MiB growth reserve, and 1 GiB per worker. These allowances estimate
 compiler demand; actual peaks depend on the forward. Linux cgroup-v2 memory
 limits also constrain the available RAM used for admission.
 
+On Linux hosts running `systemd-logind` with its default `RemoveIPC=yes` setting,
+enable lingering for the non-root user running unattended or systemd-managed
+exports (`sudo loginctl enable-linger "$USER"`) or configure `RemoveIPC=no` in
+`/etc/systemd/logind.conf`. Otherwise, ending the user's last login session
+(for example, disconnecting SSH) deletes `/dev/shm/sem.mp-*` POSIX semaphores
+while `CompilePool` or `b12x` workers are active, failing export mid-run with
+`FileNotFoundError` inside `SemLock._rebuild`.
+
 On integrated GPUs, kernel tuning is divided into memory-bounded jobs. The
 terminal dashboard shows the active job number and total job count, with a
 separate live display for each job. Redirecting output records plain kernel
