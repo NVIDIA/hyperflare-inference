@@ -43,13 +43,13 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
 | Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, packs two or more text-only prefill lanes greedily by marginal value rate (with `Init`/`Restore` continuation valuation and padding pruning), and tracks non-terminal vs. terminal packed steps across checkpoints. |
 | Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
 | Recipe batch & draft components | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
-| DeepSeek V4.1 recipe | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds opt-in `--packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
+| DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes#153`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
 
 ## 3. Shared Helios Contract
 
 All runtime, packing, and scheduling behavior is derived strictly from declared
-graph capacities and input bindings. No per-model flags, capability booleans,
-or recipe allowlists are introduced.
+graph capacities and input bindings. No per-model Helios runtime flags,
+capability booleans, or recipe allowlists are introduced.
 
 ### 3.1 Graph Descriptor Geometry
 

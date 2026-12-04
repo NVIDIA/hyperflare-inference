@@ -282,15 +282,20 @@ impl LoadOptions {
                         if graph.batch_capacity == 1 {
                             graph.token_capacity > 0 && graph.packed_token_capacity == 0
                         } else {
-                            (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
-                                && graph.token_capacity > 0
-                                && graph.token_capacity <= graph.packed_token_capacity
-                                && graph.packed_token_capacity >= graph.batch_capacity
-                                && graph.packed_token_capacity
-                                    <= graph.batch_capacity.saturating_mul(graph.token_capacity)
-                                && graph.packed_token_capacity >= 64
-                                && graph.packed_token_capacity.is_multiple_of(64)
-                                && graph.packed_token_capacity <= max_chunk
+                            usize::try_from(graph.batch_capacity)
+                                .ok()
+                                .zip(usize::try_from(graph.token_capacity).ok())
+                                .zip(usize::try_from(graph.packed_token_capacity).ok())
+                                .zip(usize::try_from(max_chunk).ok())
+                                .is_some_and(|(((b, w), p), chunk)| {
+                                    crate::execution::valid_packed_prefill_geometry(
+                                        b,
+                                        w,
+                                        p,
+                                        REQUEST_LANES,
+                                        Some(chunk),
+                                    )
+                                })
                         }
                     }
                     GraphKind::ScoredPrefill | GraphKind::Vision => {

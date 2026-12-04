@@ -10285,4 +10285,20 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         assert_eq!(plan.packed_token_capacity, 512);
         assert_eq!(plan.lanes.len(), 4);
     }
+
+    // 7. Continuation cohort selection reserves a promoted lane so higher-value ready lanes
+    //    cannot crowd out promoted lanes and spuriously drop the packed continuation.
+    {
+        let offers = [
+            (0, 64, 500.0, false),
+            (1, 64, 400.0, false),
+            (2, 64, 100.0, true),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 2, 128, Some(1))
+            .expect("promoted lane must be reserved instead of crowded out by ready lanes");
+        assert_eq!(choice.promoted_count, 1);
+        assert_eq!(choice.promoted_mask, 1u64 << 2);
+        assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
+        assert_eq!(choice.selected, 2);
+    }
 }

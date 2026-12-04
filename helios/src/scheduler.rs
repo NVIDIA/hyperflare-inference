@@ -452,15 +452,13 @@ impl ScheduledStep {
         if matches!(self.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
             && self.batch_capacity >= 2
         {
-            if !(2..=REQUEST_LANES).contains(&self.batch_capacity)
-                || self.token_capacity == 0
-                || self.token_capacity > self.packed_token_capacity
-                || self.packed_token_capacity < self.batch_capacity
-                || self.packed_token_capacity
-                    > self.batch_capacity.saturating_mul(self.token_capacity)
-                || self.packed_token_capacity < 64
-                || !self.packed_token_capacity.is_multiple_of(64)
-                || self.lanes.is_empty()
+            if !crate::execution::valid_packed_prefill_geometry(
+                self.batch_capacity,
+                self.token_capacity,
+                self.packed_token_capacity,
+                REQUEST_LANES,
+                None,
+            ) || self.lanes.is_empty()
                 || self.lanes.len() > self.batch_capacity
                 || self
                     .lanes
@@ -927,14 +925,13 @@ impl RequestScheduler {
         });
         if catalog.iter().any(|&(kind, batch, width, packed)| {
             !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                || !(2..=self.limits.request_slots).contains(&batch)
-                || width == 0
-                || width > packed
-                || packed < batch
-                || packed > batch.saturating_mul(width)
-                || packed < 64
-                || packed > self.limits.prefill_chunk_size
-                || !packed.is_multiple_of(64)
+                || !crate::execution::valid_packed_prefill_geometry(
+                    batch,
+                    width,
+                    packed,
+                    self.limits.request_slots,
+                    Some(self.limits.prefill_chunk_size),
+                )
         }) || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -976,7 +973,11 @@ impl RequestScheduler {
             kind == GraphKind::Prefill
                 && self
                     .packed_prefill_catalog
-                    .contains(&(GraphKind::TerminalPrefill, batch, capacity, packed))
+                    .binary_search_by_key(
+                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),
+                        |&(k, b, w, p)| (k as u8, b, w, p),
+                    )
+                    .is_ok()
         }
     }
 
@@ -2655,22 +2656,6 @@ impl RequestScheduler {
         }
         if step.lanes.len() > step.batch_capacity {
             return Err("scheduled step exceeds batch capacity".into());
-        }
-        if step.kind.is_prefill() && step.batch_capacity >= 2 {
-            let mut total_tokens = 0usize;
-            for lane in &step.lanes {
-                if lane.tokens > step.token_capacity {
-                    return Err("packed prefill lane exceeds per-request token capacity".into());
-                }
-                total_tokens = total_tokens
-                    .checked_add(lane.tokens)
-                    .ok_or("packed prefill token sum overflow")?;
-            }
-            if step.packed_token_capacity < step.batch_capacity
-                || total_tokens > step.packed_token_capacity
-            {
-                return Err("packed prefill step exceeds packed token capacity".into());
-            }
         }
         let mut needed = Vec::new();
         for lane in &step.lanes {

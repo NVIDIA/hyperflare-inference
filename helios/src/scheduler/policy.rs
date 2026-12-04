@@ -11,6 +11,16 @@ use super::{
     *,
 };
 
+pub(super) struct PackedCohort {
+    pub(super) mask: u64,
+    pub(super) promoted_mask: u64,
+    pub(super) promoted_count: usize,
+    pub(super) lengths: [usize; REQUEST_LANES],
+    pub(super) selected: usize,
+    pub(super) total_work: usize,
+    pub(super) total_value: f64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PolicyConfig {
     pub output_token_value: f64,
@@ -1519,7 +1529,7 @@ impl RequestScheduler {
                 let Some(request) = entry.request.as_ref() else {
                     continue;
                 };
-                if !self.is_text_only_prefill_request(request) {
+                if !Self::is_text_only_prefill_request(request) {
                     continue;
                 }
                 let offered = mask & (1 << slot) != 0;
@@ -1554,79 +1564,44 @@ impl RequestScheduler {
             if n < 2 {
                 continue;
             }
+            let Some(choice) =
+                Self::select_packed_prefill_cohort(&offers[..n], batch, packed, Some(capacity))
+            else {
+                continue;
+            };
             let total_ms = horizon as f64 / 1e6;
             let first_ms = duration_ns as f64 / 1e6;
-            for by_density in [false, true] {
-                let mut order = [0usize; REQUEST_LANES];
-                for (i, item) in order[..n].iter_mut().enumerate() {
-                    *item = i;
-                }
-                order[..n].sort_unstable_by(|&a, &b| {
-                    let (sa, wa, va, _) = offers[a];
-                    let (sb, wb, vb, _) = offers[b];
-                    let primary = if by_density {
-                        (vb / wb as f64).total_cmp(&(va / wa as f64))
-                    } else {
-                        vb.total_cmp(&va)
-                    };
-                    primary.then_with(|| vb.total_cmp(&va)).then_with(|| sa.cmp(&sb))
-                });
-                let mut selected_promoted = 0u64;
-                let mut promoted_count = 0usize;
-                let mut lane_count = 0usize;
-                let mut used_tokens = 0usize;
-                let mut value = 0.0f64;
-                for &idx in &order[..n] {
-                    if lane_count == batch {
-                        break;
-                    }
-                    let (slot, work, val, promoted) = offers[idx];
-                    if used_tokens + work > packed {
+            let mut selected = choice.promoted_mask;
+            let mut value = choice.total_value;
+            if choice.promoted_count < capacity {
+                let mut finishing = [(0usize, 0.0); REQUEST_LANES];
+                let mut f = 0;
+                for (other_slot, other_entry) in self.slots.iter().enumerate() {
+                    if mask & (1 << other_slot) == 0 || selected & (1 << other_slot) != 0 {
                         continue;
                     }
-                    if promoted && promoted_count == capacity {
-                        continue;
-                    }
-                    used_tokens += work;
-                    lane_count += 1;
-                    value += val;
-                    if promoted {
-                        selected_promoted |= 1u64 << slot;
-                        promoted_count += 1;
+                    if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
+                        finishing[f] =
+                            (other_slot, values[other_slot].finish(first_ms, total_ms));
+                        f += 1;
                     }
                 }
-                if lane_count < 2 || promoted_count == 0 {
-                    continue;
+                if f > 0 {
+                    let extra = best_cohort::<REQUEST_LANES>(
+                        &finishing[..f],
+                        capacity - choice.promoted_count,
+                    );
+                    selected |= extra;
+                    value += finishing[..f]
+                        .iter()
+                        .filter(|(s, _)| extra & (1 << s) != 0)
+                        .map(|(_, v)| *v)
+                        .sum::<f64>();
                 }
-                let mut selected = selected_promoted;
-                if promoted_count < capacity {
-                    let mut finishing = [(0usize, 0.0); REQUEST_LANES];
-                    let mut f = 0;
-                    for (other_slot, other_entry) in self.slots.iter().enumerate() {
-                        if mask & (1 << other_slot) == 0 || selected & (1 << other_slot) != 0 {
-                            continue;
-                        }
-                        if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
-                            finishing[f] =
-                                (other_slot, values[other_slot].finish(first_ms, total_ms));
-                            f += 1;
-                        }
-                    }
-                    if f > 0 {
-                        let extra =
-                            best_cohort::<REQUEST_LANES>(&finishing[..f], capacity - promoted_count);
-                        selected |= extra;
-                        value += finishing[..f]
-                            .iter()
-                            .filter(|(s, _)| extra & (1 << s) != 0)
-                            .map(|(_, v)| *v)
-                            .sum::<f64>();
-                    }
-                }
-                let rate = ValueRate::new(horizon, value, age_price);
-                if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
-                    best = Some((fill(selected), rate));
-                }
+            }
+            let rate = ValueRate::new(horizon, value, age_price);
+            if best.is_none_or(|(_, old)| rate.compare(old).is_gt()) {
+                best = Some((fill(selected), rate));
             }
         }
         let mut terminal = [(0, 0.0); REQUEST_LANES];
@@ -1832,11 +1807,124 @@ impl RequestScheduler {
         });
     }
 
-    fn is_text_only_prefill_request(&self, r: &LiveRequest) -> bool {
+    fn is_text_only_prefill_request(r: &LiveRequest) -> bool {
         !r.prompt_logprobs
             && r.image_slot.is_none()
             && r.vision_patches.is_empty()
             && r.conditioned_windows.is_empty()
+    }
+
+    /// Select the highest-value packed prefill cohort of `2..=batch` lanes whose aggregate token
+    /// work fits within `packed`. When `promoted_limit` is `Some(cap)`, at least one promoted lane
+    /// (and at most `cap` promoted lanes) is reserved before ready lanes can fill the remaining
+    /// slots, matching two-stage continuation semantics.
+    pub(super) fn select_packed_prefill_cohort(
+        offers: &[(usize, usize, f64, bool)],
+        batch: usize,
+        packed: usize,
+        promoted_limit: Option<usize>,
+    ) -> Option<PackedCohort> {
+        let count = offers.len();
+        if count < 2 || promoted_limit == Some(0) {
+            return None;
+        }
+        let mut best: Option<PackedCohort> = None;
+        for by_density in [false, true] {
+            let mut order = [0usize; REQUEST_LANES];
+            for (i, item) in order[..count].iter_mut().enumerate() {
+                *item = i;
+            }
+            order[..count].sort_unstable_by(|&a, &b| {
+                let (sa, wa, va, _) = offers[a];
+                let (sb, wb, vb, _) = offers[b];
+                let primary = if by_density {
+                    (vb / wb as f64)
+                        .total_cmp(&(va / wa as f64))
+                        .then_with(|| vb.total_cmp(&va))
+                } else {
+                    vb.total_cmp(&va)
+                };
+                primary.then_with(|| wa.cmp(&wb)).then_with(|| sa.cmp(&sb))
+            });
+            let mut mask = 0u64;
+            let mut promoted_mask = 0u64;
+            let mut promoted_count = 0usize;
+            let mut lengths = [0usize; REQUEST_LANES];
+            let mut selected = 0usize;
+            let mut total_work = 0usize;
+            let mut total_value = 0.0f64;
+
+            // In continuation valuation, seed the best fitting promoted lane first so ready lanes
+            // cannot crowd out all promoted lanes and spuriously reject a valid cohort.
+            let mut seeded: Option<usize> = None;
+            if promoted_limit.is_some() {
+                if let Some(&idx) = order[..count]
+                    .iter()
+                    .find(|&&i| offers[i].3 && offers[i].1 <= packed)
+                {
+                    let (slot, work, val, _) = offers[idx];
+                    mask |= 1u64 << slot;
+                    promoted_mask |= 1u64 << slot;
+                    promoted_count = 1;
+                    lengths[slot] = work;
+                    selected = 1;
+                    total_work = work;
+                    total_value = val;
+                    seeded = Some(idx);
+                } else {
+                    continue;
+                }
+            }
+            for &idx in &order[..count] {
+                if selected == batch {
+                    break;
+                }
+                if seeded == Some(idx) {
+                    continue;
+                }
+                let (slot, work, val, promoted) = offers[idx];
+                if total_work + work > packed {
+                    continue;
+                }
+                if promoted && promoted_limit.is_some_and(|cap| promoted_count == cap) {
+                    continue;
+                }
+                mask |= 1u64 << slot;
+                lengths[slot] = work;
+                selected += 1;
+                total_work += work;
+                total_value += val;
+                if promoted {
+                    promoted_mask |= 1u64 << slot;
+                    promoted_count += 1;
+                }
+            }
+            if selected < 2 {
+                continue;
+            }
+            let candidate = PackedCohort {
+                mask,
+                promoted_mask,
+                promoted_count,
+                lengths,
+                selected,
+                total_work,
+                total_value,
+            };
+            let better = best.as_ref().is_none_or(|prev| {
+                candidate
+                    .total_value
+                    .total_cmp(&prev.total_value)
+                    .then_with(|| candidate.selected.cmp(&prev.selected))
+                    .then_with(|| candidate.total_work.cmp(&prev.total_work))
+                    .then_with(|| prev.mask.cmp(&candidate.mask))
+                    .is_gt()
+            });
+            if better {
+                best = Some(candidate);
+            }
+        }
+        best
     }
 
     fn packed_prefill_lane_compatible(
@@ -1877,16 +1965,13 @@ impl RequestScheduler {
         age_price: f64,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
     ) {
-        if self.packed_prefill_catalog.is_empty() {
-            return;
-        }
         for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
             let Some(duration_ns) = self.costs.packed_prefill_duration(kind, batch, width, packed)
             else {
                 continue;
             };
             let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
-            let mut offers = [(0usize, 0usize, 0.0f64); REQUEST_LANES];
+            let mut offers = [(0usize, 0usize, 0.0f64, false); REQUEST_LANES];
             let mut count = 0usize;
             for (slot, entry) in self.slots.iter().enumerate() {
                 let Some(r) = entry
@@ -1895,7 +1980,7 @@ impl RequestScheduler {
                     .filter(|r| {
                         self.eligible(r)
                             && self.request_kind(r) == Some(GraphKind::Prefill)
-                            && self.is_text_only_prefill_request(r)
+                            && Self::is_text_only_prefill_request(r)
                     })
                 else {
                     continue;
@@ -1916,81 +2001,27 @@ impl RequestScheduler {
                     continue;
                 }
                 let val = self.lane_value_for_tokens(r, kind, work, duration_ns, values[slot]);
-                offers[count] = (slot, work, val);
+                offers[count] = (slot, work, val, false);
                 count += 1;
             }
-            if count < 2 {
-                continue;
-            }
-            let mut best: Option<(u64, [usize; REQUEST_LANES], usize, usize, f64)> = None;
-            for by_density in [false, true] {
-                let mut order = [0usize; REQUEST_LANES];
-                for (i, item) in order[..count].iter_mut().enumerate() {
-                    *item = i;
-                }
-                order[..count].sort_unstable_by(|&a, &b| {
-                    let (sa, wa, va) = offers[a];
-                    let (sb, wb, vb) = offers[b];
-                    let primary = if by_density {
-                        (vb / wb as f64).total_cmp(&(va / wa as f64))
-                    } else {
-                        vb.total_cmp(&va)
-                    };
-                    primary
-                        .then_with(|| vb.total_cmp(&va))
-                        .then_with(|| wa.cmp(&wb))
-                        .then_with(|| sa.cmp(&sb))
-                });
-                let mut mask = 0u64;
-                let mut lengths = [0usize; REQUEST_LANES];
-                let mut selected = 0usize;
-                let mut total_work = 0usize;
-                let mut total_value = 0.0f64;
-                for &idx in &order[..count] {
-                    if selected == batch {
-                        break;
-                    }
-                    let (slot, work, val) = offers[idx];
-                    if total_work + work > packed {
-                        continue;
-                    }
-                    mask |= 1u64 << slot;
-                    lengths[slot] = work;
-                    selected += 1;
-                    total_work += work;
-                    total_value += val;
-                }
-                if selected < 2 {
-                    continue;
-                }
-                let better = best.is_none_or(|(bmask, _, bsel, bwork, bval)| {
-                    total_value
-                        .total_cmp(&bval)
-                        .then_with(|| selected.cmp(&bsel))
-                        .then_with(|| total_work.cmp(&bwork))
-                        .then_with(|| bmask.cmp(&mask))
-                        .is_gt()
-                });
-                if better {
-                    best = Some((mask, lengths, selected, total_work, total_value));
-                }
-            }
-            let Some((mask, lengths, _, total_work, total_value)) = best else {
+            let Some(choice) =
+                Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
+            else {
                 continue;
             };
             output.push(Candidate {
-                host_lengths: Some(lengths),
+                host_lengths: Some(choice.lengths),
                 draft_tokens: 0,
                 packed_token_capacity: packed,
                 kind,
-                mask,
+                mask: choice.mask,
                 batch,
                 capacity: width,
                 prefill_capacity: 0,
                 prefill_slot: None,
-                work: total_work,
+                work: choice.total_work,
                 duration_ns,
-                rate: ValueRate::new(duration_ns, total_value, age_price),
+                rate: ValueRate::new(duration_ns, choice.total_value, age_price),
                 feedback: !kind.pipelines(),
             });
         }

@@ -270,14 +270,13 @@ pub fn select_shape_with_drafts(
                         && tokens <= config.limits.prefill_chunk_size
                         && tokens.is_multiple_of(64)
                 } else {
-                    batch >= 2
-                        && tokens > 0
-                        && tokens <= packed
-                        && packed >= batch
-                        && packed <= batch.saturating_mul(tokens)
-                        && packed >= 64
-                        && packed <= config.limits.prefill_chunk_size
-                        && packed.is_multiple_of(64)
+                    crate::execution::valid_packed_prefill_geometry(
+                        batch,
+                        tokens,
+                        packed,
+                        usize::MAX,
+                        Some(config.limits.prefill_chunk_size),
+                    )
                 }
             }
             GraphKind::ScoredPrefill => {

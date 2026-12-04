@@ -7,6 +7,7 @@
 //! Fixed-capacity graph execution over two pinned transport frames.
 
 mod manifest;
+pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
 mod rank_stream;
 mod ranks;

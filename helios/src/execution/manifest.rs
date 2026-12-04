@@ -450,6 +450,27 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
+/// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
+/// `batch >= 2`). Enforces `2 <= batch <= max_batch`, `1 <= width <= packed`, 64-aligned `packed`
+/// within `[max(64, batch), min(batch * width, i32::MAX)]`, and optional `packed <= max_chunk`.
+pub(crate) fn valid_packed_prefill_geometry(
+    batch: usize,
+    width: usize,
+    packed: usize,
+    max_batch: usize,
+    max_chunk: Option<usize>,
+) -> bool {
+    (2..=max_batch).contains(&batch)
+        && width > 0
+        && width <= packed
+        && packed >= batch
+        && packed <= batch.saturating_mul(width)
+        && packed >= 64
+        && packed.is_multiple_of(64)
+        && packed <= i32::MAX as usize
+        && max_chunk.is_none_or(|chunk| packed <= chunk)
+}
+
 impl ExecutionManifest {
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
@@ -865,12 +886,13 @@ impl ExecutionManifest {
                 && graph.batch_capacity >= 2
             {
                 if graph.draft_tokens != 0
-                    || graph.packed_token_capacity < graph.batch_capacity
-                    || graph.packed_token_capacity
-                        > graph.batch_capacity.saturating_mul(graph.token_capacity)
-                    || graph.packed_token_capacity < 64
-                    || !graph.packed_token_capacity.is_multiple_of(64)
-                    || graph.packed_token_capacity > i32::MAX as usize
+                    || !valid_packed_prefill_geometry(
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                        self.request_capacity(),
+                        None,
+                    )
                 {
                     return Err("packed prefill B/W/P geometry is invalid".into());
                 }
@@ -921,9 +943,13 @@ impl ExecutionManifest {
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64))
                     } else {
-                        (2..=self.request_capacity()).contains(&graph.batch_capacity)
-                            && graph.token_capacity > 0
-                            && graph.token_capacity <= graph.packed_token_capacity
+                        valid_packed_prefill_geometry(
+                            graph.batch_capacity,
+                            graph.token_capacity,
+                            graph.packed_token_capacity,
+                            self.request_capacity(),
+                            None,
+                        )
                     }
                 }
                 GraphKind::ScoredPrefill => {

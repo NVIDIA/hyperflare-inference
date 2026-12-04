@@ -477,3 +477,29 @@ def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypa
     ):
         with pytest.raises((ValueError, TypeError)):
             GraphSignature(**bad)
+
+
+def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
+    from ignition.preparation.model import PreparedModel
+
+    sig = GraphSignature("terminal_prefill", 4, 256, ("tokens",), packed_token_capacity=1024)
+    ok = _execution(
+        model_class=PreparedModel,
+        graphs={"tp_b4": object()},
+        signatures={"tp_b4": sig},
+        max_active=4,
+        server_config={"prefill_chunk_size": 1024},
+        memory_report={},
+        session=None,
+    )
+    assert ok.server_config["prefill_chunk_size"] == 1024
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={"prefill_chunk_size": 512},
+            memory_report={},
+            session=None,
+        )
