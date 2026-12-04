@@ -253,7 +253,7 @@ impl ResidentMapping {
         }
     }
 
-    fn new(file: &File, nbytes: usize, writable: bool) -> Result<Self> {
+    fn new(file: &File, nbytes: usize, writable: bool, thp: ThpAdvice) -> Result<Self> {
         let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         // Linux kernels prior to 6.7 refuse `MAP_SHARED | PROT_READ` on a write-sealed
         // memfd through an `O_RDWR` descriptor because the VMA retains `VM_MAYWRITE`.
@@ -291,14 +291,21 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        // Ask shmem to back the resident tables with transparent huge pages only
-        // when the host policy and free PMD-sized supply make it safe.
         #[cfg(target_os = "linux")]
-        if writable && crate::os::shmem_thp_advice(nbytes) {
-            unsafe {
-                libc::madvise(address as *mut libc::c_void, nbytes, libc::MADV_HUGEPAGE);
+        if writable {
+            let advice = match thp {
+                ThpAdvice::Default => None,
+                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
+                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
+            };
+            if let Some(advice) = advice {
+                unsafe {
+                    libc::madvise(address as *mut libc::c_void, nbytes, advice);
+                }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = thp;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -1896,7 +1903,7 @@ mod tests {
         use std::time::Duration;
 
         let file = unsealed_resident_file();
-        let mapping = ResidentMapping::new(&file, BLOCK, true).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
         unsafe { std::ptr::write_bytes(mapping.address as *mut u8, 0x39, BLOCK) };
         let mut descriptors = [-1; 2];
         assert_eq!(
@@ -1958,7 +1965,7 @@ mod tests {
     fn resident_sealing_rejects_a_retained_writable_mapping() {
         let file = unsealed_resident_file();
         let initial_seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        let mapping = ResidentMapping::new(&file, BLOCK, true).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
         assert!(seal_resident(&file).is_err());
         assert_eq!(
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) },
@@ -2753,7 +2760,7 @@ mod tests {
     fn sealed_resident_readonly_mapping_drops_write_capability_via_proc_reopen() {
         let file = unsealed_resident_file();
         {
-            let writable = ResidentMapping::new(&file, BLOCK, true).unwrap();
+            let writable = ResidentMapping::new(&file, BLOCK, true, ThpAdvice::Default).unwrap();
             unsafe { std::ptr::write_bytes(writable.address as *mut u8, 0x5C, BLOCK) };
         }
         seal_resident(&file).unwrap();
@@ -2762,7 +2769,7 @@ mod tests {
         let flags = unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
 
-        let mapping = ResidentMapping::new(&file, BLOCK, false).unwrap();
+        let mapping = ResidentMapping::new(&file, BLOCK, false, ThpAdvice::Default).unwrap();
         let slice = unsafe { std::slice::from_raw_parts(mapping.address as *const u8, BLOCK) };
         assert_eq!(slice, &[0x5C; BLOCK]);
         // Without VM_MAYWRITE, upgrading the mapping to PROT_WRITE fails with EACCES.

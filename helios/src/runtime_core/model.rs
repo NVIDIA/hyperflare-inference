@@ -1179,10 +1179,18 @@ impl NativeModel {
                                     })?,
                             );
                         }
-                        for handle in handles {
-                            let (ranks, shared) = handle
-                                .join()
-                                .map_err(|_| invalid("Engram rank loader panicked"))??;
+                        // Join every loader before propagating an error. Leaving a
+                        // panicked scoped handle unjoined makes `thread::scope` panic.
+                        let results = handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .map_err(|_| invalid("Engram rank loader panicked"))
+                            })
+                            .collect::<Vec<_>>();
+                        for result in results {
+                            let (ranks, shared) = result??;
                             for (delivery_rank, local) in ranks.into_iter().enumerate() {
                                 bindings.push((local, shared.clone(), delivery_rank));
                             }
