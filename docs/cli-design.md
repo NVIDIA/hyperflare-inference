@@ -812,7 +812,7 @@ host RAM before KV sizing. Disk-backed tables carrying scales enable this by
 default unless any selected GPU shares host memory, as on DGX Spark. Explicit
 enable and disable flags override the hardware default on each host; explicitly
 enabling it fails loading when the core has no embedding tables or when no table
-in the catalog carries a scale plane (such as single-plane `BF16` tables). RAM
+in the catalog carries a scale plane (such as single-plane `BF16` or `FP8_E4M3_GLOBAL` tables). RAM
 table storage, cores without embedding tables, and single-plane tables do not
 enable it automatically. It applies to every table with a scale plane in the
 core's embedding catalog, including Qwen PLE and DeepSeek Engram. The loader uses the declared

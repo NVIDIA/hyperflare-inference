@@ -87,3 +87,38 @@ def test_rank_setup_waits_for_all_table_mappings_before_starting_execution(monke
     assert peer_sent == ["embedding_tables_ready"]
     with pytest.raises(ValueError, match="descriptor count differs"):
         _receive_embedding_tables(peer_control, peer_model, catalog, 4)
+
+
+def test_fp8_e4m3_global_proto_and_ngram_delivery_contract():
+    import torch
+    from types import SimpleNamespace
+    from ignition.preparation import runtime_core_pb2
+    from ignition.components import ngram_delivery
+
+    assert runtime_core_pb2.EngramTable.FP8_E4M3_GLOBAL == 4
+    schema = torch.ops.flare.staged_ple_fp8.default._schema
+    mutated = {arg.name for arg in schema.arguments if arg.alias_info is not None and arg.alias_info.is_write}
+    assert mutated == {"out", "timings", "barrier_output"}
+    assert "frame" not in mutated
+
+    dummy_table = SimpleNamespace(
+        geometry=None,
+        scale=None,
+        mailbox=SimpleNamespace(device_view=None),
+        sequence=None,
+        layout=SimpleNamespace(caps=SimpleNamespace(head_count=16)),
+        hashes=None,
+        weights=None,
+        scales=None,
+        ready=SimpleNamespace(cuda_event=0),
+        timings=None,
+    )
+    with pytest.raises(ValueError, match="unsupported PLE lookup quantization mode"):
+        ngram_delivery.PreparedPLELookup(
+            dummy_table,
+            None,
+            torch.empty((1, 16), dtype=torch.bfloat16),
+            SimpleNamespace(quant_mode="bf16"),
+            session=None,
+            name="test",
+        )

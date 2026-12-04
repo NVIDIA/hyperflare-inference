@@ -156,6 +156,15 @@ pub(super) fn decode<F: super::payload::Files>(
                     .ok_or_else(|| invalid("BF16 embedding row width overflow"))?;
                 (table.embedding_width, 0, row_bytes, None)
             }
+            wire::engram_table::Encoding::Fp8E4m3Global
+                if table.global_scale.is_finite()
+                    && table.global_scale > 0.0
+                    && table.embedding_width > 0 =>
+            {
+                let row_bytes = usize::try_from(table.embedding_width)
+                    .map_err(|_| invalid("FP8 embedding row width overflow"))?;
+                (table.embedding_width, 0, row_bytes, None)
+            }
             _ => return Err(invalid("invalid n-gram encoding or global scale")),
         };
         let has_scales = scale_bytes.is_some();
@@ -1147,5 +1156,110 @@ mod tests {
                 "expected rejection for bad_width={bad_width}"
             );
         }
+    }
+
+    #[test]
+    fn decode_single_plane_fp8_global_engram() {
+        let archive = StubFiles::new();
+        let make = |width: u32| {
+            let row_bytes = u64::from(width);
+            let (mut catalog, mut core) = decode_fixture(1, 24, false, false);
+            let total_rows = catalog.tables[0].rows;
+            let tokens = 128u64;
+            let heads = 24u64;
+            let table = &mut catalog.tables[0];
+            table.encoding = wire::engram_table::Encoding::Fp8E4m3Global as i32;
+            table.embedding_width = width;
+            table.scale_block = 0;
+            table.global_scale = 0.015625;
+            table.scale_buffer.clear();
+            table.scales = None;
+            table.weights = Some(wire::Span {
+                offset: 0,
+                nbytes: total_rows * row_bytes,
+                ..Default::default()
+            });
+            let buffers = &mut core.execution.as_mut().unwrap().buffers;
+            buffers.retain(|b| b.name != "engram_1_scales");
+            let w = buffers.iter_mut().find(|b| b.name == "engram_1_weights").unwrap();
+            w.shape = vec![tokens * heads, row_bytes];
+            w.strides = vec![row_bytes, 1];
+            w.nbytes = tokens * heads * row_bytes;
+            (catalog, core)
+        };
+
+        let (catalog, core) = make(160);
+        let decoded = decode(catalog, &archive, &[core], 0, 1).unwrap();
+        assert_eq!(decoded.tables.len(), 1);
+        assert_eq!(decoded.tables[0].planes.weights.row_bytes, 160);
+        assert!(decoded.tables[0].planes.scales.is_none());
+        assert!(decoded.tables[0].scales.is_none());
+
+        for (bad, needle) in [
+            (0, "invalid Engram table encoding or bindings"),
+            (1, "invalid n-gram encoding or global scale"),
+            (2, "invalid n-gram encoding or global scale"),
+            (3, "invalid n-gram encoding or global scale"),
+            (4, "invalid n-gram encoding or global scale"),
+            (5, "invalid n-gram encoding or global scale"),
+            (6, "cannot carry scale bindings"),
+            (7, "cannot carry scale bindings"),
+        ] {
+            let (mut cat, core) = make(160);
+            match bad {
+                0 => cat.tables[0].scale_block = 16,
+                1 => cat.tables[0].global_scale = 0.0,
+                2 => cat.tables[0].global_scale = -1.0,
+                3 => cat.tables[0].global_scale = f32::NAN,
+                4 => cat.tables[0].global_scale = f32::INFINITY,
+                5 => cat.tables[0].embedding_width = 0,
+                6 => cat.tables[0].scale_buffer = "engram_1_scales".into(),
+                _ => cat.tables[0].scales = Some(wire::Span { nbytes: 8, ..Default::default() }),
+            }
+            let err = decode(cat, &archive, &[core], 0, 1).unwrap_err().to_string();
+            assert!(err.contains(needle), "bad={bad}: expected {needle:?}, got {err:?}");
+        }
+
+        // Partitioned FP8_E4M3_GLOBAL decodes cleanly per rank and rejects shard scales.
+        let (mut pcat, mut pcore) = decode_fixture(2, 24, true, true);
+        let rows = pcat.tables[0].rows;
+        let half_rows = rows / 2;
+        let row_bytes = 160u64;
+        let half_bytes = half_rows * row_bytes;
+        let tbl = &mut pcat.tables[0];
+        tbl.encoding = wire::engram_table::Encoding::Fp8E4m3Global as i32;
+        tbl.embedding_width = 160;
+        tbl.scale_block = 0;
+        tbl.global_scale = 0.015625;
+        tbl.scale_buffer.clear();
+        tbl.weights = None;
+        tbl.scales = None;
+        tbl.shards = vec![
+            wire::EngramTableShard {
+                rank: 0, first_row: 0, rows: half_rows,
+                weights: Some(wire::Span { offset: 0, nbytes: half_bytes, ..Default::default() }),
+                scales: None,
+            },
+            wire::EngramTableShard {
+                rank: 1, first_row: half_rows, rows: rows - half_rows,
+                weights: Some(wire::Span { offset: half_bytes, nbytes: (rows - half_rows) * row_bytes, ..Default::default() }),
+                scales: None,
+            },
+        ];
+        let buffers = &mut pcore.execution.as_mut().unwrap().buffers;
+        buffers.retain(|b| b.name != "engram_1_scales");
+        let w = buffers.iter_mut().find(|b| b.name == "engram_1_weights").unwrap();
+        w.shape = vec![128 * 24, row_bytes];
+        w.strides = vec![row_bytes, 1];
+        w.nbytes = 128 * 24 * row_bytes;
+        for rank in 0..2 {
+            let dec = decode(pcat.clone(), &archive, std::slice::from_ref(&pcore), rank, 2).unwrap();
+            assert_eq!(dec.tables[0].partition, Some(rank));
+            assert_eq!(dec.tables[0].planes.weights.row_bytes, 160);
+            assert!(dec.tables[0].planes.scales.is_none());
+        }
+        let mut bad_shard = pcat;
+        bad_shard.tables[0].shards[0].scales = Some(wire::Span { nbytes: 8, ..Default::default() });
+        assert!(decode(bad_shard, &archive, &[pcore], 0, 2).unwrap_err().to_string().contains("cannot carry scales"));
     }
 }
