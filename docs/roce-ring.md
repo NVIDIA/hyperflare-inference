@@ -62,13 +62,14 @@ cycle; equal-length paths follow increasing rank numbers, wrapping at N.
 Two ranks have one distinct neighbor each; three or more have two. A switch
 does not add direct connections between non-neighbors in ring mode.
 
-Each serving host discovers its active RoCEv2 devices. Ranks exchange device
-endpoints and plan up to two rails per neighbor. On a switched fabric, matching
-device indexes carry the rails when their addressing permits it. With direct
-cables, the planner pairs local and remote devices on a common IPv4 subnet.
-It discovers at most four devices per host, allowing the two PCIe functions of
-each cabled Spark port to participate. Every neighbor must have enough reachable
-links for the selected rail count.
+Each serving host discovers its active RoCEv2 devices, limited to the devices
+its [`[roce] devices`](multi-host.md#roce-devices-and-traffic-class) setting
+names. Ranks exchange device endpoints and plan up to two rails per neighbor.
+On a switched fabric, matching device indexes carry the rails when their
+addressing permits it. With direct cables, the planner pairs local and remote
+devices on a common IPv4 subnet. It discovers at most four devices per host,
+allowing the two PCIe functions of each cabled Spark port to participate. Every
+neighbor must have enough reachable links for the selected rail count.
 
 Flare does not configure interfaces, addresses, cables, switch forwarding, or
 firewall rules. A physical ring needs both neighbor links and suitable RoCEv2

@@ -147,6 +147,53 @@ verified reachability; only a connected transport shows that the devices reach
 each other. For direct cabling and neighbor forwarding, see
 [experimental rings](#experimental-rings).
 
+### RoCE devices and traffic class
+
+The `[roce]` section of a host's configuration file restricts which of its RDMA
+devices the ranks use and sets the IP traffic class of their queue pairs:
+
+```toml
+[roce]
+devices = ["rocep1s0f1", "roceP2p1s0f1"]
+traffic_class = 106
+```
+
+`devices` names at most four RDMA devices. Without it, every device whose port
+is active and holds a RoCEv2 IPv4 GID is eligible. A listed device that does not
+exist, whose port is not active, or that has no RoCEv2 IPv4 GID stops startup
+with an error naming it. List devices when a host has an active port that must
+not carry model collectives, such as a port cabled to a separate best-effort
+network for bulk file transfers. When every rank holds an address on that
+network, the planner treats it like the RoCE switch's subnets and can place one
+rail of every peer on it, for example to spread rails across physical ports.
+
+`traffic_class` is the IP traffic class byte of every packet the queue pairs
+send: the DSCP value in the upper six bits and the ECN field in the lower two.
+The default, 0, is best effort. A switch that carries RoCE losslessly on one
+priority needs the class mapped to it, for example 106 for DSCP 26 with an
+ECN-capable transport field. Flare does not configure DSCP mapping, PFC, or ECN
+on hosts or switches.
+
+Each host reads its own section. Device names belong to the host, and ranks
+exchange the endpoints of the selected devices, so every rank plans rails over
+the same restricted lists. Neither `--hosts` nor Orbit forwards the section;
+each rank's `flare run` reads its host's configuration file. Ranks exchange
+their traffic classes during `Connect RoCE transport` and stop, naming the
+rank, when they differ: each queue pair's class sets the switch priority of the
+packets it sends, so mismatched ranks would carry each link's two directions in
+different classes. The startup line reports a nonzero class, for example
+`2 rails per peer, traffic class 106: rank 1 roceP2p1s0f1,rocep1s0f1; ...`.
+
+The same devices carry core distribution and Orbit prestaging; an agent reads
+its section when it starts, so restart it after changing the section. Ignition
+preparation on the host opens the listed devices for RoCEnante collectives and
+checkpoint and export transfers, and sets b12x's `B12X_ROCE_TRAFFIC_CLASS` from
+`traffic_class`, replacing an inherited `B12X_ROCE_TRAFFIC_CLASS` or
+`NCCL_IB_TC`. A core does not record the fabric it was prepared on, so changing
+the section needs no re-export. [`flare doctor`](cli-design.md#54-flare-doctor)
+reports the selected devices, the active devices the section excludes, and the
+traffic class.
+
 ## Manual serving
 
 By default, rank zero holds the complete primary and companion files. Start a
@@ -439,11 +486,11 @@ Each rank loads its weights and prepares its graphs. Forward compilation is
 shared across ranks, and compiled artifacts go to the ranks that need them.
 `ForwardCache` keys each host's compiled-forward cache on execution-relevant
 `B12X_*` settings and excludes host-local cache directories, worker counts,
-RDMA device selectors, and logging flags, so distinct hosts share identical
-relative cache keys. Peers send export manifests; rank zero requests missing
-payload files, assembles the core, signs it, and zstd-compresses executable
-resources. Temporary staging is removed after use; reusable cached blobs
-remain.
+RDMA device and traffic class selectors, and logging flags, so distinct hosts
+share identical relative cache keys. Peers send export manifests; rank zero
+requests missing payload files, assembles the core, signs it, and
+zstd-compresses executable resources. Temporary staging is removed after use;
+reusable cached blobs remain.
 
 GLM-5.3 Flash supports `--no-context-parallel` to replicate attention pages and
 `--no-stream-overlap` to serialize concurrent branches. These are preparation
@@ -594,6 +641,8 @@ check `orbit status` and restart saved groups explicitly.
 | Core RoCE proxy ABI mismatch | Align preparation and serving dependencies; re-export when the executable cannot load that ABI. |
 | Missing GID or rail/queue-pair error | Active ports, IPv4 RoCEv2 GIDs, reachable endpoints, and the intended rank order. Link-local addresses link only LLDP neighbors; configure subnets on switch ports. |
 | `RoCE endpoint record has no PCIe link field` | A rank runs a build that plans rails from addresses alone; run builds with the same route planner on every rank. |
+| `selected RoCE device NAME ...` | The host's `[roce] devices` names a device that does not exist, whose port is not active, or that has no RoCEv2 IPv4 GID; compare it with `flare doctor`. |
+| `rank R selected RoCE transport shape ... traffic-class N ...` | Set the same `[roce] traffic_class` on every host. |
 
 Inspect rank output and `journalctl --user -u flare-agent` before restarting a
 failed group. A collective failure invalidates the serving run; the agent does

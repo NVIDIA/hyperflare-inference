@@ -77,15 +77,21 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
         lambda size: core_storage.host_allocate("roce", (size,), torch.uint8).host_view)
     if type(varlen_bytes) is not int or varlen_bytes < 0 or varlen_bytes % 16:
         raise ValueError("variable-length gather capacity must be a nonnegative multiple of 16 bytes")
-    # Each host uses the HCAs and per-device GID indices native serving discovers for it.
+    # Each host uses the HCAs and per-device GID indices native serving discovers for it, within
+    # the devices its `[roce] devices` configuration admits.
     import inspect
 
+    from ignition.cli import environment
+
+    selected = environment.roce_devices()
     roce_devices = getattr(flare_heliopause, "roce_devices", None)
     gid_kwargs: dict[str, object]
     if roce_devices is None:
+        if selected:
+            raise RuntimeError("[roce] devices requires a flare_heliopause build whose roce_devices selects devices")
         gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
     else:
-        devices = roce_devices()
+        devices = roce_devices(list(selected)) if selected else roce_devices()
         if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
             gid_kwargs = {
                 "hca_names": [name for name, _ in devices],

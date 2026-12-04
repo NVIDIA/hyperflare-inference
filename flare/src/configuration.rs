@@ -1,5 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
+    execution::roce_fabric,
     offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
     runtime_core::PoolMemoryLimit,
 };
@@ -22,6 +23,7 @@ pub struct Configuration {
     pub memory: Memory,
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
+    pub roce: Roce,
 }
 
 #[derive(Default, Deserialize)]
@@ -59,6 +61,18 @@ pub struct PrefixCache {
     pub drain_on_shutdown: Option<String>,
     pub max_age: Option<String>,
     pub compression: Option<String>,
+}
+
+/// `[roce]`: which of this host's RDMA devices multi-host serving, core distribution, agent
+/// transfers and preparation use, and the IP traffic class of their RoCE queue pairs. Each host
+/// reads its own section; ranks do not forward it.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Roce {
+    /// Device names, such as `rocep1s0f1`; empty selects every eligible device.
+    pub devices: Vec<String>,
+    /// DSCP in the upper six bits and ECN in the lower two; absent sends best-effort traffic (0).
+    pub traffic_class: Option<u8>,
 }
 
 #[derive(Default, Deserialize)]
@@ -119,7 +133,32 @@ impl Configuration {
                 .parse::<KvCompression>()
                 .map_err(|error| format!("prefix_cache.compression: {error}"))?;
         }
+        let devices = &configuration.roce.devices;
+        if devices.len() > roce_fabric::MAX_DEVICES {
+            return Err(format!(
+                "roce.devices names {} devices; a host opens at most {}",
+                devices.len(),
+                roce_fabric::MAX_DEVICES
+            )
+            .into());
+        }
+        for (index, name) in devices.iter().enumerate() {
+            if name.is_empty() || name.trim() != name || name.contains('/') {
+                return Err(format!("roce.devices: {name:?} is not an RDMA device name").into());
+            }
+            if devices[..index].contains(name) {
+                return Err(format!("roce.devices names {name} twice").into());
+            }
+        }
         Ok(configuration)
+    }
+
+    /// The RoCE devices and traffic class this host's `[roce]` section selects.
+    pub fn roce_selection(&self) -> roce_fabric::Selection {
+        roce_fabric::Selection {
+            devices: self.roce.devices.clone(),
+            traffic_class: self.roce.traffic_class.unwrap_or(0),
+        }
     }
 
     pub fn core_cache(&self, home: &Path) -> Option<PathBuf> {

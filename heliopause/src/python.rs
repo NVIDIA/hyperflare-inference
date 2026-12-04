@@ -702,40 +702,60 @@ fn memory_inventory(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> 
     Ok(result)
 }
 
+/// The RoCE devices native serving opens on this host: those `devices` names when it names any,
+/// otherwise every eligible device. A named device that cannot serve is an error naming it.
+#[cfg(target_os = "linux")]
+fn discover_roce(
+    devices: Option<Vec<String>>,
+) -> PyResult<crate::execution::roce_fabric::Fabric> {
+    let selection = crate::execution::roce_fabric::Selection {
+        devices: devices.unwrap_or_default(),
+        ..Default::default()
+    };
+    crate::execution::roce_fabric::discover(&selection)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
 /// The first selected RoCE device's GID index by the rule native serving uses: each active device
 /// prefers index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest RoCEv2 IPv4 GID
-/// index. Prefer `roce_devices` when HCAs on the host may have distinct GID indices.
+/// index. `devices` restricts the devices as in `roce_devices`. Prefer `roce_devices` when HCAs on
+/// the host may have distinct GID indices.
 #[pyfunction]
-fn roce_gid_index() -> PyResult<u32> {
+#[pyo3(signature = (devices=None))]
+fn roce_gid_index(devices: Option<Vec<String>>) -> PyResult<u32> {
     #[cfg(target_os = "linux")]
     {
-        crate::execution::roce_fabric::discover()
-            .map(|fabric| fabric.gid_index())
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        discover_roce(devices).map(|fabric| fabric.gid_index())
     }
     #[cfg(not(target_os = "linux"))]
-    Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    {
+        let _ = devices;
+        Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    }
 }
 
 /// This host's discovered RoCE devices and their per-device RoCEv2 IPv4 GID indices, in the same
-/// name-sorted order as native serving discovery.
+/// name-sorted order as native serving discovery. `devices`, the host's `[roce] devices`
+/// configuration, restricts discovery to the devices it names, as native serving does.
 #[pyfunction]
-fn roce_devices() -> PyResult<Vec<(String, u32)>> {
+#[pyo3(signature = (devices=None))]
+fn roce_devices(devices: Option<Vec<String>>) -> PyResult<Vec<(String, u32)>> {
     #[cfg(target_os = "linux")]
     {
-        crate::execution::roce_fabric::discover()
-            .map(|fabric| {
-                fabric
-                    .endpoints
-                    .into_iter()
-                    .zip(fabric.gid_indices)
-                    .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
-                    .collect()
-            })
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        discover_roce(devices).map(|fabric| {
+            fabric
+                .endpoints
+                .into_iter()
+                .zip(fabric.gid_indices)
+                .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
+                .collect()
+        })
     }
     #[cfg(not(target_os = "linux"))]
-    Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    {
+        let _ = devices;
+        Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    }
 }
 
 #[cfg(test)]
