@@ -2716,6 +2716,11 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
         )
     });
     m.graphs.push(packed_graph.clone());
+    // Also register a tight packed shape (B=4, W=128, P=256 < B*W) to verify aggregate P caps.
+    let mut tight_packed_graph = packed_graph.clone();
+    tight_packed_graph.name = "terminal-prefill-b4-w128-p256".into();
+    tight_packed_graph.packed_token_capacity = 256;
+    m.graphs.push(tight_packed_graph.clone());
     for (index, graph) in m.graphs.iter_mut().enumerate() {
         graph.handle = index + 1;
     }
@@ -2733,6 +2738,9 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
         )
     });
     cfg.contract.graphs.push(packed_contract.clone());
+    let mut tight_packed_contract = packed_contract.clone();
+    tight_packed_contract.graph = tight_packed_graph.name.clone();
+    cfg.contract.graphs.push(tight_packed_contract);
 
     catalog::validate(&cfg, &m).unwrap();
 
@@ -2800,17 +2808,21 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
 
     // Pack 3 active lanes (finishing 64, continuing 100/200, finishing 32) + 1 inactive row.
     let mut inputs = Inputs::new(&cfg, &m).unwrap();
-    let mut scheduler = RequestScheduler::new(
-        cfg.identity,
-        cfg.limits,
-        scheduler_capabilities(&cfg),
-    )
-    .unwrap();
+    let mut caps = scheduler_capabilities(&cfg);
+    caps.vision.feature_slots = 4;
+    caps.vision.features_per_request = 16;
+    caps.vision.max_images = 1;
+    caps.vision.patches_per_feature = 4;
+    caps.vision.patch_capacities = vec![4];
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
     scheduler
         .prefill_graphs(&[cfg.limits.prefill_chunk_size])
         .unwrap();
     scheduler
-        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 128, 512)])
+        .packed_prefill_graphs(&[
+            (GraphKind::TerminalPrefill, 4, 128, 256),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
         .unwrap();
     scheduler.measured_graph_durations(&m.graphs).unwrap();
 
@@ -2849,6 +2861,8 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
     let h0 = admit(1000, 64);
     let h1 = admit(2000, 200);
     let h2 = admit(3000, 32);
+    let h3 = admit(4000, 128);
+    drop(admit);
 
     let step = crate::scheduler::ScheduledStep {
         draft_tokens: 0,
@@ -2903,4 +2917,35 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
     let mut bad_lane = step.clone();
     bad_lane.lanes[1].tokens = 129;
     assert!(pack_inputs(&mut inputs, &cfg, &scheduler, &bad_lane, &admissions).is_err());
+
+    // Reject aggregate packed tokens exceeding P (256) even when every lane fits W_req (128).
+    let over_p = crate::scheduler::ScheduledStep {
+        packed_token_capacity: 256,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 128 },
+            crate::scheduler::ScheduledLane { request: h3, start_position: 0, tokens: 128 },
+        ],
+        ..step.clone()
+    };
+    over_p
+        .validate_mixed()
+        .expect_err("packed prefill must enforce aggregate packed token capacity");
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &over_p, &admissions)
+        .expect_err("packed prefill must enforce aggregate packed token capacity");
+    assert!(
+        err.to_string()
+            .contains("packed prefill lanes exceed their captured geometry"),
+        "unexpected error: {err}"
+    );
+
+    // Reject an image-conditioned lane submitted to a B >= 2 packed prefill graph.
+    scheduler.set_vision_images(h2, &[4]).unwrap();
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions)
+        .expect_err("packed prefill must reject image-conditioned lanes");
+    assert!(
+        err.to_string()
+            .contains("packed prefill graph does not support image-conditioned lanes"),
+        "unexpected error: {err}"
+    );
 }

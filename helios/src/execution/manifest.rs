@@ -943,13 +943,8 @@ impl ExecutionManifest {
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64))
                     } else {
-                        valid_packed_prefill_geometry(
-                            graph.batch_capacity,
-                            graph.token_capacity,
-                            graph.packed_token_capacity,
-                            self.request_capacity(),
-                            None,
-                        )
+                        // `batch_capacity >= 2` packed prefill geometry was validated above.
+                        graph.batch_capacity >= 2
                     }
                 }
                 GraphKind::ScoredPrefill => {

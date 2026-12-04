@@ -30,13 +30,9 @@ class PreparedModel(PreparedExecution):
             raise ValueError("retained forwards must cover exactly the captured graphs")
         self.server_config = dict(server_config)
         prefill_chunk = self.server_config.get("prefill_chunk_size")
-        if prefill_chunk is not None:
-            for name, signature in self.signatures.items():
-                if (
-                    signature.kind in ("prefill", "terminal_prefill")
-                    and signature.batch_capacity >= 2
-                    and signature.packed_token_capacity > prefill_chunk
-                ):
+        for name, signature in self.signatures.items():
+            if signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:
+                if prefill_chunk is None or signature.packed_token_capacity > prefill_chunk:
                     raise ValueError(
                         f"packed prefill graph {name!r} packed_token_capacity "
                         f"({signature.packed_token_capacity}) exceeds prefill_chunk_size ({prefill_chunk})"

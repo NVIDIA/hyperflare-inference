@@ -503,3 +503,13 @@ def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
             memory_report={},
             session=None,
         )
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={},
+            memory_report={},
+            session=None,
+        )

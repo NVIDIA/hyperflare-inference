@@ -1110,57 +1110,31 @@ impl ModelRuntime {
                         )
                     })
                     .and_then(|()| {
-                        scheduler.scored_prefill_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::ScoredPrefill && g.batch_capacity == 1)
-                                .map(|g| g.token_capacity)
-                                .collect::<Vec<_>>(),
-                        )?;
-                        scheduler.terminal_prefill_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::TerminalPrefill && g.batch_capacity == 1)
-                                .map(|g| g.token_capacity)
-                                .collect::<Vec<_>>(),
-                        )?;
-                        scheduler.prefill_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    graph.kind == crate::execution::GraphKind::Prefill
-                                        && graph.batch_capacity == 1
-                                })
-                                .map(|graph| graph.token_capacity)
-                                .collect::<Vec<_>>(),
-                        )?;
-                        scheduler.packed_prefill_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Prefill | GraphKind::TerminalPrefill
-                                    ) && graph.batch_capacity >= 2
-                                })
-                                .map(|graph| {
-                                    (
+                        let mut scored = Vec::new();
+                        let mut terminal = Vec::new();
+                        let mut prefill = Vec::new();
+                        let mut packed = Vec::new();
+                        for graph in &executor.manifest().graphs {
+                            match (graph.kind, graph.batch_capacity) {
+                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
+                                (GraphKind::TerminalPrefill, 1) => {
+                                    terminal.push(graph.token_capacity)
+                                }
+                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
+                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
+                                    .push((
                                         graph.kind,
                                         graph.batch_capacity,
                                         graph.token_capacity,
                                         graph.packed_token_capacity,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
+                                    )),
+                                _ => {}
+                            }
+                        }
+                        scheduler.scored_prefill_graphs(&scored)?;
+                        scheduler.terminal_prefill_graphs(&terminal)?;
+                        scheduler.prefill_graphs(&prefill)?;
+                        scheduler.packed_prefill_graphs(&packed)
                     })
                     .and_then(|()| {
                         scheduler.speculative_graphs(

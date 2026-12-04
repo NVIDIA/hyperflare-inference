@@ -433,7 +433,7 @@ impl Inputs {
                     .checked_add(lane.tokens)
                     .ok_or("packed prefill token sum overflow")?;
             }
-            if graph.packed_tokens != 0 && total_tokens > graph.packed_tokens {
+            if total_tokens > graph.packed_tokens {
                 return Err("packed prefill lanes exceed packed token capacity".into());
             }
         }

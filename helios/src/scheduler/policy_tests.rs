@@ -10296,9 +10296,9 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         ];
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 2, 128, Some(1))
             .expect("promoted lane must be reserved instead of crowded out by ready lanes");
-        assert_eq!(choice.promoted_count, 1);
+        assert_eq!(choice.promoted_count(), 1);
         assert_eq!(choice.promoted_mask, 1u64 << 2);
         assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
-        assert_eq!(choice.selected, 2);
+        assert_eq!(choice.selected(), 2);
     }
 }
