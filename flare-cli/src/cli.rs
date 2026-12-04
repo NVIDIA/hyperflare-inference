@@ -18,7 +18,7 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit},
+    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -942,6 +942,26 @@ pub struct ServingOptions {
     )]
     pub memory_limit: Option<MemoryLimit>,
 
+    /// Per-GPU byte pool budget for runtime-sized device pools: size (12G), zero (0),
+    /// free reserve (-8G), or fraction of GPU memory (0.2).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_name = "LIMIT",
+        help_heading = "Serving options"
+    )]
+    pub pool_vram_memory: Option<PoolMemoryLimit>,
+
+    /// Per-host pinned RAM pool budget for async extent transfers: size (32G), zero (0),
+    /// free reserve (-16G), or fraction of system RAM (0.5).
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_name = "LIMIT",
+        help_heading = "Serving options"
+    )]
+    pub pool_ram_memory: Option<PoolMemoryLimit>,
+
     /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
     /// alone, leaving direct cables between ranks unused.
     #[arg(long, help_heading = "Multi-host options")]
@@ -1150,6 +1170,12 @@ impl ServingOptions {
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
+        if let Some(limit) = self.pool_vram_memory {
+            options.push(format!("--pool-vram-memory={limit}"));
+        }
+        if let Some(limit) = self.pool_ram_memory {
+            options.push(format!("--pool-ram-memory={limit}"));
+        }
         match shape {
             Shape::Mesh => {}
             Shape::Ring => options.push("--roce-ring".into()),
@@ -1163,6 +1189,17 @@ impl ServingOptions {
         }
         if self.verify_weights {
             options.push("--verify-weights".into());
+        }
+        if !self.hub.tensor_parallel.is_empty() {
+            options.extend([
+                "--tensor-parallel".into(),
+                self.hub
+                    .tensor_parallel
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ]);
         }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
@@ -1256,6 +1293,8 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             memory_limit: self.memory_limit,
+            pool_vram_limit: self.pool_vram_memory,
+            pool_ram_limit: self.pool_ram_memory,
             embedding_table_storage: self.embedding_table_storage,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
@@ -2406,6 +2445,100 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn pool_memory_limits_accept_zero_sizes_reserves_fractions_and_reach_every_rank() {
+        for (vram, ram) in [
+            ("12G", "0"),
+            ("0", "32G"),
+            ("-8G", "0.5"),
+            ("0.25", "-16G"),
+            ("0G", "0G"),
+        ] {
+            let args = run(&[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--pool-vram-memory",
+                vram,
+                "--pool-ram-memory",
+                ram,
+            ]);
+            assert_eq!(
+                args.load_options().pool_vram_limit,
+                Some(vram.parse().unwrap())
+            );
+            assert_eq!(
+                args.load_options().pool_ram_limit,
+                Some(ram.parse().unwrap())
+            );
+            let forwarded = args.rank_options();
+            let mut peer = vec!["flare", "run", "model.safetensors"];
+            peer.extend(forwarded.iter().map(String::as_str));
+            let peer = run(&peer).load_options();
+            assert_eq!(peer.pool_vram_limit, args.load_options().pool_vram_limit);
+            assert_eq!(peer.pool_ram_limit, args.load_options().pool_ram_limit);
+        }
+        for bad in ["-0.5", "1.5", "NaN", "1e-1"] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--pool-vram-memory",
+                    bad
+                ])
+                .is_err()
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--pool-ram-memory",
+                    bad
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn debian_man_page_documents_every_visible_subcommand() {
+        use clap::CommandFactory;
+        use std::path::Path;
+
+        let man_page_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../packaging/debian/flare.1");
+        let man_page = std::fs::read_to_string(&man_page_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", man_page_path.display()));
+
+        let mut in_commands = false;
+        let mut documented = Vec::new();
+        for line in man_page.lines() {
+            if line == ".SH COMMANDS" {
+                in_commands = true;
+                continue;
+            }
+            if in_commands && line.starts_with(".SH ") {
+                break;
+            }
+            if in_commands && let Some(command) = line.strip_prefix(".B ") {
+                documented.push(command.trim().to_string());
+            }
+        }
+
+        let visible: Vec<String> = Cli::command()
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+            .map(|sub| sub.get_name().to_string())
+            .collect();
+
+        assert_eq!(
+            documented, visible,
+            "packaging/debian/flare.1 .SH COMMANDS must match visible flare subcommands"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2582,6 +2715,50 @@ mod cache_cli_tests {
         assert!(
             Cli::try_parse_from(["flare", "parallax", "--json", "--plain"]).is_err(),
             "--json and --plain must conflict"
+        );
+    }
+
+    #[test]
+    fn rank_options_forward_tensor_parallel() {
+        use clap::{CommandFactory, FromArgMatches};
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--tensor-parallel",
+            "2",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.rank_options(), vec!["--tensor-parallel", "2"]);
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--tensor-parallel",
+                "4",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            run.rank_options(run_matches),
+            vec!["--tensor-parallel", "4"]
         );
     }
 }

@@ -27,12 +27,16 @@
 //! rank's endpoints, including in ring and chain mode, so both ends of each link see the same
 //! breadths and choose the same devices.
 //!
-//! Each endpoint also records its PCIe link (PCI domain:bus:device): a Spark's ConnectX-7 exposes
-//! each port as two functions, one behind each of its two PCIe x4 links, and the functions behind
-//! one link share its bandwidth. Index pairing requires distinct links among every rank's rail
-//! devices, and per-peer pairing prefers rails on distinct links at both ends before it compares
-//! breadth, so two ranks that hold every subnet in common (a cabled pair that also shares a switch)
-//! still place one rail behind each link.
+//! Each endpoint also records its PCIe link (PCI domain:bus:device) and physical network port
+//! (`phys_switch_id:phys_port_name` from sysfs) when available. A Spark's ConnectX-7 exposes each
+//! physical QSFP port as two PCIe functions, one behind each of its two PCIe x4 links; functions
+//! behind one PCIe link share that link's bandwidth, and functions on one physical port share that
+//! port's wire rate. Index pairing requires distinct PCIe links and distinct physical ports among
+//! every rank's rail devices. Per-peer pairing prefers rails on distinct PCIe links at both ends
+//! before it compares LLDP adjacency and breadth, and among equally narrow links prefers rails on
+//! distinct physical ports at both ends before breaking ties by network and address. On a dual-rail
+//! switched fabric, each pair therefore places its two rails behind separate PCIe links and across
+//! separate physical ports rather than saturating one wire while leaving the second port idle.
 //!
 //! Subnet breadth cannot identify a cable between two ranks that hold every subnet in common, such
 //! as a two-rank group on a cabled pair of Sparks that also share a switch. Each endpoint therefore
@@ -66,8 +70,8 @@ fn failure(message: impl Into<String>) -> crate::Error {
 
 /// One RDMA device: its name, the address and prefix length when its GID is IPv4-mapped, the PCIe
 /// link it shares with sibling functions (PCI domain:bus:device) when known, its network device's
-/// MAC address when known, and the MAC addresses its LLDP neighbors advertise as port IDs (sorted,
-/// lowercase).
+/// MAC address when known, the MAC addresses its LLDP neighbors advertise as port IDs (sorted,
+/// lowercase), and its physical port identifier (`phys_switch_id:phys_port_name`) when known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Endpoint {
     pub name: String,
@@ -75,6 +79,7 @@ pub struct Endpoint {
     pub link: Option<String>,
     pub mac: Option<String>,
     pub neighbors: Vec<String>,
+    pub port: Option<String>,
 }
 
 /// The PCI domain:bus:device of an RDMA function's `device` entry under `root/name`.
@@ -86,6 +91,17 @@ fn pcie_link(root: &Path, name: &str) -> Option<String> {
         && !function.is_empty()
         && function.bytes().all(|b| b.is_ascii_digit()))
     .then(|| base.to_owned())
+}
+
+/// `text` as a physical port identifier (`<phys_switch_id>:<phys_port_name>`), or None.
+fn physical_port(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (switch_id, port_name) = text.split_once(':')?;
+    let valid = !switch_id.is_empty()
+        && !port_name.is_empty()
+        && !port_name.contains(':')
+        && !text.bytes().any(|b| b.is_ascii_whitespace());
+    valid.then(|| text.to_owned())
 }
 
 /// `text` as a lowercase MAC address (six colon-separated pairs of hex digits), or None.
@@ -202,10 +218,11 @@ pub fn ipv4_subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
-/// This host's RoCE devices in name order, and the GID index and traffic class they use.
+/// This host's RoCE devices in name order, and the per-device RoCEv2 GID indices and traffic class
+/// they use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub endpoints: Vec<Endpoint>,
 }
@@ -290,7 +307,7 @@ impl Links {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub hcas: Vec<String>,
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub rails: usize,
     pub routes: Vec<Vec<(u32, u32)>>,
@@ -361,10 +378,10 @@ fn has_rocev2_ipv4_gid(device: &Path, index: u32) -> bool {
 }
 
 /// Discover the RoCE devices under `root` (normally /sys/class/infiniband): every device whose
-/// port 1 is active and holds a RoCEv2 GID at the chosen index. The index is 3 when every active
-/// device has a RoCEv2 IPv4 GID there, otherwise the lowest index at which one does. `prefix`
-/// gives a network device's prefix length for an address it holds, and `lldp` the LLDP neighbor
-/// MAC addresses of each listed network device (see `parse_lldp`).
+/// port 1 is active and holds a RoCEv2 IPv4 GID. Each active device selects index 3 when it has a
+/// RoCEv2 IPv4 GID there, otherwise its own lowest index with a RoCEv2 IPv4 GID. `prefix` gives a
+/// network device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC
+/// addresses of each listed network device (see `parse_lldp`).
 pub fn discover_in(
     root: &Path,
     prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
@@ -386,46 +403,55 @@ pub fn discover_in(
         .collect();
     names.sort();
     let roce_v2_ipv4 = |name: &str, index: u32| has_rocev2_ipv4_gid(&root.join(name), index);
-    let gid_index = if !names.is_empty()
-        && names
-            .iter()
-            .all(|name| roce_v2_ipv4(name, PREFERRED_GID_INDEX))
-    {
-        PREFERRED_GID_INDEX
-    } else {
-        (0..GID_TABLE)
-            .find(|&index| names.iter().any(|name| roce_v2_ipv4(name, index)))
-            .ok_or_else(|| failure("no active RDMA device has a RoCEv2 IPv4 GID"))?
+    let pick_gid_index = |name: &str| {
+        if roce_v2_ipv4(name, PREFERRED_GID_INDEX) {
+            Some(PREFERRED_GID_INDEX)
+        } else {
+            (0..GID_TABLE).find(|&index| roce_v2_ipv4(name, index))
+        }
     };
-    let devices: Vec<(&String, Option<String>)> = names
+    let devices: Vec<(&String, u32, Option<String>)> = names
         .iter()
-        .filter(|name| roce_v2_ipv4(name, gid_index))
-        .take(MAX_DEVICES)
-        .map(|name| {
+        .filter_map(|name| {
+            let gid = pick_gid_index(name)?;
             let port = root.join(name).join("ports/1");
-            (
+            Some((
                 name,
-                read(&port.join(format!("gid_attrs/ndevs/{gid_index}"))),
-            )
+                gid,
+                read(&port.join(format!("gid_attrs/ndevs/{gid}"))),
+            ))
         })
+        .take(MAX_DEVICES)
         .collect();
-    let netdevs: Vec<String> = devices.iter().filter_map(|(_, n)| n.clone()).collect();
+    if devices.is_empty() {
+        return Err(failure("no active RDMA device has a RoCEv2 IPv4 GID"));
+    }
+    let gid_indices: Vec<u32> = devices.iter().map(|(_, gid, _)| *gid).collect();
+    let netdevs: Vec<String> = devices.iter().filter_map(|(_, _, n)| n.clone()).collect();
     let mut neighbors = lldp(&netdevs);
     let endpoints: Vec<Endpoint> = devices
         .into_iter()
-        .map(|(name, netdev)| {
+        .map(|(name, gid, netdev)| {
             let port = root.join(name).join("ports/1");
-            let address = read(&port.join(format!("gids/{gid_index}")))
+            let address = read(&port.join(format!("gids/{gid}")))
                 .as_deref()
                 .and_then(mapped_ipv4);
             let ipv4 = address
                 .zip(netdev.as_deref())
                 .and_then(|(address, netdev)| prefix(netdev, address).map(|p| (address, p)));
             // The network device sits under the RDMA device's PCI function.
-            let mac = netdev.as_deref().and_then(|netdev| {
-                read(&root.join(name).join(format!("device/net/{netdev}/address")))
-                    .as_deref()
-                    .and_then(mac_address)
+            let net_dir = netdev
+                .as_deref()
+                .map(|netdev| root.join(name).join(format!("device/net/{netdev}")));
+            let mac = net_dir
+                .as_deref()
+                .and_then(|dir| read(&dir.join("address")))
+                .as_deref()
+                .and_then(mac_address);
+            let phys_port = net_dir.as_deref().and_then(|dir| {
+                let switch_id = read(&dir.join("phys_switch_id"))?;
+                let port_name = read(&dir.join("phys_port_name"))?;
+                physical_port(&format!("{switch_id}:{port_name}"))
             });
             Endpoint {
                 name: name.clone(),
@@ -435,11 +461,12 @@ pub fn discover_in(
                 neighbors: netdev
                     .and_then(|netdev| neighbors.remove(&netdev))
                     .unwrap_or_default(),
+                port: phys_port,
             }
         })
         .collect();
     Ok(Fabric {
-        gid_index,
+        gid_indices,
         traffic_class: 0,
         endpoints,
     })
@@ -493,10 +520,11 @@ pub fn discover() -> Result<Fabric> {
 }
 
 /// Encode endpoints for the rendezvous exchange, one line per device: its name; `address/prefix`,
-/// or `-` without an IPv4 GID; its PCIe link (domain:bus:device); then its network device's MAC
-/// address and its comma-separated LLDP neighbor MAC addresses. Unknown fields are `-`, and
-/// unknown trailing fields after the PCIe link are omitted. Every line has at least three fields,
-/// so builds that read only a name and an address reject it instead of planning other rails.
+/// or `-` without an IPv4 GID; its PCIe link (domain:bus:device); its network device's MAC
+/// address; its comma-separated LLDP neighbor MAC addresses; and its physical port identifier
+/// (`phys_switch_id:phys_port_name`). Unknown fields are `-`, and unknown trailing fields after the
+/// PCIe link are omitted. Every line has at least three fields, so builds that read only a name and
+/// an address reject it instead of planning other rails.
 pub fn encode(endpoints: &[Endpoint]) -> Vec<u8> {
     endpoints
         .iter()
@@ -515,6 +543,7 @@ pub fn encode(endpoints: &[Endpoint]) -> Vec<u8> {
                 } else {
                     e.neighbors.join(",")
                 },
+                e.port.clone().unwrap_or_else(|| "-".into()),
             ];
             while fields.len() > 3 && fields.last().is_some_and(|f| f == "-") {
                 fields.pop();
@@ -540,10 +569,11 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 ));
             }
             let mut fields = line.split(' ');
-            let (Some(name), Some(address), Some(link), mac, neighbors, None) = (
+            let (Some(name), Some(address), Some(link), mac, neighbors, port, None) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
+                fields.next().filter(|f| *f != "-"),
                 fields.next().filter(|f| *f != "-"),
                 fields.next().filter(|f| *f != "-"),
                 fields.next(),
@@ -568,6 +598,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let port = port
+                .map(|port| {
+                    physical_port(port)
+                        .ok_or_else(|| failure("malformed RoCE endpoint physical port"))
+                })
+                .transpose()?;
             let ipv4 = match address {
                 "-" => None,
                 _ => {
@@ -592,6 +628,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 link: link.map(str::to_owned),
                 mac,
                 neighbors,
+                port,
             })
         })
         .collect()
@@ -657,12 +694,22 @@ fn shared_links<'a>(devices: impl IntoIterator<Item = &'a Endpoint>) -> usize {
     known.len() - distinct.len()
 }
 
+/// How many of `devices` share a known physical network port with an earlier one.
+fn shared_ports<'a>(devices: impl IntoIterator<Item = &'a Endpoint>) -> usize {
+    let known: Vec<&str> = devices
+        .into_iter()
+        .filter_map(|d| d.port.as_deref())
+        .collect();
+    let distinct: std::collections::BTreeSet<&str> = known.iter().copied().collect();
+    known.len() - distinct.len()
+}
+
 /// True when rail `h` can pair device `h` with device `h` between every pair of ranks, no rank's
-/// rail devices share a PCIe link, no devices of two ranks are LLDP neighbors (a cable that
-/// per-peer pairing prefers or, with `Links::Shared`, avoids), and, when `links` admits direct
-/// cables, no subnet links some ranks but not all of them (a direct cable that per-peer pairing
-/// prefers). No rail device may have a link-local address, which links only LLDP neighbors, and
-/// LLDP neighbors already rule index pairing out. With `Links::Shared`, every rail device must
+/// rail devices share a PCIe link or physical port, no devices of two ranks are LLDP neighbors (a
+/// cable that per-peer pairing prefers or, with `Links::Shared`, avoids), and, when `links` admits
+/// direct cables, no subnet links some ranks but not all of them (a direct cable that per-peer
+/// pairing prefers). No rail device may have a link-local address, which links only LLDP neighbors,
+/// and LLDP neighbors already rule index pairing out. With `Links::Shared`, every rail device must
 /// also have a known address, so that each rail verifiably rides a subnet every rank holds.
 fn index_pairing_valid(
     endpoints: &[Vec<Endpoint>],
@@ -686,7 +733,7 @@ fn index_pairing_valid(
     }
     if endpoints
         .iter()
-        .any(|devices| shared_links(&devices[..rails]) != 0)
+        .any(|devices| shared_links(&devices[..rails]) != 0 || shared_ports(&devices[..rails]) != 0)
     {
         return false;
     }
@@ -719,14 +766,15 @@ type Key = (u32, u32, u64, u64, u64, u64);
 /// The `rails` candidates with distinct local and remote devices that use the most verified
 /// links, then the fewest rails sharing a PCIe link at either end (`local` and `remote` name the
 /// devices), then the most links between LLDP neighbors, then the narrowest subnets (smallest
-/// total breadth), ties broken by the smallest sorted keys; None when no such set exists.
+/// total breadth), then the fewest rails sharing a physical port at either end, ties broken by the
+/// smallest sorted keys; None when no such set exists.
 fn best_matching(
     candidates: &[(Key, u32, u32)],
     rails: usize,
     local: &[Endpoint],
     remote: &[Endpoint],
 ) -> Option<Vec<(u32, u32)>> {
-    let mut best: Option<((u32, usize, u32, u64, Vec<Key>), Vec<(u32, u32)>)> = None;
+    let mut best: Option<((u32, usize, u32, u64, usize, Vec<Key>), Vec<(u32, u32)>)> = None;
     let mut visit = |combo: &[usize]| {
         let chosen: Vec<_> = combo.iter().map(|&i| candidates[i]).collect();
         let locals: std::collections::BTreeSet<_> = chosen.iter().map(|c| c.1).collect();
@@ -736,11 +784,14 @@ fn best_matching(
         }
         let shared = shared_links(chosen.iter().filter_map(|c| local.get(c.1 as usize)))
             + shared_links(chosen.iter().filter_map(|c| remote.get(c.2 as usize)));
+        let shared_port = shared_ports(chosen.iter().filter_map(|c| local.get(c.1 as usize)))
+            + shared_ports(chosen.iter().filter_map(|c| remote.get(c.2 as usize)));
         let score = (
             chosen.iter().map(|c| c.0.0).sum(),
             shared,
             chosen.iter().map(|c| c.0.1).sum(),
             chosen.iter().map(|c| c.0.2).sum(),
+            shared_port,
             chosen.iter().map(|c| c.0).collect(),
         );
         if best.as_ref().is_none_or(|(current, _)| score < *current) {
@@ -950,6 +1001,19 @@ pub fn plan_shape_routes(
 }
 
 impl Fabric {
+    /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
+    pub fn gid_index(&self) -> u32 {
+        self.gid_indices
+            .first()
+            .copied()
+            .unwrap_or(PREFERRED_GID_INDEX)
+    }
+
+    /// The RoCEv2 GID index selected for endpoint `index`.
+    pub fn gid_index_for(&self, index: usize) -> Option<u32> {
+        self.gid_indices.get(index).copied()
+    }
+
     /// The topology this rank opens for `shape` over `links`, from every rank's endpoints in rank
     /// order.
     pub fn topology(
@@ -962,11 +1026,18 @@ impl Fabric {
         if endpoints.get(rank) != Some(&self.endpoints) || endpoints.iter().any(Vec::is_empty) {
             return Err(failure("every rank needs at least one RoCE device"));
         }
+        if self.gid_indices.len() != self.endpoints.len() {
+            return Err(failure(format!(
+                "RoCE fabric has {} GID indices for {} devices",
+                self.gid_indices.len(),
+                self.endpoints.len()
+            )));
+        }
         let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
         let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
-            gid_index: self.gid_index,
+            gid_indices: self.gid_indices.clone(),
             traffic_class: self.traffic_class,
             rails,
             direct: direct_peers(endpoints, rank, &routes),
@@ -1038,13 +1109,19 @@ mod tests {
         let function = root.join("pci/0002:01:00.0");
         std::fs::create_dir_all(&function).unwrap();
         std::os::unix::fs::symlink(&function, root.join("roceP2p1s0f0/device")).unwrap();
-        // The network device and its MAC address sit under the PCI function.
+        // The network device, MAC address, and physical port sit under the PCI function.
         std::fs::create_dir_all(function.join("net/net-roceP2p1s0f0")).unwrap();
         std::fs::write(
             function.join("net/net-roceP2p1s0f0/address"),
             "4C:BB:47:2C:1E:AA\n",
         )
         .unwrap();
+        std::fs::write(
+            function.join("net/net-roceP2p1s0f0/phys_switch_id"),
+            "c6d47f000347bb4c\n",
+        )
+        .unwrap();
+        std::fs::write(function.join("net/net-roceP2p1s0f0/phys_port_name"), "p0\n").unwrap();
         device(
             &root,
             "rocep1s0f1",
@@ -1066,7 +1143,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*asked.borrow(), ["net-roceP2p1s0f0", "net-rocep1s0f0"]);
-        assert_eq!(fabric.gid_index, 3);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 3]);
         assert_eq!(
             fabric.endpoints,
             vec![
@@ -1076,6 +1154,7 @@ mod tests {
                     link: Some("0002:01:00".into()),
                     mac: Some("4c:bb:47:2c:1e:aa".into()),
                     neighbors: vec!["4c:bb:47:7f:c3:c6".into()],
+                    port: Some("c6d47f000347bb4c:p0".into()),
                 },
                 // A device whose netmask cannot be read has no checkable address.
                 Endpoint {
@@ -1098,10 +1177,78 @@ mod tests {
             &[(1, "RoCE v2", a), (3, "IB/RoCE v1", a)],
         );
         let fabric = discover_in(&root, |_, _| Some(16), |_| Default::default()).unwrap();
-        assert_eq!((fabric.gid_index, fabric.endpoints.len()), (1, 1));
+        assert_eq!((fabric.gid_index(), fabric.endpoints.len()), (1, 1));
+        assert_eq!(fabric.gid_indices, vec![1]);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         assert!(discover_in(&root, |_, _| Some(16), |_| Default::default()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_per_hca_gid_indices_discover_both_ipv4_rails() {
+        let root = scratch("mixed-gid");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        device(&root, "roceP2p1s0f0", "4: ACTIVE", &[(3, "RoCE v2", b)]);
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        // Link-local IPv6 occupies index 3 on rocep1s0f0, while its IPv4 RoCEv2 GID sits at 5.
+        let port = root.join("rocep1s0f0/ports/1");
+        std::fs::write(
+            port.join("gids/3"),
+            "fe80:0000:0000:0000:0200:00ff:fe00:0001\n",
+        )
+        .unwrap();
+        std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+        std::fs::write(port.join("gid_attrs/ndevs/3"), "net-rocep1s0f0\n").unwrap();
+
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.endpoints.len(), 2);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.gid_index_for(0), Some(3));
+        assert_eq!(fabric.gid_index_for(1), Some(5));
+        assert_eq!(fabric.gid_index_for(2), None);
+        assert_eq!(fabric.endpoints[0].name, "roceP2p1s0f0");
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].name, "rocep1s0f0");
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
+
+        let peer = vec![
+            endpoint("roceP2p1s0f0", "10.200.2.11/24"),
+            endpoint("rocep1s0f0", "10.200.1.11/24"),
+        ];
+        let topology = fabric
+            .topology(
+                &[fabric.endpoints.clone(), peer],
+                0,
+                Shape::Mesh,
+                Links::All,
+            )
+            .unwrap();
+        assert_eq!(topology.rails, 2);
+        assert_eq!(topology.gid_indices, vec![3, 5]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_gid_index_wins_per_hca_over_lower_roce_v2_index() {
+        let root = scratch("prefer-three-per-hca");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        // First HCA has valid RoCE v2 IPv4 GIDs at both 1 and 3: preferred index 3 must win.
+        device(
+            &root,
+            "roceP2p1s0f0",
+            "4: ACTIVE",
+            &[(1, "RoCE v2", a), (3, "RoCE v2", b)],
+        );
+        // Sibling HCA only has its RoCE v2 IPv4 GID at index 5.
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1152,6 +1299,22 @@ mod tests {
         assert!(decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 4c:bb\n").is_err());
         assert!(
             decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 4c:bb:47:2c:1e:a6 x\n").is_err()
+        );
+        assert!(
+            decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 - c6d47f000347bb4c:p0 extra\n")
+                .is_err()
+        );
+        let with_port = Endpoint {
+            port: Some("c6d47f000347bb4c:p0".into()),
+            ..spark("roceP2p1s0f0", "10.200.0.12/24")
+        };
+        assert_eq!(
+            String::from_utf8(encode(&[with_port.clone()])).unwrap(),
+            "roceP2p1s0f0 10.200.0.12/24 0002:01:00 - - c6d47f000347bb4c:p0\n"
+        );
+        assert_eq!(
+            decode(&encode(&[with_port.clone()])).unwrap(),
+            vec![with_port]
         );
     }
 
@@ -1434,7 +1597,7 @@ mod tests {
             assert_eq!(route_devices(&pair, rank, switched), sorted(SWITCH_DEVICES));
         }
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; pair[0].len()],
             traffic_class: 0,
             endpoints: pair[0].clone(),
         };
@@ -1548,7 +1711,7 @@ mod tests {
     fn a_topology_marks_and_lists_each_peer_route() {
         let endpoints = switch_with_partner_cables();
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; endpoints[1].len()],
             traffic_class: 0,
             endpoints: endpoints[1].clone(),
         };
@@ -1699,7 +1862,7 @@ mod tests {
     #[test]
     fn a_topology_opens_every_device_and_caps_rails_at_the_smallest_rank() {
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             endpoints: vec![endpoint("a", "10.0.0.1/24"), endpoint("b", "10.0.1.1/24")],
         };
@@ -1944,5 +2107,110 @@ mod tests {
             bounded_output(std::process::Command::new("/nonexistent/lldpctl"), limit),
             None
         );
+    }
+
+    fn spark_with_port(rank: usize, name: &str, address: &str) -> Endpoint {
+        let port_name = if name.ends_with("f0") { "p0" } else { "p1" };
+        Endpoint {
+            port: Some(format!("switch{rank:02x}:{port_name}")),
+            ..spark(name, address)
+        }
+    }
+
+    #[test]
+    fn dual_rail_switch_spreads_rails_across_pcie_links_and_physical_ports() {
+        // Four Sparks with both ConnectX-7 ports on a dual-rail switch: all four subnets join every
+        // rank, so placing one rail on each PCIe link and physical port avoids both PCIe x4
+        // contention and single-wire saturation.
+        let endpoints: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let host = 11 + rank;
+                vec![
+                    spark_with_port(rank, "roceP2p1s0f0", &format!("10.200.0.{host}/24")),
+                    spark_with_port(rank, "roceP2p1s0f1", &format!("10.200.2.{host}/24")),
+                    spark_with_port(rank, "rocep1s0f0", &format!("10.200.1.{host}/24")),
+                    spark_with_port(rank, "rocep1s0f1", &format!("10.200.3.{host}/24")),
+                ]
+            })
+            .collect();
+        for links in [Links::All, Links::Shared] {
+            let plans: Vec<_> = (0..4)
+                .map(|rank| plan_routes(&endpoints, rank, 2, links).unwrap())
+                .collect();
+            assert_both_ends_agree(&plans, "dual-rail switch");
+            for rank in 0..4 {
+                for peer in (0..4).filter(|&p| p != rank) {
+                    let chosen = &plans[rank][peer];
+                    assert_eq!(
+                        route_devices(&endpoints, rank, chosen),
+                        sorted(["roceP2p1s0f0", "rocep1s0f1"]),
+                        "{links:?} rank {rank} to {peer}"
+                    );
+                    let pcie: std::collections::BTreeSet<_> = chosen
+                        .iter()
+                        .map(|&(l, _)| endpoints[rank][l as usize].link.clone())
+                        .collect();
+                    let ports: std::collections::BTreeSet<_> = chosen
+                        .iter()
+                        .map(|&(l, _)| endpoints[rank][l as usize].port.clone())
+                        .collect();
+                    assert_eq!((pcie.len(), ports.len()), (2, 2));
+                }
+            }
+        }
+        // When only port 0 is active on a single-rail switch, both functions of port 0 still pair.
+        let single_rail: Vec<Vec<Endpoint>> = endpoints
+            .iter()
+            .map(|devices| vec![devices[0].clone(), devices[2].clone()])
+            .collect();
+        for rank in 0..4 {
+            let routes = plan_routes(&single_rail, rank, 2, Links::All).unwrap();
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&single_rail, rank, &routes[peer]),
+                    sorted(SWITCH_DEVICES)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_port_separation_preserves_direct_partner_cable_routing() {
+        let with_ports: Vec<Vec<Endpoint>> = switch_with_partner_cables()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, devices)| {
+                devices
+                    .into_iter()
+                    .map(|e| {
+                        let port_name = if e.name.ends_with("f0") { "p0" } else { "p1" };
+                        Endpoint {
+                            port: Some(format!("switch{rank:02x}:{port_name}")),
+                            ..e
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for endpoints in [with_ports.clone(), with_lldp(&with_ports, &PARTNER)] {
+            let plans: Vec<_> = (0..4)
+                .map(|rank| plan_routes(&endpoints, rank, 2, Links::All).unwrap())
+                .collect();
+            assert_both_ends_agree(&plans, "hybrid with physical ports");
+            for rank in 0..4 {
+                for peer in (0..4).filter(|&p| p != rank) {
+                    let expected = if peer == PARTNER[rank] {
+                        DIRECT_DEVICES
+                    } else {
+                        SWITCH_DEVICES
+                    };
+                    assert_eq!(
+                        route_devices(&endpoints, rank, &plans[rank][peer]),
+                        sorted(expected),
+                        "rank {rank} to {peer}"
+                    );
+                }
+            }
+        }
     }
 }

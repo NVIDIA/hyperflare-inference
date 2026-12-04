@@ -102,6 +102,15 @@ impl Reachability {
                 self.reference(&metrics.allocation)?;
             }
         }
+        for channel in &execution.async_transfers {
+            self.reference(&channel.device_pool)?;
+            if let Some(control) = &channel.control {
+                self.reference(&control.allocation)?;
+            }
+            if let Some(completions) = &channel.device_completions {
+                self.reference(&completions.allocation)?;
+            }
+        }
         Ok(())
     }
 

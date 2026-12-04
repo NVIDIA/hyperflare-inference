@@ -70,6 +70,14 @@ pub struct Admission {
 
 impl Admission {
     pub fn validate(&self, config: &ModelConfig) -> Result<()> {
+        self.validate_continuation(config, self.prompt.len())
+    }
+
+    pub fn validate_continuation(
+        &self,
+        config: &ModelConfig,
+        initial_prompt_tokens: usize,
+    ) -> Result<()> {
         self.sampling.validate()?;
         config
             .contract
@@ -94,7 +102,12 @@ impl Admission {
                 "invalid prompt, sampling parameters, grammar mask, or request generation".into(),
             );
         }
-        crate::model::validate_prompt_data(config, &self.prompt, &self.data)
+        crate::model::validate_continuation_prompt_data(
+            config,
+            &self.prompt,
+            &self.data,
+            initial_prompt_tokens,
+        )
     }
 
     #[cfg(feature = "server")]
@@ -113,6 +126,25 @@ impl Admission {
         ignore_eos: bool,
         grammar_constrained: bool,
     ) -> Result<Self> {
+        Self::from_continuation(
+            config,
+            handle,
+            prompt,
+            prompt.tokens.len(),
+            ignore_eos,
+            grammar_constrained,
+        )
+    }
+
+    #[cfg(feature = "server")]
+    pub fn from_continuation(
+        config: &ModelConfig,
+        handle: RequestHandle,
+        prompt: &crate::server::Prompt,
+        initial_prompt_tokens: usize,
+        ignore_eos: bool,
+        grammar_constrained: bool,
+    ) -> Result<Self> {
         let admission = Self {
             handle,
             sampling: prompt.sampling.clone(),
@@ -126,7 +158,7 @@ impl Admission {
             ignore_eos,
             prompt_logprobs: prompt.prompt_logprobs,
         };
-        admission.validate(config)?;
+        admission.validate_continuation(config, initial_prompt_tokens)?;
         Ok(admission)
     }
 }

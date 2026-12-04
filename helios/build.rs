@@ -44,6 +44,18 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(
+                ".flare.runtime.Execution.async_transfers",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.device_completions",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.extents",
+                "#[serde(default)]",
+            )
+            .field_attribute(
                 ".flare.runtime.PersistentWorker.metrics",
                 "#[serde(default)]",
             )
@@ -51,6 +63,8 @@ fn main() {
                 ".flare.runtime.PersistentWorker.metrics_count",
                 "#[serde(default)]",
             )
+            .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types

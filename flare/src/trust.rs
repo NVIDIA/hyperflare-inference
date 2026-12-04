@@ -14,7 +14,7 @@
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 use flare_helios::runtime_core::{AuthorizedCore, CoreClaim, Publisher, VerifiedCore};
 use serde::{Deserialize, Serialize};
@@ -252,23 +252,8 @@ fn modify(path: &Path, update: impl FnOnce(&mut Store) -> Result<()>) -> Result<
     fs::create_dir_all(parent)?;
     let mut lock_name = path.as_os_str().to_owned();
     lock_name.push(".lock");
-    #[cfg(windows)]
-    let lock = crate::windows::private_file(Path::new(&lock_name), false)?;
-    #[cfg(unix)]
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(PathBuf::from(lock_name))?;
     // The lock serializes read/modify/rename across concurrent startup processes.
-    #[cfg(unix)]
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    #[cfg(windows)]
-    crate::windows::lock(&lock)?;
+    let _lock = crate::file_lock::FileLock::exclusive(Path::new(&lock_name))?;
     let mut store = load_store(path)?;
     update(&mut store)?;
     let mut temporary = path.as_os_str().to_owned();

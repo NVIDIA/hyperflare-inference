@@ -87,3 +87,65 @@ def test_request_row_scatter_and_prefix_gather_preserve_unselected_data():
     assert torch.equal(verification, proposals[[1, 0], :2])
     scatter_rows(proposals, torch.tensor([-1, 0]), retained, torch.tensor([True, False]))
     assert retained[0].eq(-1).all()
+    # By default, scatter_rows protects null continuation slot 0 even when active.
+    scatter_rows(proposals, torch.tensor([0, 2]), retained, torch.tensor([True, True]))
+    assert retained[0].eq(-1).all()
+    assert torch.equal(retained[2, :3], proposals[1])
+    # Explicit allow_zero=True permits 0-indexed non-continuation targets such as KV pages.
+    scatter_rows(proposals, torch.tensor([0, 2]), retained, torch.tensor([True, False]), allow_zero=True)
+    assert torch.equal(retained[0, :3], proposals[0])
+
+
+def test_scatter_rows_respects_dynamic_memory_capacity():
+    from ignition.components.state import scatter_rows
+
+    retained = torch.full((6, 4), -1.0)
+    proposals = torch.arange(8, dtype=torch.float32).view(2, 4)
+    capacity = torch.tensor([3, 0], dtype=torch.int64)
+    scatter_rows(proposals, torch.tensor([2, 4]), retained, torch.tensor([True, True]), memory_capacity=capacity)
+    assert torch.equal(retained[2], proposals[0])
+    assert retained[4].eq(-1).all()
+    capacity[0] = 5
+    scatter_rows(proposals, torch.tensor([2, 4]), retained, torch.tensor([False, True]), memory_capacity=capacity)
+    assert torch.equal(retained[4], proposals[1])
+    with pytest.raises(ValueError, match="memory_capacity"):
+        scatter_rows(proposals, torch.tensor([1, 2]), retained, torch.tensor([True, True]),
+                     memory_capacity=torch.tensor([3], dtype=torch.int32))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="requires CUDA",
+)
+def test_cuda_scatter_rows_dynamic_capacity_and_null_slot_protection():
+    import os
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    from ignition.components.state import gather_rows, scatter_rows
+
+    device = torch.device("cuda")
+    retained = torch.full((6, 4), -1.0, device=device)
+    proposals = torch.arange(8, dtype=torch.float32, device=device).view(2, 4)
+    capacity = torch.tensor([3, 0], dtype=torch.int64, device=device)
+
+    # Null slot 0 is rejected by default; slot 4 is rejected while capacity[0] == 3.
+    scatter_rows(proposals, torch.tensor([0, 4], dtype=torch.int64, device=device), retained,
+                 torch.tensor([True, True], device=device), memory_capacity=capacity)
+    assert retained[0].eq(-1).all() and retained[4].eq(-1).all()
+
+    # Raising live capacity permits slot 4 without recompiling.
+    capacity[0] = 5
+    scatter_rows(proposals, torch.tensor([2, 4], dtype=torch.int64, device=device), retained,
+                 torch.tensor([True, True], device=device), memory_capacity=capacity)
+    assert torch.equal(retained[2], proposals[0])
+    assert torch.equal(retained[4], proposals[1])
+
+    # Explicit allow_zero=True writes slot 0 for 0-indexed page tables.
+    scatter_rows(proposals, torch.tensor([0, 2], dtype=torch.int64, device=device), retained,
+                 torch.tensor([True, False], device=device), allow_zero=True)
+    assert torch.equal(retained[0], proposals[0])
+
+    gathered = torch.empty((2, 4), dtype=torch.float32, device=device)
+    gather_rows(retained, torch.tensor([4, 2], dtype=torch.int32, device=device), gathered)
+    assert torch.equal(gathered, proposals[[1, 0]])

@@ -3,15 +3,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Hardware revision selection through NVML without initializing CUDA.
+//! Hardware revision selection and desktop GPU inventory.
 
 #[path = "hardware_monitor.rs"]
 mod monitor;
 pub use monitor::{HardwareMonitor, HardwareSnapshot};
 
 use std::ffi::{CString, c_int};
+use std::fmt::Write;
 
 use flare_helios::nvml::{NOT_SUPPORTED as NVML_ERROR_NOT_SUPPORTED, Nvml};
+use flare_helios::runtime_core::driver::Driver;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -25,9 +27,13 @@ fn platform_from_capability(major: u32, minor: u32) -> Option<&'static str> {
 }
 
 pub fn detect(count: usize) -> Result<&'static str> {
-    let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let indices: Vec<_> = (0..count as i32).collect();
-    let visible = crate::environment::visibility(&indices, inherited.as_deref())?;
+    detect_devices(&indices)
+}
+
+pub fn detect_devices(indices: &[i32]) -> Result<&'static str> {
+    let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let visible = crate::environment::visibility(indices, inherited.as_deref())?;
     let nvml = Nvml::load().map_err(|error| {
         format!("cannot detect hardware without NVIDIA NVML: {error}; specify --revision")
     })?;
@@ -95,6 +101,7 @@ pub fn detect(count: usize) -> Result<&'static str> {
 #[derive(Clone, Debug, Default)]
 pub struct GpuInfo {
     pub ordinal: u32,
+    /// The index shown in desktop settings, which can differ from the CUDA ordinal.
     pub visible_ordinal: Option<u32>,
     pub name: String,
     pub uuid: String,
@@ -106,6 +113,71 @@ pub struct GpuInfo {
 
 /// Enumerate actual NVIDIA devices and their inherited visibility without changing process policy.
 pub fn inventory() -> Result<Vec<GpuInfo>> {
+    let mut devices = nvml_inventory()?;
+    let cuda = if has_visibility_mask() {
+        Some(cuda_uuids()?)
+    } else {
+        None
+    };
+    assign_visibility(&mut devices, cuda.as_deref());
+    Ok(devices)
+}
+
+pub(crate) fn desktop_platform(index: i32) -> Result<String> {
+    let devices = inventory()?;
+    let gpu = selected_gpu(&devices, index)?;
+    gpu.platform.clone().ok_or_else(|| {
+        format!("No published platform is known for GPU {index} ({})", gpu.name).into()
+    })
+}
+
+pub(crate) fn desktop_cuda_ordinal(index: i32) -> Result<i32> {
+    let mut devices = nvml_inventory()?;
+    let cuda = cuda_uuids()?;
+    assign_visibility(&mut devices, has_visibility_mask().then_some(cuda.as_slice()));
+    let gpu = selected_gpu(&devices, index)?;
+    cuda_ordinal(gpu, &cuda).ok_or_else(|| {
+        format!("{} is unavailable to CUDA. Choose a visible GPU in Settings.", gpu.name).into()
+    })
+}
+
+fn has_visibility_mask() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()
+}
+
+fn selected_gpu(devices: &[GpuInfo], index: i32) -> Result<&GpuInfo> {
+    devices
+        .iter()
+        .find(|gpu| gpu.visible_ordinal == Some(index as u32))
+        .ok_or_else(|| {
+            format!("Serving GPU {index} is unavailable. Choose a visible GPU in Settings.").into()
+        })
+}
+
+fn cuda_ordinal(gpu: &GpuInfo, cuda: &[String]) -> Option<i32> {
+    cuda.iter()
+        .position(|uuid| uuid.eq_ignore_ascii_case(&gpu.uuid))
+        .map(|ordinal| ordinal as i32)
+}
+
+fn cuda_uuids() -> Result<Vec<String>> {
+    Ok(Driver::load()?
+        .visible_device_uuids()?
+        .iter()
+        .map(|bytes| {
+            let mut uuid = String::from("GPU-");
+            for (index, byte) in bytes.iter().enumerate() {
+                if matches!(index, 4 | 6 | 8 | 10) {
+                    uuid.push('-');
+                }
+                write!(uuid, "{byte:02x}").expect("writing to a String cannot fail");
+            }
+            uuid
+        })
+        .collect())
+}
+
+fn nvml_inventory() -> Result<Vec<GpuInfo>> {
     let nvml =
         Nvml::load().map_err(|error| format!("NVIDIA device information is unavailable: {error}"))?;
     let count = nvml
@@ -154,46 +226,17 @@ pub fn inventory() -> Result<Vec<GpuInfo>> {
             platform,
         });
     }
-    assign_visibility(
-        &mut devices,
-        std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
-    )?;
     Ok(devices)
 }
 
-fn assign_visibility(devices: &mut [GpuInfo], inherited: Option<&str>) -> Result<()> {
-    let Some(inherited) = inherited else {
-        for (visible, device) in devices.iter_mut().enumerate() {
-            device.visible_ordinal = Some(visible as u32);
-        }
-        return Ok(());
-    };
-    let inherited = inherited.trim();
-    if inherited.is_empty() || inherited == "-1" {
-        return Ok(());
-    }
-    crate::environment::visibility(&[0], Some(inherited))?;
-    for (visible, identifier) in inherited.split(',').map(str::trim).enumerate() {
-        let matches = devices
-            .iter()
-            .enumerate()
-            .filter_map(|(index, device)| {
-                let matches = identifier.parse::<u32>().map_or_else(
-                    |_| !device.uuid.is_empty() && device.uuid.starts_with(identifier),
-                    |ordinal| device.ordinal == ordinal,
-                );
-                matches.then_some(index)
-            })
-            .collect::<Vec<_>>();
-        let [index] = matches.as_slice() else {
-            return Err(format!("CUDA_VISIBLE_DEVICES entry {identifier:?} does not identify one detected NVIDIA GPU").into());
+fn assign_visibility(devices: &mut [GpuInfo], cuda: Option<&[String]>) {
+    for (index, gpu) in devices.iter_mut().enumerate() {
+        // Preserve existing desktop selections in NVML order on unmasked hosts.
+        gpu.visible_ordinal = match cuda {
+            None => Some(index as u32),
+            Some(visible) => cuda_ordinal(gpu, visible).map(|ordinal| ordinal as u32),
         };
-        if devices[*index].visible_ordinal.is_some() {
-            return Err("CUDA_VISIBLE_DEVICES lists a GPU more than once".into());
-        }
-        devices[*index].visible_ordinal = Some(visible as u32);
     }
-    Ok(())
 }
 
 fn unique_uuid<T>(prefix: &str, candidates: &[(String, T)]) -> Result<usize> {
@@ -219,49 +262,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_inventory_visibility_preserves_indices_and_requires_unique_uuid_prefixes() {
-        let mut devices = vec![
+    fn desktop_selection_resolves_the_same_card_when_cuda_reorders_devices() {
+        let mut devices = [
             GpuInfo {
                 ordinal: 0,
                 uuid: "GPU-aaaa".into(),
+                platform: Some("gb202".into()),
                 ..Default::default()
             },
             GpuInfo {
                 ordinal: 1,
                 uuid: "GPU-bbbb".into(),
+                platform: Some("gb300".into()),
                 ..Default::default()
             },
         ];
-        assign_visibility(&mut devices, Some("1,0")).unwrap();
-        assert_eq!(devices[1].visible_ordinal, Some(0));
-        assert_eq!(devices[0].visible_ordinal, Some(1));
-        for device in &mut devices {
-            device.visible_ordinal = None;
-        }
-        assign_visibility(&mut devices, Some("GPU-bb")).unwrap();
-        assert_eq!(devices[1].visible_ordinal, Some(0));
-        assert_eq!(devices[0].visible_ordinal, None);
-        for device in &mut devices {
-            device.visible_ordinal = None;
-        }
-        assert!(assign_visibility(&mut devices, Some("GPU-")).is_err());
-        assign_visibility(&mut devices, Some("")).unwrap();
-        assert!(
-            devices
-                .iter()
-                .all(|device| device.visible_ordinal.is_none())
-        );
-        assign_visibility(&mut devices, Some("-1")).unwrap();
-        assert!(
-            devices
-                .iter()
-                .all(|device| device.visible_ordinal.is_none())
-        );
+        let cuda = ["GPU-bbbb".into(), "GPU-aaaa".into()];
+        assign_visibility(&mut devices, None);
+        let selected = selected_gpu(&devices, 1).unwrap();
+        assert_eq!(selected.platform.as_deref(), Some("gb300"));
+        assert_eq!(cuda_ordinal(selected, &cuda), Some(0));
+        let selected = selected_gpu(&devices, 0).unwrap();
+        assert_eq!(selected.platform.as_deref(), Some("gb202"));
+        assert_eq!(cuda_ordinal(selected, &cuda), Some(1));
     }
 
     #[test]
-    fn gpu_inventory_visibility_matches_nvml_ordinal_when_non_cuda_devices_skipped() {
-        let mut devices = vec![
+    fn desktop_inventory_uses_cuda_visibility_when_a_mask_is_inherited() {
+        let mut devices = [
             GpuInfo {
                 ordinal: 1,
                 uuid: "GPU-bbbb".into(),
@@ -273,13 +301,14 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assign_visibility(&mut devices, Some("3,1")).unwrap();
-        assert_eq!(devices[0].visible_ordinal, Some(1));
-        assert_eq!(devices[1].visible_ordinal, Some(0));
-        for device in &mut devices {
-            device.visible_ordinal = None;
-        }
-        assert!(assign_visibility(&mut devices, Some("0")).is_err());
+        let cuda = ["GPU-dddd".into()];
+        assign_visibility(&mut devices, Some(&cuda));
+        assert_eq!(selected_gpu(&devices, 0).unwrap().ordinal, 3);
+        assert!(selected_gpu(&devices, 1).is_err());
+        assert_eq!(cuda_ordinal(&devices[0], &cuda), None);
+
+        assign_visibility(&mut devices, Some(&[]));
+        assert!(selected_gpu(&devices, 0).is_err());
     }
 
     #[test]

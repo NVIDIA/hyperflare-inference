@@ -64,9 +64,12 @@ class CoreStorage:
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
-            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX;
-            # [48 GiB, 96 GiB) fits both while leaving room for host VMM reservations.
-            self.EXTERNAL_FLOOR = 0x300000000
+            # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX.
+            # Place EXTERNAL_FLOOR at 0x9_0000_0000 (36 GiB, above cuRAND offset-matrix words in
+            # [0x3_0000_0000, 0x3_0300_0000]) and DEVICE_BASE at 0x0c_0000_0000 (48 GiB) so
+            # [48 GiB, 96 GiB) fits both boards while leaving [36 GiB, 40 GiB) for external
+            # allocations and [40 GiB, 48 GiB) for host VMM reservations.
+            self.EXTERNAL_FLOOR = 0x900000000
             self.DEVICE_BASE = 0x0c00000000
             self.RESERVATION_BYTES = 48 << 30
         self._persistent_total_bytes = min(properties.total_memory, self.RESERVATION_BYTES // 4)

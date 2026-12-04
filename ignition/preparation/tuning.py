@@ -418,6 +418,7 @@ class RecordedPreparationSession(PreparationSession):
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
             shard_rank = None
+            shard_ranks = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -427,12 +428,27 @@ class RecordedPreparationSession(PreparationSession):
                 ranks = (0,) if self._coordinator is None else self._coordinator.ranks
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
-                identities = self._replica_coordinator.gather(self.device.identity)
+                reports = self._replica_coordinator.gather(
+                    (self.device.identity, _local_tuning_catalog(requests))
+                )
+                identities = [item[0] for item in reports]
                 corresponding = identities[rank::self.tuning_replica.tensor_parallel]
                 if any(identity != corresponding[0] for identity in corresponding[1:]):
                     raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
                 if self.autotune:
-                    self.configure_tuning_shard(self.tuning_replica.index, tuple(range(self.tuning_replica.replicas)))
+                    share_across_ranks = (
+                        self.tuning_replica.tensor_parallel > 1
+                        and all(item == reports[0] for item in reports[1:])
+                    )
+                    self._replica_coordinator.share_across_ranks = share_across_ranks
+                    if share_across_ranks:
+                        self._sharded = True
+                        shard_rank = self.tuning_replica.index * self.tuning_replica.tensor_parallel + rank
+                        shard_ranks = tuple(range(self.tuning_replica.processes))
+                    else:
+                        shard_rank = self.tuning_replica.index
+                        shard_ranks = tuple(range(self.tuning_replica.replicas))
+                    self.configure_tuning_shard(shard_rank, shard_ranks)
             elif self.autotune and self._coordinator is not None:
                 import torch.distributed as dist
 
@@ -446,7 +462,8 @@ class RecordedPreparationSession(PreparationSession):
                     self._coordinator.share_selections(self.selection_cache())
                 if self._sharded:
                     shard_rank = dist.get_rank()
-                    self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
+                    shard_ranks = self._coordinator.ranks
+                    self.configure_tuning_shard(shard_rank, shard_ranks)
                 else:
                     partial_shards = True
             scratch_arena = self._reserve_scratch(requests)
@@ -502,10 +519,10 @@ class RecordedPreparationSession(PreparationSession):
             if self.is_cancelled():
                 raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
-                    and self._replica_coordinator is None):
+                    and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 configs, changed = self._coordinator.reconcile_selections(requests)
                 if changed:
-                    if self._sharded:
+                    if shard_ranks is not None:
                         self.configure_tuning_shard(0, (0,))
                     try:
                         for job in self._jobs(requests):
@@ -514,8 +531,8 @@ class RecordedPreparationSession(PreparationSession):
                                 autotune=self.autotune,
                                 selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
                     finally:
-                        if self._sharded:
-                            self.configure_tuning_shard(shard_rank, self._coordinator.ranks)
+                        if shard_ranks is not None:
+                            self.configure_tuning_shard(shard_rank, shard_ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:
@@ -526,7 +543,9 @@ class RecordedPreparationSession(PreparationSession):
                     "source": selection.source,
                     "config": request.plan.contract.config_payload(selection.config).to_dict(),
                     "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
-            if self._coordinator is not None and (self._sharded or self._coordinator.spans_hosts):
+            if (self._coordinator is not None
+                    and (self.tuning_replica is None or self.tuning_replica.index == 0)
+                    and (self._sharded or self._coordinator.spans_hosts)):
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
             if self._scratch_arena is not None:

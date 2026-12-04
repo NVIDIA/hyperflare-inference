@@ -92,6 +92,7 @@ typedef struct flare_dashboard_point {
    core defaults. Optional booleans: 0 inherit, 1 off, 2 on. Read-only output
    fields are ignored on input; authentication secrets are never returned. */
 typedef struct flare_runtime_settings {
+    int32_t gpu, active_gpu; /* Visible device index; active_gpu is -1 when stopped. */
     flare_string memory_limit, kv_cache_limit, host;
     flare_string prefix_cache_memory, prefix_cache_disk, prefix_cache_disk_limit;
     flare_string embedding_table_storage, embedding_table_cache_size;

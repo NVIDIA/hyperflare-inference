@@ -187,6 +187,7 @@ pub struct Snapshot {
     pub model_update_check: Option<ModelUpdateCheck>,
     pub runtime_settings: RuntimeSettings,
     pub runtime_settings_pending_reload: bool,
+    pub active_gpu: Option<i32>,
     pub has_api_key: bool,
     pub last_settings_operation: u64,
     pub settings_error: String,
@@ -1003,6 +1004,7 @@ impl Controller {
                 let dashboard = self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).sample(&sample);
                 let bind = active.session.server().address();
                 view.bind_address = bind.to_string();
+                view.active_gpu = Some(active.runtime.gpu);
                 (
                     sample,
                     active.name.clone(),
@@ -1263,9 +1265,8 @@ impl Worker {
                                     .map_err(|e| e.to_string())?.1.is_none()
                             {
                                 options.revision = Some(
-                                    crate::hardware::detect(1)
-                                        .map_err(|e| e.to_string())?
-                                        .into(),
+                                    crate::hardware::desktop_platform(job.settings.runtime.gpu)
+                                        .map_err(|e| e.to_string())?,
                                 );
                             }
                             let store = ModelStore::open(job.saved.directory.clone())
@@ -1485,6 +1486,7 @@ impl Worker {
                 runtime.validate()?;
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
+                let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
                 let pending = if let Some(active) = &self.active {
                     let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
                     desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
@@ -1497,7 +1499,14 @@ impl Worker {
                 self.shared.update(|s| {
                     s.view.runtime_settings = runtime;
                     s.view.runtime_settings_pending_reload = pending;
+                    if gpu_changed {
+                        s.view.model_detail = None;
+                        s.view.models.retain(|model| model.flags & 16 == 0);
+                    }
                 });
+                if gpu_changed {
+                    self.catalog.clear();
+                }
                 Ok(())
             }
             Command::Refresh => {
@@ -1512,8 +1521,8 @@ impl Worker {
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
-                let hardware = crate::hardware::detect(1).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware)
+                let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
+                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
                     .map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
@@ -2801,10 +2810,13 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
-        let options = self
+        let gpu = self.settings.runtime.gpu;
+        let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
+        let mut options = self
             .settings
             .load_options(&names)
             .map_err(|e| e.to_string())?;
+        options.device_labels = Some(vec![gpu]);
         let runtime = RuntimeIdentity::new(&self.settings.runtime, &options)?;
         let model_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let path = authorized.path.canonicalize().map_err(|e| e.to_string())?.display().to_string();
@@ -2867,7 +2879,7 @@ impl Worker {
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core
@@ -3331,7 +3343,7 @@ impl Worker {
                 },
                 id.into(),
                 model.name.clone(),
-                &gpus,
+                gpus.iter().find(|gpu| gpu.visible_ordinal == Some(self.settings.runtime.gpu as u32)),
             )
             .map_err(|error| error.to_string())
         })();
@@ -3345,7 +3357,8 @@ impl Worker {
             ..Default::default()
         });
         detail.can_remove_reference = matches!(source, Some(Source::LocalPath(_))) && !active;
-        if active && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
+        if active && self.active.as_ref().is_some_and(|session| session.runtime.gpu == self.settings.runtime.gpu)
+            && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
         {
             detail.compatibility = Compatibility::Compatible;
             detail.compatibility_reason = "This core is serving in this process.".into();
@@ -3441,6 +3454,8 @@ mod runtime_settings_tests {
         std::fs::write(config.with_file_name("desktop-state.json"),r#"{"unrelated_state":{"keep":7}}"#).unwrap();
         let app=Controller::new(Some(config.clone())).unwrap();
         let mut desired=app.snapshot().runtime_settings;
+        assert_eq!(desired.gpu, 0);
+        desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
         assert_eq!(desired.kv_cache_limit, "context");
         desired.kv_cache_limit = "memory".into();
@@ -3467,6 +3482,12 @@ mod runtime_settings_tests {
         assert_eq!(ready.state,SessionState::Ready);
         assert_eq!(ready.error,"Keep runtime error");
         assert_eq!(ready.runtime_settings,desired);
+        let mut invalid = desired.clone();
+        invalid.gpu = -1;
+        let operation = app.submit(Command::SetRuntimeSettings(invalid)).unwrap();
+        let rejected = wait_settings(&app, operation);
+        assert!(!rejected.settings_error.is_empty());
+        assert_eq!(rejected.runtime_settings, desired);
         close(&app);drop(app);
         let restored=Controller::new(Some(config)).unwrap();
         assert_eq!(restored.snapshot().runtime_settings,desired);assert!(restored.snapshot().has_api_key);

@@ -462,6 +462,7 @@ enum ToolParserKind {
   GEMMA_CALL = 6;
   ATEM = 7;
   TML_JSON = 8;
+  TAGGED_JSON = 9;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -502,6 +503,8 @@ message ToolParser {
   ToolParserKind kind = 1;
   uint32 wrapping_newlines = 2;
   string tag_separator = 3;
+  string open = 4;
+  string close = 5;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;
@@ -775,7 +778,7 @@ message Allocation {
   Memory memory = 8;
   Sizing sizing = 9;
 }
-enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; }
+enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; DEVICE_POOL = 2; }
 message Sizing { Capacity capacity = 1; uint64 unit_bytes = 2; uint64 maximum = 3; }
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }
@@ -831,6 +834,31 @@ message Execution {
   uint32 completion_token_capacity = 7;
   // Optional dedicated worker graphs launched once on partitioned CUDA green contexts.
   repeated PersistentWorker persistent_workers = 8;
+  // Optional stateless host-driven byte-copy channels between authenticated external
+  // extents, a runtime-sized host pool, and a device pool allocation.
+  repeated AsyncTransfer async_transfers = 9;
+}
+message AsyncTransfer {
+  // Channel name, nonempty and unique within the rank.
+  string name = 1;
+  // Target device allocation name (fixed or runtime-sized with Capacity::DEVICE_POOL).
+  string device_pool = 2;
+  // Mapped-host control header, command ring, telemetry counters, and host completion slots.
+  Reference control = 3;
+  uint64 control_bytes = 4;
+  // Optional device allocation range holding `completion_slots` 64-bit completion words
+  // written on the copy stream via `cuStreamWriteValue64` when supported.
+  Reference device_completions = 5;
+  uint32 completion_slots = 6;
+  // Command ring slot count (power of two, 16..=4096).
+  uint32 ring_capacity = 7;
+  // Upper bound on the runtime-sized host pool in bytes (zero disables the host pool).
+  uint64 max_host_pool_bytes = 8;
+  // Required byte alignment for extent reads and pool offsets (power of two, at least 4096).
+  uint32 alignment = 9;
+  // Legacy-core backing extents addressed by zero-based index; payload-format cores
+  // supply authenticated extents through `RankBody.external_extents`.
+  repeated Span extents = 10;
 }
 message PersistentWorker {
   uint32 worker_sm_count = 1;

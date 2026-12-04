@@ -131,6 +131,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     };
     // Unified validation rejects out-of-range and non-canonical -0.0 values in plan_admission_with_core_parameters.
     let out_of_range =
@@ -378,6 +379,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     };
     let requests = [0.125f32, 0.25, 0.5, 0.75]
         .into_iter()
@@ -526,6 +528,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -674,6 +677,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -986,6 +990,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             grammar_constrained: true,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1101,6 +1106,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            preserve_message_anchor: false,
         })
         .unwrap();
     let step = scheduler.plan().unwrap();
@@ -1231,6 +1237,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: false,
+                    preserve_message_anchor: false,
                 })
                 .unwrap();
             admissions[h.slot as usize] = Some(Admission {
@@ -1444,6 +1451,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                preserve_message_anchor: false,
             })
             .unwrap();
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
@@ -1663,6 +1671,7 @@ fn grammar_packing_fixture() -> (
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                preserve_message_anchor: false,
             })
             .unwrap();
         admissions.push(Some(Admission {
@@ -1896,6 +1905,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
+            preserve_message_anchor: false,
         })
         .unwrap();
     scheduler
@@ -2004,7 +2014,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false }).unwrap();
+                max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
                 core_parameters: Default::default(),
@@ -2264,6 +2274,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
+                preserve_message_anchor: false,
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -2444,4 +2455,127 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         read_i64(&ups, "lookahead_token_ids"),
         (1064i64..1576).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens_only_after_initial_prompt() {
+    let mut cfg = config();
+    cfg.contract.vocabulary = 100;
+    cfg.contract.input_vocabulary = 105;
+    cfg.contract.vision = VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 64,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+    };
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 18,
+        span: None,
+    });
+
+    let positions = |len: usize| (0..len).map(|p| [p as i64; 3]).collect();
+
+    // Initial prompt with matched image features passes strict validation.
+    let initial_tokens = vec![1, 18, 18, 2];
+    let initial_data = PromptData {
+        positions: positions(4),
+        vision_token_indices: vec![-1, 0, 1, -1],
+        spans: vec![],
+    };
+    validate_prompt_data(&cfg, &initial_tokens, &initial_data).unwrap();
+
+    // Initial prompt with an unindexed feature token fails strict validation.
+    let unindexed_initial = PromptData {
+        positions: positions(4),
+        vision_token_indices: vec![-1, -1, 1, -1],
+        spans: vec![],
+    };
+    assert!(validate_prompt_data(&cfg, &initial_tokens, &unindexed_initial).is_err());
+
+    // Continuation appending an in-vocab feature token with index -1 passes continuation validation.
+    let cont_tokens = vec![1, 18, 18, 2, 7, 18];
+    let cont_data = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, 0, 1, -1, -1, -1],
+        spans: vec![],
+    };
+    assert!(validate_prompt_data(&cfg, &cont_tokens, &cont_data).is_err());
+    validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 4).unwrap();
+
+    // An Admission constructed for the continuation validates against the original prompt boundary.
+    let admission = Admission {
+        handle: crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        },
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: cont_tokens.clone(),
+        data: cont_data.clone(),
+        grammar_mask: None,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+    assert!(admission.validate(&cfg).is_err());
+    admission.validate_continuation(&cfg, 4).unwrap();
+
+    // Rejects unindexed feature token inside the original prompt prefix.
+    let bad_prefix = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, -1, 1, -1, -1, -1],
+        spans: vec![],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_prefix, 4).is_err());
+
+    // Rejects nonnegative feature indices in the generated continuation suffix.
+    let bad_suffix_index = PromptData {
+        positions: positions(6),
+        vision_token_indices: vec![-1, 0, 1, -1, -1, 2],
+        spans: vec![],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &bad_suffix_index, 4).is_err());
+
+    // Rejects out-of-vocabulary sentinel tokens in the generated continuation suffix.
+    let oov_suffix = vec![1, 18, 18, 2, 7, 102];
+    assert!(validate_continuation_prompt_data(&cfg, &oov_suffix, &cont_data, 4).is_err());
+
+    // Rejects invalid initial_prompt_tokens boundaries.
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 0).is_err());
+    assert!(validate_continuation_prompt_data(&cfg, &cont_tokens, &cont_data, 7).is_err());
+
+    // Atomic image spans remain enforced in 0..initial_prompt_tokens while decoded in-vocab span
+    // tokens are allowed in the continuation suffix without synthetic spans.
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 18,
+        span: Some(ImageSpan {
+            start_token: 16,
+            end_token: 17,
+            max_tokens: 8,
+            interior_tokens: vec![19],
+            unscoped_tokens: vec![],
+        }),
+    });
+    let span_tokens = vec![1, 16, 18, 19, 17, 2, 16, 18, 19, 17];
+    let span_data = PromptData {
+        positions: positions(10),
+        vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        spans: vec![1..5],
+    };
+    assert!(validate_prompt_data(&cfg, &span_tokens, &span_data).is_err());
+    validate_continuation_prompt_data(&cfg, &span_tokens, &span_data, 6).unwrap();
+
+    // Unscoped span token inside the initial prompt prefix is rejected.
+    let mut bad_span_prefix = span_tokens.clone();
+    bad_span_prefix[0] = 16;
+    assert!(validate_continuation_prompt_data(&cfg, &bad_span_prefix, &span_data, 6).is_err());
+
+    // Span extending into the continuation suffix is rejected.
+    let bad_span_end = PromptData {
+        positions: positions(10),
+        vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, -1, -1],
+        spans: vec![1..5, 6..10],
+    };
+    assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
 }

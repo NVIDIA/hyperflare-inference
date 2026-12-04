@@ -100,6 +100,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     let tools = TaggedTools::<SymbolicDialect> {
         dialect: std::marker::PhantomData,
         buffer: String::new(),
+        close: String::new(),
         search_from: 0,
         in_json_string,
         escaped: kani::any(),

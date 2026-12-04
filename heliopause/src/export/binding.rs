@@ -443,6 +443,240 @@ pub(crate) fn execution(
             );
         }
     }
+    if let Some(channels) = object.get("async_transfers").cloned() {
+        if channels.is_null() {
+            object.remove("async_transfers");
+        } else {
+            let channels = channels
+                .as_array()
+                .ok_or_else(|| super::invalid("async_transfers must be an array"))?;
+            let buffers = object
+                .get("buffers")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| super::invalid("execution buffers must be an array"))?;
+            let resolve_ref = |expected_memory: &str,
+                               label: &str,
+                               ref_obj: &serde_json::Map<String, serde_json::Value>,
+                               nbytes: u64,
+                               alignment: u64|
+             -> super::Result<serde_json::Value> {
+                let target_name = ref_obj
+                    .get("allocation")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} requires an allocation name"))
+                    })?;
+                let offset = match ref_obj.get("offset") {
+                    None => 0,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        super::invalid(format!(
+                            "async transfer {label} offset must be a nonnegative integer"
+                        ))
+                    })?,
+                };
+                let (resolved_alloc, resolved_off) = if let Some(buf) = buffers
+                    .iter()
+                    .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(target_name))
+                {
+                    let buf_nbytes = buf.get("nbytes").and_then(|v| v.as_u64()).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} buffer lacks nbytes"))
+                    })?;
+                    let end = offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if end > buf_nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds registered buffer"
+                        )));
+                    }
+                    let reference = buf
+                        .get("reference")
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} buffer lacks allocation reference"
+                            ))
+                        })?;
+                    let alloc_name = reference
+                        .get("allocation")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} reference lacks allocation name"
+                            ))
+                        })?;
+                    let alloc_offset = reference
+                        .get("offset")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| {
+                            super::invalid(format!(
+                                "async transfer {label} reference lacks offset"
+                            ))
+                        })?;
+                    let alloc = allocations
+                        .iter()
+                        .find(|a| a.name == alloc_name)
+                        .ok_or_else(|| {
+                            super::invalid(format!("async transfer {label} allocation not found"))
+                        })?;
+                    if alloc.memory != expected_memory || alloc.sizing.is_some() {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} must reside in a fixed {expected_memory} allocation"
+                        )));
+                    }
+                    let final_offset = alloc_offset.checked_add(offset).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    let final_end = final_offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if final_end > alloc.nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds allocation"
+                        )));
+                    }
+                    (alloc_name.to_owned(), final_offset)
+                } else if let Some(alloc) = allocations.iter().find(|a| a.name == target_name) {
+                    if alloc.memory != expected_memory || alloc.sizing.is_some() {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} must reside in a fixed {expected_memory} allocation"
+                        )));
+                    }
+                    let end = offset.checked_add(nbytes).ok_or_else(|| {
+                        super::invalid(format!("async transfer {label} offset overflow"))
+                    })?;
+                    if end > alloc.nbytes {
+                        return Err(super::invalid(format!(
+                            "async transfer {label} range exceeds allocation"
+                        )));
+                    }
+                    (target_name.to_owned(), offset)
+                } else {
+                    return Err(super::invalid(format!(
+                        "async transfer references unknown {label} buffer or allocation"
+                    )));
+                };
+                if resolved_off % alignment != 0 {
+                    return Err(super::invalid(format!(
+                        "async transfer {label} offset must be {alignment}-byte aligned"
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "allocation": resolved_alloc,
+                    "offset": resolved_off,
+                }))
+            };
+            let mut seen_names = std::collections::BTreeSet::new();
+            let mut resolved = Vec::with_capacity(channels.len());
+            for channel in channels {
+                let mut ch_obj = channel
+                    .as_object()
+                    .ok_or_else(|| super::invalid("async transfer entry must be an object"))?
+                    .clone();
+                let name = ch_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| super::invalid("async transfer channel requires a nonempty name"))?
+                    .to_owned();
+                if !seen_names.insert(name) {
+                    return Err(super::invalid("duplicate async transfer channel name"));
+                }
+                let pool_name = ch_obj
+                    .get("device_pool")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| super::invalid("async transfer channel requires device_pool"))?;
+                let pool_alloc = allocations
+                    .iter()
+                    .find(|a| a.name == pool_name)
+                    .ok_or_else(|| {
+                        super::invalid("async transfer device_pool allocation not found")
+                    })?;
+                let is_device_pool = pool_alloc.memory == "device"
+                    && pool_alloc.sizing.as_ref().is_some_and(|s| {
+                        s.get("capacity").is_some_and(|c| {
+                            c.as_str() == Some("DEVICE_POOL") || c.as_u64() == Some(2)
+                        })
+                    });
+                if !is_device_pool {
+                    return Err(super::invalid(
+                        "async transfer device_pool must reference a Capacity::DEVICE_POOL allocation",
+                    ));
+                }
+                let ring_capacity = ch_obj
+                    .get("ring_capacity")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer ring_capacity is required"))?;
+                if ring_capacity < u64::from(helios_core::async_transfer::MIN_RING_CAPACITY)
+                    || ring_capacity > u64::from(helios_core::async_transfer::MAX_RING_CAPACITY)
+                    || !ring_capacity.is_power_of_two()
+                {
+                    return Err(super::invalid(
+                        "async transfer ring_capacity must be a power of two in [16, 4096]",
+                    ));
+                }
+                let completion_slots = ch_obj
+                    .get("completion_slots")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer completion_slots is required"))?;
+                if completion_slots == 0 || completion_slots > u32::MAX as u64 {
+                    return Err(super::invalid(
+                        "async transfer completion_slots must be a positive uint32",
+                    ));
+                }
+                let alignment = ch_obj
+                    .get("alignment")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer alignment is required"))?;
+                if alignment < 4096 || alignment > u32::MAX as u64 || !alignment.is_power_of_two() {
+                    return Err(super::invalid(
+                        "async transfer alignment must be a power of two >= 4096",
+                    ));
+                }
+                let min_control = helios_core::async_transfer::required_control_bytes(
+                    ring_capacity as u32,
+                    completion_slots as u32,
+                )
+                .ok_or_else(|| super::invalid("async transfer control size overflow"))?;
+                let control_bytes = ch_obj
+                    .get("control_bytes")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| super::invalid("async transfer control_bytes is required"))?;
+                if control_bytes < min_control {
+                    return Err(super::invalid(
+                        "async transfer control_bytes is smaller than header, ring, and completion slots",
+                    ));
+                }
+                let control_obj = ch_obj
+                    .get("control")
+                    .and_then(|v| v.as_object())
+                    .ok_or_else(|| super::invalid("async transfer requires a control reference"))?;
+                let resolved_ctrl =
+                    resolve_ref("mapped_host", "control", control_obj, control_bytes, 64)?;
+                ch_obj.insert("control".into(), resolved_ctrl);
+                if let Some(comp_val) = ch_obj.get("device_completions").filter(|v| !v.is_null()).cloned() {
+                    let comp_obj = comp_val.as_object().ok_or_else(|| {
+                        super::invalid("async transfer device_completions must be an object")
+                    })?;
+                    let comp_bytes = completion_slots.checked_mul(8).ok_or_else(|| {
+                        super::invalid("async transfer device_completions size overflow")
+                    })?;
+                    let resolved_comp =
+                        resolve_ref("device", "device_completions", comp_obj, comp_bytes, 8)?;
+                    ch_obj.insert("device_completions".into(), resolved_comp);
+                } else {
+                    ch_obj.remove("device_completions");
+                }
+                resolved.push(serde_json::Value::Object(ch_obj));
+            }
+            object.insert(
+                "async_transfers".into(),
+                serde_json::Value::Array(resolved),
+            );
+        }
+    }
     message("Execution", &value)
 }
 
@@ -1283,6 +1517,103 @@ mod tests {
         assert!(execution(&bad_tune_collision, &allocs).is_err());
     }
 
+    #[test]
+    fn async_transfers_export_resolves_references_and_rejects_invalid() {
+        let allocs = vec![
+            super::super::Allocation {
+                name: "host-0".into(),
+                address: 0x10000,
+                nbytes: 16384,
+                alignment: 4096,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "mapped_host".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            super::super::Allocation {
+                name: "dev-pool".into(),
+                address: 0x200000,
+                nbytes: 0,
+                alignment: 2 << 20,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: Some(serde_json::json!({
+                    "capacity": "DEVICE_POOL",
+                    "unit_bytes": 2 << 20,
+                    "maximum": 64
+                })),
+            },
+            super::super::Allocation {
+                name: "dev-fixed".into(),
+                address: 0x40000,
+                nbytes: 4096,
+                alignment: 256,
+                initialize: "zero".into(),
+                relocations: vec![],
+                preserve_address: false,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        let min_ctrl = helios_core::async_transfer::required_control_bytes(64, 32).unwrap();
+        let valid = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [
+                {"name": "xfer_ctrl", "address": 0x10040, "nbytes": 8192, "dtype": "uint8", "shape": [8192], "strides": [1]},
+                {"name": "xfer_comp", "address": 0x40010, "nbytes": 512, "dtype": "uint64", "shape": [64], "strides": [1]}
+            ],
+            "graphs": [{"name": "decode", "kind": "decode", "batch_capacity": 1, "token_capacity": 1, "input_bindings": []}],
+            "async_transfers": [{
+                "name": "weights",
+                "device_pool": "dev-pool",
+                "control": {"allocation": "xfer_ctrl", "offset": 64},
+                "control_bytes": min_ctrl,
+                "device_completions": {"allocation": "xfer_comp", "offset": 16},
+                "completion_slots": 32,
+                "ring_capacity": 64,
+                "max_host_pool_bytes": 1 << 30,
+                "alignment": 4096
+            }]
+        });
+        let encoded = execution(&valid, &allocs).unwrap();
+        assert_eq!(encoded.async_transfers.len(), 1);
+        let ch = &encoded.async_transfers[0];
+        assert_eq!(ch.name, "weights");
+        assert_eq!(ch.device_pool, "dev-pool");
+        assert_eq!(ch.control.as_ref().unwrap().allocation, "host-0");
+        assert_eq!(ch.control.as_ref().unwrap().offset, 0x40 + 64);
+        assert_eq!(ch.device_completions.as_ref().unwrap().allocation, "dev-fixed");
+        assert_eq!(ch.device_completions.as_ref().unwrap().offset, 0x10 + 16);
+
+        // Non-DEVICE_POOL pool must be rejected.
+        let mut bad_pool = valid.clone();
+        bad_pool["async_transfers"][0]["device_pool"] = serde_json::json!("dev-fixed");
+        assert!(execution(&bad_pool, &allocs).is_err());
+
+        // Control on device memory must be rejected.
+        let mut bad_ctrl = valid.clone();
+        bad_ctrl["async_transfers"][0]["control"]["allocation"] = serde_json::json!("xfer_comp");
+        assert!(execution(&bad_ctrl, &allocs).is_err());
+
+        // Control bytes below header + ring + completion slots must be rejected.
+        let mut bad_size = valid.clone();
+        bad_size["async_transfers"][0]["control_bytes"] = serde_json::json!(min_ctrl - 8);
+        assert!(execution(&bad_size, &allocs).is_err());
+
+        // Unaligned device_completions offset must be rejected.
+        let mut bad_comp_align = valid.clone();
+        bad_comp_align["async_transfers"][0]["device_completions"]["offset"] = serde_json::json!(4);
+        assert!(execution(&bad_comp_align, &allocs).is_err());
+    }
+
     fn rebuild_catalog() -> (super::super::wire::RebuildWeights, Vec<super::super::wire::Allocation>) {
         use super::super::wire;
         (wire::RebuildWeights {
@@ -1357,7 +1688,7 @@ mod tests {
             },
             allocations: vec![serde_json::from_value(serde_json::json!({"name":"weights","address":4096,"nbytes":64})).unwrap()],
             payload: vec![], module_globals: vec![], external: vec![], staging: None,
-            weight_payload: None,
+            weight_payload: None, external_extents: vec![],
         };
         let mut valid = output.clone();
         finish_rank(&request, &mut valid).unwrap();

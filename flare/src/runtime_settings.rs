@@ -3,7 +3,7 @@
 use flare_helios::{
     engram::Storage,
     offload::{parse_drain_on_shutdown, parse_max_age, parse_size},
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit},
+    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +13,10 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
+    pub gpu: i32,
     pub memory_limit: String,
+    pub pool_vram_memory: String,
+    pub pool_ram_memory: String,
     pub kv_cache_limit: String,
     pub host: String,
     pub port: u16,
@@ -33,7 +36,10 @@ pub struct RuntimeSettings {
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            gpu: 0,
             memory_limit: String::new(),
+            pool_vram_memory: String::new(),
+            pool_ram_memory: String::new(),
             kv_cache_limit: "context".into(),
             host: "127.0.0.1".into(),
             port: 8000,
@@ -76,9 +82,14 @@ impl RuntimeSettings {
         mut base: LoadOptions,
         default_disk: PathBuf,
     ) -> Result<LoadOptions, String> {
+        if self.gpu < 0 {
+            return Err("Serving GPU must be a nonnegative visible device index".into());
+        }
         self.bind()?;
         for (name, value) in [
             ("memory limit", &self.memory_limit),
+            ("VRAM pool memory", &self.pool_vram_memory),
+            ("RAM pool memory", &self.pool_ram_memory),
             ("KV limit", &self.kv_cache_limit),
             ("prefix memory", &self.prefix_cache_memory),
             ("prefix disk limit", &self.prefix_cache_disk_limit),
@@ -99,6 +110,12 @@ impl RuntimeSettings {
         }
         if !self.memory_limit.trim().is_empty() {
             base.memory_limit = Some(self.memory_limit.parse::<MemoryLimit>()?);
+        }
+        if !self.pool_vram_memory.trim().is_empty() {
+            base.pool_vram_limit = Some(self.pool_vram_memory.parse::<PoolMemoryLimit>()?);
+        }
+        if !self.pool_ram_memory.trim().is_empty() {
+            base.pool_ram_limit = Some(self.pool_ram_memory.parse::<PoolMemoryLimit>()?);
         }
         base.kv_cache_limit = self.kv_cache_limit.trim().parse::<KvCacheLimit>()?;
         if let Some(n) = self.max_concurrency {
@@ -156,10 +173,13 @@ fn budget(value: &str, name: &str) -> Result<Option<u64>, String> {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RuntimeIdentity {
+    pub(crate) gpu: i32,
     bind: SocketAddr,
     verify_weights: bool,
     kv_cache_limit: KvCacheLimit,
     memory_limit: Option<MemoryLimit>,
+    pool_vram_limit: Option<PoolMemoryLimit>,
+    pool_ram_limit: Option<PoolMemoryLimit>,
     max_concurrency: Option<usize>,
     mtp_draft_tokens: Option<usize>,
     adaptive_verification: Option<bool>,
@@ -170,10 +190,13 @@ pub(crate) struct RuntimeIdentity {
 impl RuntimeIdentity {
     pub(crate) fn new(runtime: &RuntimeSettings, options: &LoadOptions) -> Result<Self, String> {
         Ok(Self {
+            gpu: runtime.gpu,
             bind: runtime.bind()?,
             verify_weights: runtime.verify_weights,
             kv_cache_limit: options.kv_cache_limit,
             memory_limit: options.memory_limit,
+            pool_vram_limit: options.pool_vram_limit,
+            pool_ram_limit: options.pool_ram_limit,
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,
@@ -187,6 +210,18 @@ impl RuntimeIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_selection_defaults_to_zero_and_changes_runtime_identity() {
+        let mut runtime: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(runtime.gpu, 0);
+        let options = LoadOptions::default();
+        let initial = RuntimeIdentity::new(&runtime, &options).unwrap();
+        runtime.gpu = 1;
+        runtime.validate().unwrap();
+        assert_ne!(initial, RuntimeIdentity::new(&runtime, &options).unwrap());
+        runtime.gpu = -1;
+        assert!(runtime.validate().is_err());
+    }
     #[test]
     fn desktop_defaults_apply_one_context_and_disable_disk_and_weight_verification() {
         let runtime = RuntimeSettings::default();

@@ -328,6 +328,7 @@ def _cache_options(cache, options=None):
             rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
         )
     return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
+                remote_cache=False if cache is None else cache.remote_cache,
                 reuse_weights=reuse)
 
 
@@ -427,6 +428,15 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
         execution=prepared.export_manifest(), server=server,
+        external_extents=[
+            {
+                "channel": ch.name,
+                "directory": str(ch.extent_directory),
+                "segments": [str(segment) for segment in ch.extent_segments],
+            }
+            for ch in getattr(prepared, "async_transfers", ())
+            if ch.extent_directory
+        ],
         core_data=None if bundle_only or prepared.core_data is None else prepared.core_data.export_metadata(),
         rebuild_weights=None if getattr(prepared, "rebuild_weights", None) is None else
             rebuild_weights_metadata(prepared.rebuild_weights),

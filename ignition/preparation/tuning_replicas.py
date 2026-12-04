@@ -29,9 +29,9 @@ class TuningComplete(BaseException):
     """A preparation-only replica finished tuning and may release its model."""
 
 
-def authorization(states, *, replica, rank, tensor_parallel, ranks):
-    """Release replica-local collectives and corresponding-rank candidate exchanges."""
-    peers = states[rank::tensor_parallel]
+def authorization(states, *, replica, rank, tensor_parallel, ranks, share_across_ranks=False):
+    """Release replica-local collectives and local candidate exchanges across replicas or all ranks."""
+    peers = states if share_across_ranks else states[rank::tensor_parallel]
     if all(item[3] is not None for item in peers):
         return {"cache": tuple(item[3] for item in peers)}
     if all(item[4] for item in peers):
@@ -39,11 +39,19 @@ def authorization(states, *, replica, rank, tensor_parallel, ranks):
 
         keys = [sorted(value.key for value in item[4]) for item in peers]
         if any(value != keys[0] for value in keys[1:]):
-            raise RuntimeError("corresponding tuning ranks declared different candidate races")
+            raise RuntimeError(
+                "tuning ranks declared different candidate races"
+                if share_across_ranks
+                else "corresponding tuning ranks declared different candidate races"
+            )
         results = _tuning_results(value for item in peers for value in item[4])
         return {"tuning": results[0] if len(results) == 1 else results}
     if any(item[0] for item in peers) and any(item[3] is not None or item[4] for item in peers):
-        raise RuntimeError("a tuning replica finished before its corresponding rank")
+        raise RuntimeError(
+            "a tuning rank finished before its peers"
+            if share_across_ranks
+            else "a tuning replica finished before its corresponding rank"
+        )
     local = states[replica * tensor_parallel:(replica + 1) * tensor_parallel]
     if all(item[5] is not None for item in local):
         if any(item[5].ranks != tuple(ranks) for item in local):
@@ -63,10 +71,11 @@ def authorization(states, *, replica, rank, tensor_parallel, ranks):
 
 
 class ReplicaPreparation:
-    def __init__(self, role, rank, *, ranks):
+    def __init__(self, role, rank, *, ranks, share_across_ranks=False):
         import torch.distributed as dist
 
         self.role, self.rank, self.ranks = role, rank, tuple(ranks)
+        self.share_across_ranks = share_across_ranks
         self.store = dist.FileStore(role.rendezvous, role.processes)
         # This group is independent of torch.distributed's default TP group.
         self.group = dist.ProcessGroupGloo(self.store, role.index * role.tensor_parallel + rank,
@@ -112,7 +121,8 @@ class ReplicaPreparation:
                 if all(item[0] for item in states):
                     return job.result()
                 allowed = authorization(states, replica=self.role.index, rank=self.rank,
-                                        tensor_parallel=self.role.tensor_parallel, ranks=self.ranks)
+                                        tensor_parallel=self.role.tensor_parallel, ranks=self.ranks,
+                                        share_across_ranks=self.share_across_ranks)
         except BaseException as failure:
             if job is not None:
                 try:

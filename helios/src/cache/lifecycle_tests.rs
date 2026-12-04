@@ -72,10 +72,14 @@ impl Fixture {
                                 ready: node.ready,
                                 last_use: node.last_use,
                                 child_count: node.child_count,
+                                only_child: node.only_child,
                                 direct_pins: node.direct_pins,
                                 pins: node.pins,
                                 accessed: node.accessed,
                                 role: node.role,
+                                reused: node.reused,
+                                reused_at_evicted_pages: node.reused_at_evicted_pages,
+                                reused_at_evicted_nodes: node.reused_at_evicted_nodes,
                             },
                         )
                     })
@@ -90,6 +94,9 @@ impl Fixture {
                 ready_checkpoints: cache.ready_checkpoints,
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
+                ready_tail_pages: cache.ready_tail_pages,
+                evicted_pages: cache.evicted_pages,
+                evicted_checkpoints: cache.evicted_checkpoints,
             },
             ids: self.ids,
             histories: self.histories.clone(),
@@ -492,10 +499,30 @@ impl Fixture {
 
     fn key(&self) -> Vec<u64> {
         let mut key = self.projection();
-        // Relative retention order preserves eviction choices without an unbounded clock.
+        // Relative retention order and reuse/turnover state preserve future eviction
+        // choices without an unbounded clock.
         let mut ordered: Vec<_> = self.cache.nodes.values().collect();
-        ordered.sort_by_key(|node| (node.retention_rank(), node.id));
-        key.extend(ordered.iter().map(|node| self.semantic(node.id) as u64));
+        ordered.sort_by_key(|node| self.cache.eviction_key(node));
+        for node in ordered {
+            key.push(self.semantic(node.id) as u64);
+            if node.reused {
+                key.push(1);
+                key.push(
+                    self.cache
+                        .evicted_pages
+                        .saturating_sub(node.reused_at_evicted_pages),
+                );
+                key.push(
+                    self.cache
+                        .evicted_checkpoints
+                        .saturating_sub(node.reused_at_evicted_nodes),
+                );
+            } else {
+                key.push(0);
+                key.push(0);
+                key.push(0);
+            }
+        }
         key
     }
 

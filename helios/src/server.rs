@@ -460,6 +460,14 @@ impl Server {
     pub fn persistent_worker_snapshot(&self) -> Option<PersistentWorkerSnapshot> {
         self.model.persistent_worker_snapshot()
     }
+    /// Attach lock-free `AsyncTransfer` channel handles for Prometheus telemetry reporting.
+    #[cfg(feature = "runtime-core")]
+    pub fn attach_async_transfers(
+        &self,
+        channels: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
+    ) {
+        self.model.attach_async_transfers(channels);
+    }
     pub fn snapshot(&self) -> ServerSnapshot {
         let accepting = *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
         let healthy = self.healthy();

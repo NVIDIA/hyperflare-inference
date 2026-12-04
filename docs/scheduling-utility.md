@@ -284,6 +284,43 @@ oversubscribed decode batch (`K > b`) trades round duration against the waiting
 cost of its excluded peers. No duration filter, preferred chunk size, or
 request-count branch is involved.
 
+### First-output waiting age against active decoders
+
+When `decode_age_price > 0` and at least one measured active decoder exists,
+prompts waiting to produce their first output (`consumed_tokens < prompt_tokens`
+and `max_new_tokens > 0`) receive a first-output waiting-age credit scaled by
+the incumbent decode cohort's fastest round work-time `b_served * T_dec`
+(where `b_served = min(batch_capacity, K_dec)` and `T_dec` is the measured
+duration in milliseconds of the decode or speculative graph minimizing
+`T_dec / b_served`):
+
+```text
+first_output_credit = decode_age_price * (b_served * T_dec) * A_first * frac.
+```
+
+Here `A_first` is elapsed milliseconds since the prompt's first-output wait
+clock (`first_output_wait_ns`, initialized at arrival, advanced on committed
+progress, projected across any queued in-flight prefill submission, and
+anchored to the most recent output publication across preemption/readmission,
+including host-published forced reasoning closure).
+On a step that completes the prompt (`scheduled_consumed + work == prompt_tokens`),
+`frac = 1`. On a non-finishing prefill chunk, `frac = work / initial_prefill`,
+matching coalescing's fixed-denominator amortization so partial chunks remain
+linear in `work` and never favor smaller inefficient capacities. Because the
+credit uses pure waiting age `A_first`, omits waiting prompts from the common
+`-T/2 * sum c_j` waiting-penalty sum, and excludes `Mixed` graphs from the
+incumbent pure-decode reference `(b_served, T_dec)`, it vanishes at `A_first = 0`
+and stays bounded under oversubscribed (`K > B`) and small-batch (`B = 1`) bursts
+because `b_served` counts only incumbent decoders.
+When a prefill stops at an armed interior `RetentionRole::Anchor` cut on a
+prompt that otherwise fit in a single eligible prefill graph, `first_output_wait_ns`
+is preserved across the forced split and boundary snapshot (even when the anchor
+endpoint coincides with the chosen graph capacity, since the anchor caps larger
+buckets to the same work) while `ServicePrice`
+continues to charge all measured token service truthfully. Under
+`decode_age_price = 0`, zero active decoders, or score-only `prompt_logprobs`
+(`max_new_tokens = 0`), the term evaluates to zero.
+
 For a fixed physical graph, the excluded-stream cost depends on its duration,
 not cohort membership. Its best cohort therefore contains the largest additive
 lane values. Rust uses a bounded array to select these lanes; it does not

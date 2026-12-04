@@ -24,11 +24,19 @@ from ignition.errors import FetchError, UsageError
 _ACTIVE_RECIPES: contextvars.ContextVar[tuple[Recipe, ...]] = contextvars.ContextVar(
     "flare_active_recipes", default=()
 )
+_ACTIVE_PROG: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "flare_active_prog", default="ignition"
+)
 
 
 def current_recipes() -> tuple[Recipe, ...]:
     """Return the recipes active in the current CLI invocation context, or an empty tuple."""
     return _ACTIVE_RECIPES.get()
+
+
+def current_prog() -> str:
+    """Return the CLI program name bound to the current invocation context."""
+    return _ACTIVE_PROG.get()
 
 
 @contextmanager
@@ -39,6 +47,18 @@ def active_recipes(recipes: Sequence[Recipe]):
         yield
     finally:
         _ACTIVE_RECIPES.reset(token)
+
+
+@contextmanager
+def active_prog(prog: str):
+    """Bind the CLI program name for rebuild metadata during a CLI invocation or test scope."""
+    if not isinstance(prog, str) or not prog.strip():
+        raise ValueError("CLI program name must be a nonempty string")
+    token = _ACTIVE_PROG.set(prog)
+    try:
+        yield
+    finally:
+        _ACTIVE_PROG.reset(token)
 
 
 def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:

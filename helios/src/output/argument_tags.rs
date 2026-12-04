@@ -463,6 +463,8 @@ mod tests {
             kind: crate::model::contract::ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(crate::model::contract::ReasoningParser {
             kind: crate::model::contract::ReasoningParserKind::ThinkTags,

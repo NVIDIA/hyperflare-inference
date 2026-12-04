@@ -41,7 +41,8 @@ def minimum_across_ranks(value, group):
     return result.item()
 
 
-def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording):
+def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
+          extra_roots=()):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -49,26 +50,28 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         from ignition import runtime_patches
+        from .source_identity import source_roots as bind_source_roots
 
         runtime_patches.apply()
         _use_loopback()
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
-        if exporting:
-            from .module_images import ModuleImages
-            from .core_storage import CoreStorage
-            import torch
+        with bind_source_roots(extra_roots):
+            if exporting:
+                from .module_images import ModuleImages
+                from .core_storage import CoreStorage
+                import torch
 
-            # Only an export needs module images; without one, a profiler may own CUPTI.
-            recorder = ModuleImages() if recording else None
-            with recorder if recording else contextlib.nullcontext():
-                torch.cuda.set_device(config.devices[rank])
-                storage = CoreStorage(rank=rank, world=len(config.devices), device=config.devices[rank])
-                with storage:
-                    model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, core_storage=storage)
-        else:
-            model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD)
+                # Only an export needs module images; without one, a profiler may own CUPTI.
+                recorder = ModuleImages() if recording else None
+                with recorder if recording else contextlib.nullcontext():
+                    torch.cuda.set_device(config.devices[rank])
+                    storage = CoreStorage(rank=rank, world=len(config.devices), device=config.devices[rank])
+                    with storage:
+                        model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD, core_storage=storage)
+            else:
+                model = prepare(snapshot, config, rank=rank, group=dist.group.WORLD)
         if getattr(config, "retain_graphs", False):
             model.export_manifest()
         else:
@@ -289,7 +292,9 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
     from .module_images import ModuleImages
+    from .source_identity import _EXTRA_ROOTS
 
+    extra_roots = _EXTRA_ROOTS.get()
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
@@ -302,7 +307,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             control, child_control = context.Pipe()
             controls.append(control)
             process = context.Process(target=_peer, args=(os.getpid(), snapshot, config, rank,
-                address, peer, child_control, prepare, core_storage is not None, recording),
+                address, peer, child_control, prepare, core_storage is not None, recording, extra_roots),
                 name=f"flare-rank-{rank}")
             try:
                 process.start()

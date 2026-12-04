@@ -71,6 +71,19 @@ pub fn release_page_cache(file: &File) {
     }
 }
 
+pub fn release_page_cache_range(file: &File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    if let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) {
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
+        }
+    } else {
+        release_page_cache(file);
+    }
+}
+
 pub fn page_size() -> usize {
     usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
 }

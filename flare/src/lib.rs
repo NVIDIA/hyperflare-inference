@@ -5,6 +5,7 @@ pub mod controller;
 pub mod cache_support;
 pub mod download_cache;
 pub mod environment;
+pub(crate) mod file_lock;
 pub mod hardware;
 pub(crate) mod http_client;
 pub mod hub;

@@ -43,14 +43,23 @@ Anthropic Messages, stateless Responses, authentication, and client configuratio
   free during preparation, and `flare run` prints what it allocated. An estimate that
   does not fit fails before any socket opens, with the numbers and the settings
   that would make it fit.
-- **No environment variables.** Flare reads none, with one exception:
-  `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller exposed, which changes
-  the GPU each index names, so Flare inspects it to interpret `--gpus`.
-  Variables that underlying libraries read are set by Flare from its own
-  configuration, and b12x's from the recipe's declared settings, before those
-  libraries are imported.
-- **Two levels of precedence.** Flags override the configuration file, which
-  overrides the recipe. Nothing else exists.
+- **No environment-variable behavior switches.** Flare reads environment
+  variables only for CUDA device selection and non-Windows preparation toolkit
+  dependency setup: `CUDA_VISIBLE_DEVICES` restricts which GPUs the caller
+  exposed, which changes the GPU each index names, so Flare inspects it to
+  interpret `--gpus`; on non-Windows hosts, when `[paths] cuda` is unset,
+  `ignition.cli.environment` preserves a non-empty inherited `CUDA_HOME` before
+  falling back to `/usr/local/cuda` (removing blank `CUDA_HOME` values when no
+  toolkit source exists), and for any resolved toolkit it keeps a pre-set
+  `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH` when not
+  already listed. Other variables that underlying libraries read are set by
+  Flare from its own configuration, and b12x's from the recipe's declared
+  settings, before those libraries are imported.
+- **Two levels of precedence.** For Flare settings, flags override the
+  configuration file, which overrides the recipe; no environment-variable
+  settings layer exists. Host CUDA toolkit discovery on non-Windows hosts falls
+  back through inherited `CUDA_HOME` and `/usr/local/cuda` only when
+  `[paths] cuda` is unset.
 
 ## 2. Commands
 
@@ -696,15 +705,22 @@ The controls use the core's captured snapshot graphs and require no re-export.
 `--scheduler-checkpoint-extra-work-fraction FRACTION` bounds optional checkpoint
 work relative to productive request work. The default is `0.05`; values must be
 finite and in `[0,1]`. It overrides
-`[server] scheduler_checkpoint_extra_work_fraction`. With a nonzero fraction, the
-scheduler considers the last eligible message endpoint as a best-effort
-conversation anchor even when timing estimates are unavailable; when the fraction
-is zero, an interior message endpoint is used as the anchor only when splitting
-prefill there adds zero predicted prefill work, and otherwise the prompt end acts
-as the anchor. Zero snapshot capacity disables all checkpoint cuts. Earlier messages
-and a distinct prompt end consume the fraction of estimated uncached prefill
-work; a distinct terminal endpoint earns its allowance from completed productive
-decode. Extra work includes snapshot copies and additional prefill caused by
+`[server] scheduler_checkpoint_extra_work_fraction`. Under a nonzero fraction,
+an interior message endpoint before the prompt end is retained without charging
+its split when the generation prompt opens a reasoning block
+(`output.content.start == OutputStart::Reasoning`). Otherwise an interior
+message endpoint serves as the conversation anchor only when splitting prefill
+there adds predicted prefill work within the request's extra-work allowance
+(reducing to zero added prefill work when the fraction is zero), and the
+zero-split prompt end acts as the anchor when it does not.
+When timing estimates are unavailable, a nonzero fraction keeps the last eligible
+message endpoint as a best-effort anchor while zero falls back to the prompt end.
+Zero snapshot capacity disables all checkpoint cuts. Any retained interior anchor
+split, earlier messages, and a distinct prompt end share the fraction of estimated
+uncached prefill work; a distinct terminal endpoint earns its allowance from
+completed productive decode (allowing at most one in-flight zero-priced discovery
+copy when no snapshot cost has been measured yet and the fraction is positive).
+Extra work includes snapshot copies and additional prefill caused by
 splitting chunks. Snapshot storage remains globally shared and reclaimable for
 mandatory execution. This option requires no core re-export.
 
@@ -741,6 +757,8 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
+| `--pool-vram-memory LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
+| `--pool-ram-memory LIMIT` | Per-rank ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers`: nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
@@ -1476,7 +1494,7 @@ Configuration assigns each decision to one owner:
 | Compiler workers | Automatic memory-bounded sizing; `[preparation] compile_workers` or `--compile-workers` overrides |
 | Kernel search effort | `--autotune-effort`, then `[preparation] autotune_effort`, otherwise `default` |
 | Local tuning replicas | `--tuning-gpus`; independent of serving TP size |
-| CUDA toolkit | `[paths] cuda`, otherwise native build libraries discover the system toolkit |
+| CUDA toolkit | `[paths] cuda`; otherwise on non-Windows hosts non-empty inherited `CUDA_HOME`, then `/usr/local/cuda` when present; otherwise native build libraries discover the system toolkit (on non-Windows hosts, a resolved toolkit also populates unset `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`) |
 | Served names | Recipe canonical model name as the serving alias, plus the checkpoint repository ID, or a local checkpoint directory's name, as the model ID, exposed through `/v1/models`; native `--served-model-name` replaces the alias |
 | API key | `[server] api_key`, overridden by native `--api-key-file`; excluded from cores |
 | Sampling distribution controls | Recipe defaults and optional model-author ranges; request values clamp to ranges, or to defaults when no range exists |
@@ -1692,7 +1710,7 @@ on these hosts and are unverified when no GPU is selected or detected.
 - PCI identifies the ConnectX-7 physical function (`15b3:1021`) even if its
   RDMA driver has not bound. The fabric check is not applicable when the
   adapter is absent.
-- The report uses serving's RoCEv2 GID index and lists the selected
+- The report uses serving's per-device RoCEv2 GID indices and lists the selected
   ConnectX-7 devices, interface names, IPv4 prefixes, and observed MTUs.
   One active device with an assigned IPv4 address and RoCEv2 GID is
   sufficient. The report identifies active devices skipped by discovery.

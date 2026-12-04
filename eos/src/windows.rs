@@ -148,6 +148,7 @@ fn reopen_direct(file: &File, sharing: u32) -> io::Result<File> {
 }
 
 pub fn release_page_cache(_: &File) {}
+pub fn release_page_cache_range(_: &File, _: u64, _: u64) {}
 
 pub fn page_size() -> usize {
     let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };

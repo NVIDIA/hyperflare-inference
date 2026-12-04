@@ -2869,6 +2869,7 @@ mod tests {
             roce: None,
             prepared_weights: None,
             compressed_prepared_weights: None,
+            external_extents: vec![],
         };
         let request = PublishRequest {
             core,

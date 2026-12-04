@@ -427,7 +427,7 @@ fn allocation_extent(allocation: &wire::Allocation) -> Result<u64> {
                 || allocation.address.is_none()
                 || !allocation.relocations.is_empty()
                 || allocation.memory != runtime::Memory::Device as i32
-                || !matches!(sizing.capacity, 0 | 1)
+                || !matches!(sizing.capacity, 0 | 1 | 2)
                 || sizing.unit_bytes == 0
                 || sizing.maximum == 0
             {
@@ -639,6 +639,41 @@ pub fn validate_rank(
     super::prepared_weights::validate_wrapper(body)?;
     if let Some(weights) = &body.prepared_weights {
         validate_rank_prepared_weights(body, weights)?;
+    }
+    validate_external_extents(body, catalog)?;
+    Ok(())
+}
+
+fn validate_external_extents(body: &wire::RankBody, catalog: &Catalog) -> Result<()> {
+    let roles = [
+        wire::PayloadRole::Weights,
+        wire::PayloadRole::TunedWeights,
+        wire::PayloadRole::InitialState,
+    ];
+    let mut channels = BTreeSet::new();
+    for table in &body.external_extents {
+        bounded_name(&table.channel, 128, "external extent channel")?;
+        if !channels.insert(table.channel.as_str()) {
+            return Err(invalid("duplicate external extent channel"));
+        }
+        let directory = table
+            .directory
+            .as_ref()
+            .ok_or_else(|| invalid("external extent table lacks a directory payload"))?;
+        let dir_bytes = catalog.check_use(directory, &roles)?;
+        if dir_bytes % (crate::async_transfer::EXTENT_ENTRY_BYTES as u64) != 0 {
+            return Err(invalid(
+                "external extent directory length is not a multiple of entry size",
+            ));
+        }
+        if table.segments.is_empty() && dir_bytes != 0 {
+            return Err(invalid(
+                "nonempty external extent directory requires backing segments",
+            ));
+        }
+        for segment in &table.segments {
+            catalog.check_use(segment, &roles)?;
+        }
     }
     Ok(())
 }

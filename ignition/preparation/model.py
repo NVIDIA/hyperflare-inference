@@ -96,6 +96,9 @@ class PreparedModel(PreparedExecution):
             raise ValueError(
                 "persistent worker requires green-context runtime control (export a core and serve with flare run)"
             )
+        from .execution import reject_in_process_async_transfers
+
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
 
         if not hasattr(flare_heliopause, "Server"):
@@ -165,6 +168,7 @@ class PreparedModel(PreparedExecution):
         self._graphs = MappingProxyType({})
         self.serving_graphs = self.tuning_graphs = self.tuned_bindings = MappingProxyType({})
         self.persistent_workers = ()
+        self.async_transfers = ()
         self.forwards = None
         self.benchmark_state = self.benchmark_pool = self.benchmark_requests = self.benchmark_rounds = None
         self.benchmark_prefills = None

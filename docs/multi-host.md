@@ -122,7 +122,12 @@ does not cross a switch, so switch ports need configured subnets. Among equally
 verified links, a peer's two rails use devices behind different PCIe links: a
 DGX Spark's two ConnectX-7 functions behind one PCIe x4 link share its
 bandwidth, so a two-rank group on a cabled pair uses one function behind each
-link. Core distribution
+link. When every rank connects multiple physical ports to the switch, the
+planner also records each network device's physical port identifier
+(`phys_switch_id:phys_port_name` from sysfs) and prefers placing the two rails
+across distinct physical ports after LLDP adjacency and subnet breadth, so a
+dual-rail switched fabric spreads traffic across both wires and both PCIe links
+instead of saturating one port. Core distribution
 and Orbit prestaging connect each pair of ranks over the same devices as its RDMA
 rails.
 
@@ -358,8 +363,10 @@ On `hertz`:
 
 For four hosts, use `--ranks 4` and start peer ranks 1, 2, and 3. Rank zero
 admits each peer once, serves checkpoint metadata and selected byte ranges,
-and coordinates preparation. Peers do not create full checkpoint shards.
-Keep checkpoint source files unchanged during loading.
+and coordinates preparation. During admission, rank zero sends the recipe's
+`b12x_environment` settings so each peer applies them alongside its own local
+`kernel_cache` before importing preparation libraries. Peers do not create full
+checkpoint shards. Keep checkpoint source files unchanged during loading.
 
 RoCEnante collectives give up on a peer after about 20 s, which suits serving.
 While compiled forwards warm, the rank that compiled a forward meets its Triton
@@ -406,9 +413,13 @@ throughput separately for each peer. Cache hits skip bulk payload transfer.
 
 Each rank loads its weights and prepares its graphs. Forward compilation is
 shared across ranks, and compiled artifacts go to the ranks that need them.
-Peers send export manifests; rank zero requests missing payload files,
-assembles the core, signs it, and zstd-compresses executable resources. Temporary
-staging is removed after use; reusable cached blobs remain.
+`ForwardCache` keys each host's compiled-forward cache on execution-relevant
+`B12X_*` settings and excludes host-local cache directories, worker counts,
+RDMA device selectors, and logging flags, so distinct hosts share identical
+relative cache keys. Peers send export manifests; rank zero requests missing
+payload files, assembles the core, signs it, and zstd-compresses executable
+resources. Temporary staging is removed after use; reusable cached blobs
+remain.
 
 GLM-5.3 Flash supports `--no-context-parallel` to replicate attention pages and
 `--no-stream-overlap` to serialize concurrent branches. These are preparation

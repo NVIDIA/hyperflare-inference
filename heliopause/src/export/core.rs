@@ -222,6 +222,9 @@ struct Sources {
     /// Platform identity detected on the preparing device.
     #[serde(default)]
     hardware: Option<String>,
+    /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
+    #[serde(default)]
+    external_extents: Vec<super::ExternalExtentInput>,
 }
 pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
     let length = validate_payload(&rank.payload)?;
@@ -236,6 +239,7 @@ pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
             payload: rank.payload.clone(),
             weight_payload: rank.weight_payload.clone(),
             hardware: rank.hardware.clone(),
+            external_extents: rank.external_extents.clone(),
         },
     )?;
     output.flush()?;
@@ -285,6 +289,7 @@ pub(crate) fn read_sources(path: &Path) -> Result<RankOutput> {
         external: vec![],
         staging: None,
         weight_payload: record.weight_payload,
+        external_extents: record.external_extents,
     })
 }
 pub(crate) fn validate_payload(parts: &[FilePart]) -> Result<u64> {
@@ -558,6 +563,7 @@ fn export_write_sources(
                 external: vec![],
                 staging: None,
                 weight_payload,
+                external_extents: vec![],
             },
         )
     })
@@ -2149,6 +2155,76 @@ fn rank_plan(
             attributes: function.attributes.clone(),
         })
         .collect();
+    let mut external_extents = Vec::with_capacity(rank.external_extents.len());
+    for ext in &rank.external_extents {
+        let safe_ch = safe_group(&ext.channel)?;
+        let dir_nbytes = fs::metadata(&ext.directory)?.len();
+        let dir_id = stream_pieces(
+            &[FileSource {
+                path: ext.directory.clone(),
+                offset: 0,
+                nbytes: dir_nbytes,
+            }],
+            None,
+        )?;
+        let dir_relative = format!(
+            "deployments/{deployment_id}/rank-{rank_index}/extents-{safe_ch}-dir.safetensors"
+        );
+        payloads.push(payload_export::PublishPayload {
+            role: pwire::PayloadRole::Weights,
+            relative: dir_relative,
+            source: payload_export::pin_file(&ext.directory, dir_nbytes)?,
+            id: dir_id,
+            tensor: None,
+        });
+        let mut segment_uses = Vec::with_capacity(ext.segments.len());
+        for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
+            let seg_nbytes = fs::metadata(seg_path)?.len();
+            let seg_id = stream_pieces(
+                &[FileSource {
+                    path: seg_path.clone(),
+                    offset: 0,
+                    nbytes: seg_nbytes,
+                }],
+                None,
+            )?;
+            let seg_relative = if canonical {
+                format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors")
+            } else {
+                format!(
+                    "weights/tp{tensor_parallel}/rank-{rank_index}/extents-{safe_ch}-seg-{seg_idx}.safetensors"
+                )
+            };
+            payloads.push(payload_export::PublishPayload {
+                role: pwire::PayloadRole::Weights,
+                relative: seg_relative,
+                source: payload_export::pin_file(seg_path, seg_nbytes)?,
+                id: seg_id,
+                tensor: None,
+            });
+            segment_uses.push(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: seg_id.as_bytes().to_vec(),
+                    offset: 0,
+                    nbytes: seg_nbytes,
+                }),
+                role: pwire::PayloadRole::Weights as i32,
+            });
+        }
+        external_extents.push(pwire::ExternalExtentTable {
+            channel: ext.channel.clone(),
+            directory: Some(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: dir_id.as_bytes().to_vec(),
+                    offset: 0,
+                    nbytes: dir_nbytes,
+                }),
+                role: pwire::PayloadRole::Weights as i32,
+            }),
+            segments: segment_uses,
+        });
+    }
+
     payload_export::coalesce_initializers(&mut initializers)?;
     let mut body = pwire::RankBody {
             rank: rank_index,
@@ -2168,6 +2244,7 @@ fn rank_plan(
             roce: bundle.roce.clone(),
             prepared_weights: prepared,
             compressed_prepared_weights: None,
+            external_extents,
     };
     helios_core::core::prepared_weights::compact(&mut body)?;
     Ok(payload_export::PublishRank {
@@ -2777,6 +2854,7 @@ mod payload_export_tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            external_extents: vec![],
         }
     }
 
@@ -4945,6 +5023,7 @@ mod payload_export_tests {
             external: Vec::new(),
             staging: None,
             weight_payload: None,
+            external_extents: Vec::new(),
         };
         let mut engram_rank = bare_rank.clone();
         engram_rank.index.engram = Some(engram);
@@ -5538,6 +5617,7 @@ mod payload_export_tests {
             external: vec![],
             staging: None,
             weight_payload: None,
+            external_extents: vec![],
         }
     }
 

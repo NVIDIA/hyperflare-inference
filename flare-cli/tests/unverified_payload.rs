@@ -93,6 +93,7 @@ fn publish_configured(
                             kind: runtime_wire::ToolParserKind::QwenCoder as i32,
                             wrapping_newlines: 1,
                             tag_separator: "|".into(),
+                            ..Default::default()
                         }),
                         reasoning: Some(runtime_wire::ReasoningParser {
                             kind: runtime_wire::ReasoningParserKind::ThinkTags as i32,

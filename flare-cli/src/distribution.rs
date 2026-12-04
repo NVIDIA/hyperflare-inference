@@ -614,13 +614,18 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], Failure> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0u8; 4 << 20];
-    loop {
-        let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
+    let result = (|| -> Result<(), Failure> {
+        loop {
+            let read = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            context.update(&buffer[..read]);
         }
-        context.update(&buffer[..read]);
-    }
+        Ok(())
+    })();
+    flare_helios::release_page_cache(&file);
+    result?;
     Ok(context
         .finish()
         .as_ref()
@@ -1122,6 +1127,16 @@ impl Source {
                 for worker in workers {
                     worker.join().map_err(|_| "core source panicked")?;
                 }
+                // Peer shard files are not opened by rank zero's model loader, so release their
+                // Linux page cache here before CUDA initialization and KV cache sizing.
+                let mut seen = std::collections::HashSet::new();
+                for rank_files in &files {
+                    for file in rank_files {
+                        if seen.insert(Arc::as_ptr(file) as usize) {
+                            flare_helios::release_page_cache(file);
+                        }
+                    }
+                }
                 for result in receiver.try_iter() {
                     if let Err(e) = result {
                         error.get_or_insert(e);
@@ -1197,10 +1212,12 @@ fn serve_source(
             return Err("requested bytes are outside the rank's core ranges".into());
         }
         socket.write_all(&cache::range_bytes(&request.ranges).to_le_bytes())?;
-        io::copy(
-            &mut cache::RangeReader::new(&files[rank][request.file], &request.ranges),
-            &mut socket,
-        )?;
+        let file = &files[rank][request.file];
+        let copied = io::copy(&mut cache::RangeReader::new(file, &request.ranges), &mut socket);
+        for &(offset, size) in &request.ranges {
+            flare_helios::release_page_cache_range(file, offset, size);
+        }
+        copied?;
     }
 }
 

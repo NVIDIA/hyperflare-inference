@@ -134,6 +134,11 @@ pub(crate) struct ExportOptions {
     pub cache: Option<PathBuf>,
     #[serde(default)]
     pub no_weights: bool,
+    /// True when a remote multi-host peer exports sources for a coordinator whose own cache
+    /// validates `--no-weights` payloads. Weight payloads are hashed once without requiring local
+    /// cache blobs on the peer.
+    #[serde(default)]
+    pub remote_cache: bool,
     #[serde(default)]
     pub reuse_weights: Option<weight_reuse::Source>,
 }
@@ -149,6 +154,13 @@ pub(crate) enum DeviceIdentity {
     /// Record no platform identity. The core's entry uses the `unknown-device`
     /// label, and no platform is claimed for it.
     None,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ExternalExtentInput {
+    pub channel: String,
+    pub directory: PathBuf,
+    pub segments: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -199,6 +211,8 @@ pub(crate) struct CaptureRequest {
     #[serde(default)]
     pub device_identity: DeviceIdentity,
     pub execution: Option<serde_json::Value>,
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
     pub server: Option<serde_json::Value>,
     #[serde(default)]
     pub transports: Vec<serde_json::Value>,
@@ -368,6 +382,9 @@ pub(crate) struct RankOutput {
     /// Platform identifier detected from the capture device.
     #[serde(default)]
     pub hardware: Option<String>,
+    /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
+    #[serde(default)]
+    pub external_extents: Vec<ExternalExtentInput>,
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,

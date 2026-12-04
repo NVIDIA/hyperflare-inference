@@ -150,6 +150,60 @@ pruning. In-process Python execution (`GraphExecutor`,
 explicitly; persistent workers run only through exported cores served by
 `flare run`.
 
+## Asynchronous extent transfers
+
+An execution catalog may optionally declare `Execution.async_transfers`
+(repeated Protobuf message `AsyncTransfer`, field 9) alongside one or more
+runtime-sized `Capacity::DEVICE_POOL` allocations and authenticated
+`RankBody.external_extents` tables (repeated `ExternalExtentTable`, field 18 of
+`RankBody`). Each `AsyncTransfer` channel connects a model's captured CUDA
+graphs to a stateless, domain-agnostic host transfer worker that copies
+4 KiB-aligned read-only extents from core storage (`O_DIRECT` + `io_uring` on
+Linux, `pread` elsewhere) through an optional runtime-sized pinned host byte
+pool (`HOST_POOL`) and a dedicated non-blocking CUDA Copy Engine stream into a
+`Capacity::DEVICE_POOL` device byte pool (`DEVICE_POOL`).
+
+Each `AsyncTransfer` entry declares:
+
+- `name`: unique nonempty channel name on the rank.
+- `device_pool`: name of a fixed-VA `Capacity::DEVICE_POOL` allocation on the
+  rank, sized at startup from free VRAM and `--pool-vram-memory`.
+- `control` and `control_bytes`: 64-byte-aligned `Reference` inside a fixed
+  `Memory::MappedHost` allocation holding a 256-byte `ControlHeader` (four
+  cache lines: startup geometry, producer doorbells `cmd_tail`/`active_epoch`,
+  consumer progress `cmd_head`/`worker_state`/`last_error`, and lock-free
+  telemetry counters), a power-of-two ring of 64-byte `TransferCommand` slots
+  (`ring_capacity` in `[16, 4096]`), and `completion_slots` 64-bit host
+  completion words.
+- `device_completions` (optional): 8-byte-aligned `Reference` inside a fixed
+  `Memory::Device` allocation holding `completion_slots` 64-bit completion
+  words written in stream order by `cuStreamWriteValue64_v2` (when device
+  attribute `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is
+  supported) after Copy Engine DMA completes.
+- `max_host_pool_bytes`: optional ceiling on the channel's pinned host pool
+  (`0` allows up to the runtime `--pool-ram-memory` budget).
+- `alignment`: power-of-two direct-I/O and offset alignment (`>= 4096`).
+
+Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
+`DISK_TO_DEV` (`3`, supporting either a caller host offset or sentinel
+`u64::MAX` for internal pinned bounce staging when `host_pool_bytes == 0`), and
+`CANCEL_EPOCH` (`4`). Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM`
+(`2`) feed a preemptible host queue with bounded background I/O and DMA depth;
+`CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
+from older epochs while preserving `DEMAND`. Helios starts prepared channels
+before launching `Execution.tuning_graphs` so startup tuning kernels can read
+`device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and partition or
+pre-warm pools. Teardown drains serving streams, cancels queued background
+transfers, drains in-flight storage I/O and the Copy Engine stream within a
+bounded timeout, and retains pinned host memory and CUDA handles until process
+exit if drain is not confirmed.
+
+Helios implements no model-specific routing, eviction, prefetch policy, or
+cache directory layout inside `AsyncTransfer`; captured graphs own all slot
+mapping and policy state. In-process Python execution rejects manifests with
+`async_transfers`; async transfer channels run only through exported cores
+served by `flare run`.
+
 Execution ABI numbers are descriptive metadata and do not gate loading or rank
 agreement. Every engine version loads the core layouts that earlier versions
 supported. The

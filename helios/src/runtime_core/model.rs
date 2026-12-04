@@ -804,6 +804,9 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, path| {
                 rank.load_payload(path, core, &phase, devices.len())
             })?;
+            if model.ranks.iter().any(|rank| rank.integrated) {
+                Files::release_page_cache(&files);
+            }
             phase.finish(format!(
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
@@ -814,8 +817,16 @@ impl NativeModel {
                 .sum::<u64>();
             let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
             let phase = progress.phase("Prepare kernels", Some(kernels + modules));
+            let reserve_codec_partition = options.prefix_cache.enabled()
+                && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             model.parallel(&cores, &files, |rank, core, path| {
-                rank.prepare_kernels(path, core, &phase, codec_gpu_module.as_deref())
+                rank.prepare_kernels(
+                    path,
+                    core,
+                    &phase,
+                    codec_gpu_module.as_deref(),
+                    reserve_codec_partition,
+                )
             })?;
             phase.finish(format!("{kernels} kernels"));
             let nodes = cores
@@ -915,7 +926,7 @@ impl NativeModel {
                 });
             }
             Files::release_page_cache(&files);
-            let planned_offload_host = model.allocate_caches(
+            let planned = model.allocate_caches(
                 &mut cores,
                 progress,
                 active,
@@ -924,9 +935,66 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(options, progress, active, planned_offload_host)?;
+            model.prepare_offload(options, progress, active, planned.offload_host)?;
+            model.prepare_async_transfers(
+                &files,
+                &cores,
+                &planned.async_transfer_host_caps,
+                progress,
+            )?;
         }
         Ok(model)
+    }
+
+    /// Initialize and start any declared `Execution.async_transfers` channels across local ranks
+    /// so startup tuning graphs observe populated pool geometry and live copy channels.
+    unsafe fn prepare_async_transfers<F: Files>(
+        &mut self,
+        files: &F,
+        cores: &[Core],
+        planned_host_caps: &[u64],
+        progress: &StartupProgress,
+    ) -> Result<()> {
+        let total_channels: usize = cores
+            .iter()
+            .filter_map(|c| c.execution.as_ref())
+            .map(|e| e.async_transfers.len())
+            .sum();
+        if total_channels == 0 {
+            return Ok(());
+        }
+        let phase = progress.phase("Prepare async transfers", None);
+        for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
+            let planned_cap = planned_host_caps.get(idx).copied().unwrap_or(0);
+            unsafe {
+                rank.prepare_async_transfers(files, core, planned_cap)?;
+            }
+            rank.start_async_transfers()?;
+        }
+        let (dev_total_mapped, host_total_mapped) = self
+            .ranks
+            .iter()
+            .flat_map(|r| r.async_transfer_snapshots())
+            .fold((0u64, 0u64), |(dev, host), s| {
+                (dev + s.device_pool_bytes, host + s.host_pool_bytes)
+            });
+        phase.finish(format!(
+            "{total_channels} channel{} · {:.2} GiB VRAM pool · {:.2} GiB RAM pool",
+            if total_channels == 1 { "" } else { "s" },
+            dev_total_mapped as f64 / (1u64 << 30) as f64,
+            host_total_mapped as f64 / (1u64 << 30) as f64,
+        ));
+        Ok(())
+    }
+
+    /// Shared handles to all `AsyncTransfer` channels owned across local ranks for lock-free metrics.
+    pub fn async_transfer_handles(
+        &self,
+    ) -> Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>> {
+        self.ranks
+            .iter()
+            .flat_map(NativeResources::async_transfer_handles)
+            .collect()
     }
 
     /// Resolve the host prefix store configuration, map and register its
@@ -955,7 +1023,7 @@ impl NativeModel {
         let contexts: Vec<_> = self
             .ranks
             .iter()
-            .map(|rank| (rank.execution_context() as usize, rank.device))
+            .map(|rank| (rank.offload_context() as usize, rank.device))
             .collect();
         let contract: crate::model::PreparedContract =
             serde_json::from_value(self.server_config["model_contract"].clone())
@@ -1756,6 +1824,7 @@ mod identity_tests {
                 ..Default::default()
             }),
             context: super::super::format::Context::default(),
+            external_extents: vec![],
         };
         let plain_core = || Core {
             execution: Some(protobuf::wire::Execution::default()),

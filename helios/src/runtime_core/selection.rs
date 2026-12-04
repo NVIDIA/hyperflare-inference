@@ -17,6 +17,10 @@ use crate::{Result, execution::REQUEST_LANES};
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
     pub memory_limit: Option<super::MemoryLimit>,
+    /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
+    pub pool_vram_limit: Option<super::PoolMemoryLimit>,
+    /// Optional per-host budget for `AsyncTransfer` pinned host RAM pools (`0` disables host pool).
+    pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
     /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
@@ -86,6 +90,12 @@ impl LoadOptions {
             ));
         }
         if let Some(limit) = self.memory_limit {
+            limit.validate()?;
+        }
+        if let Some(limit) = self.pool_vram_limit {
+            limit.validate()?;
+        }
+        if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;
         }
         if let Some(workers) = self.embedding_table_workers {
@@ -571,6 +581,7 @@ mod tests {
             modules,
             execution: Some(execution),
             context: Context::default(),
+            external_extents: vec![],
             reservations: vec![],
             allocations: ["weights", "mtp-weights", "scratch"]
                 .map(|name| Allocation {

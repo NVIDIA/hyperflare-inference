@@ -19,16 +19,18 @@ class ExportOptions:
     no_weights: bool = False
     reuse_weights: dict | None = None
     kernel_cache: Path | None = None
+    remote_cache: bool = False
 
 
 @contextmanager
-def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None):
+def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False):
     token = _OPTIONS.set(
         ExportOptions(
             Path(cache),
             no_weights,
             reuse_weights,
             None if kernel_cache is None else Path(kernel_cache),
+            remote_cache,
         )
     )
     try:

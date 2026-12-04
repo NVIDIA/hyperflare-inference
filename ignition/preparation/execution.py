@@ -153,6 +153,74 @@ class PersistentWorker:
             raise ValueError("persistent worker stop_flag_offset must be a nonnegative 4-byte-aligned integer")
 
 
+def reject_in_process_async_transfers(channels) -> None:
+    """Reject in-process execution when async transfer channels require native core serving."""
+    if channels:
+        raise ValueError(
+            "async transfer channels require native core serving (export a core and serve with flare run)"
+        )
+
+
+@dataclass(frozen=True)
+class AsyncTransferChannel:
+    """Stateless async extent-copy channel driven by a mapped-host command ring."""
+
+    name: str
+    device_pool: str
+    control_buffer: str
+    control_offset: int = 0
+    control_bytes: int = 0
+    device_completions_buffer: str | None = None
+    device_completions_offset: int = 0
+    completion_slots: int = 64
+    ring_capacity: int = 64
+    max_host_pool_bytes: int = 0
+    alignment: int = 4096
+    extent_directory: str = ""
+    extent_segments: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("async transfer channel requires a nonempty name")
+        if not isinstance(self.device_pool, str) or not self.device_pool.strip():
+            raise ValueError("async transfer channel requires a nonempty device_pool name")
+        if not isinstance(self.control_buffer, str) or not self.control_buffer.strip():
+            raise ValueError("async transfer channel requires a nonempty control_buffer name")
+        if type(self.control_offset) is not int or self.control_offset < 0 or self.control_offset % 64:
+            raise ValueError("async transfer control_offset must be nonnegative and 64-byte aligned")
+        if type(self.control_bytes) is not int or self.control_bytes < 0:
+            raise ValueError("async transfer control_bytes must be a nonnegative integer")
+        if self.device_completions_buffer is not None and (
+            not isinstance(self.device_completions_buffer, str) or not self.device_completions_buffer.strip()
+        ):
+            raise ValueError("async transfer device_completions_buffer must be a nonempty name or None")
+        if (
+            type(self.device_completions_offset) is not int
+            or self.device_completions_offset < 0
+            or self.device_completions_offset % 8
+        ):
+            raise ValueError("async transfer device_completions_offset must be nonnegative and 8-byte aligned")
+        if type(self.completion_slots) is not int or not 0 < self.completion_slots < (1 << 32):
+            raise ValueError("async transfer completion_slots must be a positive uint32")
+        if (
+            type(self.ring_capacity) is not int
+            or not 16 <= self.ring_capacity <= 4096
+            or (self.ring_capacity & (self.ring_capacity - 1)) != 0
+        ):
+            raise ValueError("async transfer ring_capacity must be a power of two in [16, 4096]")
+        if type(self.max_host_pool_bytes) is not int or not 0 <= self.max_host_pool_bytes < (1 << 64):
+            raise ValueError("async transfer max_host_pool_bytes must be a uint64")
+        if (
+            type(self.alignment) is not int
+            or self.alignment < 4096
+            or self.alignment >= (1 << 32)
+            or (self.alignment & (self.alignment - 1)) != 0
+        ):
+            raise ValueError("async transfer alignment must be a power of two >= 4096")
+        if bool(self.extent_directory) != bool(self.extent_segments):
+            raise ValueError("async transfer extent_directory and extent_segments must be set together")
+
+
 class PreparedExecution(PreparedGraphBundle):
     """Retain immutable graph ownership and export the matching native ABI.
 
@@ -164,7 +232,8 @@ class PreparedExecution(PreparedGraphBundle):
 
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
-                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(), **kwargs):
+                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
+                 async_transfers=(), **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -193,6 +262,17 @@ class PreparedExecution(PreparedGraphBundle):
         self.serving_graphs = MappingProxyType(serving)
         self.tuning_graphs = MappingProxyType(tuners)
         self.persistent_workers = workers
+        if async_transfers is None:
+            channels = ()
+        elif isinstance(async_transfers, AsyncTransferChannel):
+            raise TypeError("async_transfers must be a sequence of AsyncTransferChannel objects")
+        else:
+            channels = tuple(async_transfers)
+        if any(not isinstance(value, AsyncTransferChannel) for value in channels):
+            raise TypeError("async transfer channels must be AsyncTransferChannel objects")
+        if len({ch.name for ch in channels}) != len(channels):
+            raise ValueError("async transfer channel names must be unique")
+        self.async_transfers = channels
         bindings = {name: tuple(values) for name, values in (tuned_bindings or {}).items()}
         if not bindings.keys() <= serving.keys():
             raise ValueError("tuned bindings must name serving graphs")
@@ -241,6 +321,26 @@ class PreparedExecution(PreparedGraphBundle):
             stop_nbytes = stop_tensor.numel() * stop_tensor.element_size()
             if worker.stop_flag_offset + 4 > stop_nbytes:
                 raise ValueError("persistent worker stop flag exceeds its registered buffer")
+        for ch in self.async_transfers:
+            if ch.control_buffer not in self.buffers:
+                raise ValueError("async transfer control_buffer must be a registered execution buffer")
+            if ch.control_buffer in uploads:
+                raise ValueError("async transfer control_buffer cannot receive host uploads")
+            ctrl_tensor = self.buffers[ch.control_buffer]
+            ctrl_buf_bytes = ctrl_tensor.numel() * ctrl_tensor.element_size()
+            min_ctrl = 256 + ch.ring_capacity * 64 + ch.completion_slots * 8
+            ctrl_len = (ctrl_buf_bytes - ch.control_offset) if ch.control_bytes == 0 else ch.control_bytes
+            if ctrl_len < min_ctrl or ch.control_offset + ctrl_len > ctrl_buf_bytes:
+                raise ValueError("async transfer control region does not fit its registered buffer")
+            if ch.device_completions_buffer is not None:
+                if ch.device_completions_buffer not in self.buffers:
+                    raise ValueError("async transfer device_completions_buffer must be a registered execution buffer")
+                if ch.device_completions_buffer in uploads:
+                    raise ValueError("async transfer device_completions_buffer cannot receive host uploads")
+                comp_tensor = self.buffers[ch.device_completions_buffer]
+                comp_buf_bytes = comp_tensor.numel() * comp_tensor.element_size()
+                if ch.device_completions_offset + ch.completion_slots * 8 > comp_buf_bytes:
+                    raise ValueError("async transfer device_completions exceeds its registered buffer")
         self.signatures = MappingProxyType(dict(signatures))
         durations = dict.fromkeys(self.serving_graphs, 0) if estimated_durations_ns is None else dict(estimated_durations_ns)
         if durations.keys() != self.serving_graphs.keys() or any(
@@ -326,6 +426,38 @@ class PreparedExecution(PreparedGraphBundle):
                         },
                     }
                     for worker in self.persistent_workers
+                ],
+                "async_transfers": [
+                    {
+                        "name": ch.name,
+                        "device_pool": ch.device_pool,
+                        "control": {
+                            "allocation": ch.control_buffer,
+                            "offset": ch.control_offset,
+                        },
+                        "control_bytes": (
+                            ch.control_bytes
+                            if ch.control_bytes
+                            else self.buffers[ch.control_buffer].numel()
+                            * self.buffers[ch.control_buffer].element_size()
+                            - ch.control_offset
+                        ),
+                        **(
+                            {}
+                            if ch.device_completions_buffer is None
+                            else {
+                                "device_completions": {
+                                    "allocation": ch.device_completions_buffer,
+                                    "offset": ch.device_completions_offset,
+                                }
+                            }
+                        ),
+                        "completion_slots": ch.completion_slots,
+                        "ring_capacity": ch.ring_capacity,
+                        "max_host_pool_bytes": ch.max_host_pool_bytes,
+                        "alignment": ch.alignment,
+                    }
+                    for ch in self.async_transfers
                 ]}
 
     def start_executor(self, *, peers=None):
@@ -334,6 +466,7 @@ class PreparedExecution(PreparedGraphBundle):
             raise ValueError(
                 "persistent worker requires green-context runtime control (export a core and serve with flare run)"
             )
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
         import torch
 
@@ -353,6 +486,7 @@ class PreparedExecution(PreparedGraphBundle):
             raise ValueError(
                 "persistent worker requires green-context runtime control (export a core and serve with flare run)"
             )
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
         import torch
 

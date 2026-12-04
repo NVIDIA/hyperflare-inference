@@ -2693,6 +2693,14 @@ struct CoreLock {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for CoreLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 fn lock_core(directory: &Path) -> Result<CoreLock> {
     // Cross-version conversion writers synchronize through this same lock path.
     let path = directory.join(".flare-package.lock");

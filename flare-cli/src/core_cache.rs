@@ -447,10 +447,12 @@ pub fn store_parallel<R: Read>(
             let mut digest = Sha256::new();
             std::io::copy(&mut &output, &mut digest)?;
             if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+                flare_helios::release_page_cache(&output);
                 return Err(format!("{name}: payload digest mismatch").into());
             }
             output.set_permissions(fs::Permissions::from_mode(0o444))?;
         }
+        flare_helios::release_page_cache(&output);
         Ok(())
     })
 }
@@ -555,6 +557,7 @@ fn store_partial(
         }
         fs::set_permissions(partial, fs::Permissions::from_mode(0o444))?;
     }
+    flare_helios::release_page_cache(&output);
     Ok(())
 }
 
