@@ -225,11 +225,10 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        // Ask shmem to back the resident tables with transparent huge pages.
-        // This is only a hint: kernels or host policies that do not enable shmem
-        // THP, including `shmem_enabled=never`, keep the existing 4 KiB backing.
+        // Ask shmem to back the resident tables with transparent huge pages only
+        // when the host policy and free PMD-sized supply make it safe.
         #[cfg(target_os = "linux")]
-        if writable {
+        if writable && crate::os::shmem_thp_advice(nbytes) {
             unsafe {
                 libc::madvise(address as *mut libc::c_void, nbytes, libc::MADV_HUGEPAGE);
             }
