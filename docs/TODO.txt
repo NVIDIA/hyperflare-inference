@@ -22,6 +22,16 @@
     `core_parameters`. Close when those GPU runs pass and the qualification
     notes in docs/api.md and docs/direct-execution.md are updated.
 
+[ ] Enforce exact decimal numeric range bounds (`minimum`, `maximum`,
+    `exclusiveMinimum`, `exclusiveMaximum`) in `strict: true` tool schemas
+    when binary64 conversion or integer adjustment rounds the bound (magnitude
+    at or above `2^53`, or fractional bounds beyond binary64 precision), or
+    reject unrepresentable bounds at admission instead of inheriting
+    llguidance's IEEE 754 binary64 rounding and compilation limits
+    (helios/src/grammar/strict.rs). Close when every admitted bound of either
+    sign is enforced at its exact decimal value, any other bound is rejected
+    with HTTP 400, and docs/api.md is updated.
+
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.

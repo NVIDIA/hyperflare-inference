@@ -3029,6 +3029,64 @@ mod tests {
             .validate(r#"{"big": 123456789012345678901234567890}"#)
             .unwrap();
         assert!(grammar.validate(r#"{"big": 0}"#).is_err());
+
+        for maximum in [1_000_000_000_000_000_000u64, i64::MAX as u64] {
+            let schema = json!({"type":"object","additionalProperties":false,
+                "required":["n"],
+                "properties":{"n":{"type":"integer","maximum":maximum}}});
+            let grammar = validate_strict_tool_schema(&compiler, "measure", &schema).unwrap();
+            grammar.validate(&json!({"n": maximum}).to_string()).unwrap();
+            assert!(grammar.validate(&json!({"n": maximum + 1}).to_string()).is_err());
+        }
+
+        // Pin documented llguidance =1.9.1 non-exact binary64 rounding and
+        // admission-refusal outcomes so a dependency update surfaces visibly.
+        let min_rounded = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","minimum":9_007_199_254_740_993u64}}});
+        let grammar = validate_strict_tool_schema(&compiler, "measure", &min_rounded).unwrap();
+        grammar.validate(r#"{"n":9007199254740992}"#).unwrap();
+        assert!(grammar.validate(r#"{"n":9007199254740991}"#).is_err());
+
+        let excl_min_boundary = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","exclusiveMinimum":9_007_199_254_740_992u64}}});
+        let grammar =
+            validate_strict_tool_schema(&compiler, "measure", &excl_min_boundary).unwrap();
+        grammar.validate(r#"{"n":9007199254740992}"#).unwrap();
+        assert!(grammar.validate(r#"{"n":9007199254740991}"#).is_err());
+
+        let max_rounded = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","maximum":9_007_199_254_740_993u64}}});
+        let grammar = validate_strict_tool_schema(&compiler, "measure", &max_rounded).unwrap();
+        grammar.validate(r#"{"n":9007199254740992}"#).unwrap();
+        assert!(grammar.validate(r#"{"n":9007199254740993}"#).is_err());
+
+        let frac_rounded: Value = serde_json::from_str(
+            r#"{"type":"object","additionalProperties":false,"required":["x"],
+                "properties":{"x":{"type":"number","minimum":0.30000000000000001}}}"#,
+        )
+        .unwrap();
+        let grammar = validate_strict_tool_schema(&compiler, "measure", &frac_rounded).unwrap();
+        grammar.validate(r#"{"x":0.3}"#).unwrap();
+        assert!(grammar.validate(r#"{"x":0.29}"#).is_err());
+
+        let rejected_int_min = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","minimum":i64::MIN}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &rejected_int_min)
+            .err()
+            .expect("integer minimum -2^63 should fail admission");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))), "{err}");
+
+        let rejected_num_min = json!({"type":"object","additionalProperties":false,
+            "required":["x"],
+            "properties":{"x":{"type":"number","minimum":1_152_921_504_606_846_976u64}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &rejected_num_min)
+            .err()
+            .expect("number minimum 2^60 should fail admission");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))), "{err}");
     }
 
     #[test]
