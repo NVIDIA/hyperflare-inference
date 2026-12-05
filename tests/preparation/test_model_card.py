@@ -37,3 +37,27 @@ def test_missing_card_or_license_records_none(tmp_path):
     assert model_license(tmp_path) is None
     card(tmp_path, 'language: en\n')
     assert model_license(tmp_path, 'org/model', 'abc') is None
+
+
+def test_subpath_prefixes_repository_license_links(tmp_path):
+    carrier = tmp_path / 'carrier'
+    carrier.mkdir()
+    card(carrier, 'license: apache-2.0\n')
+    (carrier / 'LICENSE').write_text('Apache License')
+    assert model_license(carrier, 'org/model', 'abc123', subpath='carrier') == License(
+        'apache-2.0', 'https://huggingface.co/org/model/blob/abc123/carrier/LICENSE')
+
+    card(carrier, 'license: other\nlicense_name: example-community\nlicense_link: LICENSE.md\n')
+    assert model_license(carrier, 'org/model', 'abc123', subpath='carrier') == License(
+        'example-community', 'https://huggingface.co/org/model/blob/abc123/carrier/LICENSE.md')
+
+    card(carrier, 'license: other\nlicense_name: example-community\nlicense_link: ./LICENSE.md\n')
+    assert model_license(carrier, 'org/model', 'abc123', subpath='carrier') == License(
+        'example-community', 'https://huggingface.co/org/model/blob/abc123/carrier/LICENSE.md')
+
+    card(carrier, 'license: other\nlicense_name: terms\nlicense_link: https://example.com/terms\n')
+    assert model_license(carrier, 'org/model', 'abc123', subpath='carrier') == License(
+        'terms', 'https://example.com/terms')
+
+    assert model_license(carrier, None, None, subpath='carrier') == License(
+        'terms', 'https://example.com/terms')

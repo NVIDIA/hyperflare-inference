@@ -5,6 +5,12 @@
     for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
     unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
 
+[ ] Qualify a second distinct published CheckpointOverlay checkpoint and recipe
+    (in addition to brandonmusic/glm-5.3-flash-exl3-tr3-2.375bpw-flare, which is
+    qualified across its gb202 TP4 and gb202-tp2 TP2 package revisions) end to
+    end through resolution, export, and `flare run` serving; remove when two
+    distinct overlay checkpoints are qualified across recipes.
+
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.

@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import queue
 import secrets
 import socket
@@ -136,10 +136,9 @@ def authenticate(connection, key, *, rank, identity, catalog=None):
 
 
 def relative_name(name):
-    path = PurePosixPath(name)
-    if not name or path.is_absolute() or ".." in path.parts or "\\" in name or path.as_posix() != name:
-        raise ValueError("checkpoint path must be a canonical source-relative path")
-    return name
+    from ignition.declaration import validate_relative_path
+
+    return validate_relative_path(name, "checkpoint path")
 
 
 def file_identity(descriptor):

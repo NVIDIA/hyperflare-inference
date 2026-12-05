@@ -8,15 +8,21 @@ from pathlib import Path
 from .protection import License
 
 
-def model_license(snapshot, repository=None, revision=None):
+def model_license(snapshot, repository=None, revision=None, *, subpath=''):
     """Return the license the model card at `snapshot/README.md` declares, or None.
 
     The front matter's `license_name` names the license, else its `license` identifier, which the
     Hugging Face hub constrains to an SPDX identifier or `other`. The link resolves, in order, an
     absolute HTTPS `license_link`, a repository-relative `license_link`, a LICENSE file in the
     snapshot, or the model page; the repository forms are available only for a checkpoint resolved
-    from a repository, pinned to `revision`.
+    from a repository, pinned to `revision`. When `subpath` is nonempty (such as an overlay
+    checkpoint's `assets_subdir`), relative `license_link` paths and discovered LICENSE files are
+    prefixed with `subpath` so repository blob URLs point inside that subdirectory.
     """
+    from ignition.declaration import validate_relative_path
+
+    prefix = validate_relative_path(subpath, 'model card subpath') if subpath else ''
+    blob_prefix = f'{prefix}/' if prefix else ''
     card = Path(snapshot) / 'README.md'
     if not card.is_file():
         return None
@@ -37,13 +43,14 @@ def model_license(snapshot, repository=None, revision=None):
     if isinstance(link, str) and link.startswith('https://'):
         pass
     elif isinstance(link, str) and link and base is not None and not link.startswith(('http://', '/')):
-        link = f'{base}/blob/{revision}/{link}'
+        relative = link[2:] if blob_prefix and link.startswith('./') else link
+        link = f'{base}/blob/{revision}/{blob_prefix}{relative}'
     else:
         link = ''
         stored = sorted(p.name for p in Path(snapshot).iterdir()
                         if p.is_file() and p.name.lower().startswith(('license', 'licence')))
         if stored and base is not None:
-            link = f'{base}/blob/{revision}/{stored[0]}'
+            link = f'{base}/blob/{revision}/{blob_prefix}{stored[0]}'
         elif base is not None:
             link = base
     return License(str(name), link)

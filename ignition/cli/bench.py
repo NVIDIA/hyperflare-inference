@@ -201,7 +201,7 @@ def run(args):
 
         with phase(progress, "Download checkpoint"):
             fetch(model, hub_cache, progress_bars=False)
-            model.verify(hub_cache)
+            model.verify(hub_cache, complete=True)
     environment.apply(configuration, plan.gpus, plan.recipe.b12x_environment)
     result = _measure(
         model, plan, configuration, settings, progress,

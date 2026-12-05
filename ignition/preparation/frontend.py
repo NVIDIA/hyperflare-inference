@@ -261,12 +261,16 @@ def _native_image_placeholder(snapshot, model, encoder):
 
 
 def prepare_frontend(snapshot, *, eos_token_ids, image_spec: ImageProcessorSpec | None = None,
-                     preprocessor=None, prompt_encoder=PromptEncoder.PROMPT_JINJA):
+                     preprocessor=None, prompt_encoder=PromptEncoder.PROMPT_JINJA, overlay=None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
     if not isinstance(prompt_encoder, PromptEncoder):
         raise ValueError("prompt_encoder must be a PromptEncoder")
     if image_spec is not None and not isinstance(image_spec, ImageProcessorSpec):
         raise TypeError("image_spec must be an ImageProcessorSpec")
+    if overlay is not None:
+        from .checkpoint import checkpoint_assets_root
+
+        snapshot = checkpoint_assets_root(snapshot, overlay)
     snapshot = Path(snapshot)
     if type(eos_token_ids) is int:
         eos_token_ids = [eos_token_ids]
