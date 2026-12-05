@@ -2194,7 +2194,7 @@ mod confidence_tests {
 
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-core"))]
 mod zero_page_tests {
     use super::*;
 
