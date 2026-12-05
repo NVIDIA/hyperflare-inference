@@ -872,6 +872,13 @@ impl Worker {
                         file.set_len(final_length)
                             .map_err(|e| io_failure("size record", e))?;
                         self.publish(&file, &temporary, &path, true)?;
+                        if span.offset == 0 {
+                            // SAFETY: The caller retains immutable input until this job completes.
+                            let bytes = unsafe { raw_slice(span.address, span.length) };
+                            if let Some(meta) = crate::record::Header::metadata_slice(bytes) {
+                                crate::shared::catalog::append_published(&path, &file, meta);
+                            }
+                        }
                     }
                     Ok(bytes)
                 })();
@@ -1195,6 +1202,8 @@ impl Worker {
             .set_len(writing.header.length(writing.row_required))
             .map_err(|e| io_failure("size record", e))?;
         self.publish(&writing.file, &writing.temporary, path, sync)?;
+        #[cfg(unix)]
+        crate::shared::catalog::append_published(path, &writing.file, &encoded);
         Ok(writing.bytes)
     }
 
@@ -1438,6 +1447,10 @@ impl Worker {
                 Err(e) => return Err(io_failure("create packed record file", e).into()),
             };
             self.publish(&file, &temporary, path, sync)?;
+            #[cfg(unix)]
+            if let Some(meta) = crate::record::Header::metadata_slice(metadata) {
+                crate::shared::catalog::append_published(path, &file, meta);
+            }
             Ok(total)
         })();
         if outcome.is_err() {
@@ -1819,17 +1832,28 @@ fn preallocate(_file: &File, _length: u64) -> io::Result<()> {
 }
 
 fn truncate(path: &Path, length: u64) -> Result<u64> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .open(path)
-        .and_then(|file| file.set_len(length))
-        .map(|()| 0)
         .map_err(|error| {
             io_failure(
                 format!("truncate record file {} to {length} bytes", path.display()),
                 error,
             )
-        })
+        })?;
+    #[cfg(unix)]
+    let old_meta = file.metadata().ok();
+    file.set_len(length).map_err(|error| {
+        io_failure(
+            format!("truncate record file {} to {length} bytes", path.display()),
+            error,
+        )
+    })?;
+    #[cfg(unix)]
+    if let (Some(old), Ok(new)) = (old_meta, file.metadata()) {
+        crate::shared::catalog::append_stat_update(path, &old, &new);
+    }
+    Ok(0)
 }
 
 fn unlink(path: &Path) -> Result<u64> {
