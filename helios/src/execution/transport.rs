@@ -2192,6 +2192,12 @@ mod confidence_tests {
         assert!(coalesce_page_runs(&[0, 16], 16).is_err());
     }
 
+}
+
+#[cfg(test)]
+mod zero_page_tests {
+    use super::*;
+
     #[test]
     #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
     fn enqueue_zero_cache_pages_zeroes_reclaimed_pages_across_planes() {
