@@ -363,7 +363,9 @@ class RecordedPreparationSession(PreparationSession):
             groups.setdefault(key, []).append(request)
 
         def scratch_bytes(plan):
-            key = keys[id(plan)]
+            key = keys.get(id(plan))
+            if key is None:
+                return plan.memory_requirements().scratch_nbytes
             if key not in envelopes:
                 # Bound every binding in the group while enumerating configs once.
                 envelopes[key] = self.candidate_memory_envelope(groups[key])

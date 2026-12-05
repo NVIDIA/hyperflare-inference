@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
@@ -3012,6 +3013,54 @@ fn validate_external_extents(
     Ok(())
 }
 
+fn next_unique_module_name(
+    modules: &BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> String {
+    loop {
+        let name = format!("module-{}", *next_module_index);
+        *next_module_index += 1;
+        if !modules.contains_key(&name) {
+            return name;
+        }
+    }
+}
+
+/// Assign a module name for a newly discovered `CUmodule` handle.
+/// Cubins without device globals are content-deduplicated by ELF SHA-256 so repeated
+/// loads of identical modules share one exported cubin; cubins declaring device globals
+/// keep distinct entries to preserve per-instance global addresses and initializers.
+fn assign_discovered_module(
+    handle: usize,
+    image: Arc<[u8]>,
+    module_names: &mut HashMap<usize, String>,
+    module_by_digest: &mut HashMap<[u8; 32], String>,
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> ExportResult<String> {
+    let has_globals = if image.starts_with(b"\x7fELF") {
+        !cubin::global_symbols(&image)?.is_empty()
+    } else {
+        true
+    };
+    if !has_globals {
+        let digest: [u8; 32] = Sha256::digest(&image).into();
+        if let Some(existing) = module_by_digest.get(&digest) {
+            module_names.insert(handle, existing.clone());
+            return Ok(existing.clone());
+        }
+        let name = next_unique_module_name(modules, next_module_index);
+        module_by_digest.insert(digest, name.clone());
+        module_names.insert(handle, name.clone());
+        modules.insert(name.clone(), image);
+        return Ok(name);
+    }
+    let name = next_unique_module_name(modules, next_module_index);
+    module_names.insert(handle, name.clone());
+    modules.insert(name.clone(), image);
+    Ok(name)
+}
+
 pub(crate) fn capture_rank(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
@@ -3142,7 +3191,9 @@ pub(crate) fn capture_rank(
             modules.insert(kernel.module.clone(), recorder.image_for(kernel.function)?);
         }
     }
-    let mut module_names = HashMap::new();
+    let mut module_names: HashMap<usize, String> = HashMap::new();
+    let mut module_by_digest: HashMap<[u8; 32], String> = HashMap::new();
+    let mut next_module_index = 0usize;
     let mut indices: HashMap<_, _> = kernels
         .iter()
         .enumerate()
@@ -3182,14 +3233,19 @@ pub(crate) fn capture_rank(
                 &mut module,
                 function as Handle
             )?;
-            let count = module_names.len();
-            let name = module_names
-                .entry(module as usize)
-                .or_insert_with(|| format!("module-{count}"))
-                .clone();
-            if !modules.contains_key(&name) {
-                modules.insert(name.clone(), recorder.image_for(function)?);
-            }
+            let name = if let Some(existing) = module_names.get(&(module as usize)) {
+                existing.clone()
+            } else {
+                let image = recorder.image_for(function)?;
+                assign_discovered_module(
+                    module as usize,
+                    image,
+                    &mut module_names,
+                    &mut module_by_digest,
+                    &mut modules,
+                    &mut next_module_index,
+                )?
+            };
             let arguments = function_layout(&cuda, function)?
                 .iter()
                 .map(|&(_, size)| Argument {
@@ -5663,6 +5719,103 @@ mod tests {
         assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
         assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
         assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn assign_discovered_module_deduplicates_identical_global_free_cubins() -> ExportResult<()> {
+        fn minimal_cubin(with_global: bool, extra_byte: u8) -> Arc<[u8]> {
+            let mut shstrtab = vec![0u8];
+            let off_shstr = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let off_str = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".strtab\0");
+            let off_sym = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".symtab\0");
+            let off_glob = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".nv.global\0");
+
+            let mut strtab = vec![0u8];
+            let off_gname = strtab.len() as u32;
+            strtab.extend_from_slice(b"my_global\0");
+            strtab.push(extra_byte);
+            strtab.push(0);
+
+            let mut symtab = vec![0u8; 24];
+            if with_global {
+                let mut sym = [0u8; 24];
+                sym[0..4].copy_from_slice(&off_gname.to_le_bytes());
+                sym[4] = (1u8 << 4) | 1u8;
+                sym[6..8].copy_from_slice(&4u16.to_le_bytes());
+                sym[16..24].copy_from_slice(&4u64.to_le_bytes());
+                symtab.extend_from_slice(&sym);
+            }
+            let glob_data = [0u8; 4];
+
+            let mut img = vec![0u8; 64];
+            img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+            img[16..18].copy_from_slice(&2u16.to_le_bytes());
+            img[18..20].copy_from_slice(&190u16.to_le_bytes());
+
+            let shstr_off = img.len();
+            img.extend_from_slice(&shstrtab);
+            let str_off = img.len();
+            img.extend_from_slice(&strtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let sym_off = img.len();
+            img.extend_from_slice(&symtab);
+            let glob_off = img.len();
+            img.extend_from_slice(&glob_data);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let shoff = img.len();
+
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstrtab.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_glob, 1, 0x3, glob_off, glob_data.len(), 0, 0);
+
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&5u16.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        let mut module_names = HashMap::new();
+        let mut module_by_digest = HashMap::new();
+        let mut modules = BTreeMap::new();
+        let mut next_idx = 0usize;
+
+        let cubin_a = minimal_cubin(false, b'A');
+        let cubin_b = minimal_cubin(false, b'B');
+        let cubin_g = minimal_cubin(true, b'G');
+
+        let n1 = assign_discovered_module(0x100, Arc::clone(&cubin_a), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+        let n2 = assign_discovered_module(0x200, Arc::clone(&cubin_a), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+        let n3 = assign_discovered_module(0x300, Arc::clone(&cubin_b), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+        let g1 = assign_discovered_module(0x400, Arc::clone(&cubin_g), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+        let g2 = assign_discovered_module(0x500, Arc::clone(&cubin_g), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+
+        assert_eq!(n1, n2, "identical global-free cubins must share one module");
+        assert_ne!(n1, n3, "distinct cubins must keep separate modules");
+        assert_ne!(g1, g2, "cubins declaring device globals must keep per-handle modules");
+        assert_eq!(modules.len(), 4);
         Ok(())
     }
 }

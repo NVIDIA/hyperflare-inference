@@ -612,3 +612,41 @@ def test_arena_reserve_sms_validation_and_serial_mode():
             arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=bad)
         with pytest.raises(ValueError, match="nonnegative integer"):
             arena.register_parallel(SimpleNamespace(), SimpleNamespace(), reserve_sms=bad)
+
+
+def test_reserve_scratch_handles_undeclared_parallel_plan():
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session.autotune = False
+    session.candidate_memory_envelope = lambda group: MemoryRequirements(scratch=(spec(512),))
+
+    report = session._reserve_scratch((req,))
+    assert report["parallel_candidate_scratch_bytes"] == 768
+    assert report["candidate_reserved_bytes"] == 768

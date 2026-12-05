@@ -864,6 +864,83 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             .collect::<Vec<_>>(),
     );
     canvas.note("Fixed allocations; serving chooses cache backing at load time.");
+    if let Some(first) = ranks.first() {
+        let pools = first["device_pools"].as_array().filter(|a| !a.is_empty());
+        let transfers = first["async_transfers"].as_array().filter(|a| !a.is_empty());
+        let tuners = first["tuning_graphs"].as_array().filter(|a| !a.is_empty());
+        let workers = first["persistent_workers"]
+            .as_array()
+            .filter(|a| !a.is_empty());
+        let extents = first["external_extents"]
+            .as_array()
+            .filter(|a| !a.is_empty());
+        if pools.is_some()
+            || transfers.is_some()
+            || tuners.is_some()
+            || workers.is_some()
+            || extents.is_some()
+        {
+            canvas.open("Dynamic pools & transfers");
+            for pool in pools.into_iter().flatten() {
+                canvas.row(
+                    "device pool",
+                    &format!(
+                        "{} · {} × {} (up to {})",
+                        text(&pool["name"]),
+                        bytes(u64_of(&pool["unit_bytes"])),
+                        thousands(u64_of(&pool["maximum"])),
+                        bytes(u64_of(&pool["max_bytes"])),
+                    ),
+                );
+            }
+            for ch in transfers.into_iter().flatten() {
+                canvas.row(
+                    "async transfer",
+                    &format!(
+                        "{} · pool {} · ring {} · slots {} · host cap {}",
+                        text(&ch["name"]),
+                        text(&ch["device_pool"]),
+                        thousands(u64_of(&ch["ring_capacity"])),
+                        thousands(u64_of(&ch["completion_slots"])),
+                        bytes(u64_of(&ch["max_host_pool_bytes"])),
+                    ),
+                );
+            }
+            for ext in extents.into_iter().flatten() {
+                canvas.row(
+                    "external extents",
+                    &format!(
+                        "{} · {} segments ({}) · dir {}",
+                        text(&ext["channel"]),
+                        thousands(u64_of(&ext["segments"])),
+                        bytes(u64_of(&ext["segment_bytes"])),
+                        bytes(u64_of(&ext["directory_bytes"])),
+                    ),
+                );
+            }
+            for tuner in tuners.into_iter().flatten() {
+                canvas.row(
+                    "tuning graph",
+                    &format!(
+                        "{} -> [{}] (status {})",
+                        text(&tuner["name"]),
+                        list(&tuner["outputs"]),
+                        text(&tuner["status_buffer"]),
+                    ),
+                );
+            }
+            for worker in workers.into_iter().flatten() {
+                canvas.row(
+                    "persistent worker",
+                    &format!(
+                        "{} · {} SMs",
+                        text(&worker["graph"]),
+                        thousands(u64_of(&worker["worker_sm_count"])),
+                    ),
+                );
+            }
+        }
+    }
     if value.get("contract").is_some() {
         canvas.open("CORE");
         canvas.row("file", &text(&core["path"]));
@@ -1071,6 +1148,18 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             canvas.number(
                 "state row bytes",
                 &format!("{} · selected ranks", bytes(state_row_bytes)),
+            );
+        }
+        let device_pool_unit_bytes = u64_of(&cache["device_pool_unit_bytes"]);
+        if device_pool_unit_bytes > 0 {
+            canvas.number(
+                "device pool",
+                &format!(
+                    "{} per unit · up to {} units ({})",
+                    bytes(device_pool_unit_bytes),
+                    thousands(u64_of(&cache["device_pool_max_units"])),
+                    bytes(u64_of(&cache["device_pool_max_bytes"])),
+                ),
             );
         }
         canvas.number("snapshots", &thousands(u64_of(&cache["snapshots"])));

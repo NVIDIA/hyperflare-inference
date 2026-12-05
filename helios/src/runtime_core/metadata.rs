@@ -321,7 +321,23 @@ fn unverified_payload(
     let mut ranks = Vec::with_capacity(selected_ranks.len());
     for index in selected_ranks {
         let body = &rank_bodies[index];
-        let mut entry = json!({ "rank": body.rank, "deployment": body.deployment_id });
+        let execution = body.execution.as_ref();
+        let device_pools = super::describe::device_pools_from_sizing(body.allocations.iter().map(|a| {
+            (
+                a.name.as_str(),
+                a.sizing.as_ref(),
+                wire::Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
+            )
+        }));
+        let mut entry = json!({
+            "rank": body.rank,
+            "deployment": body.deployment_id,
+            "device_pools": device_pools,
+            "async_transfers": super::describe::async_transfers_json(execution),
+            "tuning_graphs": super::describe::tuning_graphs_json(execution),
+            "persistent_workers": super::describe::persistent_workers_json(execution),
+            "external_extents": super::describe::external_extents_json(&body.external_extents),
+        });
         if options.memory_map || options.all {
             entry["reservations"] = json!(
                 body.reservations

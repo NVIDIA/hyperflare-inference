@@ -214,10 +214,18 @@ def collect_inventory(prepared, storage, core, *, external=()):
     if arena is not None:
         claims.extend(Claim(start, end, "Allocator slack", "persistent tensor alignment / mapping tail", priority=100)
                       for start, end in arena.unused_ranges())
+    def _region_physical_bytes(region):
+        return getattr(region, "physical_nbytes", region.nbytes)
+
+    def _region_mapped_bytes(region):
+        return getattr(region, "mapped_nbytes", region.nbytes)
+
     for region in dynamic.values():
-        claims.append(Claim(region.address, region.address + region.nbytes,
-                            "Preparation cache backing", region.name,
-                            "ignition/preparation/core_storage.py:CoreStorage.device_allocate", 110))
+        mapped = _region_mapped_bytes(region)
+        if mapped:
+            claims.append(Claim(region.address, region.address + mapped,
+                                "Preparation cache backing", region.name,
+                                "ignition/preparation/core_storage.py:CoreStorage.device_allocate", 110))
     peers = {} if storage.peer_storage is None else storage.peer_storage.owned
     for address, size in peers.items():
         if address not in dynamic:
@@ -227,14 +235,16 @@ def collect_inventory(prepared, storage, core, *, external=()):
         claims.append(Claim(address, address + size, "Kernel globals", owner, priority=110))
     fixed = [(a.address, a.address + a.nbytes) for a in core.allocations
              if a.memory == "device" and a.sizing is None]
-    cache = [(r.address, r.address + r.nbytes) for r in dynamic.values()]
+    cache = [(r.address, r.address + _region_physical_bytes(r))
+             for r in dynamic.values() if _region_physical_bytes(r)]
     globals = [(address, address + size) for address, size, _ in core.module_globals]
     physical = merge_ranges([
         *((address, address + size) for address, size in native["mappings"]),
         *((address, address + size) for address, size in external),
         *((s["address"], s["address"] + s["total_size"]) for s in segments),
         *cache, *globals,
-        *((region.address, region.address + region.nbytes) for region in persistent if region.nbytes),
+        *((region.address, region.address + _region_physical_bytes(region))
+          for region in persistent if _region_physical_bytes(region)),
     ])
     exported = merge_ranges([*fixed, *globals])
     core_padding = subtract_ranges(exported, physical)
