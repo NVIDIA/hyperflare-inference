@@ -24,6 +24,8 @@ pub(super) const PREPARE_MORE: u8 = 10;
 pub(super) const TUNE: u8 = 11;
 pub(super) const TUNED: u8 = 12;
 pub(super) const STARTED: u8 = 13;
+pub(super) const ZERO_KV_PAGES: u8 = 14;
+pub(super) const ZEROED_KV_PAGES: u8 = 15;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -494,4 +496,29 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
         wall_ns,
         queued: queued == 1,
     })
+}
+
+#[cfg(any(feature = "server", test))]
+pub(super) fn encode_page_ids(pages: &[u32]) -> Result<Vec<u8>> {
+    let byte_len = pages
+        .len()
+        .checked_mul(size_of::<u32>())
+        .filter(|&n| n <= MAX_PACKET)
+        .ok_or_else(|| invalid("zero_kv_pages packet exceeds its size limit"))?;
+    let mut bytes = Vec::with_capacity(byte_len);
+    for &page in pages {
+        bytes.extend_from_slice(&page.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_page_ids(bytes: &[u8]) -> Result<Vec<u32>> {
+    if !bytes.len().is_multiple_of(size_of::<u32>()) {
+        return Err(invalid("truncated zero_kv_pages control packet"));
+    }
+    let mut pages = Vec::with_capacity(bytes.len() / size_of::<u32>());
+    for chunk in bytes.chunks_exact(size_of::<u32>()) {
+        pages.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    Ok(pages)
 }

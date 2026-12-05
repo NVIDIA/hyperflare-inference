@@ -87,6 +87,15 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.zero_kv_pages(pages),
+            Self::Parallel(executor) => executor.zero_kv_pages(pages),
+            Self::Threaded(executor) => executor.zero_kv_pages(pages),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -186,6 +195,11 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn next_fence(&self) -> Result<Fence> {
         self.inner.next_fence()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        self.inner.zero_kv_pages(pages)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

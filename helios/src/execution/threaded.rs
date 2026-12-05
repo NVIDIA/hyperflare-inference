@@ -830,6 +830,7 @@ impl protocol::PendingFrame for InFlightFrame {
 
 pub(crate) struct ThreadedExecutor {
     local: GraphExecutor,
+    peer_zeros: Vec<(flare_selene::CacheGeometry, crate::cuda::Stream)>,
     peers: Vec<Peer>,
     ring: Arc<DispatchRing>,
     watchdog_state: Arc<WatchdogState>,
@@ -869,10 +870,19 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
+        // Open peer zero streams before rank zero's executor so rank zero's context
+        // remains bound on the coordinator thread once construction completes.
+        let mut peer_zeros = Vec::new();
+        for rank in &ranks {
+            if let Some(cache) = rank.cache.clone() {
+                peer_zeros.push((cache, crate::cuda::Stream::open(rank.context, rank.device)?));
+            }
+        }
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
         let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = Self {
             local,
+            peer_zeros,
             peers: Vec::new(),
             ring,
             watchdog_state,
@@ -1203,6 +1213,49 @@ impl ThreadedExecutor {
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
     }
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let result = (|| -> Result<()> {
+            let peer_runs = self
+                .peer_zeros
+                .iter()
+                .map(|(cache, _)| super::transport::coalesce_page_runs(pages, cache.page_capacity))
+                .collect::<Result<Vec<_>>>()?;
+            let local_enqueued = self.local.enqueue_zero_kv_pages(pages)?;
+            for ((cache, stream), runs) in self.peer_zeros.iter().zip(&peer_runs) {
+                super::transport::enqueue_zero_cache_pages(cache, stream, runs)?;
+            }
+            if local_enqueued {
+                self.local.sync_zero_kv_pages()?;
+            }
+            for (cache, stream) in &self.peer_zeros {
+                if !cache.planes.is_empty() {
+                    stream.with_context(|| stream.synchronize())?;
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.watchdog_state.record_progress();
+                Ok(())
+            }
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1216,6 +1269,9 @@ impl ThreadedExecutor {
             self.watchdog_state.record_progress();
             if let Some(error) = &self.poison {
                 return Err(error.clone());
+            }
+            for (_, stream) in &self.peer_zeros {
+                stream.with_context(|| stream.synchronize())?;
             }
             close_peers(
                 &self.ring,
@@ -1239,8 +1295,16 @@ impl ThreadedExecutor {
         }
         self.watchdog_state.record_progress();
         let shutdown = match result {
-            Ok(()) => self.local.close(),
-            Err(error) => self.local.abandon(error),
+            Ok(()) => {
+                self.peer_zeros.clear();
+                self.local.close()
+            }
+            Err(error) => {
+                // Retain undrained peer zero streams rather than calling cuStreamDestroy_v2
+                // on a potentially wedged CUDA context.
+                std::mem::forget(std::mem::take(&mut self.peer_zeros));
+                self.local.abandon(error)
+            }
         };
         drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());
