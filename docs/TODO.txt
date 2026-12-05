@@ -1,9 +1,3 @@
-[ ] Qualify `flare run --prestaged` on real TP2 and TP4 cores with only each
-    rank's payloads present, including rank zero. Check RoCE startup, a served
-    request, and coordinated shutdown; repeat with `--prestaged --stage-only`
-    and with a missing or mismatched peer core. Close after those hardware
-    checks pass; loopback signed-fixture tests cover CPU bootstrap only.
-
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

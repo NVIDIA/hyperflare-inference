@@ -177,6 +177,8 @@ verifies cores, then exits all ranks before GPU loading. Manual ranks apply
 normal publisher trust independently; unattended first use requires the exact
 publisher key and namespace acceptance flags described in the CLI reference.
 
+### Prestaged cores
+
 If an external downloader or shared storage already supplies each rank's files,
 start every rank with `--prestaged`:
 

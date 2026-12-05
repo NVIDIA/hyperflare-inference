@@ -23,11 +23,19 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     net::{IpAddr, SocketAddr, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) fn primary_path(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("model.safetensors")
+    } else {
+        path.to_path_buf()
+    }
+}
 
 pub struct Peers {
     client: Client,
@@ -122,11 +130,7 @@ impl Peers {
         if args.stage_only {
             serving.push("--stage-only".into());
         }
-        let primary = if path.is_dir() {
-            path.join("model.safetensors")
-        } else {
-            path.to_path_buf()
-        };
+        let primary = primary_path(path);
         let grant = Grant {
             group: group.clone(),
             name: String::new(),

@@ -175,33 +175,33 @@ fn root_on(
     } else {
         String::new()
     };
-    let mut files = Vec::new();
-    let mut specifications = Vec::new();
-    for rank in 0..world {
-        if args.prestaged {
-            specifications.push(Vec::new());
-            files.push(Vec::new());
-            continue;
+    let (source, specifications) = if args.prestaged {
+        (None, Vec::new())
+    } else {
+        let mut files = Vec::new();
+        let mut specifications = Vec::new();
+        for rank in 0..world {
+            let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
+            let mut specs = Vec::new();
+            let mut handles = Vec::new();
+            for file in ranges {
+                specs.push(FileSpec {
+                    name: if file.filename.is_empty() {
+                        primary.clone()
+                    } else {
+                        file.filename
+                    },
+                    size: file.file.metadata()?.len(),
+                    ranges: file.ranges,
+                });
+                handles.push(file.file);
+            }
+            specifications.push(specs);
+            files.push(handles);
         }
-        let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
-        let mut specs = Vec::new();
-        let mut handles = Vec::new();
-        for file in ranges {
-            specs.push(FileSpec {
-                name: if file.filename.is_empty() {
-                    primary.clone()
-                } else {
-                    file.filename
-                },
-                size: file.file.metadata()?.len(),
-                ranges: file.ranges,
-            });
-            handles.push(file.file);
-        }
-        specifications.push(specs);
-        files.push(handles);
-    }
-    let source = Source::start(files, specifications.clone(), streams)?;
+        let source = Source::start(files, specifications.clone(), streams)?;
+        (Some(source), specifications)
+    };
     let phase = progress.phase("Wait for tensor-parallel hosts", None);
     let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
     let mut endpoints = vec![local; world];
@@ -259,8 +259,19 @@ fn root_on(
         args.roce_chain,
         args.serving.roce_switch_only,
     )?;
-    let relay = Relay::start(0, streams, topology.clone(), network, source.port)?;
+    let relay = source
+        .as_ref()
+        .map(|source| Relay::start(0, streams, topology.clone(), network, source.port))
+        .transpose()?;
     for rank in 1..world {
+        let (directory, files) = if args.prestaged {
+            (String::new(), Vec::new())
+        } else {
+            (
+                format!("{export}-{}-rank{rank}", specifications[rank][0].size),
+                specifications[rank].clone(),
+            )
+        };
         write(
             peers[rank].as_mut().unwrap(),
             &Plan {
@@ -272,12 +283,8 @@ fn root_on(
                 tensor_parallel: signed.tensor_parallel,
                 expected_envelope,
                 primary: primary.clone(),
-                directory: if args.prestaged {
-                    String::new()
-                } else {
-                    format!("{export}-{}-rank{rank}", specifications[rank][0].size)
-                },
-                files: specifications[rank].clone(),
+                directory,
+                files,
                 publisher: publisher.clone(),
                 topology: topology.clone(),
                 streams,
@@ -327,8 +334,12 @@ fn root_on(
         Ok(())
     })?;
     // Receivers closed their data sockets before acknowledging verification.
-    source.finish()?;
-    relay.finish()?;
+    if let Some(source) = source {
+        source.finish()?;
+    }
+    if let Some(relay) = relay {
+        relay.finish()?;
+    }
     for socket in peers.iter_mut().skip(1).flatten() {
         write(socket, &"serve")?;
     }
@@ -448,7 +459,17 @@ fn peer_on(
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;
-    let relay = Relay::start(rank, plan.streams, plan.topology.clone(), network, 0)?;
+    let relay = if plan.prestaged {
+        None
+    } else {
+        Some(Relay::start(
+            rank,
+            plan.streams,
+            plan.topology.clone(),
+            network,
+            0,
+        )?)
+    };
     write(&mut control, &"ready")?;
     expect(&mut control, "transfer")?;
     if let Some(path) = args.core.as_ref().filter(|path| path.is_file()) {
@@ -464,16 +485,18 @@ fn peer_on(
         verify_local_core(&authorized, &plan)?;
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
-        relay.finish()?;
+        if let Some(relay) = relay {
+            relay.finish()?;
+        }
         return Ok(Received {
             authorized,
             membership: Membership::Peer(membership(control)?),
             lease,
         });
     }
-    if plan.prestaged {
+    let Some(relay) = relay else {
         return Err("prestaged rank requires its independently verified local core".into());
-    }
+    };
     let model_root = cache::model_root(core_cache_root(args))?;
     let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
     let path = entry.directory().join("model.safetensors");
