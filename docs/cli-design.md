@@ -1415,7 +1415,7 @@ max_concurrency = 4
 [memory]
 reserve = "0"                     # GPU memory left for processes started later.
 # pool_vram = ""                  # Per-GPU ceiling for Capacity::DEVICE_POOL allocations (0, 12G, -8G, 0.25).
-# pool_ram = ""                   # Per-rank ceiling for pinned AsyncTransfer host pools (0, 32G, -16G, 0.5).
+# pool_ram = ""                   # Per-host ceiling for pinned AsyncTransfer host pools, divided across local discrete ranks (0, 32G, -16G, 0.5).
 
 [prefix_cache]
 memory = ""                      # Warm checkpoints and CPU inputs; empty or 0: no warm tier. Intake is additional.

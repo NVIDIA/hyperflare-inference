@@ -191,9 +191,12 @@ Each `AsyncTransfer` entry declares:
   `cuStreamWriteValue64_v2` (when device attribute
   `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is supported) after
   Copy Engine DMA completes (using `cuStreamWaitEvent` whenever different Copy
-  Engine streams reuse the same completion slot), with monotonic `fetch_max`
-  host completion mirrors so deferred DMA mirrors cannot regress reused
-  completion slots.
+  Engine streams reuse the same completion slot). Both `device_completions` and
+  host completion mirrors enforce per-slot lifetime monotonic non-regression
+  (host mirrors via atomic `fetch_max`; `device_completions` by skipping any
+  write smaller than the highest value already queued for that slot), so
+  priority-preempted transfers and deferred DMA mirrors cannot regress reused
+  completion slots and bit-63 fault sentinels are sticky once published.
 - `max_host_pool_bytes`: optional ceiling on the channel's pinned host pool
   (`0` disables the host pool).
 - `alignment`: power-of-two direct-I/O and offset alignment (`>= 4096`).

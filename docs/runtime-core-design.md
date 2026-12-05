@@ -766,10 +766,14 @@ H2D, and normal-priority D2H Copy Engine streams plus event pool, and publishes
 `ControlHeader.worker_state = Running` before executing
 `Execution.tuning_graphs`. Demand H2D, background H2D, and D2H transfers
 execute on separate non-blocking Copy Engine streams (with `cuStreamWaitEvent`
-serializing cross-stream reuse of the same completion slot), host completion
-mirrors advance monotonically via `fetch_max`, and storage or CUDA transfer
-failures publish the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`)
-rather than the caller's requested success cookie. Partial DMA submission
+serializing cross-stream reuse of the same completion slot). Both
+`device_completions` and host completion mirrors enforce per-slot lifetime
+monotonic non-regression (host mirrors via atomic `fetch_max`;
+`device_completions` by skipping writes smaller than the highest value already
+queued for that slot), so priority-preempted transfers cannot regress a slot
+and bit-63 fault sentinels (`COMPLETION_ERROR_BIT | error_code`, published on
+storage or CUDA transfer failures instead of the caller's requested success
+cookie) remain sticky on both host and device completion slots. Partial DMA submission
 failures after `cuMemcpyHtoDAsync_v2` or `cuMemcpyDtoHAsync_v2` retain their
 in-flight and bounce-slot ownership until hardware stream drain is confirmed. Shutdown stops and drains all async
 transfer channels after compute streams drain (bounding Linux `io_uring` waits
