@@ -1371,8 +1371,19 @@ impl GraphExecutor {
         let Some(resources) = self.resources.as_ref() else {
             return Err(Error::execution(ExecutionError::State, "executor is closed"));
         };
-        let runs = coalesce_page_runs(pages, cache.page_capacity)?;
-        enqueue_zero_cache_pages(cache, &resources.zero, &runs)?;
+        let runs = match coalesce_page_runs(pages, cache.page_capacity) {
+            Ok(runs) => runs,
+            Err(error) => {
+                // Match submit/poll: a failed zeroing must not leave the executor
+                // usable, or close() reports a clean Shutdown and drops the cause.
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        };
+        if let Err(error) = enqueue_zero_cache_pages(cache, &resources.zero, &runs) {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         Ok(!cache.planes.is_empty())
     }
 
@@ -1385,7 +1396,10 @@ impl GraphExecutor {
 
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         if self.enqueue_zero_kv_pages(pages)? {
-            self.sync_zero_kv_pages()?;
+            if let Err(error) = self.sync_zero_kv_pages() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
         }
         Ok(())
     }
