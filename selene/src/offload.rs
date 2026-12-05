@@ -609,8 +609,34 @@ pub fn prepare_with_inputs_budget(
     )
 }
 
+pub use crate::shared::record::ScanObserver;
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_with_inputs_budget_with_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+    on_step: impl FnMut(&str),
+) -> Result<Preparation> {
+    prepare_with_inputs_budget_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        registrar,
+        on_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
@@ -619,6 +645,7 @@ pub fn prepare_with_inputs_budget_with_progress(
     host_budget: Option<u64>,
     registrar: &dyn crate::HostRegistrar,
     mut on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
 ) -> Result<Preparation> {
     let PrepareInputs {
         max_active,
@@ -760,12 +787,13 @@ pub fn prepare_with_inputs_budget_with_progress(
         Some(directory) => {
             on_step("scanning disk records");
             let started = Instant::now();
-            let records = record::scan(
+            let records = record::scan_with_progress(
                 directory,
                 &identity,
                 &fingerprint,
                 geometry[0].page_tokens,
                 &record::rank_sizes(&geometry),
+                scan_observer.as_deref(),
             )?;
             timings.disk_scan = Some(started.elapsed());
             records
@@ -775,11 +803,12 @@ pub fn prepare_with_inputs_budget_with_progress(
     let disk_budget = input::DiskBudget::new(disk_limit, scanned.iter().map(|r| r.bytes).sum());
     let inputs = (input_staging != 0)
         .then(|| {
-            input::InputStore::start_bounded(
+            input::InputStore::start_bounded_with_progress(
                 input_memory,
                 directory.clone(),
                 disk_budget.clone(),
                 input_staging,
+                scan_observer.clone(),
             )
         })
         .transpose()?;

@@ -113,6 +113,8 @@ pub fn prepare_with_inputs_budget(
     )
 }
 
+pub use flare_selene::offload::ScanObserver;
+
 pub fn prepare_with_inputs_budget_with_progress(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
@@ -122,7 +124,30 @@ pub fn prepare_with_inputs_budget_with_progress(
     host_budget: Option<u64>,
     on_step: impl FnMut(&str),
 ) -> Result<Preparation> {
-    Ok(flare_selene::offload::prepare_with_inputs_budget_with_progress(
+    prepare_with_inputs_budget_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        on_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_with_inputs_budget_with_scan_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_with_inputs_budget_with_scan_progress(
         options,
         identity,
         geometry,
@@ -131,6 +156,7 @@ pub fn prepare_with_inputs_budget_with_progress(
         host_budget,
         &registrar::CudaRegistrar,
         on_step,
+        scan_observer,
     )?)
 }
 

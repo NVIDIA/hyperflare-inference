@@ -262,6 +262,16 @@ impl InputStore {
         budget: Arc<DiskBudget>,
         staging_capacity: u64,
     ) -> crate::Result<Self> {
+        Self::start_bounded_with_progress(memory, directory, budget, staging_capacity, None)
+    }
+
+    pub fn start_bounded_with_progress(
+        memory: u64,
+        directory: Option<PathBuf>,
+        budget: Arc<DiskBudget>,
+        staging_capacity: u64,
+        observer: Option<Arc<dyn super::record::ScanObserver>>,
+    ) -> crate::Result<Self> {
         let staging = Arc::new(Mutex::new(Staging {
             limit: staging_capacity,
             queued: 0,
@@ -293,7 +303,14 @@ impl InputStore {
                 }
                 let _waiters = WaiterGuard(pending.clone());
                 flare_eos::lower_priority(super::disk::NICE);
-                match Worker::new(memory, directory, budget, shared, worker_staging) {
+                match Worker::new(
+                    memory,
+                    directory,
+                    budget,
+                    shared,
+                    worker_staging,
+                    observer.as_deref(),
+                ) {
                     Ok(worker) => {
                         if ready.send(Ok(())).is_ok() {
                             worker.run(receiver, pending, worker_invalidations);
@@ -489,6 +506,7 @@ impl Worker {
         budget: Arc<DiskBudget>,
         stats: Arc<Mutex<InputStats>>,
         staging: Arc<Mutex<Staging>>,
+        observer: Option<&dyn super::record::ScanObserver>,
     ) -> crate::Result<Self> {
         let mut w = Self {
             staging,
@@ -503,7 +521,7 @@ impl Worker {
             orphan_bytes: 0,
             disk_writes_blocked: false,
         };
-        if let Err(error) = w.scan() {
+        if let Err(error) = w.scan(observer) {
             w.budget
                 .release_input(w.disk.values().map(|entry| entry.bytes).sum());
             return Err(error);
@@ -511,7 +529,11 @@ impl Worker {
         w.refresh();
         Ok(w)
     }
-    fn scan(&mut self) -> crate::Result<()> {
+    fn scan(
+        &mut self,
+        observer: Option<&dyn super::record::ScanObserver>,
+    ) -> crate::Result<()> {
+        const LABEL: &str = "scanning prepared inputs";
         let Some(directory) = &self.directory else {
             return Ok(());
         };
@@ -550,7 +572,20 @@ impl Worker {
             entries.push(path);
         }
         entries.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-        let mut inspected = super::record::par_map(&entries, |path| inspect(path));
+        if let Some(observer) = observer
+            && !entries.is_empty()
+        {
+            observer.start(LABEL, entries.len());
+        }
+        let mut inspected = super::record::par_map_with_progress(
+            &entries,
+            |delta| {
+                if let Some(observer) = observer {
+                    observer.advance(LABEL, delta);
+                }
+            },
+            |path| inspect(path),
+        );
         if let Some(pos) = inspected.iter().position(|result| {
             matches!(result, Err(error) if error.kind() != std::io::ErrorKind::InvalidData)
         }) {

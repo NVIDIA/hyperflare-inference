@@ -1187,7 +1187,21 @@ impl NativeModel {
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
         let integrated = self.ranks.iter().any(|rank| rank.integrated);
-        let prepared = crate::offload::prepare_with_inputs_budget_with_progress(
+        struct PhaseScanObserver(crate::startup::PhaseReporter);
+        impl crate::offload::ScanObserver for PhaseScanObserver {
+            fn start(&self, label: &str, total: usize) {
+                self.0
+                    .start_progress(total as u64, format!("{label} (0/{total})"));
+            }
+            fn advance(&self, label: &str, delta: usize) {
+                self.0.advance_progress(delta as u64, |done, total| {
+                    format!("{label} ({done}/{total})")
+                });
+            }
+        }
+        let reporter = phase.reporter();
+        let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
+        let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
             &options.prefix_cache,
             identity,
             geometry,
@@ -1200,7 +1214,8 @@ impl NativeModel {
                 max_sequence_pages: Some(max_sequence_pages),
             },
             planned_host_budget,
-            |step| phase.detail(step),
+            |step| reporter.step(step),
+            Some(scan_observer),
         )?;
         phase.finish(self.attach_offload(prepared)?);
         Ok(())

@@ -1120,15 +1120,31 @@ const PARALLEL_SCAN_CHUNK: usize = 8;
 const MAX_SCAN_WORKERS: usize = 16;
 
 /// Map `f` over `items` in bounded parallel chunks when large enough to amortize
-/// thread spawn overhead, preserving the input order with zero `unsafe`.
-pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F) -> Vec<R> {
+/// thread spawn overhead, preserving the input order with zero `unsafe`, and
+/// invoking `on_chunk_done(chunk_len)` after each completed chunk so callers
+/// can drive a monotonic progress indicator without per-item synchronization.
+pub(crate) fn par_map_with_progress<
+    T: Sync,
+    R: Send,
+    P: Fn(usize) + Sync,
+    F: Fn(&T) -> R + Sync,
+>(
+    items: &[T],
+    on_chunk_done: P,
+    f: F,
+) -> Vec<R> {
     let chunk_count = items.len().div_ceil(PARALLEL_SCAN_CHUNK);
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(MAX_SCAN_WORKERS)
         .min(chunk_count);
     if items.len() < PARALLEL_SCAN_THRESHOLD || workers <= 1 {
-        return items.iter().map(f).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(PARALLEL_SCAN_CHUNK) {
+            out.extend(chunk.iter().map(&f));
+            on_chunk_done(chunk.len());
+        }
+        return out;
     }
     let next = AtomicUsize::new(0);
     let worker = || {
@@ -1139,7 +1155,9 @@ pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F
                 break;
             }
             let end = (start + PARALLEL_SCAN_CHUNK).min(items.len());
-            chunks.push((start, items[start..end].iter().map(&f).collect::<Vec<_>>()));
+            let mapped = items[start..end].iter().map(&f).collect::<Vec<_>>();
+            on_chunk_done(end - start);
+            chunks.push((start, mapped));
         }
         chunks
     };
@@ -1170,6 +1188,13 @@ pub(crate) fn par_map<T: Sync, R: Send, F: Fn(&T) -> R + Sync>(items: &[T], f: F
     ordered
 }
 
+/// Reports discovered candidate totals and per-chunk progress during startup
+/// directory scans (`record::scan_with_progress` and `InputStore` recovery).
+pub trait ScanObserver: Send + Sync {
+    fn start(&self, label: &str, total: usize);
+    fn advance(&self, label: &str, delta: usize);
+}
+
 /// Read every record header in `directory`, delete temporary files, files
 /// whose header or name is invalid or belongs to another identity, fingerprint,
 /// or layout, and records whose parent is missing together with their
@@ -1193,6 +1218,20 @@ pub fn scan(
     page_tokens: u64,
     ranks: &[RankSizes],
 ) -> Result<Vec<Scanned>> {
+    scan_with_progress(directory, identity, fingerprint, page_tokens, ranks, None)
+}
+
+/// Like [`scan`], reporting the discovered candidate count and per-chunk
+/// progress to `observer` when provided.
+pub fn scan_with_progress(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    observer: Option<&dyn ScanObserver>,
+) -> Result<Vec<Scanned>> {
+    const LABEL: &str = "scanning disk records";
     let directory = directory.path();
     let entries = fs::read_dir(directory).map_err(|error| {
         io_failure(
@@ -1221,28 +1260,43 @@ pub fn scan(
         }
         candidates.push(entry.path());
     }
-    let outcomes = par_map(&candidates, |path| {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
-            Err(error) => {
-                return Inspection::Unreadable(io_failure(
-                    format!("inspect record file {}", path.display()),
-                    error,
-                ));
+    if let Some(observer) = observer
+        && !candidates.is_empty()
+    {
+        observer.start(LABEL, candidates.len());
+    }
+    let outcomes = par_map_with_progress(
+        &candidates,
+        |delta| {
+            if let Some(observer) = observer {
+                observer.advance(LABEL, delta);
             }
-        };
-        if !metadata.is_file() {
-            return Inspection::Absent;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            return Inspection::Absent;
-        };
-        if !name.ends_with(SUFFIX) {
-            return Inspection::Invalid;
-        }
-        inspect(path, name, &metadata, identity, fingerprint, page_tokens, ranks)
-    });
+        },
+        |path| {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Inspection::Absent;
+                }
+                Err(error) => {
+                    return Inspection::Unreadable(io_failure(
+                        format!("inspect record file {}", path.display()),
+                        error,
+                    ));
+                }
+            };
+            if !metadata.is_file() {
+                return Inspection::Absent;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return Inspection::Absent;
+            };
+            if !name.ends_with(SUFFIX) {
+                return Inspection::Invalid;
+            }
+            inspect(path, name, &metadata, identity, fingerprint, page_tokens, ranks)
+        },
+    );
     let mut records = Vec::new();
     let mut removals = Vec::new();
     for (path, outcome) in candidates.into_iter().zip(outcomes) {
@@ -2585,5 +2639,73 @@ mod tests {
         }
 
         fs::set_permissions(&blocked_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn scan_with_progress_reports_exact_totals_across_empty_serial_and_parallel_scans() {
+        struct RecordingObserver {
+            starts: std::sync::Mutex<Vec<(String, usize)>>,
+            advanced: AtomicUsize,
+        }
+        impl ScanObserver for RecordingObserver {
+            fn start(&self, label: &str, total: usize) {
+                self.starts.lock().unwrap().push((label.to_owned(), total));
+            }
+            fn advance(&self, _label: &str, delta: usize) {
+                self.advanced.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+
+        let geometry = geometries().remove(0);
+        let ranks = rank_sizes(&geometry);
+
+        // Empty directory emits no counted progress bar.
+        let empty = Directory::new("progress-empty");
+        let lock = crate::testing::directory_lock(&empty).unwrap();
+        let obs = RecordingObserver {
+            starts: std::sync::Mutex::new(Vec::new()),
+            advanced: AtomicUsize::new(0),
+        };
+        let scanned = scan_with_progress(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &ranks,
+            Some(&obs),
+        )
+        .unwrap();
+        assert!(scanned.is_empty());
+        assert!(obs.starts.lock().unwrap().is_empty());
+        assert_eq!(obs.advanced.load(Ordering::Relaxed), 0);
+
+        // Both serial (10) and parallel (75 >= 64) directories report exact totals.
+        for count in [10usize, 75usize] {
+            let dir = Directory::new(&format!("progress-{count}"));
+            let lock = crate::testing::directory_lock(&dir).unwrap();
+            for i in 1..=count as u64 {
+                let h = header(&geometry, i * 64, None);
+                write_record(&dir, &h, &file_name(&h.key), h.length_with_row());
+            }
+            let obs = RecordingObserver {
+                starts: std::sync::Mutex::new(Vec::new()),
+                advanced: AtomicUsize::new(0),
+            };
+            let scanned = scan_with_progress(
+                &lock,
+                &IDENTITY,
+                &FINGERPRINT,
+                geometry[0].page_tokens,
+                &ranks,
+                Some(&obs),
+            )
+            .unwrap();
+            assert_eq!(scanned.len(), count);
+            assert_eq!(
+                *obs.starts.lock().unwrap(),
+                vec![("scanning disk records".to_owned(), count)]
+            );
+            assert_eq!(obs.advanced.load(Ordering::Relaxed), count);
+        }
     }
 }

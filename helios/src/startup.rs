@@ -327,9 +327,63 @@ impl Phase {
         self.publish(StartupStatus::Running);
     }
 
+    /// Returns a `Send + Sync` progress handle for reporting sub-steps and
+    /// counted progress from worker threads while this phase is active.
+    pub fn reporter(&self) -> PhaseReporter {
+        PhaseReporter {
+            state: self.state.clone(),
+            observation: self.observation.clone(),
+        }
+    }
+
     pub fn finish(mut self, detail: impl Into<String>) {
         self.detail(detail);
         self.finished = true;
+    }
+}
+
+/// Thread-safe handle for updating an active [`Phase`] from worker threads.
+#[derive(Clone)]
+pub struct PhaseReporter {
+    state: Arc<Mutex<State>>,
+    observation: Option<StartupObservation>,
+}
+
+impl PhaseReporter {
+    fn publish(&self, state: &State) {
+        if let Some(observation) = &self.observation {
+            observation.publish(state, StartupStatus::Running);
+        }
+    }
+
+    /// Switches the phase to an indeterminate sub-step with `detail`.
+    pub fn step(&self, detail: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = 0;
+        state.total = None;
+        state.detail = detail.into();
+        self.publish(&state);
+    }
+
+    /// Starts a determinate counted sub-step with `total` items and initial `detail`.
+    pub fn start_progress(&self, total: u64, detail: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = 0;
+        state.total = Some(total);
+        state.detail = detail.into();
+        self.publish(&state);
+    }
+
+    /// Monotonically advances the current counted sub-step by `delta` items
+    /// and formats its updated detail text from `(completed, total)`.
+    pub fn advance_progress(&self, delta: u64, detail: impl FnOnce(u64, u64) -> String) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = state.completed.saturating_add(delta);
+        let total = state.total.unwrap_or(state.completed);
+        let completed = state.completed.min(total);
+        state.completed = completed;
+        state.detail = detail(completed, total);
+        self.publish(&state);
     }
 }
 
@@ -535,6 +589,44 @@ mod observation_tests {
         assert_eq!(snapshot.label.chars().count(), 512);
         assert_eq!(snapshot.detail.chars().count(), 512);
         assert_eq!(snapshot.completed, 100);
+    }
+
+    #[test]
+    fn phase_reporter_tracks_counted_progress_monotonically_across_threads() {
+        let (progress, observation) = StartupProgress::observed();
+        let phase = progress.phase("Prepare host prefix cache", None);
+        let reporter = phase.reporter();
+        reporter.step("scanning disk records");
+        let s0 = observation.snapshot().unwrap();
+        assert_eq!(s0.total, None);
+        assert_eq!(s0.detail, "scanning disk records");
+
+        reporter.start_progress(64, "scanning disk records (0/64)");
+        let s1 = observation.snapshot().unwrap();
+        assert_eq!(s1.completed, 0);
+        assert_eq!(s1.total, Some(64));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let rep = reporter.clone();
+                scope.spawn(move || {
+                    rep.advance_progress(8, |done, total| {
+                        format!("scanning disk records ({done}/{total})")
+                    });
+                });
+            }
+        });
+        let s2 = observation.snapshot().unwrap();
+        assert_eq!(s2.completed, 64);
+        assert_eq!(s2.total, Some(64));
+        assert_eq!(s2.detail, "scanning disk records (64/64)");
+
+        reporter.step("attaching store");
+        let s3 = observation.snapshot().unwrap();
+        assert_eq!(s3.completed, 0);
+        assert_eq!(s3.total, None);
+        assert_eq!(s3.detail, "attaching store");
+        phase.finish("ready");
     }
 }
 
