@@ -193,6 +193,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
+    if args.prestaged {
+        let path = args
+            .core
+            .as_ref()
+            .ok_or("--prestaged requires a local core")?;
+        let primary = if path.is_dir() {
+            path.join("model.safetensors")
+        } else {
+            path.clone()
+        };
+        if !primary.is_file() {
+            return Err("--prestaged requires an existing local core on every rank".into());
+        }
+        args.core = Some(primary);
+    }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {

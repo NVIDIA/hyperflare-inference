@@ -55,7 +55,7 @@ fn load_with(
             profiles: Vec::new(),
             hub: (&args.hub).into(),
             trust_store: args.trust_store.clone(),
-            rank: args.rank.filter(|&rank| rank != 0),
+            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
             tensor_parallel,
         },
     )?;
