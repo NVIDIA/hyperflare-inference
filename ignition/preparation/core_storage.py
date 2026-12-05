@@ -638,16 +638,6 @@ class DeviceRegion:
         self.mappings = []
         self.grow(nbytes)
 
-    @property
-    def mapped_nbytes(self):
-        """Total virtual byte span currently mapped in this region."""
-        return self.nbytes
-
-    @property
-    def physical_nbytes(self):
-        """Physically backed bytes owned by this region."""
-        return sum(size for _, size in self.mappings)
-
     def grow(self, nbytes):
         if self.closed:
             raise RuntimeError("device mapping is closed")

@@ -233,6 +233,98 @@ pub(crate) fn text(value: &Value) -> String {
     output
 }
 
+const DYNAMIC_RANK_KEYS: [&str; 5] = [
+    "device_pools",
+    "async_transfers",
+    "external_extents",
+    "tuning_graphs",
+    "persistent_workers",
+];
+
+fn has_dynamic_rank_metadata(rank: &Value) -> bool {
+    DYNAMIC_RANK_KEYS
+        .iter()
+        .any(|key| rank[key].as_array().is_some_and(|items| !items.is_empty()))
+}
+
+fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool) {
+    let labels = if capitalized {
+        [
+            "Device pool",
+            "Async transfer",
+            "External extents",
+            "Tuning graph",
+            "Persistent worker",
+        ]
+    } else {
+        [
+            "device pool",
+            "async transfer",
+            "external extents",
+            "tuning graph",
+            "persistent worker",
+        ]
+    };
+    for pool in rank["device_pools"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[0],
+            &format!(
+                "{} · {} × {} (up to {})",
+                text(&pool["name"]),
+                bytes(u64_of(&pool["unit_bytes"])),
+                thousands(u64_of(&pool["maximum"])),
+                bytes(u64_of(&pool["max_bytes"])),
+            ),
+        );
+    }
+    for ch in rank["async_transfers"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[1],
+            &format!(
+                "{} · pool {} · ring {} · slots {} · host cap {}",
+                text(&ch["name"]),
+                text(&ch["device_pool"]),
+                thousands(u64_of(&ch["ring_capacity"])),
+                thousands(u64_of(&ch["completion_slots"])),
+                bytes(u64_of(&ch["max_host_pool_bytes"])),
+            ),
+        );
+    }
+    for ext in rank["external_extents"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[2],
+            &format!(
+                "{} · {} segments ({}) · dir {}",
+                text(&ext["channel"]),
+                thousands(u64_of(&ext["segments"])),
+                bytes(u64_of(&ext["segment_bytes"])),
+                bytes(u64_of(&ext["directory_bytes"])),
+            ),
+        );
+    }
+    for tuner in rank["tuning_graphs"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[3],
+            &format!(
+                "{} -> [{}] (status {})",
+                text(&tuner["name"]),
+                list(&tuner["outputs"]),
+                text(&tuner["status_buffer"]),
+            ),
+        );
+    }
+    for worker in rank["persistent_workers"].as_array().into_iter().flatten() {
+        canvas.row(
+            labels[4],
+            &format!(
+                "{} · {} SMs",
+                text(&worker["graph"]),
+                thousands(u64_of(&worker["worker_sm_count"])),
+            ),
+        );
+    }
+}
+
 /// Deliberate plain rendering for payload-format metadata: per-deployment capacities and native
 /// per-rank graph/allocation sections, with no invented single-model values.
 fn render_payload(value: &Value, mut canvas: Canvas) -> String {
@@ -283,6 +375,14 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
         }
     }
     for rank in value["ranks"].as_array().into_iter().flatten() {
+        if has_dynamic_rank_metadata(rank) {
+            canvas.heading(&format!(
+                "Dynamic pools & transfers · rank {} · deployment {}",
+                text(&rank["rank"]),
+                text(&rank["deployment"])
+            ));
+            render_dynamic_rank_rows(&mut canvas, rank, true);
+        }
         if let Some(graphs) = rank["graphs"].as_array() {
             canvas.heading(&format!(
                 "Graphs · rank {} · deployment {}",
@@ -864,80 +964,30 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             .collect::<Vec<_>>(),
     );
     canvas.note("Fixed allocations; serving chooses cache backing at load time.");
-    if let Some(first) = ranks.first() {
-        let pools = first["device_pools"].as_array().filter(|a| !a.is_empty());
-        let transfers = first["async_transfers"].as_array().filter(|a| !a.is_empty());
-        let tuners = first["tuning_graphs"].as_array().filter(|a| !a.is_empty());
-        let workers = first["persistent_workers"]
-            .as_array()
-            .filter(|a| !a.is_empty());
-        let extents = first["external_extents"]
-            .as_array()
-            .filter(|a| !a.is_empty());
-        if pools.is_some()
-            || transfers.is_some()
-            || tuners.is_some()
-            || workers.is_some()
-            || extents.is_some()
-        {
-            canvas.open("Dynamic pools & transfers");
-            for pool in pools.into_iter().flatten() {
-                canvas.row(
-                    "device pool",
-                    &format!(
-                        "{} · {} × {} (up to {})",
-                        text(&pool["name"]),
-                        bytes(u64_of(&pool["unit_bytes"])),
-                        thousands(u64_of(&pool["maximum"])),
-                        bytes(u64_of(&pool["max_bytes"])),
-                    ),
-                );
-            }
-            for ch in transfers.into_iter().flatten() {
-                canvas.row(
-                    "async transfer",
-                    &format!(
-                        "{} · pool {} · ring {} · slots {} · host cap {}",
-                        text(&ch["name"]),
-                        text(&ch["device_pool"]),
-                        thousands(u64_of(&ch["ring_capacity"])),
-                        thousands(u64_of(&ch["completion_slots"])),
-                        bytes(u64_of(&ch["max_host_pool_bytes"])),
-                    ),
-                );
-            }
-            for ext in extents.into_iter().flatten() {
-                canvas.row(
-                    "external extents",
-                    &format!(
-                        "{} · {} segments ({}) · dir {}",
-                        text(&ext["channel"]),
-                        thousands(u64_of(&ext["segments"])),
-                        bytes(u64_of(&ext["segment_bytes"])),
-                        bytes(u64_of(&ext["directory_bytes"])),
-                    ),
-                );
-            }
-            for tuner in tuners.into_iter().flatten() {
-                canvas.row(
-                    "tuning graph",
-                    &format!(
-                        "{} -> [{}] (status {})",
-                        text(&tuner["name"]),
-                        list(&tuner["outputs"]),
-                        text(&tuner["status_buffer"]),
-                    ),
-                );
-            }
-            for worker in workers.into_iter().flatten() {
-                canvas.row(
-                    "persistent worker",
-                    &format!(
-                        "{} · {} SMs",
-                        text(&worker["graph"]),
-                        thousands(u64_of(&worker["worker_sm_count"])),
-                    ),
-                );
+    let dynamic_ranks: Vec<&Value> = ranks
+        .iter()
+        .filter(|rank| has_dynamic_rank_metadata(rank))
+        .collect();
+    if let Some(&first) = dynamic_ranks.first() {
+        let uniform = dynamic_ranks.len() == ranks.len()
+            && dynamic_ranks
+                .iter()
+                .all(|rank| DYNAMIC_RANK_KEYS.iter().all(|key| rank[key] == first[key]));
+        if ranks.len() == 1 || uniform {
+            let title = if ranks.len() > 1 {
+                "Dynamic pools & transfers (per rank)"
+            } else {
+                "Dynamic pools & transfers"
+            };
+            canvas.open(title);
+            render_dynamic_rank_rows(&mut canvas, first, false);
+        } else {
+            for rank in dynamic_ranks {
+                canvas.open(&format!(
+                    "Dynamic pools & transfers · rank {}",
+                    text(&rank["rank"])
+                ));
+                render_dynamic_rank_rows(&mut canvas, rank, false);
             }
         }
     }
@@ -1148,18 +1198,6 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             canvas.number(
                 "state row bytes",
                 &format!("{} · selected ranks", bytes(state_row_bytes)),
-            );
-        }
-        let device_pool_unit_bytes = u64_of(&cache["device_pool_unit_bytes"]);
-        if device_pool_unit_bytes > 0 {
-            canvas.number(
-                "device pool",
-                &format!(
-                    "{} per unit · up to {} units ({})",
-                    bytes(device_pool_unit_bytes),
-                    thousands(u64_of(&cache["device_pool_max_units"])),
-                    bytes(u64_of(&cache["device_pool_max_bytes"])),
-                ),
             );
         }
         canvas.number("snapshots", &thousands(u64_of(&cache["snapshots"])));
@@ -1876,5 +1914,150 @@ mod tests {
                 && legacy_rendered.contains("ignition export org/legacy@def456 --gpus 0"),
             "{legacy_rendered}"
         );
+    }
+
+    fn populate_dynamic_rank(rank: &mut Value) {
+        rank["device_pools"] = json!([{
+            "name": "tiered_moe_device_pool",
+            "unit_bytes": 2_097_152u64,
+            "maximum": 24_576u64,
+            "max_bytes": 51_539_607_552u64,
+            "memory": "DEVICE",
+        }]);
+        rank["async_transfers"] = json!([{
+            "name": "tiered_moe",
+            "device_pool": "tiered_moe_device_pool",
+            "ring_capacity": 1024u64,
+            "completion_slots": 8192u64,
+            "max_host_pool_bytes": 68_719_476_736u64,
+        }]);
+        rank["external_extents"] = json!([{
+            "channel": "tiered_moe",
+            "segments": 2u64,
+            "segment_bytes": 5_368_709_120u64,
+            "directory_bytes": 589_824u64,
+        }]);
+        rank["tuning_graphs"] = json!([{
+            "name": "tiered_moe_init",
+            "outputs": ["tiered_moe_dir_meta"],
+            "status_buffer": "tiered_moe_init_status",
+        }]);
+        rank["persistent_workers"] = json!([{
+            "graph": "worker_graph",
+            "worker_sm_count": 2u64,
+            "metrics_count": 8u64,
+        }]);
+    }
+
+    #[test]
+    fn dynamic_pools_panel_renders_verified_multi_rank_and_narrow_widths() {
+        let empty = render(&document(), 100, false);
+        assert!(!empty.contains("Dynamic pools & transfers"), "{empty}");
+
+        let mut single = document();
+        populate_dynamic_rank(&mut single["ranks"][0]);
+        for width in [MIN_WIDTH, 80, MAX_WIDTH] {
+            let rendered = render(&single, width, false);
+            let normalized = rendered
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(rendered.contains("╭─ Dynamic pools & transfers ─"), "{rendered}");
+            assert!(normalized.contains("tiered_moe_device_pool · 2.0 MiB × 24,576 (up to 48.00 GiB)"), "{rendered}");
+            assert!(normalized.contains("ring 1,024 · slots 8,192 · host cap 64.00 GiB"), "{rendered}");
+            assert!(normalized.contains("2 segments (5.00 GiB) · dir 576 KiB"), "{rendered}");
+            assert!(normalized.contains("tiered_moe_init -> [tiered_moe_dir_meta] (status tiered_moe_init_status)"), "{rendered}");
+            assert!(normalized.contains("worker_graph · 2 SMs"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
+
+        // Uniform multi-rank metadata collapses into one per-rank panel.
+        let mut uniform = document();
+        populate_dynamic_rank(&mut uniform["ranks"][0]);
+        let rank1 = {
+            let mut copy = uniform["ranks"][0].clone();
+            copy["rank"] = json!(1);
+            copy
+        };
+        uniform["ranks"].as_array_mut().unwrap().push(rank1);
+        let uniform_rendered = render(&uniform, MIN_WIDTH, false);
+        assert_eq!(
+            uniform_rendered
+                .matches("Dynamic pools & transfers (per rank)")
+                .count(),
+            1,
+            "{uniform_rendered}"
+        );
+        for line in uniform_rendered.lines() {
+            assert!(visible(line) <= MIN_WIDTH, "{line:?}");
+        }
+
+        // Diverging multi-rank metadata renders each rank separately.
+        let mut diverging = uniform;
+        diverging["ranks"][1]["external_extents"][0]["segments"] = json!(4);
+        let diverging_rendered = render(&diverging, 100, false);
+        assert!(
+            diverging_rendered.contains("Dynamic pools & transfers · rank 0"),
+            "{diverging_rendered}"
+        );
+        assert!(
+            diverging_rendered.contains("Dynamic pools & transfers · rank 1"),
+            "{diverging_rendered}"
+        );
+        assert!(diverging_rendered.contains("4 segments"), "{diverging_rendered}");
+    }
+
+    #[test]
+    fn unverified_payload_plain_renders_dynamic_pools_only_when_present() {
+        let mut payload = json!({
+            "core": {
+                "path": "/cores/model.safetensors",
+                "format": "payload",
+                "signatures_verified": false,
+                "publisher": {
+                    "namespace": "local-development",
+                    "official_source": "https://huggingface.co/org/model",
+                },
+            },
+            "model": {
+                "identity": "org/model",
+                "hardware": "sm_120",
+            },
+            "deployments": [],
+            "ranks": [{
+                "rank": 0,
+                "deployment": "sm120-tp1",
+                "device_pools": [],
+                "async_transfers": [],
+                "tuning_graphs": [],
+                "persistent_workers": [],
+                "external_extents": [],
+            }],
+            "assets": [],
+        });
+        let empty = render_payload(&payload, Canvas::sized(80, false));
+        assert!(!empty.contains("Dynamic pools & transfers"), "{empty}");
+
+        populate_dynamic_rank(&mut payload["ranks"][0]);
+        for width in [MIN_WIDTH, 100] {
+            let rendered = render_payload(&payload, Canvas::sized(width, false));
+            assert!(
+                rendered.contains("Dynamic pools & transfers · rank 0 · deployment sm120-tp1"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("Device pool"), "{rendered}");
+            assert!(rendered.contains("Async transfer"), "{rendered}");
+            assert!(rendered.contains("External extents"), "{rendered}");
+            assert!(rendered.contains("Tuning graph"), "{rendered}");
+            assert!(rendered.contains("Persistent worker"), "{rendered}");
+            assert!(rendered.contains("tiered_moe_device_pool"), "{rendered}");
+            assert!(rendered.contains("worker_graph · 2 SMs"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
     }
 }

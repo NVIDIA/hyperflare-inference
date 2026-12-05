@@ -650,3 +650,71 @@ def test_reserve_scratch_handles_undeclared_parallel_plan():
     report = session._reserve_scratch((req,))
     assert report["parallel_candidate_scratch_bytes"] == 768
     assert report["candidate_reserved_bytes"] == 768
+
+
+def test_reserve_scratch_retry_keeps_undeclared_parallel_plan(monkeypatch):
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation import tuning as tuning_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session._coordinator = None
+    session._replica_coordinator = None
+    session.tuning_replica = None
+    session.device = SimpleNamespace(ordinal=0)
+    session.headroom_bytes = 0
+    session.autotune = True
+
+    configured_limits = []
+    envelope_calls = 0
+
+    def configure_scratch_limit(limit):
+        configured_limits.append(limit)
+
+    def candidate_memory_envelope(group):
+        nonlocal envelope_calls
+        envelope_calls += 1
+        # First pass exceeds the 640 B budget (512 + 256 = 768 > 640); after the
+        # limit is configured and envelopes are cleared, the tuned plan shrinks to
+        # 256 B so 256 + 256 = 512 <= 640 succeeds on retry.
+        return MemoryRequirements(scratch=(spec(512 if not configured_limits else 256),))
+
+    session.configure_scratch_limit = configure_scratch_limit
+    session.candidate_memory_envelope = candidate_memory_envelope
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 640)
+
+    report = session._reserve_scratch((req,))
+    assert configured_limits == [640]
+    assert envelope_calls == 2
+    assert report["parallel_candidate_scratch_bytes"] == 512
+    assert report["candidate_reserved_bytes"] == 512
+
+    # When the undeclared plan keeps the combined retry above the budget, fail explicitly.
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 384)
+    with pytest.raises(MemoryError, match="concurrent kernel scratch requires 512 bytes"):
+        session._reserve_scratch((req,))

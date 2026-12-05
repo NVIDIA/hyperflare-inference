@@ -232,48 +232,7 @@ with CoreStorage() as storage:
     assert size('Preparation cache backing', 'preparation_entries') == region.nbytes < region.extent
     assert report['tracked_physical_bytes'] == sum(size for _, size in flare_heliopause.memory_inventory()['mappings']) + region.nbytes
     claims = owner_claims(prepared)
-    assert claims
     assert any('defaults[0]<Forward>.hidden' in claim.owner for claim in claims)
     assert any('scratch.py:' in claim.source for claim in claims)
     assert prefill.hidden.data_ptr() == decode.hidden.data_ptr()
 '''], check=True, timeout=60)
-
-
-def test_collect_inventory_separates_physical_and_mapped_region_bytes(monkeypatch):
-    from types import SimpleNamespace
-    import flare_heliopause
-    import torch
-    from ignition.preparation import memory_inventory
-
-    monkeypatch.setattr(flare_heliopause, 'memory_inventory', lambda: dict(
-        total_bytes=10_000, free_bytes=7_000, mappings=[],
-    ))
-    monkeypatch.setattr(torch.cuda, 'memory_snapshot', lambda include_traces=False: [])
-    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda device: 0)
-    monkeypatch.setattr(torch.cuda, 'memory_reserved', lambda device: 0)
-    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda device: SimpleNamespace(is_integrated=False))
-    monkeypatch.setattr(memory_inventory, 'owner_claims', lambda prepared: [])
-
-    # Virtual alias maps 4,096 B of VA space backed by only 1,024 B of physical VRAM.
-    aliased_region = SimpleNamespace(
-        name='aliased_pool', address=0x20000, nbytes=4096, mapped_nbytes=4096, physical_nbytes=1024,
-    )
-    storage = SimpleNamespace(
-        rank=0, device=0,
-        numeric_storage=SimpleNamespace(ranges=lambda: ()),
-        graph_pool=SimpleNamespace(id=(0, 0)),
-        dynamic_regions=[aliased_region],
-        persistent_regions=[],
-        host_regions=[],
-        peer_storage=None,
-    )
-    prepared = SimpleNamespace(resources=(), buffers={}, export_zero_ranges=(), graphs={})
-    core = SimpleNamespace(
-        allocations=[], module_globals=[],
-        export_counts={'kernels': 0, 'modules': 0, 'cubin_bytes': 0},
-    )
-    report = memory_inventory.collect_inventory(prepared, storage, core)
-    assert report['cache_backing_bytes'] == 1024
-    assert report['tracked_physical_bytes'] == 1024
-    assert report['device_unattributed_bytes'] == 3000 - 1024
-

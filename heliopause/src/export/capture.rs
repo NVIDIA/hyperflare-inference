@@ -3026,39 +3026,141 @@ fn next_unique_module_name(
     }
 }
 
-/// Assign a module name for a newly discovered `CUmodule` handle.
-/// Cubins without device globals are content-deduplicated by ELF SHA-256 so repeated
-/// loads of identical modules share one exported cubin; cubins declaring device globals
-/// keep distinct entries to preserve per-instance global addresses and initializers.
-fn assign_discovered_module(
+fn register_discovered_module<F>(
     handle: usize,
-    image: Arc<[u8]>,
+    load_image: F,
     module_names: &mut HashMap<usize, String>,
-    module_by_digest: &mut HashMap<[u8; 32], String>,
+    discovered_modules: &mut Vec<String>,
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
-) -> ExportResult<String> {
-    let has_globals = if image.starts_with(b"\x7fELF") {
-        !cubin::global_symbols(&image)?.is_empty()
-    } else {
-        true
-    };
-    if !has_globals {
-        let digest: [u8; 32] = Sha256::digest(&image).into();
-        if let Some(existing) = module_by_digest.get(&digest) {
-            module_names.insert(handle, existing.clone());
-            return Ok(existing.clone());
-        }
-        let name = next_unique_module_name(modules, next_module_index);
-        module_by_digest.insert(digest, name.clone());
-        module_names.insert(handle, name.clone());
-        modules.insert(name.clone(), image);
-        return Ok(name);
+) -> ExportResult<String>
+where
+    F: FnOnce() -> ExportResult<Arc<[u8]>>,
+{
+    if let Some(existing) = module_names.get(&handle) {
+        return Ok(existing.clone());
     }
+    let image = load_image()?;
     let name = next_unique_module_name(modules, next_module_index);
     module_names.insert(handle, name.clone());
+    discovered_modules.push(name.clone());
     modules.insert(name.clone(), image);
     Ok(name)
+}
+
+/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
+/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
+/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
+/// remain sticky on the shared `CUfunction` handle.
+fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
+    let mut sticky: Vec<(i32, i32)> = attributes
+        .iter()
+        .filter(|attr| attr.id != 8)
+        .map(|attr| (attr.id, attr.value))
+        .collect();
+    sticky.sort_unstable();
+    sticky
+}
+
+/// Deduplicate auto-discovered cubin modules that declare no `.nv.global*` or
+/// `.nv.constant*` symbols (`cubin::global_symbols`) when their ELF bytes match and
+/// every shared symbol agrees on sticky load-time `CUfunction` attributes (`id != 8`,
+/// i.e. `[9, 14, 15]`). Modules declaring `.nv.global*` or `.nv.constant*` symbols keep
+/// distinct entries to preserve per-instance addresses and initializers; modules whose
+/// shared symbols diverge on sticky attributes stay separate so sequential
+/// `cuFuncSetAttribute` calls at load time cannot overwrite each other.
+fn deduplicate_discovered_modules(
+    discovered: &[String],
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    kernels: &mut [Kernel],
+    functions: &mut [wire::Function],
+) -> ExportResult<()> {
+    struct CanonicalModule {
+        name: String,
+        image: Arc<[u8]>,
+        symbol_attrs: HashMap<String, Vec<(i32, i32)>>,
+    }
+
+    let mut module_symbols: HashMap<&str, HashMap<String, Vec<(i32, i32)>>> = HashMap::new();
+    let mut self_conflicting: HashSet<&str> = HashSet::new();
+    for function in functions.iter() {
+        let attrs = sticky_function_attributes(&function.attributes);
+        let entry = module_symbols.entry(function.module.as_str()).or_default();
+        if let Some(existing) = entry.get(&function.symbol) {
+            if existing != &attrs {
+                self_conflicting.insert(function.module.as_str());
+            }
+        } else {
+            entry.insert(function.symbol.clone(), attrs);
+        }
+    }
+
+    let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
+    let mut remap: HashMap<String, String> = HashMap::new();
+
+    for name in discovered {
+        if self_conflicting.contains(name.as_str()) {
+            continue;
+        }
+        let Some(image) = modules.get(name) else {
+            continue;
+        };
+        let has_globals = if image.starts_with(b"\x7fELF") {
+            !cubin::global_symbols(image)?.is_empty()
+        } else {
+            true
+        };
+        if has_globals {
+            continue;
+        }
+        let symbols = module_symbols.get(name.as_str());
+        let digest: [u8; 32] = Sha256::digest(image).into();
+        let buckets = by_digest.entry(digest).or_default();
+        if let Some(target) = buckets.iter_mut().find(|candidate| {
+            candidate.image.as_ref() == image.as_ref()
+                && symbols.is_none_or(|syms| {
+                    syms.iter().all(|(symbol, attrs)| {
+                        candidate
+                            .symbol_attrs
+                            .get(symbol)
+                            .is_none_or(|existing| existing == attrs)
+                    })
+                })
+        }) {
+            if let Some(syms) = symbols {
+                for (symbol, attrs) in syms {
+                    target
+                        .symbol_attrs
+                        .entry(symbol.clone())
+                        .or_insert_with(|| attrs.clone());
+                }
+            }
+            remap.insert(name.clone(), target.name.clone());
+        } else {
+            buckets.push(CanonicalModule {
+                name: name.clone(),
+                image: Arc::clone(image),
+                symbol_attrs: symbols.cloned().unwrap_or_default(),
+            });
+        }
+    }
+
+    if !remap.is_empty() {
+        for old in remap.keys() {
+            modules.remove(old);
+        }
+        for kernel in kernels.iter_mut() {
+            if let Some(target) = remap.get(&kernel.module) {
+                kernel.module = target.clone();
+            }
+        }
+        for function in functions.iter_mut() {
+            if let Some(target) = remap.get(&function.module) {
+                function.module = target.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn capture_rank(
@@ -3192,7 +3294,7 @@ pub(crate) fn capture_rank(
         }
     }
     let mut module_names: HashMap<usize, String> = HashMap::new();
-    let mut module_by_digest: HashMap<[u8; 32], String> = HashMap::new();
+    let mut discovered_modules: Vec<String> = Vec::new();
     let mut next_module_index = 0usize;
     let mut indices: HashMap<_, _> = kernels
         .iter()
@@ -3233,19 +3335,14 @@ pub(crate) fn capture_rank(
                 &mut module,
                 function as Handle
             )?;
-            let name = if let Some(existing) = module_names.get(&(module as usize)) {
-                existing.clone()
-            } else {
-                let image = recorder.image_for(function)?;
-                assign_discovered_module(
-                    module as usize,
-                    image,
-                    &mut module_names,
-                    &mut module_by_digest,
-                    &mut modules,
-                    &mut next_module_index,
-                )?
-            };
+            let name = register_discovered_module(
+                module as usize,
+                || recorder.image_for(function),
+                &mut module_names,
+                &mut discovered_modules,
+                &mut modules,
+                &mut next_module_index,
+            )?;
             let arguments = function_layout(&cuda, function)?
                 .iter()
                 .map(|&(_, size)| Argument {
@@ -3354,6 +3451,12 @@ pub(crate) fn capture_rank(
         });
         layouts.push(layout);
     }
+    deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut modules,
+        &mut kernels,
+        &mut functions,
+    )?;
     inspect_phase.finish(format!(
         "{} functions, {} modules",
         kernels.len(),
@@ -5723,8 +5826,9 @@ mod tests {
     }
 
     #[test]
-    fn assign_discovered_module_deduplicates_identical_global_free_cubins() -> ExportResult<()> {
-        fn minimal_cubin(with_global: bool, extra_byte: u8) -> Arc<[u8]> {
+    fn deduplicate_discovered_modules_guards_globals_constants_and_sticky_attributes()
+    -> ExportResult<()> {
+        fn minimal_cubin(symbol_section: Option<&[u8]>, extra_byte: u8) -> Arc<[u8]> {
             let mut shstrtab = vec![0u8];
             let off_shstr = shstrtab.len() as u32;
             shstrtab.extend_from_slice(b".shstrtab\0");
@@ -5733,7 +5837,8 @@ mod tests {
             let off_sym = shstrtab.len() as u32;
             shstrtab.extend_from_slice(b".symtab\0");
             let off_glob = shstrtab.len() as u32;
-            shstrtab.extend_from_slice(b".nv.global\0");
+            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".nv.global"));
+            shstrtab.push(0);
 
             let mut strtab = vec![0u8];
             let off_gname = strtab.len() as u32;
@@ -5742,7 +5847,7 @@ mod tests {
             strtab.push(0);
 
             let mut symtab = vec![0u8; 24];
-            if with_global {
+            if symbol_section.is_some() {
                 let mut sym = [0u8; 24];
                 sym[0..4].copy_from_slice(&off_gname.to_le_bytes());
                 sym[4] = (1u8 << 4) | 1u8;
@@ -5797,25 +5902,109 @@ mod tests {
             Arc::from(img)
         }
 
+        fn attrs(dyn_smem: i32, carveout: i32, non_portable: i32, cluster_pref: i32) -> Vec<wire::FunctionAttribute> {
+            vec![
+                wire::FunctionAttribute { id: 8, value: dyn_smem },
+                wire::FunctionAttribute { id: 9, value: carveout },
+                wire::FunctionAttribute { id: 14, value: non_portable },
+                wire::FunctionAttribute { id: 15, value: cluster_pref },
+            ]
+        }
+
+        let cubin_a = minimal_cubin(None, b'A');
+        let cubin_b = minimal_cubin(None, b'B');
+        let cubin_glob = minimal_cubin(Some(b".nv.global"), b'G');
+        let cubin_const = minimal_cubin(Some(b".nv.constant0"), b'C');
+
         let mut module_names = HashMap::new();
-        let mut module_by_digest = HashMap::new();
+        let mut discovered = Vec::new();
         let mut modules = BTreeMap::new();
+        // Pre-existing explicit module collides with module-0 and must remain untouched.
+        modules.insert("module-0".into(), Arc::clone(&cubin_a));
         let mut next_idx = 0usize;
 
-        let cubin_a = minimal_cubin(false, b'A');
-        let cubin_b = minimal_cubin(false, b'B');
-        let cubin_g = minimal_cubin(true, b'G');
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |handle: usize,
+                       image: &Arc<[u8]>,
+                       symbol: &str,
+                       attributes: Vec<wire::FunctionAttribute>|
+         -> ExportResult<usize> {
+            let name = register_discovered_module(
+                handle,
+                || Ok(Arc::clone(image)),
+                &mut module_names,
+                &mut discovered,
+                &mut modules,
+                &mut next_idx,
+            )?;
+            let idx = kernels.len();
+            kernels.push(Kernel {
+                function: handle + idx,
+                module: name.clone(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name,
+                symbol: symbol.into(),
+                parameter_sizes: vec![],
+                attributes,
+            });
+            Ok(idx)
+        };
 
-        let n1 = assign_discovered_module(0x100, Arc::clone(&cubin_a), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
-        let n2 = assign_discovered_module(0x200, Arc::clone(&cubin_a), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
-        let n3 = assign_discovered_module(0x300, Arc::clone(&cubin_b), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
-        let g1 = assign_discovered_module(0x400, Arc::clone(&cubin_g), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
-        let g2 = assign_discovered_module(0x500, Arc::clone(&cubin_g), &mut module_names, &mut module_by_digest, &mut modules, &mut next_idx)?;
+        // 0 and 1 share identical cubin_a and sticky attrs [9, 14, 15] despite differing attr 8.
+        let a_ok_1 = add(0x100, &cubin_a, "kern", attrs(49_152, 50, 0, 0))?;
+        let a_ok_2 = add(0x200, &cubin_a, "kern", attrs(98_304, 50, 0, 0))?;
+        // 2 conflicts on carveout (attr 9), so it must keep a distinct module; 3 matches 2.
+        let a_conflict_1 = add(0x300, &cubin_a, "kern", attrs(49_152, 100, 0, 0))?;
+        let a_conflict_2 = add(0x400, &cubin_a, "kern", attrs(65_536, 100, 0, 0))?;
+        // 4 uses a disjoint symbol "other" in cubin_a -> merges into a_ok_1's module and
+        // records "other"'s sticky attrs; 5 conflicts on "other" attr 14 with a_ok_1, so it
+        // falls through to a_conflict_1 (which has no "other" yet); 6 conflicts on attr 15
+        // with both existing buckets and must keep a third distinct module.
+        let a_disjoint = add(0x500, &cubin_a, "other", attrs(0, 50, 1, 0))?;
+        let a_disjoint_conflict = add(0x600, &cubin_a, "other", attrs(0, 50, 0, 0))?;
+        let a_disjoint_third = add(0x680, &cubin_a, "other", attrs(0, 50, 0, 1))?;
+        // Distinct bytes stay separate.
+        let b_1 = add(0x700, &cubin_b, "kern", attrs(0, 50, 0, 0))?;
+        // .nv.global and .nv.constant modules stay per-handle even when bytes and attrs match.
+        let g_1 = add(0x800, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let g_2 = add(0x900, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let c_1 = add(0xa00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        let c_2 = add(0xb00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        // Repeat handle lookup reuses the existing module without adding a duplicate entry.
+        let repeat = register_discovered_module(
+            0x100,
+            || panic!("cached handle must not reload image"),
+            &mut module_names,
+            &mut discovered,
+            &mut modules,
+            &mut next_idx,
+        )?;
+        assert_eq!(repeat, kernels[a_ok_1].module);
 
-        assert_eq!(n1, n2, "identical global-free cubins must share one module");
-        assert_ne!(n1, n3, "distinct cubins must keep separate modules");
-        assert_ne!(g1, g2, "cubins declaring device globals must keep per-handle modules");
-        assert_eq!(modules.len(), 4);
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+
+        assert!(modules.contains_key("module-0"), "explicit module must be preserved");
+        assert_ne!(kernels[a_ok_1].module, "module-0");
+        assert_eq!(kernels[a_ok_1].module, kernels[a_ok_2].module);
+        assert_eq!(functions[a_ok_1].module, functions[a_ok_2].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[a_conflict_1].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_conflict_2].module);
+        assert_eq!(kernels[a_ok_1].module, kernels[a_disjoint].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_disjoint_conflict].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_ok_1].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_conflict_1].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[b_1].module);
+        assert_ne!(kernels[g_1].module, kernels[g_2].module);
+        assert_ne!(kernels[c_1].module, kernels[c_2].module);
+        // 1 explicit + 3 cubin_a buckets + 1 cubin_b + 2 glob + 2 const = 9
+        assert_eq!(modules.len(), 9);
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(modules.contains_key(&kernel.module));
+        }
         Ok(())
     }
 }

@@ -1634,6 +1634,11 @@ absolute paths and paths prefixed with `./` or `../` are always treated as paths
 Print a compact model summary: identity and publisher verification, architecture,
 served names, context and execution capacities, cache history kinds, speculation,
 sampling defaults and request ranges, and per-rank fixed memory and graph counts.
+When any selected rank declares runtime-sized device pools, asynchronous transfer
+channels, external extent tables, startup tuning graphs, or persistent worker
+graphs, the summary also prints a `Dynamic pools & transfers` section describing
+them (labeled `(per rank)` when all selected ranks match, or per rank when they
+differ).
 
 The command verifies the signed index using embedded publisher profiles, profiles
 provided with `--publisher-keys` (development cores default to
@@ -1662,9 +1667,12 @@ Detail flags are additive:
 
 `--json` changes the format of the selected sections. With no detail flags it
 prints the summary, excluding graph catalogs, allocation maps, frontend details,
-and the full contract. Byte counts and addresses remain exact integers; absent
-optional values remain null, and explicit zeroes are preserved. Cores contain
-prepared serving metadata rather than the checkpoint's raw model configuration.
+and the full contract. Each rank entry always includes `device_pools`,
+`async_transfers`, `tuning_graphs`, and `persistent_workers` arrays (plus
+`external_extents` for payload-format cores), empty when unused. Byte counts and
+addresses remain exact integers; absent optional values remain null, and explicit
+zeroes are preserved. Cores contain prepared serving metadata rather than the
+checkpoint's raw model configuration.
 
 Text uses aligned values and tables inside light single-line boxes, with cyan
 section labels and muted field labels on a terminal. A compact five-line outlined
@@ -1685,7 +1693,11 @@ publisher key, verifying signatures, or opening companion files. Output explicit
 labels this mode unverified. It accepts the same section flags, JSON output, rank
 selection, and tensor-parallel selection. The latter filters the decoded catalog
 to the selected deployment and reports `selected_tensor_parallel` and the filtered
-`rank_count`; a missing or duplicated size is an error. `--publisher-keys` and
+`rank_count`; a missing or duplicated size is an error. For payload-format cores,
+`--unverified` plain text also prints per-rank `Dynamic pools & transfers`
+sections when a rank declares device pools, asynchronous transfers, external
+extents, tuning graphs, or persistent workers, and `--unverified --json` includes
+those per-rank arrays unconditionally. `--publisher-keys` and
 `--trust-store` cannot be combined with it. Inspection accepts payload format version 2, including compressed executable
 resources, and logical-resource containers whose signed `ProtectedIndex`
 envelope has format 4 or 6.
