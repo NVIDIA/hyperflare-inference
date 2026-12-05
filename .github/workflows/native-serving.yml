@@ -2,12 +2,45 @@ name: Native serving
 
 on:
   push:
-    branches: [main, feature/windows-serving]
+    branches: [main]
+    paths:
+      - 'eos/**'
+      - 'selene/**'
+      - 'selene-manager/**'
+      - 'helios/**'
+      - 'flare/**'
+      - 'flare-cli/**'
+      - 'flare-winui/**'
+      - 'scripts/set_release_version.py'
+      - 'packaging/debian/flare.1'
+      - 'tests/frontend/prepare_templates.py'
+      - '.gitattributes'
+      - '.github/workflows/native-serving.yml'
   pull_request:
+    paths:
+      - 'eos/**'
+      - 'selene/**'
+      - 'selene-manager/**'
+      - 'helios/**'
+      - 'flare/**'
+      - 'flare-cli/**'
+      - 'flare-winui/**'
+      - 'scripts/set_release_version.py'
+      - 'packaging/debian/flare.1'
+      - 'tests/frontend/prepare_templates.py'
+      - '.gitattributes'
+      - '.github/workflows/native-serving.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
 
 jobs:
   native:
@@ -17,14 +50,36 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: windows-2022
+            helios_features: runtime-core,server
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            helios_features: runtime-core,server,roce
+          - os: windows-2025
             target: x86_64-pc-windows-msvc
+            helios_features: runtime-core,server
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -vV
+      - name: Check release manifest version placeholders
+        run: python scripts/set_release_version.py --check 0.0.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ matrix.target }}-${{ hashFiles('eos/Cargo.lock', 'selene/Cargo.lock', 'selene-manager/Cargo.lock', 'helios/Cargo.lock', 'flare/Cargo.lock', 'flare-cli/Cargo.lock', 'flare-winui/bridge/Cargo.lock', 'flare-winui/launcher/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.target }}-
       - name: Prepare external frontend test fixtures
         run: |
           python -m pip install huggingface-hub==1.33.0
@@ -34,14 +89,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
+      - name: Set up Windows MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
       - name: Install Windows build dependencies
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install protoc nasm --yes --no-progress
           'C:\Program Files\NASM' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Build native serving
-        id: build
+      - name: Build native serving CLI
         run: cargo build --locked --release --manifest-path flare-cli/Cargo.toml
       - name: Test host OS helpers
         run: cargo test --locked --release --manifest-path eos/Cargo.toml --target-dir flare-cli/target
@@ -60,17 +119,12 @@ jobs:
         run: |
           ulimit -l
           sudo prlimit --pid $$ --memlock=67108864:67108864
-          cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features runtime-core,server
+          cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }}
       - name: Test native runtime on Windows
         if: runner.os == 'Windows'
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
-        run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features runtime-core,server
-      - name: Test native CLI
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        env:
-          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
-        run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
+        run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }}
       - name: Test shared application workflows
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
@@ -79,6 +133,13 @@ jobs:
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
+      - name: Test Windows desktop launcher
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+      - name: Test native CLI
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
       - name: Exercise native Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -90,22 +151,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "$exe --version failed" }
           & $exe agent
           if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported multi-host serving" }
-          exit 0
-      - name: Package Windows executable and license notices
-        if: runner.os == 'Windows'
-        run: |
-          rustup component add rust-docs
-          python packaging/archive.py --binary flare-cli/target/release/flare.exe --target ${{ matrix.target }} --output flare-windows-native.zip
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: flare-windows-native
-          path: flare-windows-native.zip
+          & $exe run C:\nonexistent\model.safetensors --rank 0 --rendezvous 127.0.0.1:29630 --prestaged
+          if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported --prestaged multi-host serving" }
+          $global:LASTEXITCODE = 0
 
   rdma:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -vV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-rdma-${{ hashFiles('selene/Cargo.lock', 'selene-manager/Cargo.lock', 'helios/Cargo.lock', 'flare-cli/Cargo.lock') }}
+          restore-keys: |
+            cargo-rdma-
       - name: Install RDMA build dependencies
         run: |
           sudo apt-get update

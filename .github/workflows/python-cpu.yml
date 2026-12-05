@@ -3,11 +3,48 @@ name: Python CPU tests
 on:
   push:
     branches: [main]
+    paths:
+      - 'ignition/**'
+      - 'heliopause/**'
+      - 'helios/**'
+      - 'selene/**'
+      - 'eos/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'packaging/**'
+      - 'third_party/**'
+      - '.githooks/**'
+      - 'docs/design-review.md'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/python-cpu.yml'
   pull_request:
+    paths:
+      - 'ignition/**'
+      - 'heliopause/**'
+      - 'helios/**'
+      - 'selene/**'
+      - 'eos/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'packaging/**'
+      - 'third_party/**'
+      - '.githooks/**'
+      - 'docs/design-review.md'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/python-cpu.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
 
 jobs:
   pytest:
@@ -18,6 +55,22 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-heliopause-${{ hashFiles('heliopause/Cargo.lock') }}
+          restore-keys: |
+            cargo-heliopause-
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update

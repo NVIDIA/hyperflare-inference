@@ -1,18 +1,32 @@
 name: Helios lifecycle
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'helios/**'
+      - 'selene/**'
+      - 'eos/**'
+      - 'verification/helios-lifecycle/**'
+      - '.github/workflows/helios-lifecycle.yml'
   pull_request:
     paths:
       - 'helios/**'
       - 'selene/**'
-      - 'selene-manager/**'
       - 'eos/**'
       - 'verification/helios-lifecycle/**'
       - '.github/workflows/helios-lifecycle.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
 
 jobs:
   lifecycle:
@@ -26,14 +40,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-lifecycle-${{ hashFiles('helios/Cargo.lock') }}
+          restore-keys: |
+            cargo-lifecycle-
       - name: Install Protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
       - name: Download TLA+ tools
         run: curl --fail --location --retry 2 --output "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
       - name: Check lifecycle model and Rust conformance
         run: python3 verification/helios-lifecycle/check.py --tlc-jar "$RUNNER_TEMP/tla2tools.jar"
-      - name: Compile Helios runtime-core and server tests
-        run: cargo test --locked --manifest-path helios/Cargo.toml --features runtime-core,server --lib --no-run
 
   kani:
     runs-on: ubuntu-24.04

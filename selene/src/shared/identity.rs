@@ -173,23 +173,47 @@ pub fn instance_id(
     hash.finalize().into()
 }
 
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8], context: &str) -> Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(bytes))
+        .map_err(|error| Error::caused_by(context, error))
+}
+
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8], context: &str) -> Result<()> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(Error::caused_by(
+            context,
+            std::io::Error::other(format!("BCryptGenRandom failed with NTSTATUS {status:#x}")),
+        ));
+    }
+    Ok(())
+}
+
 /// 32 fresh random bytes: the secret rank 0 of a multi-process instance gives its peers.
 pub fn secret() -> Result<[u8; 32]> {
-    use std::io::Read;
     let mut secret = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut secret))
-        .map_err(|error| Error::caused_by("cannot draw a rank secret", error))?;
+    fill_random(&mut secret, "cannot draw a rank secret")?;
     Ok(secret)
 }
 
 /// 16 fresh random bytes naming this process; unchanged across reconnects.
 pub fn process_nonce() -> Result<[u8; 16]> {
-    use std::io::Read;
     let mut nonce = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut nonce))
-        .map_err(|error| Error::caused_by("cannot draw a process nonce", error))?;
+    fill_random(&mut nonce, "cannot draw a process nonce")?;
     Ok(nonce)
 }
 
@@ -285,5 +309,6 @@ mod tests {
     #[test]
     fn nonces_differ() {
         assert_ne!(process_nonce().unwrap(), process_nonce().unwrap());
+        assert_ne!(secret().unwrap(), secret().unwrap());
     }
 }
