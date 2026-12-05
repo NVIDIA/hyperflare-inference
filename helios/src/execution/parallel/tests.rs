@@ -866,7 +866,7 @@ fn zero_reply_interleaved_with_control_frames_keeps_control_frames() {
     // Rank 0 submitted frame 1 (awaiting READY) and committed frame 3 (awaiting
     // the peer's COMPLETE); both must survive the zeroing wait.
     let mut pending = std::collections::VecDeque::new();
-    for (fence, graph, committed) in [(Fence(1), 0usize, false), (Fence(3), 2usize, true)] {
+    for (fence, graph, committed) in [(Fence(3), 2usize, true), (Fence(1), 0usize, false)] {
         pending.push_back(Pending {
             fence,
             graph,
@@ -892,8 +892,8 @@ fn zero_reply_interleaved_with_control_frames_keeps_control_frames() {
         }
         apply_peer_message(&mut pending, &manifest, 0, tag, bytes).unwrap();
     }
-    assert!(pending[0].ready[0], "READY recorded on the draining frame");
-    assert!(pending[1].completions[1].is_some(), "COMPLETE recorded on the committed frame");
+    assert!(pending[0].completions[1].is_some(), "COMPLETE recorded on the committed frame");
+    assert!(pending[1].ready[0], "READY recorded on the draining frame");
 
     // A payload on the reply tag is rejected, and an unknown tag is not swallowed.
     sender.send(ZEROED_KV_PAGES, &[1]).unwrap();
