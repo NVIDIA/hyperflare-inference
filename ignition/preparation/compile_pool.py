@@ -169,7 +169,7 @@ class CompilePool:
     def submit_payload(self, payload, path):
         """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
-        from .source_identity import _EXTRA_ROOTS
+        from .source_identity import current_source_roots
 
         if self.pool is None:
             runtime_patches.apply()
@@ -177,7 +177,7 @@ class CompilePool:
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
-        extra_roots = tuple((label, str(root)) for label, root in _EXTRA_ROOTS.get())
+        extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
         return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
                                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots)
 

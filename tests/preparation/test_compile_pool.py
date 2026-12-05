@@ -428,7 +428,7 @@ def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_
     from concurrent.futures import Future
     from torch._inductor.compile_worker import subproc_pool
     from ignition.preparation import aot, compile_pool, forward_metadata, host_memory
-    from ignition.preparation.source_identity import _EXTRA_ROOTS, source_roots
+    from ignition.preparation.source_identity import current_source_roots, source_roots
 
     pkg_dir = tmp_path / "bound_recipe_pkg"
     pkg_dir.mkdir()
@@ -469,14 +469,14 @@ def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_
     monkeypatch.setattr(forward_metadata, "loads", lambda payload: "forward")
 
     def fake_aot_forward(forward, *, options=None):
-        observed_roots.append(_EXTRA_ROOTS.get())
+        observed_roots.append(current_source_roots())
         return "artifact"
 
     monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
     monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
     compile_pool._compile_forward(*args)
     assert observed_roots == [(("bound_recipe_pkg", pkg_dir),)]
-    assert _EXTRA_ROOTS.get() == ()
+    assert current_source_roots() == ()
 
 
 @pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])

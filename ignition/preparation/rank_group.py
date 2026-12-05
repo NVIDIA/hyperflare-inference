@@ -297,9 +297,9 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
     from .module_images import ModuleImages
-    from .source_identity import _EXTRA_ROOTS
+    from .source_identity import current_source_roots
 
-    extra_roots = _EXTRA_ROOTS.get()
+    extra_roots = current_source_roots()
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
