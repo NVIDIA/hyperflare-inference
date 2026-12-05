@@ -966,6 +966,10 @@ fn receive_rank(
             }
             phase.finish(format!("rank {rank} verified"));
         }
+        if let Err(error) = root.deduplicate_staged_payloads(&staging) {
+            staging.abort();
+            return Err(error.to_string().into());
+        }
         let entry = staging.commit().map_err(|e| e.to_string())?;
         // Publication seals every file read-only, which changes its status time, so the marker
         // is recorded against the committed entry. It only enables the next launch's fast path;

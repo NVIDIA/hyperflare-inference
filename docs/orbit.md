@@ -37,7 +37,7 @@ processes to hosts and authenticates control and file-transfer requests.
 | `flare orbit status [--cluster NAME]` | Controller | Shows node capacity, groups, and cache inventory |
 | `flare orbit rm GROUP` | Controller | Removes a stopped group's definition and history, or only the history when given a launch identifier |
 | `flare orbit forget NODE` | Controller | Removes a node from the orbit file |
-| `flare orbit push CORE --to NODE,...` | Controller | Stages core data without starting ranks |
+| `flare orbit push CORE --to NODE,... [--rank RANK]` | Controller | Stages core data without starting ranks |
 | `flare orbit cores [--cluster NAME]` | Controller | Every node's cache directories with their verification state |
 
 `flare run --rank R --rendezvous ADDR` starts an operator-managed peer and
@@ -528,11 +528,15 @@ automatically and can be removed manually once unused.
 
 ## Prestaging
 
-`flare orbit push CORE --to NODE,... [--roce-ring | --roce-chain]` places a core on nodes ahead of
-any launch. It starts no ranks and sends no executable. With one node per
-multi-host rank, the first node receives the complete core and each peer
-receives its rank's data, in the listed order. With any other number of nodes,
-each receives the complete core. Single-host cores are always staged complete.
+`flare orbit push CORE --to NODE,... [--rank RANK | --roce-ring | --roce-chain]` places a core on nodes ahead of
+any launch. It starts no ranks and sends no executable. Without `--rank`, one node per
+multi-host rank stages the complete core on the first node and each peer's
+rank data on the remaining nodes in listed order, and any other number of nodes
+stages the complete core on each listed node. Passing `--rank RANK` overrides
+this rule for any target list: `--rank 0` stages the complete core on each
+target node, and `--rank R` (`R > 0`) stages only rank `R`'s payload slice on
+each target node without transferring sibling ranks' weights (`--rank` cannot
+be combined with `--roce-ring` or `--roce-chain`). Single-host cores are always staged complete.
 A node that holds the core outside its cache is skipped. Both rank zero and
 peer nodes verify staged data and publish entries into their managed model cache
 with `.verified` and `.flare-verified.json` markers. `flare orbit cores` lists
@@ -676,7 +680,7 @@ with a message; an ERROR closes the session.
 | --- | --- | --- | --- |
 | HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress |
 | PAIR | Controller to node | Code proof | Authorizes the controller as described above |
-| HAVE | Controller or node to node | Kind, name, size | Whether the cache holds the entry at that size |
+| HAVE | Controller or node to node | Kind, name, size, optional `envelope_digest` and `tensor_parallel` | Whether the cache holds the entry at that size (matching the signed envelope and tensor-parallel deployment when supplied) |
 | PUT | Controller to node | Kind, name, size, optional ranges, then bytes | Stores an executable or core bytes at their offsets in a sparse file of the core's length |
 | CONTROLLERS | Controller to node | Signed controller-set record | Applies a higher revision signed by a current member |
 | TRANSFER | Controller to node | Grant, publisher profile, source node, cache directory, stream count, files with sizes and ranges | The node fetches those ranges from the source node into its cache, verifies the directory's stored data unless it verified before, and replies when done; a push's grant authorizes transfers alone |
