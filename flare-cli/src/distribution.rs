@@ -74,6 +74,8 @@ struct Plan {
     topology: Topology,
     streams: usize,
     stage_only: bool,
+    #[serde(default)]
+    prestaged: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -128,7 +130,7 @@ pub struct Received {
     pub lease: Option<Entry>,
 }
 
-/// Rank zero already owns the trusted complete core. Peers receive only their required ranges.
+/// Join serving ranks using a complete source or independently staged local cores.
 pub fn root(
     core: &AuthorizedCore,
     publisher: &Publisher,
@@ -136,18 +138,30 @@ pub fn root(
     args: &Run,
     progress: &StartupProgress,
 ) -> Result<Membership, Failure> {
-    let (world, export) =
-        runtime_core::core_cluster(core).ok_or("distribution requires a multi-host core")?;
-    if !(2..=16).contains(&world) {
-        return Err("distribution requires 2..16 ranks".into());
-    }
     let address = args
         .rendezvous
         .as_deref()
         .ok_or("multi-host serving requires --rendezvous HOST:PORT")?;
     let listener = TcpListener::bind(address)?;
+    root_on(core, publisher, primary, args, progress, listener, endpoint()?)
+}
+
+fn root_on(
+    core: &AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    listener: TcpListener,
+    network: (TcpListener, Endpoint),
+) -> Result<Membership, Failure> {
+    let (world, export) =
+        runtime_core::core_cluster(core).ok_or("distribution requires a multi-host core")?;
+    if !(2..=16).contains(&world) {
+        return Err("distribution requires 2..16 ranks".into());
+    }
     listener.set_nonblocking(true)?;
-    let (network, local) = endpoint()?;
+    let (network, local) = network;
     let primary = primary
         .file_name()
         .and_then(|s| s.to_str())
@@ -161,28 +175,33 @@ pub fn root(
     } else {
         String::new()
     };
-    let mut files = Vec::new();
-    let mut specifications = Vec::new();
-    for rank in 0..world {
-        let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
-        let mut specs = Vec::new();
-        let mut handles = Vec::new();
-        for file in ranges {
-            specs.push(FileSpec {
-                name: if file.filename.is_empty() {
-                    primary.clone()
-                } else {
-                    file.filename
-                },
-                size: file.file.metadata()?.len(),
-                ranges: file.ranges,
-            });
-            handles.push(file.file);
+    let (source, specifications) = if args.prestaged {
+        (None, Vec::new())
+    } else {
+        let mut files = Vec::new();
+        let mut specifications = Vec::new();
+        for rank in 0..world {
+            let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
+            let mut specs = Vec::new();
+            let mut handles = Vec::new();
+            for file in ranges {
+                specs.push(FileSpec {
+                    name: if file.filename.is_empty() {
+                        primary.clone()
+                    } else {
+                        file.filename
+                    },
+                    size: file.file.metadata()?.len(),
+                    ranges: file.ranges,
+                });
+                handles.push(file.file);
+            }
+            specifications.push(specs);
+            files.push(handles);
         }
-        specifications.push(specs);
-        files.push(handles);
-    }
-    let source = Source::start(files, specifications.clone(), streams)?;
+        let source = Source::start(files, specifications.clone(), streams)?;
+        (Some(source), specifications)
+    };
     let phase = progress.phase("Wait for tensor-parallel hosts", None);
     let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
     let mut endpoints = vec![local; world];
@@ -240,8 +259,19 @@ pub fn root(
         args.roce_chain,
         args.serving.roce_switch_only,
     )?;
-    let relay = Relay::start(0, streams, topology.clone(), network, source.port)?;
+    let relay = source
+        .as_ref()
+        .map(|source| Relay::start(0, streams, topology.clone(), network, source.port))
+        .transpose()?;
     for rank in 1..world {
+        let (directory, files) = if args.prestaged {
+            (String::new(), Vec::new())
+        } else {
+            (
+                format!("{export}-{}-rank{rank}", specifications[rank][0].size),
+                specifications[rank].clone(),
+            )
+        };
         write(
             peers[rank].as_mut().unwrap(),
             &Plan {
@@ -253,12 +283,13 @@ pub fn root(
                 tensor_parallel: signed.tensor_parallel,
                 expected_envelope,
                 primary: primary.clone(),
-                directory: format!("{export}-{}-rank{rank}", specifications[rank][0].size),
-                files: specifications[rank].clone(),
+                directory,
+                files,
                 publisher: publisher.clone(),
                 topology: topology.clone(),
                 streams,
                 stage_only: args.stage_only,
+                prestaged: args.prestaged,
             },
         )?;
     }
@@ -269,7 +300,14 @@ pub fn root(
     for socket in peers.iter_mut().skip(1).flatten() {
         write(socket, &"transfer")?;
     }
-    let phase = progress.phase("Distribute rank cores over CX7", None);
+    let phase = progress.phase(
+        if args.prestaged {
+            "Verify prestaged rank cores"
+        } else {
+            "Distribute rank cores over CX7"
+        },
+        None,
+    );
     let cancellation = Channels::default();
     for socket in peers.iter().skip(1).flatten() {
         cancellation.add(socket)?;
@@ -296,8 +334,12 @@ pub fn root(
         Ok(())
     })?;
     // Receivers closed their data sockets before acknowledging verification.
-    source.finish()?;
-    relay.finish()?;
+    if let Some(source) = source {
+        source.finish()?;
+    }
+    if let Some(relay) = relay {
+        relay.finish()?;
+    }
     for socket in peers.iter_mut().skip(1).flatten() {
         write(socket, &"serve")?;
     }
@@ -346,6 +388,14 @@ fn select_plan_tensor_parallel(args: &mut Run, tensor_parallel: u32) -> Result<(
 }
 
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
+    peer_on(args, progress, endpoint()?)
+}
+
+fn peer_on(
+    args: &mut Run,
+    progress: &mut StartupProgress,
+    network: (TcpListener, Endpoint),
+) -> Result<Received, Failure> {
     let rank = args.rank.ok_or("a peer requires --rank")?;
     if rank == 0 {
         return Err("rank zero requires a core".into());
@@ -355,7 +405,7 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
         .as_deref()
         .ok_or("a peer requires --rendezvous HOST:PORT")?;
     let addresses = address.to_socket_addrs()?.collect::<Vec<_>>();
-    let (network, endpoint) = endpoint()?;
+    let (network, endpoint) = network;
     let deadline = Instant::now() + TIMEOUT;
     let mut control = loop {
         let socket = addresses
@@ -385,10 +435,12 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
         || plan.rank != rank
         || rank >= plan.topology.links.len()
         || !(1..=64).contains(&plan.streams)
-        || plan.files.is_empty()
-        || plan.primary != plan.files[0].name
+        || (!plan.prestaged && (plan.files.is_empty() || plan.primary != plan.files[0].name))
     {
         return Err("invalid serving distribution plan".into());
+    }
+    if plan.prestaged != args.prestaged {
+        return Err("rank zero and peers must agree on --prestaged".into());
     }
     if args.roce_ring && !plan.topology.ring {
         return Err("rank zero did not select --roce-ring".into());
@@ -407,7 +459,17 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;
-    let relay = Relay::start(rank, plan.streams, plan.topology.clone(), network, 0)?;
+    let relay = if plan.prestaged {
+        None
+    } else {
+        Some(Relay::start(
+            rank,
+            plan.streams,
+            plan.topology.clone(),
+            network,
+            0,
+        )?)
+    };
     write(&mut control, &"ready")?;
     expect(&mut control, "transfer")?;
     if let Some(path) = args.core.as_ref().filter(|path| path.is_file()) {
@@ -423,13 +485,18 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
         verify_local_core(&authorized, &plan)?;
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
-        relay.finish()?;
+        if let Some(relay) = relay {
+            relay.finish()?;
+        }
         return Ok(Received {
             authorized,
             membership: Membership::Peer(membership(control)?),
             lease,
         });
     }
+    let Some(relay) = relay else {
+        return Err("prestaged rank requires its independently verified local core".into());
+    };
     let model_root = cache::model_root(core_cache_root(args))?;
     let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
     let path = entry.directory().join("model.safetensors");
@@ -1522,6 +1589,7 @@ mod tests {
             topology,
             streams: 1,
             stage_only: true,
+            prestaged: false,
         };
         let model_root = tempfile::tempdir().unwrap();
         let entry = receive_rank(
@@ -1692,6 +1760,7 @@ mod tests {
                             topology: topology.clone(),
                             streams: 8,
                             stage_only: true,
+                            prestaged: false,
                         };
                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
                         receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
@@ -1810,6 +1879,7 @@ mod tests {
                 .unwrap(),
             streams: 1,
             stage_only: false,
+            prestaged: false,
         };
         assert!(verified_marker_matches(root, &plan, 1));
 
@@ -1949,3 +2019,6 @@ mod tests {
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod prestaged_tests;

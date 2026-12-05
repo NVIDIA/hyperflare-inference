@@ -193,6 +193,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
+    if let (true, Some(path)) = (args.prestaged, args.core.as_ref()) {
+        let primary = launch::primary_path(path);
+        if !primary.is_file() {
+            return Err("--prestaged requires an existing local core on every rank".into());
+        }
+        args.core = Some(primary);
+    }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {

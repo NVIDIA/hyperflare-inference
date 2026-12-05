@@ -542,6 +542,7 @@ impl OrbitPush {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            prestaged: false,
             api_key_file: None,
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
@@ -737,6 +738,7 @@ impl OrbitRun {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            prestaged: false,
             api_key_file: self.api_key_file.clone(),
             scheduler_policy: self
                 .scheduler_policy
@@ -856,6 +858,15 @@ pub struct Run {
     /// Distribute and verify rank cores, then exit before GPU initialization.
     #[arg(long, help_heading = "Multi-host options")]
     pub stage_only: bool,
+
+    /// Use independently acquired, rank-local cores without distributing other ranks' files.
+    #[arg(
+        long,
+        requires_all = ["core", "rank", "rendezvous"],
+        conflicts_with = "hosts",
+        help_heading = "Multi-host options"
+    )]
+    pub prestaged: bool,
 
     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
@@ -1349,6 +1360,35 @@ impl ServingOptions {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn prestaged_requires_manual_rank_core_and_rendezvous() {
+        let base = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--rank",
+            "0",
+            "--rendezvous",
+            "head:29800",
+            "--prestaged",
+        ];
+        let parsed = run(&base);
+        assert!(parsed.prestaged);
+        assert!(!parsed.stage_only);
+        let mut checked = base.to_vec();
+        checked.push("--stage-only");
+        assert!(run(&checked).stage_only);
+        for omitted in [2..3, 3..5, 5..7] {
+            let args = base
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !omitted.contains(i))
+                .map(|(_, arg)| *arg);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--hosts", "peer"])).is_err());
+    }
 
     #[test]
     fn doctor_parses_gpus_json_and_plain_conflicts() {

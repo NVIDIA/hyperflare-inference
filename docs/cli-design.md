@@ -161,6 +161,12 @@ without a local core: serving bootstrap receives its required ranges over
 CX7, verifies the core and publisher trust, then joins capacity agreement.
 A supplied local peer core must have the same export identity as rank zero.
 
+`--prestaged` lets manually launched ranks use independently staged local cores,
+including on rank zero, without sibling-rank payloads or file distribution.
+Every rank must select this mode; normal signature and publisher checks apply.
+See [prestaged cores](multi-host.md#prestaged-cores) for requirements, examples,
+and `--stage-only` verification.
+
 `flare run CORE --hosts PEER1,PEER2,...` runs rank zero locally and starts
 explicitly ordered peer agents. `--hosts` excludes rank zero. Pair the peers
 with `flare agent pair` or reuse Orbit pairings. The head node needs no agent

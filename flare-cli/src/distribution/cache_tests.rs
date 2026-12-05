@@ -307,6 +307,7 @@ fn fixture_tps_signed(
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
     (files, specs, plan)
 }
@@ -331,6 +332,7 @@ fn plan_like(plan: &Plan, export: &str) -> Plan {
         topology: plan.topology.clone(),
         streams: plan.streams,
         stage_only: plan.stage_only,
+        prestaged: plan.prestaged,
     }
 }
 
@@ -897,6 +899,7 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
 
     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {

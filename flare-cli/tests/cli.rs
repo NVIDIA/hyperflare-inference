@@ -528,3 +528,31 @@ fn configuration_is_loaded_by_the_native_entrypoint() {
     let output = flare(&["run", core_arg, "--config", config_arg]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot access core"));
 }
+
+#[cfg(unix)]
+#[test]
+fn prestaged_requires_local_files_before_download_or_rendezvous() {
+    let temp = tempfile::tempdir().unwrap();
+    for rank in ["0", "1"] {
+        for source in [
+            temp.path().join("missing.safetensors"),
+            PathBuf::from("owner/repository"),
+        ] {
+            let output = flare(&[
+                "run",
+                source.to_str().unwrap(),
+                "--rank",
+                rank,
+                "--rendezvous",
+                "127.0.0.1:1",
+                "--prestaged",
+            ]);
+            assert!(!output.status.success());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                error.contains("--prestaged requires an existing local core on every rank"),
+                "{error}"
+            );
+        }
+    }
+}
