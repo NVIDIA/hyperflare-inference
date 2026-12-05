@@ -538,9 +538,12 @@ Completions maximum and the `[a-zA-Z0-9_-]+` character set accepted across Chat
 Completions, Responses, and Messages, keeping synthesized identifiers distinct
 across calls, choices, requests, server restarts, and hosts. Tool arguments are
 JSON objects, bounded to 8 MiB. A DeepSeek DSML call is announced once its name
-is complete, and its argument text is published while the model writes it, so
-concatenating the argument fragments of a call reproduces its stored arguments
-byte for byte. The tagged tool parsers publish a call only when its envelope is
+is complete, and a function call's argument text is published while the model
+writes it, so concatenating the argument fragments of a function call
+reproduces its stored arguments byte for byte. A custom tool call publishes its
+input once its arguments are accepted, because the client's text is the input
+inside the argument object rather than the object itself. The tagged tool
+parsers publish a call only when its envelope is
 complete. An announced call cut off before completion is omitted from a
 buffered response for every termination other than natural end-of-sequence, and
 a response that completes reports the termination's finish reason; only an
