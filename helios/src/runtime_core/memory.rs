@@ -215,6 +215,9 @@ pub(super) struct LinuxMemInfo {
     pub(super) free: u64,
     pub(super) available: u64,
     pub(super) cached: u64,
+    /// Dirty page-cache bytes (`Dirty:`), a subset of `cached` that cannot be evicted
+    /// without writeback. Zero when the line is absent.
+    pub(super) dirty: u64,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -223,6 +226,7 @@ impl LinuxMemInfo {
         let mut free = None;
         let mut available = None;
         let mut cached = None;
+        let mut dirty = None;
         for line in meminfo.lines() {
             let mut fields = line.split_whitespace();
             let Some(key) = fields.next() else {
@@ -232,6 +236,7 @@ impl LinuxMemInfo {
                 "MemFree:" => &mut free,
                 "MemAvailable:" => &mut available,
                 "Cached:" => &mut cached,
+                "Dirty:" => &mut dirty,
                 _ => continue,
             };
             let kib = fields.next()?.parse::<u64>().ok()?;
@@ -244,6 +249,7 @@ impl LinuxMemInfo {
             free: free?,
             available: available?,
             cached: cached?,
+            dirty: dirty.unwrap_or(0),
         })
     }
 
@@ -255,6 +261,12 @@ impl LinuxMemInfo {
 
     pub(super) fn reclaimable_gap(&self) -> u64 {
         self.available.saturating_sub(self.free)
+    }
+
+    /// Cached bytes that can be evicted without writeback. `Cached` also counts tmpfs and
+    /// other non-evictable pages, so this is an upper bound, not a promise.
+    pub(super) fn clean_cached(&self) -> u64 {
+        self.cached.saturating_sub(self.dirty)
     }
 
     pub(super) fn summary(&self) -> String {
@@ -286,11 +298,14 @@ pub(super) fn append_integrated_meminfo(
 }
 
 /// Enrich a CUDA context-creation OOM error on a Linux integrated GPU with `/proc/meminfo`
-/// details when the caller supplies `Some(meminfo)`.
+/// details when the caller supplies `Some(meminfo)`. `reclaim_attempted` records that
+/// [`reclaim_page_cache_for_context`] already evicted what it could before this failure, so
+/// the hint does not present `drop_caches` as an untried first step.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn enrich_integrated_ctx_oom(
     mut error: crate::Error,
     meminfo: Option<LinuxMemInfo>,
+    reclaim_attempted: bool,
 ) -> crate::Error {
     let Some(info) = meminfo else {
         return error;
@@ -298,12 +313,138 @@ pub(super) fn enrich_integrated_ctx_oom(
     if let crate::Error::Execution(crate::ExecutionError::Driver(ref mut cuda)) = error {
         cuda.description.push_str(&format!(" ({})", info.summary()));
         if info.reclaimable_gap() > CTX_OOM_DROP_CACHES_THRESHOLD {
-            cuda.description.push_str(
-                "; reclaimable Linux page cache may be blocking unified-memory context creation (try `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches`)",
-            );
+            if reclaim_attempted {
+                cuda.description.push_str(
+                    "; reclaimable Linux page cache may still be blocking unified-memory context creation even though an eviction pass already ran before context creation and on retry (the remaining cache may be dirty or otherwise non-evictable; `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` is the root-only stronger form)",
+                );
+            } else {
+                cuda.description.push_str(
+                    "; reclaimable Linux page cache may be blocking unified-memory context creation (try `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches`)",
+                );
+            }
         }
     }
     error
+}
+
+/// `MemFree` floor the context-creation reclaim aims for. This is an eviction cap, not a
+/// measured context-creation requirement: issue #630 reports context creation failing at
+/// 0.8-1.5 GiB `MemFree` and succeeding on a clean host, with no data point in between, so
+/// the reclaim stops once physically free pages are several times the failing level instead
+/// of evicting the whole reclaimable cache (over 100 GiB in the report) before planning.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const CTX_RECLAIM_TARGET_FREE: u64 = 8 << 30;
+
+/// Anonymous bytes to touch and release so the kernel evicts reclaimable page cache and
+/// `MemFree` rises toward [`CTX_RECLAIM_TARGET_FREE`]. Zero when the reclaimable gap is at
+/// or below `threshold` (page cache is not the likely blocker) or `MemFree` already meets
+/// the target. The result never exceeds the reclaimable gap (`MemAvailable - MemFree`) and
+/// never exceeds clean cached bytes (`Cached - Dirty`), so the touch neither goes beyond
+/// memory the kernel counts as available nor forces writeback of dirty cache to make room.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn ctx_reclaim_bytes(info: LinuxMemInfo, threshold: u64) -> u64 {
+    let gap = info.reclaimable_gap();
+    if gap <= threshold {
+        return 0;
+    }
+    gap.min(info.clean_cached())
+        .min(CTX_RECLAIM_TARGET_FREE.saturating_sub(info.free))
+}
+
+/// Next anonymous chunk to touch and release, given the current meminfo and the bytes
+/// already touched against the initial `budget`. Zero stops the reclaim: the `MemFree`
+/// target is met, the budget is spent, or the currently reclaimable clean cache no longer
+/// clears `threshold`.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn ctx_reclaim_chunk(
+    info: LinuxMemInfo,
+    threshold: u64,
+    budget: u64,
+    touched: u64,
+) -> u64 {
+    const CHUNK: u64 = 256 << 20;
+    ctx_reclaim_bytes(info, threshold)
+        .min(budget.saturating_sub(touched))
+        .min(CHUNK)
+}
+
+/// Evict reclaimable page cache by touching anonymous memory in chunks, releasing each
+/// chunk before re-reading `/proc/meminfo`, so a CUDA context creation (and the KV planning
+/// that follows it) on an integrated GPU observes the freed pages in `MemFree`. Returns the
+/// bytes touched; zero when meminfo is unreadable or [`ctx_reclaim_bytes`] declines.
+///
+/// Safety bounds, for the multi-rank case where several ranks on one host start together:
+/// an advisory `flock` serializes cooperating processes, and the budget is computed from
+/// meminfo re-read inside the lock, so a rank that waited sees the `MemFree` the first rank
+/// already raised and touches nothing instead of double-counting the same gap. If the lock
+/// file cannot be opened (for example another user's lock in the temp directory), the
+/// reclaim still runs unlocked: chunks are released before the next meminfo re-read and the
+/// loop stops as soon as the target is met, so concurrent ranks hold at most one 256 MiB
+/// chunk each and overshoot the target by at most one chunk per rank. The touch is capped
+/// by clean cached bytes, so it does not force dirty-cache writeback, and it stops early
+/// when `MemFree` stops rising (the remaining cache is not evicting) or an allocation
+/// fails, leaving the caller to proceed with whatever was reclaimed.
+#[cfg(target_os = "linux")]
+pub(super) fn reclaim_page_cache_for_context(threshold: u64) -> u64 {
+    use std::os::unix::io::AsRawFd;
+
+    // Serialize ranks on this host. The guard is best-effort: see the doc comment.
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(std::env::temp_dir().join("flare-ctx-reclaim.lock"))
+        .ok();
+    if let Some(file) = &lock_file {
+        // SAFETY: `file` owns a valid descriptor for the duration of the call; flock
+        // releases when the descriptor closes at the end of this function.
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    }
+
+    let Some(initial) = LinuxMemInfo::read() else {
+        return 0;
+    };
+    let budget = ctx_reclaim_bytes(initial, threshold);
+    let mut touched = 0u64;
+    let mut best_free = initial.free;
+    let mut touched_since_progress = 0u64;
+    loop {
+        let Some(info) = LinuxMemInfo::read() else {
+            break;
+        };
+        if info.free > best_free {
+            best_free = info.free;
+            touched_since_progress = 0;
+        }
+        // Cache that does not evict (dirty, tmpfs, pinned) must not turn the reclaim
+        // into a writeback or thrash loop: give up after 1 GiB of touch with no
+        // `MemFree` progress.
+        if touched_since_progress >= (1 << 30) {
+            break;
+        }
+        let size = ctx_reclaim_chunk(info, threshold, budget, touched);
+        if size == 0 {
+            break;
+        }
+        let size = size as usize;
+        let mut chunk: Vec<u8> = Vec::new();
+        if chunk.try_reserve_exact(size).is_err() {
+            break;
+        }
+        chunk.resize(size, 0);
+        // Touch one byte per page so every page becomes resident anonymous memory and
+        // the kernel must evict reclaimable cache to back it.
+        for page in chunk.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        std::hint::black_box(&chunk);
+        // Release before the next meminfo re-read so `MemFree` reflects the eviction
+        // and at most one chunk is ever held.
+        drop(chunk);
+        touched += size as u64;
+        touched_since_progress += size as u64;
+    }
+    touched
 }
 
 /// Memory this process can commit once every page file reaches its maximum size.
@@ -2980,6 +3121,7 @@ MemFree:          2097152 kB
 MemAvailable:    98566144 kB
 Buffers:           524288 kB
 Cached:          94371840 kB
+Dirty:            1048576 kB
 SwapTotal:              0 kB
 ";
         assert_eq!(
@@ -2988,6 +3130,7 @@ SwapTotal:              0 kB
                 free: 2 << 30,
                 available: 94 << 30,
                 cached: 90 << 30,
+                dirty: 1 << 30,
             })
         );
 
@@ -2998,6 +3141,7 @@ SwapTotal:              0 kB
                 free: 0,
                 available: 0,
                 cached: 0,
+                dirty: 0,
             })
         );
 
@@ -3022,6 +3166,7 @@ SwapTotal:              0 kB
             free: 2 << 30,
             available: (12 << 30) + (1 << 20),
             cached: 11 << 30,
+            dirty: 0,
         };
         let mut summary = "per GPU: 50.00 GiB loaded · 40.00 GiB cache budget".to_owned();
         let warning = append_integrated_meminfo(&mut summary, polluted, true)
@@ -3057,6 +3202,7 @@ SwapTotal:              0 kB
             free: 2 << 30,
             available: 12 << 30,
             cached: 10 << 30,
+            dirty: 0,
         };
         let mut threshold_summary = "per GPU: 50.00 GiB loaded".to_owned();
         assert_eq!(
@@ -3079,10 +3225,11 @@ SwapTotal:              0 kB
             free: 1 << 30,
             available: 16 << 30,
             cached: 14 << 30,
+            dirty: 0,
         };
 
         for op in ["cuCtxCreate_v2", "cuDevicePrimaryCtxRetain"] {
-            let enriched = enrich_integrated_ctx_oom(oom(op), Some(polluted));
+            let enriched = enrich_integrated_ctx_oom(oom(op), Some(polluted), false);
             assert!(matches!(
                 &enriched,
                 crate::Error::Execution(crate::ExecutionError::Driver(cuda))
@@ -3102,8 +3249,9 @@ SwapTotal:              0 kB
             free: 4 << 30,
             available: 8 << 30,
             cached: 3 << 30,
+            dirty: 0,
         };
-        let enriched_clean = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), Some(clean));
+        let enriched_clean = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), Some(clean), false);
         let clean_text = enriched_clean.to_string();
         assert!(
             clean_text.contains("MemFree 4.00 GiB / MemAvailable 8.00 GiB / Cached 3.00 GiB"),
@@ -3111,8 +3259,111 @@ SwapTotal:              0 kB
         );
         assert!(!clean_text.contains("drop_caches"), "{clean_text}");
 
+        // After a reclaim pass already ran, the hint says so instead of presenting
+        // drop_caches as an untried first step.
+        let attempted = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), Some(polluted), true);
+        let attempted_text = attempted.to_string();
+        assert!(
+            attempted_text.contains("eviction pass already ran"),
+            "{attempted_text}"
+        );
+        assert!(attempted_text.contains("drop_caches"), "{attempted_text}");
+
         // Missing meminfo (including discrete GPU / non-OOM caller paths) leaves the error unchanged.
-        let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None);
+        let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None, true);
         assert!(!no_info.to_string().contains("MemFree"), "{no_info}");
+    }
+
+    #[test]
+    fn ctx_reclaim_bytes_targets_memfree_floor_only_when_cache_polluted() {
+        // Polluted GB10 state from issue #630: MemFree ~1 GiB, MemAvailable ~116 GiB.
+        // Both the proactive (10 GiB) and OOM-retry (4 GiB) thresholds reclaim toward
+        // the 8 GiB MemFree floor.
+        let polluted = LinuxMemInfo::parse(
+            "MemFree:          1048576 kB\nMemAvailable:   121634816 kB\nCached:         115343360 kB\nDirty:               1024 kB\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_reclaim_bytes(polluted, PAGE_CACHE_WARN_THRESHOLD),
+            7 << 30
+        );
+        assert_eq!(
+            ctx_reclaim_bytes(polluted, CTX_OOM_DROP_CACHES_THRESHOLD),
+            7 << 30
+        );
+
+        // Clean state: MemFree already above the floor, nothing to reclaim.
+        let clean = LinuxMemInfo::parse(
+            "MemFree:        114294784 kB\nMemAvailable:   121634816 kB\nCached:           1468006 kB\n",
+        )
+        .unwrap();
+        assert_eq!(ctx_reclaim_bytes(clean, CTX_OOM_DROP_CACHES_THRESHOLD), 0);
+
+        // Gap at the threshold: page cache is not treated as the blocker.
+        let at_threshold = LinuxMemInfo {
+            free: 1 << 30,
+            available: 5 << 30,
+            cached: 4 << 30,
+            dirty: 0,
+        };
+        assert_eq!(
+            ctx_reclaim_bytes(at_threshold, CTX_OOM_DROP_CACHES_THRESHOLD),
+            0
+        );
+
+        // Gap just above the threshold caps the touch at clean Cached, never beyond
+        // it, even though the MemFree floor is not reached.
+        let small_gap = LinuxMemInfo {
+            free: 1 << 30,
+            available: (5 << 30) + (1 << 20),
+            cached: 4 << 30,
+            dirty: 0,
+        };
+        assert_eq!(
+            ctx_reclaim_bytes(small_gap, CTX_OOM_DROP_CACHES_THRESHOLD),
+            4 << 30
+        );
+
+        // Dirty cache is not evictable without writeback, so it does not count
+        // toward the touch even when the reclaimable gap is large.
+        let dirty = LinuxMemInfo {
+            free: 1 << 30,
+            available: 116 << 30,
+            cached: 110 << 30,
+            dirty: 108 << 30,
+        };
+        assert_eq!(
+            ctx_reclaim_bytes(dirty, CTX_OOM_DROP_CACHES_THRESHOLD),
+            2 << 30
+        );
+        let all_dirty = LinuxMemInfo {
+            dirty: 110 << 30,
+            ..dirty
+        };
+        assert_eq!(
+            ctx_reclaim_bytes(all_dirty, CTX_OOM_DROP_CACHES_THRESHOLD),
+            0
+        );
+
+        // Chunking: at most 256 MiB per touch-release round, stops at the budget,
+        // and stops once a re-read shows the MemFree target already met (the
+        // second rank on a host after the first rank reclaimed).
+        let budget = ctx_reclaim_bytes(polluted, PAGE_CACHE_WARN_THRESHOLD);
+        assert_eq!(
+            ctx_reclaim_chunk(polluted, PAGE_CACHE_WARN_THRESHOLD, budget, 0),
+            256 << 20
+        );
+        assert_eq!(
+            ctx_reclaim_chunk(polluted, PAGE_CACHE_WARN_THRESHOLD, budget, budget),
+            0
+        );
+        let after_peer_reclaim = LinuxMemInfo {
+            free: CTX_RECLAIM_TARGET_FREE,
+            ..polluted
+        };
+        assert_eq!(
+            ctx_reclaim_chunk(after_peer_reclaim, PAGE_CACHE_WARN_THRESHOLD, budget, 0),
+            0
+        );
     }
 }

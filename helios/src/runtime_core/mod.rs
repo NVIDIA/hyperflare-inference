@@ -579,17 +579,6 @@ impl NativeResources {
                 wants_worker.map(|w| w.worker_sm_count),
                 reserve_codec_partition,
             )?;
-            let check_ctx = |operation: &str, status| -> Result<()> {
-                let result = driver.check(operation, status);
-                #[cfg(target_os = "linux")]
-                let result = result.map_err(|error| {
-                    let meminfo = (integrated != 0 && status == driver::CUDA_ERROR_OUT_OF_MEMORY)
-                        .then(memory::LinuxMemInfo::read)
-                        .flatten();
-                    memory::enrich_integrated_ctx_oom(error, meminfo)
-                });
-                result
-            };
             let mut context = null_mut();
             let primary_context = if let Some(request) = partition_request {
                 if driver.green_ctx.is_none() {
@@ -614,18 +603,77 @@ impl NativeResources {
                         driver.check("cuDevicePrimaryCtxSetFlags_v2", status)?;
                     }
                 }
-                check_ctx(
-                    "cuDevicePrimaryCtxRetain",
-                    (driver.primary_ctx_retain)(&mut context, device),
-                )?;
                 true
             } else {
-                check_ctx(
-                    "cuCtxCreate_v2",
-                    (driver.context_create)(&mut context, core.context.flags, device),
-                )?;
                 false
             };
+            // On an integrated GPU the driver can refuse context creation with
+            // CUDA_ERROR_OUT_OF_MEMORY while MemAvailable is ample, because reclaimable
+            // page cache pins MemFree (issue #630). When the reclaimable gap is large,
+            // evict enough of that cache before creating the context, so context
+            // creation and the KV planning that follows it in `allocate` both observe
+            // the raised MemFree instead of planning against a polluted baseline. This
+            // addresses the page-cache half of #630 only: it does not change orbit's
+            // own rank planning, where the reporter measured KV starvation at matched
+            // clean memory on 2026-12-05. If creation still fails with OOM, reclaim
+            // once more at the lower threshold and retry before surfacing the failure.
+            let create_context = |context: &mut *mut std::ffi::c_void| {
+                if primary_context {
+                    (driver.primary_ctx_retain)(context, device)
+                } else {
+                    (driver.context_create)(context, core.context.flags, device)
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let mut reclaim_attempted = false;
+            #[cfg(not(target_os = "linux"))]
+            let reclaim_attempted = false;
+            let status = {
+                #[cfg(target_os = "linux")]
+                {
+                    if integrated != 0 {
+                        reclaim_attempted |= memory::reclaim_page_cache_for_context(
+                            memory::PAGE_CACHE_WARN_THRESHOLD,
+                        ) > 0;
+                    }
+                    let mut status = create_context(&mut context);
+                    if integrated != 0
+                        && status == driver::CUDA_ERROR_OUT_OF_MEMORY
+                        && memory::reclaim_page_cache_for_context(
+                            memory::CTX_OOM_DROP_CACHES_THRESHOLD,
+                        ) > 0
+                    {
+                        reclaim_attempted = true;
+                        status = create_context(&mut context);
+                    }
+                    status
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    create_context(&mut context)
+                }
+            };
+            // Read on every platform; only the Linux enrichment below consumes it.
+            let _ = reclaim_attempted;
+            let check_ctx = |operation: &str, status| -> Result<()> {
+                let result = driver.check(operation, status);
+                #[cfg(target_os = "linux")]
+                let result = result.map_err(|error| {
+                    let meminfo = (integrated != 0 && status == driver::CUDA_ERROR_OUT_OF_MEMORY)
+                        .then(memory::LinuxMemInfo::read)
+                        .flatten();
+                    memory::enrich_integrated_ctx_oom(error, meminfo, reclaim_attempted)
+                });
+                result
+            };
+            check_ctx(
+                if primary_context {
+                    "cuDevicePrimaryCtxRetain"
+                } else {
+                    "cuCtxCreate_v2"
+                },
+                status,
+            )?;
             let owner = Self {
                 driver,
                 context,
