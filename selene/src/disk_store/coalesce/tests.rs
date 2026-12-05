@@ -271,6 +271,7 @@ impl PageCopier for NoopInCopier {
             result: Ok(()),
             bytes,
             elapsed: Duration::from_micros(1),
+            active_elapsed: None,
         });
         Ok(())
     }

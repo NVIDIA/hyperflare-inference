@@ -110,6 +110,7 @@ impl FakeCopier {
                 result,
                 bytes: 0,
                 elapsed: Duration::ZERO,
+                active_elapsed: None,
             });
         }
     }

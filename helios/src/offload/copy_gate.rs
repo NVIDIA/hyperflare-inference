@@ -208,6 +208,15 @@ impl CopyEngineGate {
         }
         Some(self.take_offload_lease(&mut state))
     }
+
+    /// Number of offload batches currently blocked inside [`Self::enter_offload_batch`].
+    #[cfg(test)]
+    pub(crate) fn offload_waiting(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offload_batches_waiting
+    }
 }
 
 /// Active peer-copy graph lease; dropping resumes paused offload batches once the
