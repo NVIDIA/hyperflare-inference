@@ -155,7 +155,15 @@ impl BlobStore {
     pub(crate) fn commit(
         &self,
         prepared: PreparedBlob,
+        fill: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<String> {
+        self.commit_with_installer(prepared, fill, archive::install_blob)
+    }
+    fn commit_with_installer(
+        &self,
+        prepared: PreparedBlob,
         mut fill: impl FnMut(u64, &mut [u8]) -> Result<()>,
+        install: impl FnOnce(&Path, &Path) -> Result<()>,
     ) -> Result<String> {
         let PreparedBlob::Write {
             size,
@@ -191,7 +199,7 @@ impl BlobStore {
             file.sync_all()?;
             let finalized = Identity::of(&file)?;
             drop(file);
-            match archive::install_blob(&path, &target) {
+            match install(&path, &target) {
                 Ok(()) => {
                     let pinned = Arc::new(io::open_read(&target)?);
                     let identity = Identity::of(&pinned)?;
@@ -780,5 +788,190 @@ mod tests {
         assert!(budget.scan_bytes.load(Ordering::Relaxed) > 0);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_hard_link_fallback_satisfies_identity_and_cached_reuse() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let budget = IoBudget::for_ranks(1).unwrap();
+        let store = BlobStore::new(directory.path(), budget.clone()).unwrap();
+
+        let prepared = store
+            .prepare(4, false, None, |_, bytes| {
+                bytes.fill(10);
+                Ok(())
+            })
+            .unwrap();
+        let name = store
+            .commit_with_installer(
+                prepared,
+                |_, bytes| {
+                    bytes.fill(10);
+                    Ok(())
+                },
+                |tmp, dst| {
+                    archive::install_blob_linux(
+                        tmp,
+                        dst,
+                        |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                        |path| std::fs::remove_file(path),
+                    )
+                },
+            )
+            .unwrap();
+        let installed = store.root.join(&name);
+        let meta = std::fs::metadata(&installed).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o444);
+        assert_eq!(meta.nlink(), 1);
+
+        // Second put reuses the cached entry without rehashing (`ctime` already settled).
+        let scans_before = budget.scan_bytes.load(Ordering::Relaxed);
+        let reused_before = store.reused.load(Ordering::Relaxed);
+        let second = store
+            .put(4, false, None, |_, bytes| {
+                bytes.fill(10);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(second, name);
+        assert_eq!(store.reused.load(Ordering::Relaxed), reused_before + 4);
+        assert_eq!(budget.scan_bytes.load(Ordering::Relaxed), scans_before);
+
+        let entries: Vec<_> = std::fs::read_dir(&store.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![name]);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_hard_link_fallback_reuses_concurrent_blob_and_revalidates_after_ctime_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let budget = IoBudget::for_ranks(1).unwrap();
+        let store = BlobStore::new(directory.path(), budget.clone()).unwrap();
+
+        let prepared = store
+            .prepare(4, false, None, |_, bytes| {
+                bytes.copy_from_slice(b"race");
+                Ok(())
+            })
+            .unwrap();
+
+        // Simulate a concurrent writer that linked `target` but has not yet unlinked its temp file.
+        let mut content = container_header(4, 0, "flare-data").unwrap();
+        content.extend_from_slice(b"race");
+        let name = format!("{}.safetensors", hex(&Sha256::digest(&content)));
+        let peer_temp = store.root.join(".peer-temp");
+        std::fs::write(&peer_temp, &content).unwrap();
+        let target = store.root.join(&name);
+        std::fs::hard_link(&peer_temp, &target).unwrap();
+
+        let written_before = store.written.load(Ordering::Relaxed);
+        let reused_before = store.reused.load(Ordering::Relaxed);
+        let installed = store
+            .commit_with_installer(
+                prepared,
+                |_, bytes| {
+                    bytes.copy_from_slice(b"race");
+                    Ok(())
+                },
+                |tmp, dst| {
+                    archive::install_blob_linux(
+                        tmp,
+                        dst,
+                        |_, _| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+                        |path| std::fs::remove_file(path),
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(installed, name);
+        assert_eq!(store.written.load(Ordering::Relaxed), written_before);
+        assert_eq!(store.reused.load(Ordering::Relaxed), reused_before + 4);
+
+        // Concurrent writer unlinks its temp file. Because two fast ops can share a coarse clock
+        // tick, also ensure the cached entry observes a distinct `ctime` without sleeping, while
+        // keeping `dev`, `ino`, `size`, and `mtime` unchanged.
+        std::fs::remove_file(&peer_temp).unwrap();
+        {
+            let pinned = io::open_read(&target).unwrap();
+            let current = Identity::of(&pinned).unwrap();
+            let mut verified = store.verified.lock().unwrap();
+            let entry = verified.entries.get_mut(&name).unwrap();
+            assert!(entry.identity.same_content(&current));
+            if entry.identity == current {
+                entry.identity.changed.0 -= 1;
+            }
+            assert!(entry.identity.same_content(&current));
+            assert_ne!(entry.identity, current);
+        }
+        // First reuse after ctime transition re-verifies (scan bytes increase) and re-caches.
+        let scans_before = budget.scan_bytes.load(Ordering::Relaxed);
+        let again = store
+            .put(4, false, None, |_, bytes| {
+                bytes.copy_from_slice(b"race");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(again, name);
+        let scans_after_reverify = budget.scan_bytes.load(Ordering::Relaxed);
+        assert!(scans_after_reverify > scans_before);
+
+        // Subsequent reuse hits the refreshed cache entry with zero scan bytes.
+        let third = store
+            .put(4, false, None, |_, bytes| {
+                bytes.copy_from_slice(b"race");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(third, name);
+        assert_eq!(
+            budget.scan_bytes.load(Ordering::Relaxed),
+            scans_after_reverify
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&store.root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![name]);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_cleans_temporary_and_reports_paths_on_install_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(directory.path(), IoBudget::for_ranks(1).unwrap()).unwrap();
+        let prepared = store
+            .prepare(3, false, None, |_, bytes| {
+                bytes.copy_from_slice(b"err");
+                Ok(())
+            })
+            .unwrap();
+        let err = store
+            .commit_with_installer(
+                prepared,
+                |_, bytes| {
+                    bytes.copy_from_slice(b"err");
+                    Ok(())
+                },
+                |tmp, dst| {
+                    archive::install_blob_linux(
+                        tmp,
+                        dst,
+                        |_, _| Err(std::io::Error::from_raw_os_error(libc::EXDEV)),
+                        |path| std::fs::remove_file(path),
+                    )
+                },
+            )
+            .unwrap_err();
+        archive::assert_install_error(
+            err.as_ref(),
+            std::io::ErrorKind::CrossesDevices,
+            libc::EXDEV,
+            &["install blob", ".safetensors"],
+        );
+        assert_eq!(std::fs::read_dir(&store.root).unwrap().count(), 0);
     }
 }
