@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, thread};
+use std::{collections::HashSet, num::NonZeroU64, thread};
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -1044,7 +1044,13 @@ impl NativeModel {
                 &initial,
                 embedding_host_bytes,
             )?;
-            model.prepare_offload(options, progress, active, planned.offload_host)?;
+            model.prepare_offload(
+                options,
+                progress,
+                active,
+                planned.offload_host,
+                planned.max_sequence_pages,
+            )?;
             model.prepare_async_transfers(
                 &files,
                 &cores,
@@ -1116,6 +1122,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        max_sequence_pages: NonZeroU64,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
             return Ok(());
@@ -1162,6 +1169,7 @@ impl NativeModel {
                 input_staging: staging,
                 shard,
                 integrated,
+                max_sequence_pages: Some(max_sequence_pages),
             },
             planned_host_budget,
             |step| phase.detail(step),
@@ -1551,7 +1559,7 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None).unwrap();
+                model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN).unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -1562,7 +1570,8 @@ mod tests {
             },
             ..Default::default()
         };
-        let error = unsafe { model.prepare_offload(&options, &progress, 1, None) }.unwrap_err();
+        let error =
+            unsafe { model.prepare_offload(&options, &progress, 1, None, NonZeroU64::MIN) }.unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
