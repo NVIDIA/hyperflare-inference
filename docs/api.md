@@ -543,16 +543,17 @@ writes it, so concatenating the argument fragments of a function call
 reproduces its stored arguments byte for byte. A custom tool call publishes its
 input once its arguments are accepted, because the client's text is the input
 inside the argument object rather than the object itself. The tagged tool
-parsers publish a call only when its envelope is
-complete. An announced call cut off before completion is omitted from a
-buffered response for every termination other than natural end-of-sequence, and
-a response that completes reports the termination's finish reason; only an
-output-limit termination reports the output limit. The closing frame of such an
-item reports status `incomplete`, and a truncated custom call's item carries an
-empty input because its arguments never formed. When the omitted call leaves no
-completed call, a `required` or named `tool_choice` fails the response instead,
-producing HTTP 500 for buffered requests or a terminal error event for streams. A client that received fragments of such a call has already seen a
-call that cannot complete. At natural completion, tagged tool parsers accept a
+parsers publish a call only when its envelope is complete. An announced call cut
+off before completion is omitted from a buffered response for every termination
+other than natural end-of-sequence, and a response that completes reports the
+termination's finish reason; only an output-limit termination reports the
+output limit. On the Responses wire the closing frame of such an item reports
+status `incomplete`, and a truncated custom call's item carries an empty input
+because its arguments never formed. When the omitted call leaves no completed
+call, a `required` or named `tool_choice` fails the response instead, producing
+HTTP 500 for buffered requests or a terminal error event for streams. A client
+that received fragments of such a call has already seen a call that cannot
+complete. At natural completion, tagged tool parsers accept a
 non-strict call whose inner arguments are structurally complete and
 self-delimited when only its closing wrapper tag is omitted; undecided openers,
 bare headers without a closing argument delimiter, unclosed arguments, trailing
