@@ -188,33 +188,34 @@ def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch)
     assert events.index('run:spec1x6') < events.index('retain_finish') < events.index('capture_begin')
 
 
-def test_capture_removes_dead_library_cache_allowlist():
-    assert not hasattr(capture, '_seed_library_device_caches')
-
-
-def test_core_storage_binds_b12x_device_constant_allocator_and_clears_on_close(monkeypatch):
-    import torch
-    from b12x._lib import device_constants
-    from b12x._lib.dense_gemm import buffers as dense_buffers
+def _make_stub_storage():
     from ignition.preparation.tensor_metadata import NumericStorage
-
-    allocations = []
 
     storage = CoreStorage.__new__(CoreStorage)
     storage.device, storage.rank, storage.world = 0, 0, 1
     storage._scope, storage.numeric_storage = nullcontext(), NumericStorage()
-    storage._context_tokens = []
     storage._persistent_arena = None
     storage._persistent_closed = False
     storage._persistent_model_owned = False
     storage.library = SimpleNamespace(flare_core_error=lambda: None)
     storage.cuda = SimpleNamespace(call=lambda *args: None)
+    return storage
+
+
+def test_core_storage_binds_b12x_device_constant_allocator_and_clears_on_close(monkeypatch):
+    import torch
+    device_constants = pytest.importorskip('b12x._lib.device_constants')
+    from b12x._lib.dense_gemm import buffers as dense_buffers
+    from ignition.preparation import persistent
+
+    allocations = []
+    storage = _make_stub_storage()
 
     def fake_persistent_empty(shape, dtype, device):
         allocations.append((tuple(shape), dtype, torch.device(device)))
         return torch.empty(shape, dtype=dtype, device='cpu')
 
-    monkeypatch.setattr(storage, '_allocate_device_constant', fake_persistent_empty)
+    monkeypatch.setattr(persistent, 'persistent_empty', fake_persistent_empty)
 
     with storage:
         alpha = dense_buffers._cached_alpha_one('cpu')
@@ -236,12 +237,53 @@ def test_core_storage_binds_b12x_device_constant_allocator_and_clears_on_close(m
     assert len(storage._device_constant_scope) == 0
 
 
+def test_core_storage_device_constant_scope_import_error_fallback_and_enter_unwind(monkeypatch):
+    import sys
+    from ignition.preparation.persistent import active_core_storage
+
+    monkeypatch.setitem(sys.modules, 'b12x._lib.device_constants', None)
+    storage = _make_stub_storage()
+    with storage:
+        assert active_core_storage() is storage
+        assert getattr(storage, '_device_constant_scope', None) is None
+    assert active_core_storage() is None
+    storage.close()
+    assert storage._persistent_closed
+
+    # A failure entering the constant scope unwinds prior contexts and _ACTIVE_STORAGE.
+    events = []
+
+    class TrackingScope:
+        def __enter__(self):
+            events.append('scope_enter')
+            return self
+
+        def __exit__(self, *exc):
+            events.append('scope_exit')
+
+    failing = _make_stub_storage()
+    failing._scope = TrackingScope()
+    monkeypatch.setattr(
+        failing, '_device_constant_allocator_cm',
+        lambda: (_ for _ in ()).throw(RuntimeError('constant hook failed')),
+    )
+    with pytest.raises(RuntimeError, match='constant hook failed'):
+        with failing:
+            pass
+    assert events == ['scope_enter', 'scope_exit']
+    assert active_core_storage() is None
+
+
 def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
     import torch
 
-    blocks_state = [
-        [{'device': 0, 'segment_pool_id': (0, 77),
-          'blocks': [{'address': 0x1000, 'requested_size': 256, 'state': 'active_allocated'}]}]
+    active_snapshot = [
+        {'device': 0, 'segment_pool_id': (0, 77),
+         'blocks': [{'address': 0x1000, 'requested_size': 256, 'state': 'active_allocated'}]}
+    ]
+    inactive_snapshot = [
+        {'device': 0, 'segment_pool_id': (0, 77),
+         'blocks': [{'address': 0x1000, 'requested_size': 0, 'state': 'inactive'}]}
     ]
     cleaned = []
 
@@ -262,7 +304,7 @@ def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: cleaned.append('sync'))
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: cleaned.append('empty_cache'))
     monkeypatch.setattr(
-        torch.cuda, 'memory_snapshot', lambda pool_id=None, include_traces=False: blocks_state[0]
+        torch.cuda, 'memory_snapshot', lambda pool_id=None, include_traces=False: active_snapshot
     )
 
     # Pinned active block raises on normal exit while still releasing the pool.
@@ -292,10 +334,9 @@ def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
 
     # Inactive blocks pass cleanly.
     storage._retention_scope = False
-    blocks_state[0] = [
-        {'device': 0, 'segment_pool_id': (0, 77),
-         'blocks': [{'address': 0x1000, 'requested_size': 0, 'state': 'inactive'}]}
-    ]
+    monkeypatch.setattr(
+        torch.cuda, 'memory_snapshot', lambda pool_id=None, include_traces=False: inactive_snapshot
+    )
     cleaned.clear()
     with storage.transient():
         pass

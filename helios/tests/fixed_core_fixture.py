@@ -104,7 +104,7 @@ def prepare(root, shard_size=64 << 30, legacy=False, completion_token_capacity=8
             table_source = torch.full((7 << 20,), 3, dtype=torch.float32, device="cuda")
             pointer_table = torch.tensor([table_source.data_ptr()], dtype=torch.int64, device="cuda")
             floating_alias = pointer_table.view(torch.float64)
-            with storage.transient():
+            with storage.transient(allow_pinned=True):
                 retained = torch.ones(1024, dtype=torch.float32, device="cuda")
                 freed = torch.empty(256 << 10, dtype=torch.uint8, device="cuda")
                 freed_address = freed.data_ptr()

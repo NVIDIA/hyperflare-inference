@@ -5,7 +5,7 @@
 """Preparation storage whose virtual addresses can be reserved by native restore."""
 
 import ctypes as C
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import math
 import json
@@ -87,9 +87,8 @@ class CoreStorage:
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
-        self._context_tokens = []
+        self._enter_stacks = []
         self._device_constant_scope = None
-        self._device_constant_cms = []
         from .tensor_metadata import NumericStorage
 
         self.numeric_storage = NumericStorage()
@@ -407,12 +406,7 @@ class CoreStorage:
             self._device_cursor += capacity
         return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
 
-    def _allocate_device_constant(self, shape, dtype, device):
-        from .persistent import persistent_empty
-
-        return persistent_empty(shape, dtype, device)
-
-    def _enter_device_constant_scope(self):
+    def _device_constant_allocator_cm(self):
         try:
             from b12x._lib.device_constants import (
                 DeviceConstantScope,
@@ -420,13 +414,13 @@ class CoreStorage:
             )
         except ImportError:
             return None
+        from .persistent import persistent_empty
+
         scope = getattr(self, "_device_constant_scope", None)
         if scope is None:
-            scope = DeviceConstantScope(self._allocate_device_constant)
+            scope = DeviceConstantScope(persistent_empty)
             self._device_constant_scope = scope
-        cm = persistent_constant_allocator(None, scope=scope)
-        cm.__enter__()
-        return cm
+        return persistent_constant_allocator(None, scope=scope)
 
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
@@ -494,43 +488,30 @@ class CoreStorage:
     def __enter__(self):
         from .persistent import _ACTIVE_STORAGE
 
-        self._scope.__enter__()
+        stack = ExitStack()
         try:
-            self.numeric_storage.__enter__()
+            stack.enter_context(self._scope)
+            stack.enter_context(self.numeric_storage)
+            token = _ACTIVE_STORAGE.set(self)
+            stack.callback(_ACTIVE_STORAGE.reset, token)
+            constant_cm = self._device_constant_allocator_cm()
+            if constant_cm is not None:
+                stack.enter_context(constant_cm)
         except BaseException:
-            self._scope.__exit__(None, None, None)
+            stack.close()
             raise
-        token = _ACTIVE_STORAGE.set(self)
-        self._context_tokens.append(token)
-        try:
-            cms = getattr(self, "_device_constant_cms", None)
-            if cms is None:
-                cms = []
-                self._device_constant_cms = cms
-            cms.append(self._enter_device_constant_scope())
-        except BaseException:
-            _ACTIVE_STORAGE.reset(self._context_tokens.pop())
-            self.numeric_storage.__exit__(None, None, None)
-            self._scope.__exit__(None, None, None)
-            raise
+        stacks = getattr(self, "_enter_stacks", None)
+        if stacks is None:
+            stacks = []
+            self._enter_stacks = stacks
+        stacks.append(stack)
         return self
 
     def __exit__(self, kind, value, traceback):
-        from .persistent import _ACTIVE_STORAGE
-
-        cms = getattr(self, "_device_constant_cms", None)
-        constant_cm = cms.pop() if cms else None
-        try:
-            if constant_cm is not None:
-                constant_cm.__exit__(kind, value, traceback)
-        finally:
-            try:
-                self._scope.__exit__(kind, value, traceback)
-            finally:
-                try:
-                    self.numeric_storage.__exit__(kind, value, traceback)
-                finally:
-                    _ACTIVE_STORAGE.reset(self._context_tokens.pop())
+        stacks = getattr(self, "_enter_stacks", None)
+        stack = stacks.pop() if stacks else None
+        if stack is not None:
+            stack.__exit__(kind, value, traceback)
         native_error = self.error if kind is None else None
         if (self._persistent_arena is not None and not self._persistent_model_owned
                 and (kind is not None or native_error is not None)):

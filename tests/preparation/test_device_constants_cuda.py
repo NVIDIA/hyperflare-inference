@@ -38,6 +38,7 @@ def core_storage():
 
 @torch.no_grad()
 def test_b12x_device_constants_inside_transient_allocate_in_persistent_storage(core_storage):
+    pytest.importorskip("b12x._lib.device_constants")
     from b12x._lib.dense_gemm.buffers import _cached_alpha_one
     from b12x._lib.quant.lut_e4m3 import lut_e4m3_direct_table
     from b12x.attention._shared.contiguous.api import _attention_sink_placeholder

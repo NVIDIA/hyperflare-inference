@@ -91,7 +91,11 @@ before the session's capture guard forbids further kernel resolution.
   their workspaces do not coexist with retained graph intermediates, while
   cuBLAS warmup workspaces are seeded into `CoreStorage.warmup_pool()` so they
   stay outside transient and graph pools while remaining inside declared core
-  mappings. Ranks
+  mappings. Entering `CoreStorage` binds `b12x`'s device-constant allocator hook
+  (`b12x._lib.device_constants.persistent_constant_allocator`, when present) to
+  route immutable `b12x` device constants into persistent VMM storage
+  (`persistent_empty`), isolating them from process-global caches and clearing
+  the scope before persistent mappings unmap on `CoreStorage.close()`. Ranks
   synchronize before each warmup and each capture. Retain compiled kernel owners
   until native replay has drained. Compiled forwards retain Inductor memory-pool
   planning, storage reuse, and default peak-memory operation reordering; callers
@@ -327,7 +331,14 @@ without Python calls or steady-state allocations.
   concurrent branches retain their combined scratch requirement.
 
 Compiled-forward warmup reuses one transient Torch pool across the graph catalog.
-Torch can split and recycle its free blocks between synchronized forwards. The
+Torch can split and recycle its free blocks between synchronized forwards. Normal
+exit from `CoreStorage.transient()`—and teardown of `retain_transient_backing()`
+before retiring its shared pool—verifies that no active allocation remains pinned
+in the transient pool, raising `RuntimeError` if one does. Outside physical
+retention, callers whose fixtures intentionally survive pool retirement until
+explicit release (such as retired-pool tuning fixtures in
+`RecordedPreparationSession.benchmark_resource`) pass `allow_pinned=True`;
+`allow_pinned=True` is rejected inside `retain_transient_backing()`. The
 pool is retired before native physical-retention references are released;
 allocations with surviving owners keep their complete mapped segments.
 
