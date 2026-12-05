@@ -2101,24 +2101,39 @@ impl HostStore for CompositeStore {
         if short == 0 {
             return true;
         }
-        let row_slots = self.memory.layout().row_slots();
-        if row_slots > 0 && !self.thinning.is_empty() {
-            let need_rows = short.div_ceil(row_slots);
-            let thinnable_rows = self
-                .thinning
-                .iter()
-                .filter(|key| {
-                    !self.parked.get(key).is_some_and(|p| p.writing)
-                        && self
-                            .memory
-                            .index()
-                            .node(key)
-                            .is_some_and(|n| n.ready && n.row && !n.pinned())
-                })
-                .take(need_rows)
-                .count();
-            if thinnable_rows >= need_rows {
-                return true;
+        if self.memory.layout().row_slots() > 0 && !self.thinning.is_empty() {
+            let mut thinnable_slots = 0usize;
+            for key in &self.thinning {
+                if self.parked.get(key).is_some_and(|p| p.writing) {
+                    continue;
+                }
+                // Flat memory already counts ready, unpinned durable records in
+                // `clean_slots` (already subtracted from `short`), so thinning a
+                // durable row only moves slots from `clean_slots` to `free_slots`
+                // and cannot reduce `short`. Only non-durable rows free net slots.
+                let Some(node) = self.memory.index().node(key) else {
+                    continue;
+                };
+                if !node.ready || !node.row || node.pinned() || node.location.durable {
+                    continue;
+                }
+                let row_slots = node.location.row.as_ref().map_or(0, Vec::len);
+                if row_slots == 0 {
+                    continue;
+                }
+                if !self.disk.index().node(key).is_some_and(|disk_node| {
+                    disk_node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                }) || !self.disk.index().row_redundant(key, false)
+                    || !self.disk.index().has_row_below(key, |n| {
+                        n.row && (n.ready || self.resident(&n.key, n.tail_pages, true))
+                    })
+                {
+                    continue;
+                }
+                thinnable_slots = thinnable_slots.saturating_add(row_slots);
+                if thinnable_slots >= short {
+                    return true;
+                }
             }
         }
         if !self.has_spillable_slots(short) {
@@ -2257,6 +2272,7 @@ impl HostStore for CompositeStore {
                         .is_some_and(|n| !n.pinned()))
         }) {
             if self.parked.remove(&key).is_some() {
+                self.stats.progress += 1;
                 if let Some(mut outbound) = self.outbound.remove(&key) {
                     self.release_parent(&mut outbound);
                 }
@@ -9598,6 +9614,532 @@ mod tests {
         // Once the parked spills commit, large becomes eligible again (no lost wakeup).
         poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
         assert!(store.can_retry_slabs(&large));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_ignores_clean_durable_rows_in_thinning() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-durable-thinning")
+        else {
+            return;
+        };
+        let row_slots = 3usize;
+        // Room for 3 durable chain records (root/parent/child: 1 page + 1 row each),
+        // MAX_SPILLS + 4 parked single-page roots, plus > 2 * row_slots free headroom
+        // so `thin_rows()` during `spill_parked()` leaves `parent` in `self.thinning`.
+        let mut store = composite(&directory, MAX_SPILLS + 8, MAX_SPILLS + 9, 1 << 30);
+        assert_eq!(store.memory.layout().row_slots(), row_slots);
+        let mut ids = Ids::new();
+
+        // Commit a 3-turn durable chain (root -> parent -> child) while DRAM has
+        // abundant free headroom so `parent` remains in `self.thinning` with its
+        // durable row intact.
+        let full = history(3 * PAGE_TOKENS);
+        let root = checkpoint(
+            &mut ids,
+            &full,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(1),
+        );
+        let parent = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+            pages(0..2),
+            1,
+            StateSlotId(2),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &full,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(3),
+        );
+        written(&mut store, &root, None, 1);
+        store.disk.index_mut().pin(&root.key).unwrap();
+        written(&mut store, &parent, Some(root.key), 2);
+        store.disk.index_mut().pin(&parent.key).unwrap();
+        written(&mut store, &child, Some(parent.key), 3);
+
+        // `parent` is a clean durable record in `self.thinning` whose row is already
+        // accounted for in `self.memory.clean_slots`.
+        assert!(store.thinning.contains(&parent.key));
+        let parent_node = store.memory.index().node(&parent.key).unwrap();
+        assert!(
+            parent_node.ready
+                && parent_node.row
+                && !parent_node.pinned()
+                && parent_node.location.durable
+        );
+
+        // Park MAX_SPILLS + 4 single-page roots and saturate MAX_SPILLS disk writes.
+        let mut roots = Vec::new();
+        for salt in 1..=MAX_SPILLS as u32 + 4 {
+            roots.push(parked_root(&mut store, &mut ids, salt + 10, PAGE_TOKENS));
+        }
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        store.spill_parked(roots.len() * one_root_slots);
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+        assert!(store.thinning.contains(&parent.key));
+
+        // Choose a publication whose shortfall is 1..=row_slots (small enough that
+        // double-counting the 1 clean durable row in `self.thinning` would falsely
+        // return `true`), while spills are saturated at MAX_SPILLS.
+        let free_plus_clean = store
+            .memory
+            .pool()
+            .free_slots()
+            .saturating_sub(store.memory.pool().intake_slots())
+            + store
+                .memory
+                .index()
+                .nodes()
+                .filter(|n| n.ready && !n.pinned() && n.location.durable)
+                .map(|n| n.location.slots())
+                .sum::<usize>();
+        // `needed = deferred_pages + row_slots`, target `short == 2 <= row_slots`.
+        assert!(free_plus_clean >= row_slots);
+        let deferred_pages = free_plus_clean + 2 - row_slots;
+        let mut deferred_history = PrefixHistory::new(IDENTITY);
+        let deferred_tokens: Vec<u32> = (0..(deferred_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(201))
+            .collect();
+        deferred_history.append(&deferred_tokens, &[]).unwrap();
+        let deferred = checkpoint(
+            &mut ids,
+            &deferred_history,
+            deferred_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..deferred_pages as u32),
+            deferred_pages,
+            StateSlotId(201),
+        );
+        let needed = store.memory.layout().record_slots(deferred_pages, true);
+        assert!(store.memory.fits(needed));
+        let short = store.memory.shortfall(needed);
+        assert!(short > 0 && short <= row_slots, "unexpected short={short}");
+        assert!(store.has_spillable_slots(short));
+
+        assert!(
+            !store.can_retry_slabs(&deferred),
+            "clean durable rows in self.thinning must not cause can_retry_slabs to return true"
+        );
+        // Even if `store()` runs `thin_rows_for`, thinning a clean durable row cannot
+        // reduce `short`, so the store still defers with `Retry(Slabs)`.
+        assert_eq!(
+            store.store(&deferred).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert!(
+            store.memory.record(&parent.key).unwrap().row.is_none(),
+            "parent row was eligible for thinning, confirming zero net shortfall reduction"
+        );
+        assert_eq!(store.memory.shortfall(needed), short);
+
+        poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
+        assert!(store.can_retry_slabs(&deferred));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_counts_actual_packed_row_slabs_for_non_durable_thinning() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-packed-row") else {
+            return;
+        };
+        // 2-rank geometry: each rank has an 8 KiB page share (16 KiB total = 1 slab)
+        // and a 16 KiB row share (32 KiB total = 2 row slabs). Identical row bytes
+        // across both ranks pack down to 1 slab in `Core::pack_shares`.
+        let two_rank_geometry = vec![
+            rank(PAGE_TOKENS, &[("k", 4096), ("v", 4096)], PAGE_RECORD),
+            rank(PAGE_TOKENS, &[("k", 4096), ("v", 4096)], PAGE_RECORD),
+        ];
+        let layout = Layout::new(&two_rank_geometry).unwrap();
+        assert_eq!(layout.row_slots(), 2);
+        let minimum = crate::offload::intake_slots(&layout, 1);
+        // Pool slots above intake: room for 3 chain records (root durable, parent +
+        // child parked) + MAX_SPILLS parked roots + > 2 * row_slots free headroom
+        // so `thin_rows()` during `spill()` leaves `parent` queued in `self.thinning`.
+        let retention_slots = (MAX_SPILLS + 6) * layout.record_slots(1, true) + 5;
+        let pool = SlabPool::new(PAGE_RECORD, retention_slots + minimum, minimum).unwrap();
+        let shared_pool = pool.clone();
+        let memory = MemoryStore::new_flat(
+            IDENTITY,
+            pool,
+            StoppedCopier::shared(&two_rank_geometry).unwrap(),
+        )
+        .unwrap();
+        let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+        let scanned = record::scan(
+            &directory_lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            two_rank_geometry[0].page_tokens,
+            &record::rank_sizes(&two_rank_geometry),
+        )
+        .unwrap();
+        let disk = DiskStore::new(
+            directory_lock,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            two_rank_geometry.clone(),
+            scanned,
+            Box::new(Staged::new(
+                Some(shared_pool),
+                StoppedCopier::shared(&two_rank_geometry).unwrap(),
+                DiskThread::start("flare-offload-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+        let mut ids = Ids::new();
+
+        // Helper to land a 1-page volatile parked record with distinct page shares and
+        // identical row shares so `pack_shares` shrinks `row` from 2 slabs to 1 slab.
+        let land_packed_row =
+            |store: &mut CompositeStore, cp: &PublishedCheckpoint, parent: Option<PrefixKey>| {
+                let record = store
+                    .memory
+                    .allocate_record(cp.key, cp.bucket, cp.tail_pages, true)
+                    .unwrap()
+                    .unwrap();
+                // Write distinct patterns into the two 8 KiB rank halves of the page slab
+                // so page replication stays false (1 page slab), while filling the 2 row
+                // slabs identically so both ranks pack down to 1 slab.
+                for (idx, slot) in record.pages.iter().enumerate() {
+                    let half = store.memory.pool().page_bytes() / 2;
+                    // SAFETY: Test exclusively owns this newly allocated, unshared slab.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            store.memory.pool().slot_address(*slot) as *mut u8,
+                            store.memory.pool().page_bytes(),
+                        )
+                    };
+                    pattern(&mut bytes[..half], idx as u64 + 1);
+                    pattern(&mut bytes[half..], idx as u64 + 100);
+                }
+                for slot in record.row.as_ref().unwrap() {
+                    // SAFETY: Test exclusively owns this newly allocated, unshared slab.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            store.memory.pool().slot_address(*slot) as *mut u8,
+                            store.memory.pool().page_bytes(),
+                        )
+                    };
+                    bytes.fill(0x5a);
+                }
+                store.memory.complete_record(&cp.key, true).unwrap();
+                store.memory.promote_role(cp.key, cp.capture_role);
+                // A copy-out is not durable until its disk file commits.
+                store.memory.mark_volatile(&cp.key);
+                store.outbound.insert(
+                    cp.key,
+                    Outbound {
+                        parent,
+                        memory_parent: None,
+                        bucket: cp.bucket,
+                        tail_pages: cp.tail_pages,
+                        prefill_saved_ns: cp.prefill_saved_ns,
+                        parent_failed: false,
+                        write: None,
+                    },
+                );
+                let bytes = cp.tail_pages as u64 * PAGE_RECORD + 2 * PAGE_RECORD;
+                store.memory_stored(cp.id, cp.key, Ok(bytes), &mut Vec::new());
+            };
+
+        let full = history(3 * PAGE_TOKENS);
+        let root = checkpoint(
+            &mut ids,
+            &full,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(1),
+        );
+        let parent = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+            pages(0..2),
+            1,
+            StateSlotId(2),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &full,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(3),
+        );
+
+        // Commit `root` to disk so `parent` has a parent in `disk.index()` (making
+        // `parent` row_redundant once `child` lands).
+        land_packed_row(&mut store, &root, None);
+        store.spill(root.key).unwrap();
+        poll_until(&mut store, &mut Vec::new(), |s| {
+            !s.outbound.contains_key(&root.key)
+        });
+
+        // Park `parent` (non-durable, packed 1-slab row) and `child` (reserved on disk
+        // so `parent` is unpinned and queued in `self.thinning`).
+        store.disk.index_mut().pin(&root.key).unwrap();
+        land_packed_row(&mut store, &parent, Some(root.key));
+        store.disk.index_mut().pin(&parent.key).unwrap();
+        land_packed_row(&mut store, &child, Some(parent.key));
+
+        assert!(store.thinning.contains(&parent.key));
+        let parent_node = store.memory.index().node(&parent.key).unwrap();
+        assert!(parent_node.ready && parent_node.row && !parent_node.pinned());
+        assert!(!parent_node.location.durable);
+        assert_eq!(
+            parent_node.location.row.as_ref().map(Vec::len),
+            Some(1),
+            "packed 2-rank identical row must occupy 1 slab (< layout.row_slots() == 2)"
+        );
+
+        // Park MAX_SPILLS unrelated roots and start writing them so disk spills are
+        // saturated while `parent` remains non-writing and non-durable in `self.thinning`.
+        let mut spill_roots = Vec::new();
+        for salt in 1..=MAX_SPILLS as u32 {
+            let mut h = PrefixHistory::new(IDENTITY);
+            let tokens: Vec<u32> = (0..PAGE_TOKENS as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(salt + 300))
+                .collect();
+            h.append(&tokens, &[]).unwrap();
+            let cp = checkpoint(
+                &mut ids,
+                &h,
+                PAGE_TOKENS,
+                None,
+                pages(0..1),
+                1,
+                StateSlotId(salt + 300),
+            );
+            land_packed_row(&mut store, &cp, None);
+            spill_roots.push(cp);
+        }
+        // Start MAX_SPILLS writes specifically on the unrelated roots so `parent` stays
+        // non-writing and eligible for thinning.
+        for cp in &spill_roots {
+            assert!(store.spill(cp.key).is_some());
+        }
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+        assert!(!store.parked[&parent.key].writing);
+        assert!(store.thinning.contains(&parent.key));
+        assert_eq!(
+            store
+                .memory
+                .record(&parent.key)
+                .unwrap()
+                .row
+                .as_ref()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let avail = store
+            .memory
+            .pool()
+            .free_slots()
+            .saturating_sub(store.memory.pool().intake_slots())
+            + store
+                .memory
+                .index()
+                .nodes()
+                .filter(|n| n.ready && !n.pinned() && n.location.durable)
+                .map(|n| n.location.slots())
+                .sum::<usize>();
+        let row_slots = store.memory.layout().row_slots();
+        assert_eq!(row_slots, 2);
+
+        // Build two probes: `short_two` needs `short == 2` (equals `layout.row_slots()`
+        // but exceeds `parent`'s actual 1 packed row slab); `short_one` needs `short == 1`
+        // (exactly covered by thinning `parent`'s 1 packed row slab).
+        let make_probe = |ids: &mut Ids, pages_count: usize, salt: u32| {
+            let mut h = PrefixHistory::new(IDENTITY);
+            let tokens: Vec<u32> = (0..(pages_count as u64 * PAGE_TOKENS) as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(salt))
+                .collect();
+            h.append(&tokens, &[]).unwrap();
+            checkpoint(
+                ids,
+                &h,
+                pages_count as u64 * PAGE_TOKENS,
+                None,
+                pages(0..pages_count as u32),
+                pages_count,
+                StateSlotId(salt),
+            )
+        };
+
+        assert!(avail >= row_slots);
+        let short_two = make_probe(&mut ids, avail + 2 - row_slots, 401);
+        let short_one = make_probe(&mut ids, avail + 1 - row_slots, 402);
+        assert_eq!(
+            store.memory.shortfall(
+                store
+                    .memory
+                    .layout()
+                    .record_slots(short_two.tail_pages, true)
+            ),
+            2
+        );
+        assert_eq!(
+            store.memory.shortfall(
+                store
+                    .memory
+                    .layout()
+                    .record_slots(short_one.tail_pages, true)
+            ),
+            1
+        );
+
+        assert!(store.has_spillable_slots(2));
+        assert!(
+            !store.can_retry_slabs(&short_two),
+            "1 packed row slab must not satisfy short == 2 even though layout.row_slots() == 2"
+        );
+        assert!(
+            store.can_retry_slabs(&short_one),
+            "1 packed non-durable row slab must satisfy short == 1"
+        );
+        assert_eq!(store.store(&short_one).unwrap(), StoreOutcome::Queued);
+        assert!(
+            store.memory.record(&parent.key).unwrap().row.is_none(),
+            "store() must have thinned parent's 1-slab packed row to queue short_one"
+        );
+
+        // Drain the queued copy-out of `short_one` and in-flight disk writes cleanly.
+        poll_until(&mut store, &mut Vec::new(), |s| {
+            s.jobs.is_empty() && !s.outbound.contains_key(&short_one.key)
+        });
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ttl_expiry_of_unreserved_parked_record_advances_progress_and_wakes_deferred_store() {
+        let Some(directory) = test_directory("composite", "ttl-expire-unreserved-parked-progress")
+        else {
+            return;
+        };
+        // Commit one durable root on disk and pin it to fill the disk budget, then
+        // drop its DRAM copy so a parked root stays unreserved (`reserved == false`,
+        // `bytes == 0`) while a second publication fits disk limit yet defers on DRAM
+        // slabs (`Retry(Slabs)`).
+        let mut store = composite(&directory, 1, 1, 1 << 30);
+        let mut ids = Ids::new();
+        let mut blocker_history = PrefixHistory::new(IDENTITY);
+        let blocker_tokens: Vec<u32> = (0..PAGE_TOKENS as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(500))
+            .collect();
+        blocker_history.append(&blocker_tokens, &[]).unwrap();
+        let blocker = checkpoint(
+            &mut ids,
+            &blocker_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(500),
+        );
+        written(&mut store, &blocker, None, 500);
+        let file_bytes = store
+            .disk
+            .record(&blocker.key)
+            .unwrap()
+            .header
+            .length_with_row();
+        store.disk.set_limit(file_bytes);
+        store.disk.index_mut().pin(&blocker.key).unwrap();
+        store.remove_copy(blocker.key);
+
+        let parked = parked_root(&mut store, &mut ids, 501, PAGE_TOKENS);
+        assert!(!store.parked[&parked.key].reserved);
+        assert_eq!(store.disk.index()[&parked.key].location.bytes, 0);
+
+        let mut deferred_history = PrefixHistory::new(IDENTITY);
+        let deferred_tokens: Vec<u32> = (0..PAGE_TOKENS as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(502))
+            .collect();
+        deferred_history.append(&deferred_tokens, &[]).unwrap();
+        let deferred = checkpoint(
+            &mut ids,
+            &deferred_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(502),
+        );
+        assert_eq!(
+            store.store(&deferred).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert!(store.parked.contains_key(&parked.key));
+        assert!(!store.parked[&parked.key].writing);
+
+        // Quiesce any pending maintenance before aging `parked` so the TTL expiry
+        // poll isolates the exact progress increment from parked expiry.
+        let mut events = Vec::new();
+        store.poll(&mut events).unwrap();
+        assert!(store.parked.contains_key(&parked.key));
+        assert!(!store.parked[&parked.key].writing);
+
+        let progress_before = store.stats().progress;
+        let composite_progress_before = store.stats.progress;
+        let now = std::time::SystemTime::now();
+        store.disk.index_mut().max_age = Duration::from_secs(7200);
+        store
+            .disk
+            .index_mut()
+            .node_mut(&blocker.key)
+            .unwrap()
+            .last_used = now;
+        store
+            .disk
+            .index_mut()
+            .node_mut(&parked.key)
+            .unwrap()
+            .last_used = now - Duration::from_secs(10_000);
+
+        store.poll(&mut events).unwrap();
+        assert!(!store.parked.contains_key(&parked.key));
+        assert!(!store.memory.index().contains(&parked.key));
+        assert_eq!(
+            store.stats.progress,
+            composite_progress_before + 1,
+            "expiring an unreserved parked record must bump composite progress once"
+        );
+        assert_eq!(
+            store.stats().progress,
+            progress_before + 2,
+            "aggregate progress advances from both parked expiry (+1) and memory slab release (+1)"
+        );
+        assert!(store.can_retry_slabs(&deferred));
+        assert_eq!(store.store(&deferred).unwrap(), StoreOutcome::Queued);
+
+        poll_until(&mut store, &mut events, |s| {
+            s.jobs.is_empty() && !s.outbound.contains_key(&deferred.key)
+        });
+        store.disk.index_mut().unpin(&blocker.key).unwrap();
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
