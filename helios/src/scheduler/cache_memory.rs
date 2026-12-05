@@ -828,9 +828,21 @@ impl RequestScheduler {
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
                     assert!(self.free_pages.insert(PageId(page)));
+                    self.reclaimed_snapshot_pages.push(page);
                 }
             }
         }
+    }
+
+    /// Drain KV page IDs whose last aliased snapshot reference dropped to zero.
+    ///
+    /// Aliased snapshot rows share physical memory with KV pages; when snapshots store
+    /// non-FP8 state (for example BF16 draft rings or recurrent state), raw bytes
+    /// containing `0x7F`/`0xFF` act as FP8 E4M3FN NaN in unwritten KV page tails
+    /// (`0.0 * NaN = NaN` in SM103 FP8 BMM2 attention). Callers must zero these pages
+    /// on the GPU before any kernel or host-to-GPU restore uses them.
+    pub fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.reclaimed_snapshot_pages)
     }
 }
 #[cfg(test)]
@@ -2839,5 +2851,35 @@ mod tests {
             assert_eq!(scratch.capacity(), cap_after_first);
         }
         s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn release_snapshot_records_only_reclaimed_pages_and_drains() {
+        let mut s = super::super::tests::scheduler(1, 4, 3);
+        s.share_snapshot_pages(&[0..3, 2..4, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        // Releasing an empty-range snapshot queues nothing.
+        s.release_snapshot(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        // Releasing snapshot 0 drops pages 0 and 1 from 1 -> 0, while shared page 2 stays at refcount 1.
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        // Releasing snapshot 1 drops remaining pages 2 and 3 from 1 -> 0.
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![2, 3]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        // A subsequent reserve/release cycle queues the reclaimed pages again cleanly.
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1, 2]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
     }
 }

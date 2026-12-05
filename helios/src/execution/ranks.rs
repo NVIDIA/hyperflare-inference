@@ -9,7 +9,7 @@
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, TensorParallelExecutor, Upload,
 };
-use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
+use crate::{ExecutionError, Failure, Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
 pub enum RankPeers {
     Processes(Vec<RankStream>),
@@ -87,6 +87,19 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.zero_kv_pages(pages),
+            // Multi-rank reclamation needs coordinated cross-rank zeroing,
+            // verified on real multi-GPU hardware; tracked as a follow-up.
+            Self::Parallel(_) | Self::Threaded(_) => Err(crate::Error::execution(
+                ExecutionError::State,
+                "reclaimed KV page zeroing is not implemented for multi-rank execution",
+            )),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -99,6 +112,19 @@ impl RankExecutorInner {
 pub(crate) struct RankExecutor {
     inner: RankExecutorInner,
     leases: PeerGraphLeases,
+    /// A rejected or failed page reclamation must not report a clean drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    zero_error: Option<Failure>,
+}
+
+fn apply_zero_error(shutdown: &mut Shutdown, error: Option<Failure>) {
+    if let Some(error) = error {
+        // Reclaimed pages were never zeroed, so the rank group did not drain cleanly.
+        shutdown.drained = false;
+        shutdown
+            .error
+            .get_or_insert_with(|| ExecutionError::State(error).into());
+    }
 }
 
 fn merge_peer_copy_graphs(manifest: &ExecutionManifest, peers: Option<&RankPeers>) -> Vec<bool> {
@@ -141,6 +167,7 @@ impl RankExecutor {
         Ok(Self {
             inner,
             leases: PeerGraphLeases::new(copy_gate, peer_copy_graphs),
+            zero_error: None,
         })
     }
 
@@ -188,9 +215,21 @@ impl RankExecutor {
         self.inner.next_fence()
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        let zeroed = self.inner.zero_kv_pages(pages);
+        if let Err(error) = &zeroed {
+            self.zero_error = Some(Failure::caused_by(error.to_string(), error.clone()));
+        }
+        zeroed
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
-        let shutdown = self.inner.close();
+        let mut shutdown = self.inner.close();
         self.leases.clear();
+        // Keep the failure sticky: inner close() caches its Shutdown, so a repeated
+        // close must not turn an earlier rejected reclamation into a clean drain.
+        apply_zero_error(&mut shutdown, self.zero_error.clone());
         shutdown
     }
 }
@@ -210,6 +249,51 @@ mod tests {
 
         let merged = merge_peer_copy_graphs(&root, Some(&peers));
         assert_eq!(merged, vec![true, true, true]);
+    }
+
+    #[test]
+    fn zeroing_failure_forces_unclean_shutdown_without_masking_inner_error() {
+        let mut clean = Shutdown {
+            drained: true,
+            error: None,
+        };
+        apply_zero_error(&mut clean, None);
+        assert!(clean.drained);
+        assert!(clean.error.is_none());
+
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: None,
+        };
+        apply_zero_error(
+            &mut shutdown,
+            Some(Failure::new("reclaimed KV pages were not zeroed")),
+        );
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .unwrap()
+                .to_string()
+                .contains("reclaimed KV pages were not zeroed")
+        );
+
+        let mut shutdown = Shutdown {
+            drained: true,
+            error: Some(ExecutionError::State(Failure::new("inner drain failure")).into()),
+        };
+        apply_zero_error(
+            &mut shutdown,
+            Some(Failure::new("reclaimed KV pages were not zeroed")),
+        );
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .unwrap()
+                .to_string()
+                .contains("inner drain failure")
+        );
     }
 
     #[test]

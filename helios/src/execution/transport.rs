@@ -570,6 +570,7 @@ impl InputCopyBatches {
 struct Resources {
     model: Stream,
     copy: Stream,
+    zero: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
@@ -622,6 +623,7 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        let zero = Stream::open(manifest.context, manifest.device)?;
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
@@ -718,6 +720,7 @@ impl GraphExecutor {
             resources: Some(Resources {
                 model,
                 copy,
+                zero,
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
@@ -1351,6 +1354,56 @@ impl GraphExecutor {
         }))
     }
 
+    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<bool> {
+        if pages.is_empty() {
+            return Ok(false);
+        }
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let Some(cache) = self.manifest.cache.as_ref() else {
+            return Ok(false);
+        };
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let runs = match coalesce_page_runs(pages, cache.page_capacity) {
+            Ok(runs) => runs,
+            Err(error) => {
+                // Match submit/poll: a failed zeroing must not leave the executor
+                // usable, or close() reports a clean Shutdown and drops the cause.
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        };
+        if let Err(error) = enqueue_zero_cache_pages(cache, &resources.zero, &runs) {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(!cache.planes.is_empty())
+    }
+
+    pub(super) fn sync_zero_kv_pages(&self) -> Result<()> {
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        resources.zero.with_context(|| resources.zero.synchronize())
+    }
+
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if self.enqueue_zero_kv_pages(pages)? {
+            if let Err(error) = self.sync_zero_kv_pages() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1361,6 +1414,7 @@ impl GraphExecutor {
         }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
+        let zero = resources.zero.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
@@ -1373,10 +1427,12 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained =
+            compute.is_ok() && copy.is_ok() && zero.is_ok() && engram.is_ok() && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
+            .or(zero.err())
             .or(engram.err())
             .or(worker.err())
             .or(self.poison.take());
@@ -1395,6 +1451,74 @@ impl Drop for GraphExecutor {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub(super) fn coalesce_page_runs(pages: &[u32], capacity: u64) -> Result<Vec<(u64, u64)>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for page in sorted {
+        let page = u64::from(page);
+        if page >= capacity {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("reclaimed KV page {page} exceeds cache page capacity {capacity}"),
+            ));
+        }
+        if let Some((start, count)) = runs.last_mut()
+            && *start + *count == page
+        {
+            *count += 1;
+        } else {
+            runs.push((page, 1));
+        }
+    }
+    Ok(runs)
+}
+
+pub(super) fn enqueue_zero_cache_pages(
+    cache: &flare_selene::CacheGeometry,
+    stream: &Stream,
+    runs: &[(u64, u64)],
+) -> Result<()> {
+    if runs.is_empty() || cache.planes.is_empty() {
+        return Ok(());
+    }
+    stream.with_context(|| {
+        for plane in &cache.planes {
+            if plane.unit_bytes == 0 {
+                continue;
+            }
+            for &(start, count) in runs {
+                let offset = start.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address offset overflow")
+                })?;
+                let dst = plane.address.checked_add(offset).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address overflow")
+                })?;
+                let total_bytes = count.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page zero byte length overflow")
+                })?;
+                let nbytes = usize::try_from(total_bytes).map_err(|_| {
+                    Error::execution(
+                        ExecutionError::State,
+                        "KV page zero byte length exceeds usize",
+                    )
+                })?;
+                // SAFETY: `start + count <= cache.page_capacity`, all reclaimed pages were retired
+                // past their last GPU fence before `release_snapshot` freed them, and no new kernel
+                // or host restore has been submitted against them yet.
+                unsafe {
+                    stream.memset_d8_async(dst, 0, nbytes)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2049,5 +2173,128 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn coalesce_page_runs_sorts_dedups_merges_and_bounds_checks() {
+        assert_eq!(
+            coalesce_page_runs(&[], 16).unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            coalesce_page_runs(&[5, 2, 3, 2, 7, 4, 8], 16).unwrap(),
+            vec![(2, 4), (7, 2)]
+        );
+        assert_eq!(
+            coalesce_page_runs(&[0, 15], 16).unwrap(),
+            vec![(0, 1), (15, 1)]
+        );
+        assert!(coalesce_page_runs(&[0, 16], 16).is_err());
+    }
+
+}
+
+#[cfg(all(test, feature = "runtime-core"))]
+mod zero_page_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn enqueue_zero_cache_pages_zeroes_reclaimed_pages_across_planes() {
+        // Exercises the path the CPU tests never reach: the async memset issued on
+        // the dedicated zero stream. Page 0 is "reclaimed" (0x7F fill, an FP8
+        // E4M3 NaN payload); page 1 must stay byte-identical.
+        use crate::runtime_core::driver::Driver;
+        const UNIT: usize = 4096;
+        const PAGES: u64 = 2;
+        let bytes = UNIT * PAGES as usize;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut addresses = [0u64; 2];
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            for address in addresses.iter_mut() {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(address, bytes))
+                    .unwrap();
+            }
+        }
+        let poison = vec![0x7Fu8; bytes];
+        for address in addresses {
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(address, poison.as_ptr().cast(), bytes),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let plane = |name: &str, address: u64| flare_selene::Plane {
+            name: name.to_owned(),
+            address,
+            unit_bytes: UNIT as u64,
+        };
+        let cache = flare_selene::CacheGeometry {
+            page_tokens: 1,
+            page_capacity: PAGES,
+            row_capacity: 1,
+            row: plane("row", addresses[0]),
+            planes: vec![plane("k", addresses[0]), plane("v", addresses[1])],
+            snapshot_pages: Vec::new(),
+            codec_fields: Vec::new(),
+            placement: flare_selene::offload::KvCompression::Off,
+        };
+
+        // Scope the stream: Stream::drop destroys it against its context, so it must
+        // go before cuMemFree_v2 / cuCtxDestroy_v2 (confidence_tests does the same).
+        {
+            let stream = Stream::open(context as usize, 0).unwrap();
+            let runs = coalesce_page_runs(&[0], cache.page_capacity).unwrap();
+            enqueue_zero_cache_pages(&cache, &stream, &runs).unwrap();
+            stream.synchronize().unwrap();
+        }
+
+        for (index, address) in addresses.iter().enumerate() {
+            let mut host = vec![0u8; bytes];
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(host.as_mut_ptr().cast(), *address, bytes),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                host[..UNIT].iter().all(|byte| *byte == 0),
+                "plane {index} page 0 must be zeroed after enqueue_zero_cache_pages"
+            );
+            assert!(
+                host[UNIT..].iter().all(|byte| *byte == 0x7F),
+                "plane {index} page 1 must stay byte-identical"
+            );
+        }
+        for address in addresses {
+            unsafe {
+                driver.check("cuMemFree_v2", (driver.free)(address)).unwrap();
+            }
+        }
+        unsafe {
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
     }
 }
