@@ -141,3 +141,92 @@ def test_capture_drains_after_prepare_and_sync_before_capture(monkeypatch):
         device='cuda:0', stream=stream, pool=None,
         warmup_storage=SimpleNamespace(transient=nullcontext, retain_transient_backing=retention))
     assert events[:5] == ['begin', 'prepare_many', 'sync', 'finish', 'prepare_capture']
+
+
+def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch):
+    events = []
+
+    @contextmanager
+    def retention():
+        events.append('retain_begin')
+        yield
+        events.append('retain_finish')
+
+    def forward(label):
+        def _run():
+            events.append(f'run:{label}')
+        return _run
+
+    stream = SimpleNamespace(wait_stream=lambda value: None,
+                             synchronize=lambda: events.append('sync'))
+    monkeypatch.setattr(capture.torch.cuda, 'current_stream', lambda device: stream)
+    monkeypatch.setattr(capture, '_warmup_stream', lambda device: stream)
+    monkeypatch.setattr(capture, '_seed_warmup_workspaces', lambda stream, device: None)
+    monkeypatch.setattr(capture, '_seed_auxiliary_workspaces', lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, '_seed_library_device_caches', lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, '_track_capture_min_compute_sms', lambda: nullcontext({}))
+    monkeypatch.setattr(capture.torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, 'synchronize', lambda device: None)
+    monkeypatch.setattr(capture.torch.cuda, 'CUDAGraph', lambda: 'graph')
+
+    @contextmanager
+    def record_graph(*args, **kwargs):
+        events.append('capture_begin')
+        yield
+        events.append('capture_end')
+
+    monkeypatch.setattr(capture.torch.cuda, 'graph', record_graph)
+    capture.capture_forwards(
+        {'decode1': forward('decode1'), 'spec1x6': forward('spec1x6')},
+        {'decode1': SimpleNamespace(kind='decode'), 'spec1x6': SimpleNamespace(kind='speculative')},
+        session=SimpleNamespace(capture=nullcontext),
+        device='cuda:0', stream=stream, pool=None,
+        warmup_storage=SimpleNamespace(transient=nullcontext, retain_transient_backing=retention),
+        compile_decoder=False,
+    )
+    # Retention spans all uncompiled warmups and finishes before the first graph capture.
+    assert events.index('retain_begin') < events.index('run:decode1') < events.index('run:spec1x6')
+    assert events.index('run:spec1x6') < events.index('retain_finish') < events.index('capture_begin')
+
+
+def test_seed_library_device_caches_clears_and_seeds_once(monkeypatch):
+    import sys
+    import types
+
+    calls = []
+
+    def _make_cached(name):
+        def fn(*args):
+            calls.append((name, args))
+            return args
+        fn.cache_clear = lambda: calls.append((f'{name}.clear', ()))
+        return fn
+
+    fake_contiguous = types.SimpleNamespace(_dummy_contiguous_k_tma_desc_ptrs=_make_cached('contig'))
+    fake_kernel = types.SimpleNamespace(
+        _dummy_paged_index_k_tma_desc_ptrs=_make_cached('paged'),
+        _cached_int32_scalar=_make_cached('scalar'),
+    )
+    fake_impl = types.SimpleNamespace(_cached_width_cap_tensor=_make_cached('cap'))
+    fake_pkg = types.ModuleType('b12x.attention.dsa_indexer')
+    fake_pkg.contiguous_kernel = fake_contiguous
+    fake_pkg.kernel = fake_kernel
+    fake_pkg._impl = fake_impl
+    monkeypatch.setitem(sys.modules, 'b12x', types.ModuleType('b12x'))
+    monkeypatch.setitem(sys.modules, 'b12x.attention', types.ModuleType('b12x.attention'))
+    monkeypatch.setitem(sys.modules, 'b12x.attention.dsa_indexer', fake_pkg)
+    monkeypatch.setattr(capture.torch.cuda, 'device', lambda dev: nullcontext())
+    monkeypatch.setattr(capture.torch.cuda, 'current_device', lambda: 0)
+
+    storage = SimpleNamespace(pool=object())
+    capture._seed_library_device_caches('cuda:0', warmup_storage=storage)
+    assert storage._seeded_library_caches is True
+    first_count = len(calls)
+    assert ('contig.clear', ()) in calls and ('contig', (0,)) in calls
+    assert ('paged.clear', ()) in calls and ('paged', (0,)) in calls
+    assert ('scalar', (0, 0)) in calls and ('scalar', (1, 0)) in calls
+    assert ('cap', (512, 'cuda', 0)) in calls and ('cap', (2048, 'cuda', 0)) in calls
+
+    # Second call with the same storage is a no-op.
+    capture._seed_library_device_caches('cuda:0', warmup_storage=storage)
+    assert len(calls) == first_count

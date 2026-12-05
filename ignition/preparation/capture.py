@@ -107,6 +107,56 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
     aux.synchronize()
 
 
+def _seed_library_device_caches(device, *, warmup_storage):
+    """Place lru-cached b12x device constants in persistent exported storage.
+
+    b12x's sparse indexer caches tiny constant GPU tensors via
+    ``functools.lru_cache`` on first invocation. If first invoked inside
+    ``CoreStorage.transient()`` during kernel tuning or graph warmups, those
+    cached tensors reside in a transient pool that is unmapped on exit, causing
+    illegal memory accesses on later warmups or unbacked pointers in exported
+    graphs. Clearing and seeding them once inside ``warmup_storage.pool`` keeps
+    them mapped with their initialized values through warmup, capture, and
+    native replay.
+    """
+    if (
+        warmup_storage is None
+        or getattr(warmup_storage, "pool", None) is None
+        or getattr(warmup_storage, "_seeded_library_caches", False)
+        or torch.device(device).type != "cuda"
+    ):
+        return
+    try:
+        from b12x.attention.dsa_indexer import _impl as indexer_impl
+        from b12x.attention.dsa_indexer import contiguous_kernel, kernel
+    except ImportError:
+        return
+    with torch.cuda.device(device):
+        index = torch.cuda.current_device()
+    # CoreStorage.__enter__ keeps warmup_storage.pool active outside transient(),
+    # so allocations here land directly in persistent exported storage.
+    with torch.cuda.device(index):
+        for fn in (
+            getattr(contiguous_kernel, "_dummy_contiguous_k_tma_desc_ptrs", None),
+            getattr(kernel, "_dummy_paged_index_k_tma_desc_ptrs", None),
+            getattr(kernel, "_cached_int32_scalar", None),
+            getattr(indexer_impl, "_cached_width_cap_tensor", None),
+        ):
+            if fn is not None and hasattr(fn, "cache_clear"):
+                fn.cache_clear()
+        if hasattr(contiguous_kernel, "_dummy_contiguous_k_tma_desc_ptrs"):
+            contiguous_kernel._dummy_contiguous_k_tma_desc_ptrs(index)
+        if hasattr(kernel, "_dummy_paged_index_k_tma_desc_ptrs"):
+            kernel._dummy_paged_index_k_tma_desc_ptrs(index)
+        if hasattr(kernel, "_cached_int32_scalar"):
+            kernel._cached_int32_scalar(0, index)
+            kernel._cached_int32_scalar(1, index)
+        if hasattr(indexer_impl, "_cached_width_cap_tensor"):
+            for width in (512, 2048):
+                indexer_impl._cached_width_cap_tensor(width, "cuda", index)
+    warmup_storage._seeded_library_caches = True
+
+
 def _track_capture_min_compute_sms():
     from b12x._lib.utils.device import track_capture_min_compute_sms
 
@@ -161,6 +211,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
         # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
     _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+    _seed_library_device_caches(device, warmup_storage=warmup_storage)
     with ExitStack() as capture_scope:
         if compile_decoder:
             cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
@@ -200,7 +251,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             release_unused()
         elif materialize is not None:
             materialize()
-        with phase(progress, "Warm serving graphs", total=len(names)) as stage:
+        retain = getattr(warmup_storage, "retain_transient_backing", None)
+        warm_retention = (
+            nullcontext()
+            if retain is None or getattr(warmup_storage, "_retention_scope", False)
+            else retain()
+        )
+        with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
             for name in names:
                 function = functions[name]
                 if coordinator is not None:
