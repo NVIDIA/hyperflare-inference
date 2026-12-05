@@ -1246,6 +1246,34 @@ impl CompositeStore {
         self.thinning.extend(queued);
     }
 
+    /// Slots removed from `memory.shortfall()` if `thin_rows_for` drops `key`'s
+    /// row now. Clean durable rows are already counted in
+    /// `reclaimable_clean_slots()`, so dropping them moves slots from clean to
+    /// free without changing `shortfall`.
+    fn thinnable_non_durable_row_slots(&self, key: &PrefixKey) -> usize {
+        if self.parked.get(key).is_some_and(|p| p.writing) {
+            return 0;
+        }
+        let Some(memory) = self.memory.index().node(key) else {
+            return 0;
+        };
+        if !memory.ready || !memory.row || memory.pinned() || memory.location.durable {
+            return 0;
+        }
+        let Some(disk) = self.disk.index().node(key) else {
+            return 0;
+        };
+        if disk.location.header.capture_role() != crate::CaptureRole::Endpoint
+            || !self.disk.index().row_redundant(key, false)
+            || !self.disk.index().has_row_below(key, |n| {
+                n.row && (n.ready || self.resident(&n.key, n.tail_pages, true))
+            })
+        {
+            return 0;
+        }
+        memory.location.row.as_ref().map_or(0, Vec::len)
+    }
+
     /// The disk write of a record whose memory copy is resident has finished.
     /// Returns whether waiters should reconsider: `false` only when the job id
     /// does not match an active write or filesystem pressure (`ENOSPC`)
@@ -1257,6 +1285,7 @@ impl CompositeStore {
         self.jobs.remove(&id);
         let Some(outbound) = self.outbound.remove(&key) else {
             self.parked.remove(&key);
+            self.suppressed_fork_votes.remove(&key);
             return true;
         };
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
@@ -2101,24 +2130,13 @@ impl HostStore for CompositeStore {
         if short == 0 {
             return true;
         }
-        let row_slots = self.memory.layout().row_slots();
-        if row_slots > 0 && !self.thinning.is_empty() {
-            let need_rows = short.div_ceil(row_slots);
-            let thinnable_rows = self
-                .thinning
-                .iter()
-                .filter(|key| {
-                    !self.parked.get(key).is_some_and(|p| p.writing)
-                        && self
-                            .memory
-                            .index()
-                            .node(key)
-                            .is_some_and(|n| n.ready && n.row && !n.pinned())
-                })
-                .take(need_rows)
-                .count();
-            if thinnable_rows >= need_rows {
-                return true;
+        if !self.thinning.is_empty() {
+            let mut thinnable_slots = 0usize;
+            for key in &self.thinning {
+                thinnable_slots += self.thinnable_non_durable_row_slots(key);
+                if thinnable_slots >= short {
+                    return true;
+                }
             }
         }
         if !self.has_spillable_slots(short) {
@@ -2262,6 +2280,7 @@ impl HostStore for CompositeStore {
                 }
                 self.disk.index_mut().unpin(&key)?;
                 self.disk.expire(key)?;
+                self.stats.progress += 1;
             } else if self.dram_only.contains(&key) {
                 if self.disk.expire_uncharged(&key)? {
                     self.dram_only.remove(&key);
@@ -9598,6 +9617,268 @@ mod tests {
         // Once the parked spills commit, large becomes eligible again (no lost wakeup).
         poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
         assert!(store.can_retry_slabs(&large));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_ignores_clean_durable_rows_in_thinning() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-durable-thinning")
+        else {
+            return;
+        };
+        let mut store = composite(&directory, MAX_SPILLS + 6, MAX_SPILLS + 5, 1 << 30);
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let row_slots = store.memory.layout().row_slots();
+        assert!(row_slots > 0);
+
+        // Build a durable grandparent -> parent -> child chain where `parent` is
+        // an eligible redundant endpoint row queued in `self.thinning`.
+        let mut chain_history = PrefixHistory::new(IDENTITY);
+        let chain_tokens: Vec<u32> = (0..(3 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(501))
+            .collect();
+        chain_history.append(&chain_tokens, &[]).unwrap();
+
+        let grandparent = checkpoint(
+            &mut ids,
+            &chain_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(501),
+        );
+        let (_, gp_bytes) = copy_landed(&mut store, &grandparent, None, 501);
+        store.memory.mark_volatile(&grandparent.key);
+        store.memory_stored(grandparent.id, grandparent.key, Ok(gp_bytes), &mut events);
+        store.spill(grandparent.key).expect("spill grandparent");
+        poll_until(&mut store, &mut events, |s| s.jobs.is_empty());
+
+        let parent = checkpoint(
+            &mut ids,
+            &chain_history,
+            2 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+            pages(0..2),
+            1,
+            StateSlotId(502),
+        );
+        let (_, parent_bytes) = copy_landed(&mut store, &parent, Some(grandparent.key), 502);
+        store.memory.mark_volatile(&parent.key);
+        store.memory_stored(parent.id, parent.key, Ok(parent_bytes), &mut events);
+        store.spill(parent.key).expect("spill parent");
+        poll_until(&mut store, &mut events, |s| s.jobs.is_empty());
+
+        // Pin parent while child lands so `thin_rows` keeps parent in `self.thinning`.
+        store.memory.pin_record(&parent.key).unwrap();
+        let child = checkpoint(
+            &mut ids,
+            &chain_history,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(503),
+        );
+        let (_, child_bytes) = copy_landed(&mut store, &child, Some(parent.key), 503);
+        store.memory.mark_volatile(&child.key);
+        store.memory_stored(child.id, child.key, Ok(child_bytes), &mut events);
+        store.spill(child.key).expect("spill child");
+        poll_until(&mut store, &mut events, |s| s.jobs.is_empty());
+        store.memory.unpin_record(&parent.key).unwrap();
+        store.thinning.insert(parent.key);
+        assert!(
+            store
+                .memory
+                .index()
+                .node(&parent.key)
+                .is_some_and(|n| n.ready && n.row && n.location.durable && !n.pinned())
+        );
+
+        // Saturate MAX_SPILLS with volatile parked roots.
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        for salt in 1..=MAX_SPILLS as u32 + 2 {
+            let _ = parked_root(&mut store, &mut ids, salt, PAGE_TOKENS);
+        }
+        store.spill_parked((MAX_SPILLS + 2) * one_root_slots);
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+
+        // Pick a candidate whose shortfall is 1..=row_slots while fitting in DRAM.
+        let max_slots = store.memory.pool().slot_count();
+        let candidate_pages = (1..max_slots)
+            .find(|&p| {
+                let needed = store.memory.layout().record_slots(p, true);
+                store.memory.fits(needed)
+                    && matches!(store.memory.shortfall(needed), s if s > 0 && s <= row_slots)
+            })
+            .expect("candidate with 1 <= short <= row_slots");
+
+        let mut cand_history = PrefixHistory::new(IDENTITY);
+        let cand_tokens: Vec<u32> = (0..(candidate_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(601))
+            .collect();
+        cand_history.append(&cand_tokens, &[]).unwrap();
+        let candidate = checkpoint(
+            &mut ids,
+            &cand_history,
+            candidate_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..candidate_pages as u32),
+            candidate_pages,
+            StateSlotId(601),
+        );
+
+        // Clean durable parent row is already counted in `reclaimable_clean_slots()`;
+        // thinning it frees 0 net slots, so `can_retry_slabs` must return `false`.
+        assert_eq!(store.thinnable_non_durable_row_slots(&parent.key), 0);
+        assert!(!store.can_retry_slabs(&candidate));
+        assert_eq!(
+            store.store(&candidate).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+
+        poll_until(&mut store, &mut events, |s| s.jobs.is_empty());
+        assert!(store.can_retry_slabs(&candidate));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_counts_actual_non_durable_thinning_row_slots() {
+        let Some(directory) = test_directory("composite", "can-retry-slabs-volatile-thinning")
+        else {
+            return;
+        };
+        let mut store = composite(&directory, MAX_SPILLS + 6, MAX_SPILLS + 5, 1 << 30);
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+
+        // Saturate MAX_SPILLS first with volatile parked roots.
+        let one_root_slots = store.memory.layout().record_slots(1, true);
+        for salt in 1..=MAX_SPILLS as u32 {
+            let _ = parked_root(&mut store, &mut ids, salt, PAGE_TOKENS);
+        }
+        store.spill_parked(MAX_SPILLS * one_root_slots);
+        assert_eq!(store.writing_spills().0, MAX_SPILLS);
+
+        // Build a non-writing parked grandparent -> parent -> child chain so
+        // `parent` is a non-durable, redundant endpoint row in `self.thinning`.
+        let mut chain_history = PrefixHistory::new(IDENTITY);
+        let chain_tokens: Vec<u32> = (0..(3 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(701))
+            .collect();
+        chain_history.append(&chain_tokens, &[]).unwrap();
+
+        let grandparent = checkpoint(
+            &mut ids,
+            &chain_history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(701),
+        );
+        let (_, gp_bytes) = copy_landed(&mut store, &grandparent, None, 701);
+        store.memory.mark_volatile(&grandparent.key);
+        store.memory_stored(grandparent.id, grandparent.key, Ok(gp_bytes), &mut events);
+
+        let parent = checkpoint(
+            &mut ids,
+            &chain_history,
+            2 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+            pages(0..2),
+            1,
+            StateSlotId(702),
+        );
+        // Mirror `CompositeStore::store()`'s parent pin released by `memory_stored`.
+        store.disk.index_mut().pin(&grandparent.key).unwrap();
+        let (_, parent_bytes) = copy_landed(&mut store, &parent, Some(grandparent.key), 702);
+        store.memory.mark_volatile(&parent.key);
+        store.memory_stored(parent.id, parent.key, Ok(parent_bytes), &mut events);
+        store.memory.pin_record(&parent.key).unwrap();
+
+        let child = checkpoint(
+            &mut ids,
+            &chain_history,
+            3 * PAGE_TOKENS,
+            Some(2 * PAGE_TOKENS),
+            pages(0..3),
+            1,
+            StateSlotId(703),
+        );
+        store.disk.index_mut().pin(&parent.key).unwrap();
+        let (_, child_bytes) = copy_landed(&mut store, &child, Some(parent.key), 703);
+        store.memory.mark_volatile(&child.key);
+        store.memory_stored(child.id, child.key, Ok(child_bytes), &mut events);
+        store.memory.unpin_record(&parent.key).unwrap();
+        assert!(store.thinning.contains(&parent.key));
+        assert!(!store.parked[&parent.key].writing);
+
+        let actual_row_slots = store
+            .memory
+            .index()
+            .node(&parent.key)
+            .and_then(|n| n.location.row.as_ref())
+            .map_or(0, Vec::len);
+        assert!(actual_row_slots > 0);
+        assert_eq!(
+            store.thinnable_non_durable_row_slots(&parent.key),
+            actual_row_slots
+        );
+        // Root `grandparent` is not `row_redundant`, so it must contribute 0 slots.
+        assert_eq!(store.thinnable_non_durable_row_slots(&grandparent.key), 0);
+
+        // Find a candidate with `short == actual_row_slots` (fits via thinning)
+        // and one with `short > actual_row_slots` (exceeds thinning capacity).
+        let max_slots = store.memory.pool().slot_count();
+        let fit_pages = (1..max_slots)
+            .find(|&p| {
+                let needed = store.memory.layout().record_slots(p, true);
+                store.memory.fits(needed) && store.memory.shortfall(needed) == actual_row_slots
+            })
+            .expect("candidate with short == actual_row_slots");
+        let over_pages = fit_pages + 1;
+        let over_needed = store.memory.layout().record_slots(over_pages, true);
+        assert!(store.memory.fits(over_needed));
+        assert!(store.memory.shortfall(over_needed) > actual_row_slots);
+
+        let make_cand = |ids: &mut Ids, n_pages: usize, salt: u32| {
+            let mut h = PrefixHistory::new(IDENTITY);
+            let toks: Vec<u32> = (0..(n_pages as u64 * PAGE_TOKENS) as u32)
+                .map(|t| t.wrapping_mul(2654435761).wrapping_add(salt))
+                .collect();
+            h.append(&toks, &[]).unwrap();
+            checkpoint(
+                ids,
+                &h,
+                n_pages as u64 * PAGE_TOKENS,
+                None,
+                pages(0..n_pages as u32),
+                n_pages,
+                StateSlotId(salt),
+            )
+        };
+        let over = make_cand(&mut ids, over_pages, 711);
+        let fit = make_cand(&mut ids, fit_pages, 712);
+
+        assert!(!store.can_retry_slabs(&over));
+        assert!(store.can_retry_slabs(&fit));
+        assert_eq!(store.store(&fit).unwrap(), StoreOutcome::Queued);
+        assert!(
+            store
+                .memory
+                .index()
+                .node(&parent.key)
+                .is_some_and(|n| !n.row),
+            "thinning should have dropped the non-durable parent's row"
+        );
+
+        poll_until(&mut store, &mut events, |s| s.jobs.is_empty());
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
