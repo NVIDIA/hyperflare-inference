@@ -2,7 +2,8 @@
 
 Every commit requires review of its staged diff and final commit message against
 the principles below.
-They summarize [the core design](core-design.md) and [repository guidance](../AGENTS.md).
+They summarize [the core principles](core-principles.md),
+[the core design](core-design.md), and [repository guidance](../AGENTS.md).
 Consult those specifications for details relevant to the change.
 
 Helios's shared runtime policy and separation from model computation are
@@ -13,7 +14,14 @@ before committing; a design acknowledgment cannot authorize them.
 
 ## Principles
 
-1. **Keep Helios as simple as possible.** Model-specific execution behavior,
+1. **Keep Helios as simple as possible.** Extend Helios only with minimal,
+   domain-agnostic hardware, operating-system, or lifecycle primitives that
+   captured graphs cannot perform themselves, treating internal protocols and
+   payloads as opaque ([core principles](core-principles.md#1-extend-helios-only-with-minimal-domain-agnostic-primitives)).
+   Even cross-model domain subsystems—such as weight offloading, routing
+   prediction, or kernel tuning protocols—belong in Ignition, recipes, and
+   captured programs whenever captured graphs over explicit storage can
+   implement them. Model-specific execution behavior,
    composition, state-update computation, and optimization belong in Ignition and
    its captured programs. Limit native specialization to concrete cache storage
    requirements and graph cache bindings. Express differences through cache

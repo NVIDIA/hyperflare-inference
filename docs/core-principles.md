@@ -1,0 +1,191 @@
+# Flare and Helios core principles
+
+Flare separates offline model preparation (`ignition/` and external recipe
+repositories such as `local-inference-lab/hyperflare-recipes`) from native
+CUDA-graph serving (`helios/`). This document specifies the foundational
+architectural principles that govern where functionality belongs across that
+boundary and how Helios may be extended.
+
+Detailed runtime specifications live in [the core design](core-design.md),
+[the prepared model contract](../helios/model-contract.md), and
+[the execution manifest](../helios/manifest.md). Commit-time enforcement lives
+in [the commit design review](design-review.md).
+
+## 1. Extend Helios only with minimal, domain-agnostic primitives
+
+Helios is a minimal execution host for prepared CUDA graphs, not a model or
+algorithm framework. When a capability requires runtime support, factor out only
+the smallest irreducible operating-system, CUDA driver, memory-ownership,
+scheduling, or lifecycle primitive that a captured graph cannot perform for
+itself. Everything else—domain algorithms, internal memory layouts, GPU-side
+synchronization protocols, eviction or routing heuristics, quantization
+encodings, and model computation—belongs in Ignition, model recipes, and
+captured programs.
+
+Applicability across multiple models does not place a subsystem in Helios.
+Cross-model capabilities such as dynamic Mixture-of-Experts (MoE) weight
+tiering, startup kernel selection, or model-internal prefetching remain outside
+Helios whenever captured graphs over explicit storage can implement them.
+
+Helios validates structural safety on every primitive (alignment, allocation
+bounds, resource lifetimes, stream drains, and exit status) while treating the
+primitive's internal data, buffer semantics, and GPU-side protocols as opaque.
+
+### The extension test
+
+Before adding any Protobuf field, graph contract, or mechanism to Helios, answer
+four questions in order:
+
+1. **Can captured CUDA graphs over explicit device or mapped-host storage
+   implement this without Helios involvement?** If yes, keep it entirely in
+   Ignition and recipes.
+2. **What is the smallest hardware, operating-system, or lifecycle primitive
+   the captured graph cannot execute itself?** Isolate only that primitive
+   (such as streaming multiprocessor (SM) partitioning, one-shot pre-serving
+   execution, bounded shutdown drain before host unmapping, host-to-device
+   parameter packing, or CUDA virtual memory management (VMM) cache backing).
+3. **Does the proposed Helios contract name domain concepts or encode domain
+   policy?** If it refers to experts, layers, quantization formats, model
+   families, tuning protocols, or fixed batch-capacity lists, reduce it to
+   structural geometry, opaque buffers or handles, and generic lifecycle states.
+4. **Can Helios support this contract permanently under model core
+   compatibility?** Every wire field and native mechanism becomes a permanent
+   loading obligation across engine upgrades. Keeping domain logic inside
+   exported cubins and graphs lets recipes evolve independently without
+   accumulating obsolete runtime paths in Helios.
+
+### Reference primitives in Helios
+
+The following runtime contracts illustrate this boundary:
+
+- **Persistent worker graphs in CUDA Green Contexts**
+  (`Execution.persistent_workers` in
+  [runtime_core.proto](../helios/proto/runtime_core.proto) and
+  [manifest.md](../helios/manifest.md#persistent-worker-graphs)): Helios owns
+  hardware SM partitioning (`cuDevSmResourceSplit` with structured compute
+  backfill and co-scheduled cluster alignment), cooperative grid clamping,
+  launch ordering after startup tuning, a mapped-host stop flag with bounded
+  stream drain before host memory unmapping, and lock-free atomic reads of an
+  opaque `u64` counter array. Recipes build complete GPU-resident background
+  services—such as dynamic device-HBM and host-NUMA expert tiering with
+  lock-free epoch reclamation, routing prediction, asynchronous 1D Tensor Memory
+  Accelerator (TMA) transfers, scale expansion, and prefill staging—entirely
+  inside captured worker and compute graphs.
+- **Startup tuning graphs** (`Execution.tuning_graphs` and
+  `GraphContract.tuned_bindings` in
+  [manifest.md](../helios/manifest.md#startup-tuning-bindings)): Helios executes
+  referenced producer graphs once after rank transports are ready, checks a
+  single `int32` zero status word, and retains output storage through drain.
+  Candidate measurement and kernel-selection protocols remain opaque inside the
+  captured producer graph.
+- **Per-request core parameters** (`ModelContract.core_parameters` and
+  `ValueSource::CORE_PARAMETER` in
+  [model-contract.md](../helios/model-contract.md#host-values-and-graph-state)):
+  Helios validates declared names, applies defaults and inclusive ranges, binds
+  canonical FP32 bits into prefix-history identity, and packs request rows into
+  declared buffers without interpreting how captured graphs use those values.
+- **Storage-driven cache contracts** (`CacheContract`, `STATE_ROWS`, and
+  `KV_PAGES` in
+  [model-contract.md](../helios/model-contract.md#attention-histories-and-cache-policy)
+  and [prefix-cache-offload.md](prefix-cache-offload.md)): Helios and Selene
+  manage opaque page planes and continuation rows (allocation, prefix hashing,
+  pinning, eviction, preemption, offload transfer, and optional lossless
+  compression) while captured forward and maintenance graphs perform every state
+  update, recurrence step, and speculative rollback.
+- **Offloaded n-gram tables** (`Engram` in
+  [manifest.md](../helios/manifest.md#native-runtime-core)): Helios owns host
+  and disk I/O, bounded pinned staging, and readiness signaling into compact
+  GPU buffers; captured graphs own request generation and embedding consumption.
+
+## 2. Python prepares; Helios serves captured graphs
+
+Offline preparation in Python uses PyTorch, Transformers, Triton, and
+FlashInfer/b12x to load checkpoints, compose forwards, autotune operators,
+compile complete forwards, capture CUDA graphs, and export signed runtime
+cores.
+
+Native serving in Rust loads those cores without a Python interpreter or Python
+callbacks. Steady-state serving performs no eager fallback, no runtime kernel
+compilation, no graph recapture, and no GPU allocation. Requests outside
+prepared feature or capacity bounds fail admission explicitly with typed errors.
+
+## 3. Declarative contracts over runtime policy switches
+
+The decoded prepared contract (`PreparedContract`, parsed from Protobuf
+`ModelContract`) is validated data declaring buffer bindings, persistent-state
+views, dependencies, cache geometry, capacities, and independent frontend syntax
+enums. It is never a runtime policy extension point.
+
+- Admission, page reservation and growth, eviction, preemption, readmission,
+  offload, and graph selection are shared runtime mechanisms driven by declared
+  geometry, capacities, and measured GPU timings.
+- Per-model native traits, model-identity dispatch, `supports_*` or `can_*`
+  boolean allowlists, and hardcoded batch-capacity or graph-shape enumerations
+  in Helios are prohibited. Helios enumerates available graphs and batch
+  capacities directly from the loaded core manifest.
+- Introducing a captured-graph operation family or changing an existing
+  operation contract requires prior explicit approval from project owner Luke
+  Alonso (`lalonso@gmail.com`).
+
+## 4. Explicit state, storage lifetimes, and memory topology
+
+All model history required to continue, branch, preempt, restore, or roll back
+a request—KV and latent pages, partial tails, recurrent matrices, convolution
+and n-gram histories, saved hidden vectors, and speculative draft state—lives
+in declared storage and immutable content-addressed checkpoints.
+
+Asynchronous work preserves strict ownership: input frames, completion frames,
+mapped-host control and telemetry regions, cache pages, snapshot rows, and
+multi-rank collective buffers remain owned until every referencing GPU fence
+completes and streams drain. An unconfirmed drain retains GPU and driver
+resources until process exit rather than risking use-after-free.
+
+Physical memory is budgeted across loading, compilation, capture, and serving
+according to actual machine topology. On unified-memory systems where CPU and
+GPU share one DRAM pool (such as DGX Spark), host and device allocations count
+against one physical budget.
+
+## 5. Direct hardware and kernel coupling
+
+Flare targets NVIDIA SM103, SM120, and SM121 GPUs and FlashInfer/b12x directly.
+It introduces no interchangeable kernel backends, device portability layers, or
+general-purpose cluster schedulers. Keeping the hardware and execution stack
+narrow makes coordinated preparation, memory layout, and graph-replay contracts
+practical.
+
+## 6. Permanent model core compatibility
+
+Every engine version must load and serve cores supported by previous engine
+versions without re-export, re-signing, or changes to captured graphs.
+Execution ABI numbers are descriptive metadata, not loading gates; loading
+validates actual operations, buffers, capacities, dependencies, signatures, and
+resources. Protobuf changes use additive compatible defaults and reserve removed
+wire tags.
+
+This invariant directly reinforces Principle 1: minimizing Helios's contract
+surface is what keeps permanent backward compatibility sustainable as recipes
+and GPU algorithms advance.
+
+## 7. Explicit configuration and property-matched verification
+
+Behavior is configured through recipe declarations, configuration files, or CLI
+flags—never environment-variable feature switches or tuning overrides (outside
+the documented CUDA device-selection and preparation dependency-setup policies).
+
+Verification matches the property at risk: crate CPU unit and contract tests
+for observable behavior, the scheduling simulator in `scripts/scheduling_sim/`
+for policy and timing rules, TLA+ models with Rust trace conformance and Kani
+proofs in `verification/helios-lifecycle/` for lifecycle ordering and
+sequential safety invariants, mutation testing for guard sensitivity, and real
+single- or multi-GPU execution for CUDA ordering, collectives, and performance.
+
+## Architectural anti-patterns
+
+| Shortcut | Why it violates core principles | Compliant design |
+|---|---|---|
+| Add a model- or MoE-specific weight-offload subsystem to Helios | Pulls layers, experts, quantization layouts, and eviction heuristics into native code and permanent core compatibility debt | Expose a minimal hardware/lifecycle primitive (such as a green-context persistent worker) and implement movement, epoch reclamation, and prediction inside captured graphs |
+| Break open captured forward graphs at layer boundaries for host-driven transfers | Entangles host scheduling with model internals and breaks single-launch whole-forward replay | Keep transfers GPU-driven inside captured graphs or persistent workers, or declare explicit asynchronous readiness waits |
+| Add `supports_*` or `can_*` flags or model-name checks to `ModelContract` | Encodes per-model allowlists and splits shared runtime policy | Derive behavior from concrete storage views, value bindings, history regions, and capacities |
+| Hardcode expected batch-capacity or shape lists in Helios | Couples runtime scheduling to one preparation catalog | Enumerate and validate available shapes directly from the loaded core manifest |
+| Add a runtime fallback (eager execution, Python callback, or GPU allocation) | Violates bounded admission, latency predictability, and Python-free serving | Prepare required variants ahead of time and reject unsupported capacities at admission |
+| Add an environment-variable switch for an experimental behavior | Hides configuration from plans, reports, and reproducibility | Pass settings through recipe declarations, configuration files, or explicit CLI flags |

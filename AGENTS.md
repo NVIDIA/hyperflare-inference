@@ -29,6 +29,7 @@ the repository has no Cargo workspace.
 ## Required setup and commit review
 
 On entering a clone or worktree, and after pulling changes, re-read this file,
+[the core principles](docs/core-principles.md),
 [the design self-review](docs/design-review.md), and
 [the repository prose skill](.agents/skills/repo-prose/SKILL.md). Before committing,
 enable the repository's `.githooks/commit-msg` hook by following the
@@ -224,8 +225,8 @@ and hardware sections of the preparation guide.
 | Prepare, export, or serve an existing model | [Model preparation and serving](docs/model-preparation.md) and official recipes in [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes); [direct execution](docs/direct-execution.md) when reproducing faults with `--direct` |
 | Add or change a model recipe or reusable b12x component | Work in [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes), following [model development](docs/model-development.md), [preparation development](docs/preparation-development.md), and [core design](docs/core-design.md#2-model-preparation) |
 | Change tuning, compilation, memory planning, capture, or TP preparation | [Preparation development](docs/preparation-development.md) and [preparation resources](docs/model-preparation.md#preparation-resources) |
-| Change Helios runtime, scheduling, caches, transport, or frontend | [Prepared model contract](helios/model-contract.md), [execution manifest](helios/manifest.md), and the relevant [Helios runtime](helios/README.md) and [core design](docs/core-design.md#3-helios-runtime-and-graph-interface) sections |
-| Change Protobuf metadata or core loading/export | [Runtime core design](docs/runtime-core-design.md), [prepared model contract](helios/model-contract.md), and [core compatibility](#model-core-compatibility) |
+| Change Helios runtime, scheduling, caches, transport, or frontend | [Core principles](docs/core-principles.md), [prepared model contract](helios/model-contract.md), [execution manifest](helios/manifest.md), and the relevant [Helios runtime](helios/README.md) and [core design](docs/core-design.md#3-helios-runtime-and-graph-interface) sections |
+| Change Protobuf metadata or core loading/export | [Core principles](docs/core-principles.md), [runtime core design](docs/runtime-core-design.md), [prepared model contract](helios/model-contract.md), and [core compatibility](#model-core-compatibility) |
 | Diagnose or optimize performance | [GPU performance work](docs/performance-work.md), plus model or preparation development guidance for affected code |
 | Change CLI, API, or configuration behavior | [CLI design](docs/cli-design.md) and the relevant [API](docs/api.md) sections |
 | Change graph selection, scheduling policy, or timing estimates | [Prepared-graph scheduling](docs/scheduling-runtime-design.md) and [scheduling utility](docs/scheduling-utility.md); [scheduling theory](docs/scheduling-theory.md) and [the scheduling oracle](docs/scheduling-oracle.md) for the simulator in `scripts/scheduling_sim/` |
@@ -336,14 +337,17 @@ delivery pressure, and intended cleanup do not justify violating them. A
 temporary model-specific policy path is still a violation. Resolve the
 architectural boundary before committing the change.
 
-- Keep Helios as simple as possible. Model-specific execution behavior,
-  composition, and optimization belong in Ignition and its captured programs.
-  Limit native specialization to concrete cache storage requirements and how
-  that storage is exposed to captured graphs. Express differences through cache
-  schemes and prepared layout metadata, with contracts reusable by every model
-  that has those requirements. Model state-update computation belongs in
-  Ignition; native code manages its declared storage without implementing
-  per-model algorithms.
+- Keep Helios as simple as possible, following
+  [the core principles](docs/core-principles.md). Extend Helios only with the
+  smallest irreducible, domain-agnostic hardware, operating-system, or
+  lifecycle primitive that captured graphs cannot execute themselves; keep
+  model-specific and cross-model domain algorithms, composition, and
+  optimization in Ignition and its captured programs. Limit native
+  specialization to concrete cache storage requirements and how that storage is
+  exposed to captured graphs. Express differences through cache schemes and
+  prepared layout metadata, with contracts reusable by every model that has
+  those requirements. Model state-update computation belongs in Ignition; native
+  code manages its declared storage without implementing per-model algorithms.
 - Admission, page reservation and growth, eviction, preemption, readmission,
   and offload are shared runtime policy and mechanisms. Do not select them by
   model or recipe identity, duplicate them in model contracts, or hide model

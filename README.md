@@ -49,8 +49,9 @@ official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).
-See the [CLI guide](docs/cli-design.md) for configuration and the
-[core design](docs/core-design.md) for the architectural reasoning.
+See the [CLI guide](docs/cli-design.md) for configuration, the
+[core principles](docs/core-principles.md) for the architectural boundary, and
+the [core design](docs/core-design.md) for the full architectural reasoning.
 
 ## Licensing and contributions
 

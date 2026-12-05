@@ -262,11 +262,13 @@ rank ownership and coordination.
 
 ### Design principles
 
-Helios's shared runtime policy and separation from model computation are
-non-negotiable architectural invariants. Correct output, performance gains,
-delivery pressure, and intended cleanup do not justify model-specific runtime
-policy or native model computation. Temporary implementations must obey the
-same boundary; violations must be resolved before committing.
+[The core principles](core-principles.md) state the minimal-primitive extension
+boundary and extension test for Helios. Helios's shared runtime policy and
+separation from model computation are non-negotiable architectural invariants.
+Correct output, performance gains, delivery pressure, and intended cleanup do
+not justify model-specific runtime policy or native model computation.
+Temporary implementations must obey the same boundary; violations must be
+resolved before committing.
 
 - **Helios stays minimal.** Model-specific execution behavior, composition,
   state-update computation, and optimization belong in Ignition and its captured
