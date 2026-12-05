@@ -610,6 +610,9 @@ pub struct Agent {
     gpus: Gpus,
     /// The GPU inventory the sampler last read, with the Unix millisecond it was read.
     sampled_gpus: Mutex<Option<(u64, Vec<Gpu>)>>,
+    /// Canonical `models/<model>/<version>` entries whose reuse verification failed, skipped on
+    /// subsequent `HAVE`/`TRANSFER` lookups so clean uploads or fetches can repair them.
+    unusable_canonical: Mutex<std::collections::HashSet<(String, String)>>,
     #[cfg(test)]
     fabric_endpoints: Option<Vec<u8>>,
 }
@@ -625,6 +628,19 @@ fn parse_rank_directory(directory: &str) -> Option<(&str, usize)> {
         return None;
     }
     Some((export, rank))
+}
+
+/// Extract the primary file byte length encoded in `<export>-<len>` or `<export>-<len>-rank<R>`.
+fn parse_directory_primary_length(directory: &str) -> Option<u64> {
+    let base = match parse_rank_selector(directory) {
+        Some((prefix, _)) => prefix,
+        None => directory,
+    };
+    let (export, len_str) = base.rsplit_once('-')?;
+    if export.is_empty() {
+        return None;
+    }
+    len_str.parse::<u64>().ok()
 }
 
 /// Parse `<export>-rank<R>` selector (written by `distribution::receive_rank`) into `(<export>, R)`.
@@ -804,6 +820,7 @@ impl Agent {
             verify_envelope_on_run: false,
             gpus,
             sampled_gpus: Mutex::new(None),
+            unusable_canonical: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             fabric_endpoints: None,
         };
@@ -858,10 +875,15 @@ impl Agent {
                 Some(expected) => record.expected_envelope() == Some(expected),
             }
         };
+        let unusable = self.unusable_canonical.lock().unwrap();
+        let usable = |entry: &CacheEntry| {
+            !unusable.contains(&(entry.model().to_owned(), entry.id().to_owned()))
+        };
         if let Some((record, entry)) = root
             .resolve_source_ref_record(&format!("orbit:{directory}"))
             .map_err(|e| Failure::from(e.to_string()))?
             && matches(&record)
+            && usable(&entry)
         {
             return Ok(Some(entry));
         }
@@ -870,10 +892,145 @@ impl Agent {
                 .resolve_source_ref_record(&format!("{export}-rank{rank}"))
                 .map_err(|e| Failure::from(e.to_string()))?
             && matches(&record)
+            && usable(&entry)
         {
             return Ok(Some(entry));
         }
         Ok(None)
+    }
+
+    /// Find an already-published complete payload-format entry in `core_cache/models/` whose
+    /// signed envelope, primary byte length, and ready deployment closure match the request.
+    ///
+    /// Partial rank slices, entries disqualified by prior verification failures, and entries with
+    /// missing or header-corrupt companions are excluded.
+    pub(crate) fn find_complete_entry_by_envelope(
+        &self,
+        directory: &str,
+        expected_envelope: [u8; 32],
+        tensor_parallel: Option<u32>,
+    ) -> Result<Option<CacheEntry>, Failure> {
+        let Some(expected_primary_len) = parse_directory_primary_length(directory) else {
+            return Ok(None);
+        };
+        let root = self.core_root()?;
+        let unusable = self.unusable_canonical.lock().unwrap().clone();
+        for model in root.models().map_err(|e| Failure::from(e.to_string()))? {
+            for version in root.versions(&model).map_err(|e| Failure::from(e.to_string()))? {
+                if unusable.contains(&(model.clone(), version.clone())) {
+                    continue;
+                }
+                let Ok(entry) = root.entry(&model, &version) else {
+                    continue;
+                };
+                let primary = entry.directory().join("model.safetensors");
+                if !fs::metadata(&primary)
+                    .is_ok_and(|m| m.is_file() && m.len() == expected_primary_len)
+                {
+                    continue;
+                }
+                let Ok(metadata) = flare_helios::core::reader::Metadata::open(&primary) else {
+                    continue;
+                };
+                if flare_helios::core::protection::sha256(&metadata.envelope) != expected_envelope {
+                    continue;
+                }
+                // For cores with external companions, `all_companions_valid` below proves every
+                // rank's files are present on disk even if a peer launch later wrote a rank-scoped
+                // marker onto this complete entry. When all payloads are embedded inside
+                // `model.safetensors`, guard against sparse embedded peer slices via both the
+                // verified marker and source refs (failing closed on unreadable metadata).
+                let all_embedded = metadata
+                    .locations
+                    .locations
+                    .iter()
+                    .all(|location| location.file.is_empty());
+                if all_embedded {
+                    let marker_path = entry.directory().join(".flare-verified.json");
+                    if marker_path.exists() {
+                        let is_rank_zero = fs::read(&marker_path)
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                            .and_then(|doc| doc.get("rank").and_then(Value::as_u64))
+                            == Some(0);
+                        if !is_rank_zero {
+                            continue;
+                        }
+                    }
+                    let Ok(refs) = root.entry_source_refs(&entry) else {
+                        continue;
+                    };
+                    let has_peer_ref = refs.iter().any(|r| {
+                        parse_rank_selector(r.selector()).is_some_and(|(_, rank)| rank > 0)
+                            || r.selector()
+                                .strip_prefix("orbit:")
+                                .and_then(parse_rank_directory)
+                                .is_some_and(|(_, rank)| rank > 0)
+                    });
+                    let has_complete_ref =
+                        refs.iter().any(|r| r.selector().ends_with("-complete"));
+                    if has_peer_ref && !has_complete_ref {
+                        continue;
+                    }
+                }
+                if !entry_matches_tensor_parallel(&root, &entry, tensor_parallel, true) {
+                    continue;
+                }
+                // Require every located companion to exist as a regular readable container holding
+                // its declared tensor so partial slices or truncated files never cause partial HAVE
+                // hits.
+                let all_companions_valid = metadata.locations.locations.iter().all(|location| {
+                    if location.file.is_empty() {
+                        return metadata.primary().tensor(&location.tensor).is_ok();
+                    }
+                    let path = entry.directory().join(&location.file);
+                    let Ok(container) = flare_helios::core::container::Container::open(&path)
+                    else {
+                        return false;
+                    };
+                    container.tensor(&location.tensor).is_ok()
+                });
+                if all_companions_valid {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn publish_orbit_source_refs(
+        root: &CacheRoot,
+        entry: &CacheEntry,
+        grant: &Grant,
+        rank: usize,
+        directory: &str,
+        envelope: [u8; 32],
+    ) -> Result<(), Failure> {
+        root.publish_source_ref(
+            &format!("orbit:{directory}"),
+            &grant.core.export,
+            entry,
+            envelope,
+        )
+        .map_err(|e| Failure::from(e.to_string()))?;
+        if rank > 0 {
+            root.publish_source_ref(
+                &format!("{}-rank{rank}", grant.core.export),
+                &grant.core.export,
+                entry,
+                envelope,
+            )
+            .map_err(|e| Failure::from(e.to_string()))?;
+        } else {
+            root.publish_source_ref(
+                &format!("{}-complete", grant.core.export),
+                &grant.core.export,
+                entry,
+                envelope,
+            )
+            .map_err(|e| Failure::from(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Commit a verified staged directory into `helios::core::cache::Root` and publish lookup
@@ -940,6 +1097,12 @@ impl Agent {
             staging.abort();
             return Err(error);
         }
+        if real_core
+            && let Err(error) = root.deduplicate_staged_payloads(&staging)
+        {
+            staging.abort();
+            return Err(Failure::from(error.to_string()));
+        }
         let entry = staging.commit().map_err(|e| Failure::from(e.to_string()))?;
         let _ = fs::remove_dir_all(staged_dir);
         let marker_result = (|| -> Result<(), Failure> {
@@ -965,30 +1128,7 @@ impl Agent {
             let _ = root.remove(&model, &id, false);
             return Err(error);
         }
-        root.publish_source_ref(
-            &format!("orbit:{directory}"),
-            &grant.core.export,
-            &entry,
-            envelope,
-        )
-        .map_err(|e| Failure::from(e.to_string()))?;
-        if rank > 0 {
-            root.publish_source_ref(
-                &format!("{}-rank{rank}", grant.core.export),
-                &grant.core.export,
-                &entry,
-                envelope,
-            )
-            .map_err(|e| Failure::from(e.to_string()))?;
-        } else {
-            root.publish_source_ref(
-                &format!("{}-complete", grant.core.export),
-                &grant.core.export,
-                &entry,
-                envelope,
-            )
-            .map_err(|e| Failure::from(e.to_string()))?;
-        }
+        Self::publish_orbit_source_refs(&root, &entry, grant, rank, directory, envelope)?;
         Ok(entry)
     }
 
@@ -1306,6 +1446,7 @@ fn session(
     // which its transfers read those entries, and drop when the session ends.
     let mut downloads: Vec<CacheEntry> = Vec::new();
     let mut staged_leases: BTreeMap<PathBuf, cache::Lease> = BTreeMap::new();
+    let mut canonical_cache = CanonicalCache::new();
     let mut timeouts_cleared = false;
     loop {
         if !timeouts_cleared && agent.is_controller(&session.remote())? {
@@ -1356,7 +1497,13 @@ fn session(
             }
             frame::HAVE => {
                 let request = json_body(&mut session, length)?;
-                have(agent, &mut pinned, &mut downloads, &request)
+                have(
+                    agent,
+                    &mut pinned,
+                    &mut downloads,
+                    &mut canonical_cache,
+                    &request,
+                )
             }
             frame::PUT => put(agent, &mut session, &mut pinned, &mut staged_leases, length),
             frame::TRANSFER => {
@@ -1366,6 +1513,7 @@ fn session(
                     &mut pinned,
                     &mut downloads,
                     &mut staged_leases,
+                    &mut canonical_cache,
                     &request,
                 )
             }
@@ -1554,10 +1702,106 @@ fn parse_expected_envelope(request: &Value) -> Result<Option<[u8; 32]>, Failure>
     Ok((digest != [0u8; 32]).then_some(digest))
 }
 
+fn parse_tensor_parallel(request: &Value) -> Result<Option<u32>, Failure> {
+    let Some(value) = request.get("tensor_parallel").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let tp = value
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or("invalid tensor_parallel")?;
+    Ok(Some(tp))
+}
+
+/// Verify that a payload-format cache entry holds a ready deployment for `tensor_parallel`.
+/// When `require_all_if_none` is true (canonical complete-entry search without an explicit TP),
+/// every declared deployment must be ready. Non-payload entries pass when `require_all_if_none`
+/// is false so legacy and fake-verifier direct orbit refs remain compatible.
+fn entry_matches_tensor_parallel(
+    root: &CacheRoot,
+    entry: &CacheEntry,
+    tensor_parallel: Option<u32>,
+    require_all_if_none: bool,
+) -> bool {
+    if tensor_parallel.is_none() && !require_all_if_none {
+        return true;
+    }
+    let primary = entry.directory().join("model.safetensors");
+    let is_payload = flare_helios::core::reader::declared_format(&primary)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(flare_helios::core::container::PAYLOAD_FORMAT);
+    if !is_payload {
+        return !require_all_if_none;
+    }
+    let Ok(summary) = root.summarize_entry(entry) else {
+        return false;
+    };
+    match tensor_parallel {
+        Some(tp) => summary
+            .deployments
+            .iter()
+            .any(|d| d.tensor_parallel == tp && d.ready),
+        None => {
+            !summary.deployments.is_empty() && summary.deployments.iter().all(|d| d.ready)
+        }
+    }
+}
+
+fn entry_matches_file(entry: &CacheEntry, file: &str, size: u64) -> bool {
+    let direct = entry.directory().join(file);
+    let primary_alias = (!file.contains('/')).then(|| entry.directory().join("model.safetensors"));
+    fs::metadata(&direct).is_ok_and(|m| m.is_file() && m.len() == size)
+        || primary_alias
+            .as_ref()
+            .is_some_and(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size))
+}
+
+type CanonicalCache = BTreeMap<(String, [u8; 32], Option<u32>), Option<(String, String)>>;
+
+fn cached_complete_entry(
+    agent: &Agent,
+    canonical_cache: &mut CanonicalCache,
+    directory: &str,
+    expected_envelope: [u8; 32],
+    tensor_parallel: Option<u32>,
+) -> Result<Option<CacheEntry>, Failure> {
+    let key = (directory.to_owned(), expected_envelope, tensor_parallel);
+    if let Some(cached) = canonical_cache.get(&key) {
+        let Some((model, version)) = cached else {
+            return Ok(None);
+        };
+        if agent
+            .unusable_canonical
+            .lock()
+            .unwrap()
+            .contains(&(model.clone(), version.clone()))
+        {
+            canonical_cache.remove(&key);
+        } else if let Ok(entry) = agent.core_root()?.entry(model, version) {
+            return Ok(Some(entry));
+        } else {
+            canonical_cache.remove(&key);
+        }
+    }
+    let found =
+        agent.find_complete_entry_by_envelope(directory, expected_envelope, tensor_parallel)?;
+    canonical_cache.insert(
+        key,
+        found
+            .as_ref()
+            .map(|entry| (entry.model().to_owned(), entry.id().to_owned())),
+    );
+    Ok(found)
+}
+
 fn have(
     agent: &Agent,
     pinned: &mut Pinned,
     downloads: &mut Vec<CacheEntry>,
+    canonical_cache: &mut CanonicalCache,
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
     let size = request["size"].as_u64().ok_or("request lacks size")?;
@@ -1565,20 +1809,37 @@ fn have(
     let name = field(request, "name")?;
     if matches!(kind, "core" | "package") {
         let expected_envelope = parse_expected_envelope(request)?;
-        if let Some((directory, file)) = name.split_once('/')
-            && let Some(entry) = agent.resolve_orbit_entry_matching(directory, expected_envelope)?
-        {
-            let direct = entry.directory().join(file);
-            let primary_alias =
-                (!file.contains('/')).then(|| entry.directory().join("model.safetensors"));
-            let matched = fs::metadata(&direct)
-                .is_ok_and(|m| m.is_file() && m.len() == size)
-                || primary_alias.as_ref().is_some_and(|path| {
-                    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
-                });
-            if matched {
-                downloads.push(entry);
-                return Ok(vec![1]);
+        let tensor_parallel = parse_tensor_parallel(request)?;
+        if let Some((directory, file)) = name.split_once('/') {
+            let staging = agent.staging_root();
+            let staged_dir = cache::cores_directory(&staging).join(directory);
+            if !staged_dir.exists() {
+                if let Some(entry) =
+                    agent.resolve_orbit_entry_matching(directory, expected_envelope)?
+                    && entry_matches_tensor_parallel(
+                        &agent.core_root()?,
+                        &entry,
+                        tensor_parallel,
+                        false,
+                    )
+                    && entry_matches_file(&entry, file, size)
+                {
+                    downloads.push(entry);
+                    return Ok(vec![1]);
+                }
+                if let Some(expected) = expected_envelope
+                    && let Some(entry) = cached_complete_entry(
+                        agent,
+                        canonical_cache,
+                        directory,
+                        expected,
+                        tensor_parallel,
+                    )?
+                    && entry_matches_file(&entry, file, size)
+                {
+                    downloads.push(entry);
+                    return Ok(vec![1]);
+                }
             }
         }
         // Unverified staging files carry no authenticated envelope digest; do not treat them
@@ -1661,6 +1922,7 @@ fn transfer(
     pinned: &mut Pinned,
     downloads: &mut Vec<CacheEntry>,
     staged_leases: &mut BTreeMap<PathBuf, cache::Lease>,
+    canonical_cache: &mut CanonicalCache,
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
     let grant = agent.grant(&request["grant"])?;
@@ -1688,24 +1950,111 @@ fn transfer(
     // signed envelope and holds every requested file at the expected size (and no fresh
     // unverified staging overwrote it), reuse it directly with zero bytes transferred.
     let expected_envelope = grant.core.expected_envelope();
-    if !staged_dir.exists()
-        && let Some(entry) = agent.resolve_orbit_entry_matching(directory, expected_envelope)?
-    {
-        let mut all_present = true;
+    let entry_has_all_files = |entry: &CacheEntry| -> Result<bool, Failure> {
         for file in files {
             let name = field(file, "name")?;
             let size = file["size"].as_u64().ok_or("file lacks size")?;
-            let path = entry_file_path(&entry, grant.primary(), name);
+            let path = entry_file_path(entry, grant.primary(), name);
             if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == size) {
-                all_present = false;
-                break;
+                return Ok(false);
             }
         }
-        if all_present {
-            downloads.push(entry);
-            return Ok(json!({"received": 0, "verified": false})
-                .to_string()
-                .into_bytes());
+        Ok(true)
+    };
+    if !staged_dir.exists()
+        && let Some(entry) = agent.resolve_orbit_entry_matching(directory, expected_envelope)?
+        && entry_matches_tensor_parallel(
+            &agent.core_root()?,
+            &entry,
+            grant.core.tensor_parallel,
+            false,
+        )
+        && entry_has_all_files(&entry)?
+    {
+        downloads.push(entry);
+        return Ok(json!({"received": 0, "verified": false})
+            .to_string()
+            .into_bytes());
+    }
+    if !staged_dir.exists()
+        && let Some(expected) = expected_envelope
+        && let Some(entry) = cached_complete_entry(
+            agent,
+            canonical_cache,
+            directory,
+            expected,
+            grant.core.tensor_parallel,
+        )?
+        && entry_has_all_files(&entry)?
+    {
+        let complete = rank == 0;
+        let entry_primary = entry.directory().join("model.safetensors");
+        match (agent.verifier)(
+            &entry_primary,
+            (!complete).then_some(rank),
+            grant.core.tensor_parallel,
+            expected_envelope,
+            &publisher,
+        ) {
+            Ok(Some(verified)) => {
+                let root = agent.core_root()?;
+                if complete && !entry.directory().join(VERIFIED).is_file() {
+                    let _ = fs::write(
+                        entry.directory().join(VERIFIED),
+                        format!("{} {}\n", grant.primary(), grant.core.length),
+                    );
+                }
+                Agent::publish_orbit_source_refs(
+                    &root,
+                    &entry,
+                    &grant,
+                    rank,
+                    directory,
+                    verified.envelope,
+                )?;
+                downloads.push(entry);
+                eprintln!("{directory}: verified existing cached core");
+                return Ok(json!({"received": 0, "verified": true})
+                    .to_string()
+                    .into_bytes());
+            }
+            Ok(None) => {
+                agent
+                    .unusable_canonical
+                    .lock()
+                    .unwrap()
+                    .insert((entry.model().to_owned(), entry.id().to_owned()));
+                canonical_cache.clear();
+                drop(entry);
+                if source_key == agent.key.public() {
+                    return Err(format!(
+                        "{directory}: cached core verification returned no metadata and was disqualified"
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "{directory}: existing cached core verification returned no metadata; fetching fresh copy from {address}"
+                );
+            }
+            Err(error) => {
+                // Disqualify the corrupted canonical entry so subsequent HAVE calls do not hit it.
+                agent
+                    .unusable_canonical
+                    .lock()
+                    .unwrap()
+                    .insert((entry.model().to_owned(), entry.id().to_owned()));
+                canonical_cache.clear();
+                drop(entry);
+                if source_key == agent.key.public() {
+                    return Err(format!(
+                        "{directory}: cached core failed verification and was disqualified: {error}"
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "{directory}: existing cached core failed verification ({error}); fetching fresh copy from {address}"
+                );
+            }
         }
     }
     let fabric_source = if grant.transfer_fabric.is_some() {
@@ -4951,7 +5300,7 @@ pub mod tests {
             .unwrap();
     }
 
-    fn build_signed_payload_core(
+    pub(crate) fn build_signed_payload_core(
         parent: &Path,
         name: &str,
         tensor_parallel: &[u32],
@@ -5115,7 +5464,7 @@ pub mod tests {
         (primary, publisher, envelope, files)
     }
 
-    fn real_agent_harness(seed: u8) -> Harness {
+    pub(crate) fn real_agent_harness(seed: u8) -> Harness {
         let temp = tempfile::tempdir().unwrap();
         let dir = AgentDir::new(temp.path().join("agent"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5398,5 +5747,480 @@ pub mod tests {
         let tp_count = args.matches("--tensor-parallel").count();
         assert_eq!(tp_count, 1, "expected exactly one --tensor-parallel: {args}");
         assert!(args.contains("--tensor-parallel 2"), "{args}");
+    }
+
+    #[test]
+    fn orbit_publish_deduplicates_staged_payloads_into_blobs_and_reuses_existing_envelope() {
+        use std::os::unix::fs::MetadataExt;
+
+        let node = real_agent_harness(43);
+        let mut session = pair_accept_first(&node);
+        let (primary_a, publisher, envelope_a, _files_a) = build_signed_payload_core(
+            node.temp.path(),
+            "core-dedup-a",
+            &[2],
+            0x33,
+            10,
+            Some("exp-dedup-a"),
+        );
+        // Install core_a as an existing canonical version in the node core cache.
+        let root = node.agent.core_root().unwrap();
+        let meta_a = flare_helios::core::reader::Metadata::open(&primary_a).unwrap();
+        let selections_a = crate::core_cache::select_deployments(
+            &meta_a,
+            std::slice::from_ref(&publisher),
+            &[2],
+        )
+        .unwrap();
+        let source_a = flare_helios::core::cache::CoreSource::open(
+            &primary_a,
+            std::slice::from_ref(&publisher),
+            selections_a[0],
+        )
+        .unwrap();
+        let model_key = helios_cache::model_key("owner/orbit-test").unwrap();
+        let canonical_entry = root.install_core(source_a, &model_key, "sm120-tp2-canonical").unwrap();
+        let canonical_primary = canonical_entry.directory().join("model.safetensors");
+        let canonical_files: Vec<(String, u64)> = {
+            let mut out = vec![(
+                "model.safetensors".to_owned(),
+                fs::metadata(&canonical_primary).unwrap().len(),
+            )];
+            for companion in flare_helios::runtime_core::core_companions(&canonical_primary).unwrap() {
+                let len = fs::metadata(canonical_entry.directory().join(&companion)).unwrap().len();
+                out.push((companion, len));
+            }
+            out
+        };
+        let canonical_dir = format!("exp-dedup-a-{}", canonical_files[0].1);
+
+        // 1. HAVE for the exact canonical entry must hit without re-uploading or creating a
+        // duplicate version directory in models/.
+        for (name, size) in &canonical_files {
+            let hit = session
+                .request(
+                    frame::HAVE,
+                    &json!({
+                        "kind": "core",
+                        "name": format!("{canonical_dir}/{name}"),
+                        "size": size,
+                        "envelope_digest": envelope_a,
+                        "tensor_parallel": 2,
+                    }),
+                )
+                .unwrap();
+            assert_eq!(hit, vec![1], "canonical entry should satisfy HAVE for {name}");
+        }
+        let grant_a = Signed::sign(
+            &node.controller,
+            &Grant {
+                group: "reuse-a".into(),
+                name: "reuse-a".into(),
+                core: Core {
+                    export: "exp-dedup-a".into(),
+                    length: canonical_files[0].1,
+                    files: canonical_files.iter().map(|(n, _)| n.clone()).collect(),
+                    source: None,
+                    envelope_digest: envelope_a,
+                    tensor_parallel: Some(2),
+                },
+                members: vec![Member {
+                    rank: 0,
+                    name: node.agent.name.clone(),
+                    public_key: node.agent.key.public().to_hex(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                }],
+                rendezvous: String::new(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let transfer_files_a: Vec<Value> = canonical_files
+            .iter()
+            .map(|(n, s)| json!({"name": n, "size": s, "ranges": [[0, s]]}))
+            .collect();
+        let reply_a: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::TRANSFER,
+                    &json!({
+                        "grant": grant_a,
+                        "publisher": publisher,
+                        "source": {"public_key": node.agent.key.public().to_hex(), "address": node.address},
+                        "directory": canonical_dir,
+                        "files": transfer_files_a,
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply_a["received"], 0);
+        assert_eq!(reply_a["verified"], true);
+        assert_eq!(
+            root.versions(&model_key).unwrap(),
+            vec!["sm120-tp2-canonical".to_owned()],
+            "reusing an already-cached canonical core must not create a second version dir"
+        );
+
+        // 2. A distinct signed core (different envelope, identical weight payloads) uploaded via
+        // PUT + TRANSFER must hardlink its weight companions into blobs/ (nlink >= 3, shared inode).
+        let (primary_b, _, envelope_b, files_b) = build_signed_payload_core(
+            node.temp.path(),
+            "core-dedup-b",
+            &[2],
+            0x33,
+            11,
+            Some("exp-dedup-b"),
+        );
+        assert_ne!(envelope_a, envelope_b);
+        let dir_b = format!("exp-dedup-b-{}", files_b[0].1);
+        let root_b = primary_b.parent().unwrap();
+        for (name, _) in &files_b {
+            let bytes = fs::read(root_b.join(name)).unwrap();
+            put(&mut session, "core", &format!("{dir_b}/{name}"), &bytes, None);
+        }
+        let grant_b = Signed::sign(
+            &node.controller,
+            &Grant {
+                group: "dedup-b".into(),
+                name: "dedup-b".into(),
+                core: Core {
+                    export: "exp-dedup-b".into(),
+                    length: files_b[0].1,
+                    files: files_b.iter().map(|(n, _)| n.clone()).collect(),
+                    source: None,
+                    envelope_digest: envelope_b,
+                    tensor_parallel: Some(2),
+                },
+                members: vec![Member {
+                    rank: 0,
+                    name: node.agent.name.clone(),
+                    public_key: node.agent.key.public().to_hex(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                }],
+                rendezvous: String::new(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let transfer_files_b: Vec<Value> = files_b
+            .iter()
+            .map(|(n, s)| json!({"name": n, "size": s, "ranges": [[0, s]]}))
+            .collect();
+        let reply_b: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::TRANSFER,
+                    &json!({
+                        "grant": grant_b,
+                        "publisher": publisher,
+                        "source": {"public_key": node.agent.key.public().to_hex(), "address": node.address},
+                        "directory": dir_b,
+                        "files": transfer_files_b,
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply_b["verified"], true);
+        let entry_b = node
+            .agent
+            .resolve_orbit_entry_matching(&dir_b, Some(envelope_b))
+            .unwrap()
+            .expect("published entry_b");
+        for rank in 0..2 {
+            let rel = format!("weights/tp2/rank-{rank}.safetensors");
+            let canon_meta = fs::metadata(canonical_entry.directory().join(&rel)).unwrap();
+            let staged_meta = fs::metadata(entry_b.directory().join(&rel)).unwrap();
+            assert!(
+                staged_meta.nlink() >= 3,
+                "{rel} must share its blob inode with blobs/ and canonical entry, got nlink={}",
+                staged_meta.nlink()
+            );
+            assert_eq!(
+                (staged_meta.dev(), staged_meta.ino()),
+                (canon_meta.dev(), canon_meta.ino()),
+                "{rel} must hardlink to the same blobs/ inode as the canonical version"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_reuse_recovers_from_corrupt_entry_and_stale_staging_and_respects_tp_deployment() {
+        let node = real_agent_harness(44);
+        let mut session = pair_accept_first(&node);
+
+        // 1. Multi-deployment TP1+TP2 core installed for TP2 only: matches TP2, does not match TP1.
+        let (multi_primary, publisher, multi_envelope, _) = build_signed_payload_core(
+            node.temp.path(),
+            "core-multi-tp12",
+            &[1, 2],
+            0x66,
+            12,
+            Some("exp-multi-tp12"),
+        );
+        let root = node.agent.core_root().unwrap();
+        let meta = flare_helios::core::reader::Metadata::open(&multi_primary).unwrap();
+        let tp2_sel =
+            crate::core_cache::select_deployments(&meta, std::slice::from_ref(&publisher), &[2])
+                .unwrap();
+        let tp2_source = flare_helios::core::cache::CoreSource::open(
+            &multi_primary,
+            std::slice::from_ref(&publisher),
+            tp2_sel[0],
+        )
+        .unwrap();
+        let model_key = helios_cache::model_key("owner/orbit-test").unwrap();
+        let tp2_entry = root
+            .install_core(tp2_source, &model_key, "sm120-tp2-only")
+            .unwrap();
+        let tp2_primary = tp2_entry.directory().join("model.safetensors");
+        let tp2_primary_len = fs::metadata(&tp2_primary).unwrap().len();
+        let tp2_dir = format!("exp-multi-tp12-{tp2_primary_len}");
+        let hit_tp2 = session
+            .request(
+                frame::HAVE,
+                &json!({
+                    "kind": "core",
+                    "name": format!("{tp2_dir}/model.safetensors"),
+                    "size": tp2_primary_len,
+                    "envelope_digest": multi_envelope,
+                    "tensor_parallel": 2,
+                }),
+            )
+            .unwrap();
+        assert_eq!(hit_tp2, vec![1], "TP2-only canonical entry must match TP2 HAVE");
+        let miss_tp1 = session
+            .request(
+                frame::HAVE,
+                &json!({
+                    "kind": "core",
+                    "name": format!("{tp2_dir}/model.safetensors"),
+                    "size": tp2_primary_len,
+                    "envelope_digest": multi_envelope,
+                    "tensor_parallel": 1,
+                }),
+            )
+            .unwrap();
+        assert_eq!(miss_tp1, vec![0], "TP2-only canonical entry must not match TP1 HAVE");
+
+        // 2. Stale staging directory alongside canonical entry must suppress HAVE reuse so
+        // upload + verification cleanly replaces it instead of failing on missing staged files.
+        let stale_dir = cache::cores_directory(&node.agent.staging_root()).join(&tp2_dir);
+        fs::create_dir_all(&stale_dir).unwrap();
+        let miss_with_stale = session
+            .request(
+                frame::HAVE,
+                &json!({
+                    "kind": "core",
+                    "name": format!("{tp2_dir}/model.safetensors"),
+                    "size": tp2_primary_len,
+                    "envelope_digest": multi_envelope,
+                    "tensor_parallel": 2,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            miss_with_stale,
+            vec![0],
+            "stale staging directory must prevent canonical HAVE hit"
+        );
+        fs::remove_dir_all(&stale_dir).unwrap();
+
+        // 3. Corrupt canonical entry: TRANSFER fails closed and disqualifies it, so the next HAVE
+        // returns miss and a fresh clean PUT + TRANSFER succeeds.
+        let (clean_primary, _, clean_envelope, clean_files) = build_signed_payload_core(
+            node.temp.path(),
+            "core-corrupt-canon",
+            &[2],
+            0x77,
+            13,
+            Some("exp-corrupt-canon"),
+        );
+        let clean_meta = flare_helios::core::reader::Metadata::open(&clean_primary).unwrap();
+        let clean_sel = crate::core_cache::select_deployments(
+            &clean_meta,
+            std::slice::from_ref(&publisher),
+            &[2],
+        )
+        .unwrap();
+        let clean_source = flare_helios::core::cache::CoreSource::open(
+            &clean_primary,
+            std::slice::from_ref(&publisher),
+            clean_sel[0],
+        )
+        .unwrap();
+        let corrupt_entry = root
+            .install_core(clean_source, &model_key, "sm120-tp2-corrupt")
+            .unwrap();
+        let corrupt_primary = corrupt_entry.directory().join("model.safetensors");
+        let corrupt_files: Vec<(String, u64)> = {
+            let mut out = vec![(
+                "model.safetensors".to_owned(),
+                fs::metadata(&corrupt_primary).unwrap().len(),
+            )];
+            for companion in flare_helios::runtime_core::core_companions(&corrupt_primary).unwrap()
+            {
+                let len = fs::metadata(corrupt_entry.directory().join(&companion))
+                    .unwrap()
+                    .len();
+                out.push((companion, len));
+            }
+            out
+        };
+        let corrupt_dir = format!("exp-corrupt-canon-{}", corrupt_files[0].1);
+
+        // Corrupt rank-0 weights in place inside corrupt_entry (same size).
+        let target_weight = corrupt_entry
+            .directory()
+            .join("weights/tp2/rank-0.safetensors");
+        let mut bad = fs::read(&target_weight).unwrap();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        fs::set_permissions(&target_weight, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&target_weight, &bad).unwrap();
+
+        let grant = Signed::sign(
+            &node.controller,
+            &Grant {
+                group: "corrupt-recover".into(),
+                name: "corrupt-recover".into(),
+                core: Core {
+                    export: "exp-corrupt-canon".into(),
+                    length: corrupt_files[0].1,
+                    files: corrupt_files.iter().map(|(n, _)| n.clone()).collect(),
+                    source: None,
+                    envelope_digest: clean_envelope,
+                    tensor_parallel: Some(2),
+                },
+                members: vec![Member {
+                    rank: 0,
+                    name: node.agent.name.clone(),
+                    public_key: node.agent.key.public().to_hex(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                }],
+                rendezvous: String::new(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let transfer_files: Vec<Value> = corrupt_files
+            .iter()
+            .map(|(n, s)| json!({"name": n, "size": s, "ranges": [[0, s]]}))
+            .collect();
+        let err = session
+            .request(
+                frame::TRANSFER,
+                &json!({
+                    "grant": grant,
+                    "publisher": publisher,
+                    "source": {"public_key": node.agent.key.public().to_hex(), "address": node.address},
+                    "directory": corrupt_dir,
+                    "files": transfer_files,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disqualified"), "{err}");
+
+        // Agent closes the session after sending ERROR; reconnect and verify HAVE misses now.
+        let mut session = connect(&node, &node.controller);
+        let after_miss = session
+            .request(
+                frame::HAVE,
+                &json!({
+                    "kind": "core",
+                    "name": format!("{corrupt_dir}/model.safetensors"),
+                    "size": corrupt_files[0].1,
+                    "envelope_digest": clean_envelope,
+                    "tensor_parallel": 2,
+                }),
+            )
+            .unwrap();
+        assert_eq!(after_miss, vec![0]);
+
+        // Clean upload + TRANSFER now succeeds and publishes a valid entry.
+        let clean_root = clean_primary.parent().unwrap();
+        let clean_dir = format!("exp-corrupt-canon-{}", clean_files[0].1);
+        for (name, _) in &clean_files {
+            let bytes = fs::read(clean_root.join(name)).unwrap();
+            put(&mut session, "core", &format!("{clean_dir}/{name}"), &bytes, None);
+        }
+        let clean_grant = Signed::sign(
+            &node.controller,
+            &Grant {
+                group: "corrupt-recover-2".into(),
+                name: "corrupt-recover-2".into(),
+                core: Core {
+                    export: "exp-corrupt-canon".into(),
+                    length: clean_files[0].1,
+                    files: clean_files.iter().map(|(n, _)| n.clone()).collect(),
+                    source: None,
+                    envelope_digest: clean_envelope,
+                    tensor_parallel: Some(2),
+                },
+                members: vec![Member {
+                    rank: 0,
+                    name: node.agent.name.clone(),
+                    public_key: node.agent.key.public().to_hex(),
+                    address: node.address.clone(),
+                    gpus: vec![],
+                }],
+                rendezvous: String::new(),
+                serving: vec![],
+                rank_zero: vec![],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let clean_transfer_files: Vec<Value> = clean_files
+            .iter()
+            .map(|(n, s)| json!({"name": n, "size": s, "ranges": [[0, s]]}))
+            .collect();
+        let reply: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::TRANSFER,
+                    &json!({
+                        "grant": clean_grant,
+                        "publisher": publisher,
+                        "source": {"public_key": node.agent.key.public().to_hex(), "address": node.address},
+                        "directory": clean_dir,
+                        "files": clean_transfer_files,
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["verified"], true);
     }
 }

@@ -258,6 +258,13 @@ pub struct GroupSpec {
     pub trust_store: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterRankLookup {
+    Absent,
+    Unique(usize),
+    Ambiguous,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Orbit {
@@ -333,6 +340,32 @@ impl Orbit {
             *existing = node;
         } else {
             self.node.push(node);
+        }
+    }
+
+    /// Inspect all `world`-node clusters in this orbit file for `node`'s rank assignment.
+    pub fn cluster_rank_for(&self, node: &str, world: usize) -> ClusterRankLookup {
+        if world <= 1 {
+            return ClusterRankLookup::Absent;
+        }
+        let mut found: Option<usize> = None;
+        for cluster in self.cluster.values() {
+            if cluster.nodes.len() != world {
+                continue;
+            }
+            for (rank, member) in cluster.nodes.iter().enumerate() {
+                if member == node {
+                    match found {
+                        None => found = Some(rank),
+                        Some(existing) if existing == rank => {}
+                        Some(_) => return ClusterRankLookup::Ambiguous,
+                    }
+                }
+            }
+        }
+        match found {
+            Some(rank) => ClusterRankLookup::Unique(rank),
+            None => ClusterRankLookup::Absent,
         }
     }
 
@@ -483,5 +516,56 @@ mod tests {
         let manual: GroupSpec =
             toml::from_str("name = 'manual'\ncore = '/model.safetensors'").unwrap();
         assert!(manual.executable.is_none());
+    }
+
+    #[test]
+    fn unique_peer_rank_requires_unambiguous_non_zero_cluster_slot() {
+        let mut orbit = Orbit::default();
+        orbit.cluster.insert(
+            "sparks".into(),
+            Cluster {
+                nodes: vec!["spark0".into(), "synapse".into()],
+            },
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("spark0", 2),
+            ClusterRankLookup::Unique(0)
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("synapse", 2),
+            ClusterRankLookup::Unique(1)
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("synapse", 4),
+            ClusterRankLookup::Absent
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("synapse", 1),
+            ClusterRankLookup::Absent
+        );
+
+        // A second 2-node cluster with synapse also at rank 1 stays unambiguous.
+        orbit.cluster.insert(
+            "sparks-alt".into(),
+            Cluster {
+                nodes: vec!["spark2".into(), "synapse".into()],
+            },
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("synapse", 2),
+            ClusterRankLookup::Unique(1)
+        );
+
+        // A cluster assigning synapse to rank 0 makes its rank ambiguous.
+        orbit.cluster.insert(
+            "flipped".into(),
+            Cluster {
+                nodes: vec!["synapse".into(), "spark0".into()],
+            },
+        );
+        assert_eq!(
+            orbit.cluster_rank_for("synapse", 2),
+            ClusterRankLookup::Ambiguous
+        );
     }
 }

@@ -41,7 +41,7 @@ use super::identity::Key;
 use super::plan;
 use super::session::{FRAME_LIMIT, Session};
 use super::store::Orbit;
-use super::store::{GroupSpec, Node};
+use super::store::{ClusterRankLookup, GroupSpec, Node};
 use super::{Failure, frame, hex, now, random};
 
 /// Rank zero's rendezvous port, on the address its host routes toward its peers.
@@ -942,18 +942,32 @@ impl Controller {
         self.supervise(launch)
     }
 
-    /// `flare orbit push`: place a core's ranks on nodes, in rank order, or its complete
-    /// copy on one node, verifying it there, without starting anything.
+    /// `flare orbit push`: place a core's ranks on nodes, in rank order, or stage rank-scoped
+    /// or complete copies on specific target nodes without starting anything.
     pub fn push(
         &self,
         core: &str,
         to: &[String],
+        rank_override: Option<usize>,
         run_args: &mut crate::cli::Run,
         transfer_streams: Option<u8>,
     ) -> Result<(), Failure> {
         core_streams(transfer_streams)?;
         let resolved = self.resolve_core(core, run_args, false)?;
         let world = resolved.ranks.len();
+        if let Some(rank) = rank_override {
+            if rank >= world {
+                return Err(format!("rank {rank} is out of range for a {world}-rank core").into());
+            }
+            if rank > 0 && !resolved.needs.multi_host {
+                return Err("--rank > 0 requires a multi-host core".into());
+            }
+            if run_args.roce_ring || run_args.roce_chain {
+                return Err(
+                    "--rank cannot be combined with --roce-ring or --roce-chain push".into(),
+                );
+            }
+        }
         let nodes: Vec<Node> = to
             .iter()
             .map(|name| {
@@ -976,7 +990,7 @@ impl Controller {
             transfer_streams,
             ..LaunchOptions::default()
         };
-        if nodes.len() == world {
+        if rank_override.is_none() && nodes.len() == world {
             let launch = self.launch("push", &nodes, &resolved, None, &options)?;
             eprintln!(
                 "{} staged on {}",
@@ -996,8 +1010,6 @@ impl Controller {
                     .into(),
             );
         }
-        // Fewer or more nodes than ranks: each listed node gets the complete core, which
-        // serves rank zero of a multi-host core or a single-host core entirely.
         let complete = ResolvedCore {
             ranks: vec![
                 resolved
@@ -1012,27 +1024,219 @@ impl Controller {
             ],
             ..resolved.clone()
         };
-        let options = LaunchOptions {
+        let complete_options = LaunchOptions {
             placements: vec![Vec::new()],
-            ..options
+            ..options.clone()
         };
         for node in &nodes {
-            if let Holder::Node { node: holder, .. } = &resolved.holder
+            if rank_override.is_none()
+                && let Holder::Node { node: holder, .. } = &resolved.holder
                 && holder.public_key == node.public_key
             {
                 eprintln!("{}: holds the core", node.name);
                 continue;
             }
-            self.launch(
-                "push",
-                std::slice::from_ref(node),
-                &complete,
-                None,
-                &options,
-            )?;
-            eprintln!("{}: complete core staged", node.name);
+            let target_peer_rank = match rank_override {
+                Some(0) => None,
+                Some(rank) => Some(rank),
+                None if resolved.needs.multi_host && world > 1 => {
+                    match self.orbit.cluster_rank_for(&node.name, world) {
+                        ClusterRankLookup::Unique(rank) if rank > 0 => {
+                            eprintln!(
+                                "{}: staging rank {rank} from cluster configuration",
+                                node.name
+                            );
+                            Some(rank)
+                        }
+                        ClusterRankLookup::Ambiguous => {
+                            eprintln!(
+                                "{}: appears at multiple ranks across {world}-node clusters; staging complete core (pass --rank R to select one rank)",
+                                node.name
+                            );
+                            None
+                        }
+                        ClusterRankLookup::Unique(_) | ClusterRankLookup::Absent => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some(rank) = target_peer_rank {
+                self.stage_rank(node, rank, &resolved, &options)?;
+                eprintln!("{}: rank {rank} staged", node.name);
+            } else {
+                self.launch(
+                    "push",
+                    std::slice::from_ref(node),
+                    &complete,
+                    None,
+                    &complete_options,
+                )?;
+                eprintln!("{}: complete core staged", node.name);
+            }
         }
         Ok(())
+    }
+
+    /// Stage only one peer rank's verified payload slice onto `node` without transferring or
+    /// materializing sibling ranks' weights.
+    fn stage_rank(
+        &self,
+        node: &Node,
+        rank: usize,
+        core: &ResolvedCore,
+        options: &LaunchOptions,
+    ) -> Result<(), Failure> {
+        let files = core
+            .ranks
+            .get(rank)
+            .ok_or_else(|| format!("core has no rank {rank}"))?;
+        let (mut session, _) = self.node_session(node).map_err(|e| at(&node.name, e))?;
+        let status = status_on(&mut session, None).map_err(|e| at(&node.name, e))?;
+        let make_grant = || -> Result<(Grant, Signed), Failure> {
+            let issued = now();
+            let grant = Grant {
+                group: group_id(&options.name, issued, &random(2)?),
+                name: options.name.clone(),
+                core: Core {
+                    export: core.export.clone(),
+                    length: core.files[0].size,
+                    files: core.files.iter().map(|f| f.name.clone()).collect(),
+                    source: match &core.holder {
+                        Holder::Controller { .. } => None,
+                        Holder::Node { node, path } => Some(Source {
+                            public_key: node.public_key.clone(),
+                            path: path.clone(),
+                        }),
+                    },
+                    envelope_digest: core.envelope_digest,
+                    tensor_parallel: core.tensor_parallel,
+                },
+                members: vec![Member {
+                    rank,
+                    name: node.name.clone(),
+                    public_key: node.public_key.clone(),
+                    address: node.address.clone(),
+                    gpus: Vec::new(),
+                }],
+                rendezvous: String::new(),
+                serving: Vec::new(),
+                rank_zero: Vec::new(),
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                issued,
+                expires: issued + GRANT_SECONDS,
+            };
+            let signed = Signed::sign(&self.key, &grant)?;
+            Ok((grant, signed))
+        };
+        let directory = format!("{}-{}-rank{rank}", core.export, core.files[0].size);
+        let expected_envelope = (core.envelope_digest != [0u8; 32]).then_some(core.envelope_digest);
+        // Single-target staging has no fabric topology, so agent TRANSFER requires streams = 1.
+        match &core.holder {
+            Holder::Controller { primary } => {
+                let root = primary.parent().unwrap_or_else(|| Path::new("."));
+                let mut attempt = 0u8;
+                loop {
+                    let mut needed = 0u64;
+                    let mut sends = Vec::new();
+                    for file in files {
+                        let name = format!("{directory}/{}", file.name);
+                        if !have(
+                            &mut session,
+                            "core",
+                            &name,
+                            file.size,
+                            expected_envelope,
+                            core.tensor_parallel,
+                        )
+                        .map_err(|e| at(&node.name, e))?
+                        {
+                            needed += cache::range_bytes(&file.ranges);
+                            sends.push((root.join(&file.name), name, file.size, &file.ranges));
+                        }
+                    }
+                    let skipped_all = sends.is_empty();
+                    check_space(&status, needed).map_err(|e| at(&node.name, e))?;
+                    for (path, name, size, ranges) in sends {
+                        let source = File::open(&path).map_err(|e| {
+                            at(
+                                &node.name,
+                                format!("cannot open {}: {e}", path.display()).into(),
+                            )
+                        })?;
+                        let send_bytes = cache::range_bytes(ranges);
+                        eprintln!(
+                            "{}: sending {} ({})",
+                            node.name,
+                            path.display(),
+                            gib(send_bytes)
+                        );
+                        let mut reader = cache::RangeReader::new(&source, ranges);
+                        let result = put_ranges(
+                            &mut session,
+                            "core",
+                            &name,
+                            size,
+                            Some(ranges),
+                            &mut reader,
+                        );
+                        flare_helios::release_page_cache(&source);
+                        result.map_err(|e| at(&node.name, e))?;
+                    }
+                    // Sign the transfer grant after uploads so slow links cannot expire it.
+                    let (_, transfer_grant) = make_grant()?;
+                    match transfer(
+                        &mut session,
+                        node,
+                        &status,
+                        &transfer_grant,
+                        &core.publisher,
+                        node,
+                        &directory,
+                        files,
+                        1,
+                        expected_envelope,
+                        core.tensor_parallel,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(error)
+                            if attempt == 0
+                                && skipped_all
+                                && error.to_string().contains("disqualified") =>
+                        {
+                            attempt = 1;
+                            eprintln!(
+                                "{}: cached core was disqualified; uploading clean copy",
+                                node.name
+                            );
+                            let (reconnected, _) =
+                                self.node_session(node).map_err(|e| at(&node.name, e))?;
+                            session = reconnected;
+                        }
+                        Err(error) => return Err(at(&node.name, error)),
+                    }
+                }
+            }
+            Holder::Node { node: source, .. } => {
+                let (_, transfer_grant) = make_grant()?;
+                transfer(
+                    &mut session,
+                    node,
+                    &status,
+                    &transfer_grant,
+                    &core.publisher,
+                    source,
+                    &directory,
+                    files,
+                    1,
+                    expected_envelope,
+                    core.tensor_parallel,
+                )
+                .map_err(|e| at(&node.name, e))
+            }
+        }
     }
 
     /// Print what every node of a cluster holds in its core cache.
@@ -1403,7 +1607,7 @@ impl Controller {
             issued,
             expires: issued + GRANT_SECONDS,
         };
-        let transfer_grant = Signed::sign(&self.key, &grant)?;
+        let mut transfer_grant = Signed::sign(&self.key, &grant)?;
         eprintln!(
             "group {}: {world} ranks, rendezvous {}",
             grant.group, grant.rendezvous
@@ -1426,7 +1630,7 @@ impl Controller {
                 let send_binary = match &binary {
                     Some((name, bytes))
                         if !options.stage_only
-                            && !have(session, "binary", name, bytes.len() as u64, None)? =>
+                            && !have(session, "binary", name, bytes.len() as u64, None, None)? =>
                     {
                         needed += bytes.len() as u64;
                         Some((name, *bytes))
@@ -1439,7 +1643,14 @@ impl Controller {
                         (core.envelope_digest != [0u8; 32]).then_some(core.envelope_digest);
                     for file in &core.files {
                         let name = format!("{complete}/{}", file.name);
-                        if !have(session, "core", &name, file.size, expected_envelope)? {
+                        if !have(
+                            session,
+                            "core",
+                            &name,
+                            file.size,
+                            expected_envelope,
+                            core.tensor_parallel,
+                        )? {
                             needed += file.size;
                             let root = primary.parent().unwrap_or_else(|| Path::new("."));
                             sends.push((root.join(&file.name), name, file.size));
@@ -1472,7 +1683,7 @@ impl Controller {
         // Controller-uploaded files on rank zero still need agent-side verification and
         // publication into the managed model cache before peers fetch or ranks launch.
         let expected_envelope = grant.core.expected_envelope();
-        if matches!(&core.holder, Holder::Controller { .. }) {
+        if let Holder::Controller { primary } = &core.holder {
             let files: Vec<RankFile> = core
                 .files
                 .iter()
@@ -1482,7 +1693,7 @@ impl Controller {
                     ranges: vec![(0, f.size)],
                 })
                 .collect();
-            transfer(
+            if let Err(error) = transfer(
                 &mut sessions[0],
                 &nodes[0],
                 &statuses[0],
@@ -1493,8 +1704,99 @@ impl Controller {
                 &files,
                 1,
                 expected_envelope,
-            )
-            .map_err(|e| at(&nodes[0].name, e))?;
+                core.tensor_parallel,
+            ) {
+                if error.to_string().contains("disqualified") {
+                    eprintln!(
+                        "{}: cached core was disqualified; uploading clean copy",
+                        nodes[0].name
+                    );
+                    let (reconnected, _) = self
+                        .node_session(&nodes[0])
+                        .map_err(|e| at(&nodes[0].name, e))?;
+                    sessions[0] = reconnected;
+                    // Re-pin any uploaded executable override on the new rank-zero session.
+                    if let Some((bin_name, bin_bytes)) = &binary
+                        && !options.stage_only
+                        && !have(
+                            &mut sessions[0],
+                            "binary",
+                            bin_name,
+                            bin_bytes.len() as u64,
+                            None,
+                            None,
+                        )
+                        .map_err(|e| at(&nodes[0].name, e))?
+                    {
+                        put(
+                            &mut sessions[0],
+                            "binary",
+                            bin_name,
+                            bin_bytes.len() as u64,
+                            &mut &bin_bytes[..],
+                        )
+                        .map_err(|e| at(&nodes[0].name, e))?;
+                    }
+                    let root = primary.parent().unwrap_or_else(|| Path::new("."));
+                    let mut needed = 0u64;
+                    let mut sends = Vec::new();
+                    for file in &core.files {
+                        let name = format!("{complete}/{}", file.name);
+                        if !have(
+                            &mut sessions[0],
+                            "core",
+                            &name,
+                            file.size,
+                            expected_envelope,
+                            core.tensor_parallel,
+                        )
+                        .map_err(|e| at(&nodes[0].name, e))?
+                        {
+                            needed += file.size;
+                            sends.push((root.join(&file.name), name, file.size));
+                        }
+                    }
+                    check_space(&statuses[0], needed).map_err(|e| at(&nodes[0].name, e))?;
+                    for (path, name, size) in sends {
+                        let mut source = File::open(&path).map_err(|e| {
+                            at(
+                                &nodes[0].name,
+                                format!("cannot open {}: {e}", path.display()).into(),
+                            )
+                        })?;
+                        eprintln!(
+                            "{}: sending {} ({})",
+                            nodes[0].name,
+                            path.display(),
+                            gib(size)
+                        );
+                        let result = put(&mut sessions[0], "core", &name, size, &mut source);
+                        flare_helios::release_page_cache(&source);
+                        result.map_err(|e| at(&nodes[0].name, e))?;
+                    }
+                    // Refresh the transfer grant after re-uploading so slow links cannot expire it.
+                    let refreshed_issued = now();
+                    grant.issued = refreshed_issued;
+                    grant.expires = refreshed_issued + GRANT_SECONDS;
+                    transfer_grant = Signed::sign(&self.key, &grant)?;
+                    transfer(
+                        &mut sessions[0],
+                        &nodes[0],
+                        &statuses[0],
+                        &transfer_grant,
+                        &core.publisher,
+                        &nodes[0],
+                        &complete,
+                        &files,
+                        1,
+                        expected_envelope,
+                        core.tensor_parallel,
+                    )
+                    .map_err(|e| at(&nodes[0].name, e))?;
+                } else {
+                    return Err(at(&nodes[0].name, error));
+                }
+            }
         }
         // Launch needs the complete source on rank zero. Prestaging also fetches peer ranges;
         // serving launches leave those ranges to the rank processes.
@@ -1528,6 +1830,7 @@ impl Controller {
                 &files,
                 1,
                 expected_envelope,
+                core.tensor_parallel,
             )?;
             source = nodes[0].clone();
         }
@@ -1560,6 +1863,7 @@ impl Controller {
                 &files,
                 streams,
                 expected_envelope,
+                core.tensor_parallel,
             )
             .map_err(|e| at(&nodes[rank].name, e))
         }))?;
@@ -1954,10 +2258,14 @@ fn have(
     name: &str,
     size: u64,
     expected_envelope: Option<[u8; 32]>,
+    tensor_parallel: Option<u32>,
 ) -> Result<bool, Failure> {
     let mut request = json!({"kind": kind, "name": name, "size": size});
     if let Some(digest) = expected_envelope {
         request["envelope_digest"] = json!(digest);
+    }
+    if let Some(tp) = tensor_parallel {
+        request["tensor_parallel"] = json!(tp);
     }
     let reply = session.request(frame::HAVE, &request)?;
     Ok(reply == [1])
@@ -2016,10 +2324,30 @@ fn put(
     size: u64,
     source: &mut dyn Read,
 ) -> Result<(), Failure> {
-    let header = json!({"kind": kind, "name": name, "size": size}).to_string();
+    put_ranges(session, kind, name, size, None, source)
+}
+
+/// Store `ranges` (or the full file when `None`) of a `size`-byte entry on the node.
+fn put_ranges(
+    session: &mut Session,
+    kind: &str,
+    name: &str,
+    size: u64,
+    ranges: Option<&[(u64, u64)]>,
+    source: &mut dyn Read,
+) -> Result<(), Failure> {
+    let mut request = json!({"kind": kind, "name": name, "size": size});
+    let payload_len = match ranges {
+        Some(ranges) => {
+            request["ranges"] = json!(ranges);
+            cache::range_bytes(ranges)
+        }
+        None => size,
+    };
+    let header = request.to_string();
     let mut prefix = (header.len() as u32).to_le_bytes().to_vec();
     prefix.extend(header.as_bytes());
-    let length = prefix.len() as u64 + size;
+    let length = prefix.len() as u64 + payload_len;
     let mut body = prefix.as_slice().chain(source);
     session.write_frame_from(frame::PUT, length, &mut body)?;
     session.expect(frame::OK)?;
@@ -2048,6 +2376,7 @@ fn transfer(
     files: &[RankFile],
     streams: u8,
     expected_envelope: Option<[u8; 32]>,
+    tensor_parallel: Option<u32>,
 ) -> Result<(), Failure> {
     if source.public_key != node.public_key {
         let mut needed = 0;
@@ -2058,6 +2387,7 @@ fn transfer(
                 &format!("{directory}/{}", file.name),
                 file.size,
                 expected_envelope,
+                tensor_parallel,
             )? {
                 needed += cache::range_bytes(&file.ranges);
             }
@@ -3944,5 +4274,582 @@ mod tests {
                 format!("--memory-limit={}", MemoryLimit::Reserve(4 << 30)),
             ]
         );
+    }
+
+    #[test]
+    fn orbit_push_single_peer_in_cluster_stages_only_peer_rank_and_deduplicates_into_blobs() {
+        use crate::orbit::agent::tests::{
+            build_signed_payload_core, pair_accept_first, real_agent_harness,
+        };
+        use crate::orbit::store::Cluster;
+        use std::os::unix::fs::MetadataExt;
+
+        let zero = real_agent_harness(51);
+        let one = crate::orbit::agent::tests::Harness {
+            controller: Key::from_seed(&[51; 32]).unwrap(),
+            ..real_agent_harness(52)
+        };
+        pair_accept_first(&zero);
+        pair_accept_first(&one);
+
+        let (primary, publisher, envelope, files) = build_signed_payload_core(
+            zero.temp.path(),
+            "push-tp2",
+            &[2],
+            0x44,
+            21,
+            Some("exp-push-tp2"),
+        );
+
+        // Pre-populate peer blobs/ with rank-1 weight blob from an earlier version (different envelope).
+        let (prior_primary, _, _, _) = build_signed_payload_core(
+            one.temp.path(),
+            "prior-tp2",
+            &[2],
+            0x44,
+            22,
+            Some("exp-prior-tp2"),
+        );
+        let peer_root = one.agent.core_root().unwrap();
+        let prior_meta = flare_helios::core::reader::Metadata::open(&prior_primary).unwrap();
+        let prior_selections = crate::core_cache::select_deployments(
+            &prior_meta,
+            std::slice::from_ref(&publisher),
+            &[2],
+        )
+        .unwrap();
+        let prior_source = flare_helios::core::cache::CoreSource::open(
+            &prior_primary,
+            std::slice::from_ref(&publisher),
+            prior_selections[0],
+        )
+        .unwrap();
+        let model_key = flare_helios::core::cache::model_key("owner/orbit-test").unwrap();
+        let prior_entry = peer_root.install_core(prior_source, &model_key, "sm120-tp2-prior").unwrap();
+        let prior_rank1_meta = fs::metadata(
+            prior_entry.directory().join("weights/tp2/rank-1.safetensors"),
+        )
+        .unwrap();
+
+        // Write publisher profile so Controller::push can verify the local core non-interactively.
+        let profile = zero.temp.path().join("publisher.json");
+        fs::write(&profile, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+
+        let make_node = |h: &crate::orbit::agent::tests::Harness, name: &str| Node {
+            name: name.into(),
+            address: h.address.clone(),
+            public_key: h.agent.key.public().to_hex(),
+            fingerprint: h.agent.key.public().fingerprint(),
+        };
+        let mut orbit = Orbit::default();
+        orbit.upsert(make_node(&zero, "zero"));
+        orbit.upsert(make_node(&one, "one"));
+        orbit.cluster.insert(
+            "sparks".into(),
+            Cluster {
+                nodes: vec!["zero".into(), "one".into()],
+            },
+        );
+        let controller = Controller::new(
+            Key::from_seed(&[51; 32]).unwrap(),
+            orbit,
+            zero.temp.path().join("orbit.toml"),
+        );
+
+        let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "push",
+            &primary.display().to_string(),
+            "--to",
+            "one",
+            "--publisher-keys",
+            &profile.display().to_string(),
+            "--dangerously-approve-key",
+            &publisher.fingerprint(),
+            "--dangerously-accept-publisher",
+            &publisher.namespace,
+        ])
+        .unwrap();
+        let crate::cli::Command::Orbit(crate::cli::OrbitArgs {
+            command: crate::cli::OrbitCommand::Push(push_args),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit push command");
+        };
+        let mut run_args = push_args.run_args();
+
+        controller
+            .push(&primary.display().to_string(), &["one".into()], None, &mut run_args, None)
+            .unwrap();
+
+        let primary_len = files[0].1;
+        let complete_dir = format!("exp-push-tp2-{primary_len}");
+        let rank1_dir = format!("exp-push-tp2-{primary_len}-rank1");
+        assert!(
+            one.agent
+                .resolve_orbit_entry_matching(&complete_dir, Some(envelope))
+                .unwrap()
+                .is_none(),
+            "peer in a 2-node cluster must not receive a complete rank-0+rank-1 replica"
+        );
+        let peer_entry = one
+            .agent
+            .resolve_orbit_entry_matching(&rank1_dir, Some(envelope))
+            .unwrap()
+            .expect("peer must publish a verified rank-1 entry");
+        assert!(
+            !peer_entry.directory().join("weights/tp2/rank-0.safetensors").exists(),
+            "peer rank-1 staging must exclude rank-0 weights"
+        );
+        let staged_rank1_meta = fs::metadata(
+            peer_entry.directory().join("weights/tp2/rank-1.safetensors"),
+        )
+        .unwrap();
+        assert!(
+            staged_rank1_meta.nlink() >= 3,
+            "peer rank-1 weight file must be hardlinked into blobs/, got nlink={}",
+            staged_rank1_meta.nlink()
+        );
+        assert_eq!(
+            (staged_rank1_meta.dev(), staged_rank1_meta.ino()),
+            (prior_rank1_meta.dev(), prior_rank1_meta.ino()),
+            "peer rank-1 weight file must share its inode with blobs/"
+        );
+    }
+
+    #[test]
+    fn orbit_push_explicit_rank_and_full_node_list_deduplicate_and_enforce_bounds() {
+        use crate::orbit::agent::tests::{
+            build_signed_payload_core, pair_accept_first, real_agent_harness,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let zero = real_agent_harness(53);
+        let one = crate::orbit::agent::tests::Harness {
+            controller: Key::from_seed(&[53; 32]).unwrap(),
+            ..real_agent_harness(54)
+        };
+        pair_accept_first(&zero);
+        pair_accept_first(&one);
+
+        let (primary, publisher, envelope, files) = build_signed_payload_core(
+            zero.temp.path(),
+            "push-explicit-tp2",
+            &[2],
+            0x55,
+            23,
+            Some("exp-explicit-tp2"),
+        );
+        let profile = zero.temp.path().join("publisher.json");
+        fs::write(&profile, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+
+        let make_node = |h: &crate::orbit::agent::tests::Harness, name: &str| Node {
+            name: name.into(),
+            address: h.address.clone(),
+            public_key: h.agent.key.public().to_hex(),
+            fingerprint: h.agent.key.public().fingerprint(),
+        };
+        // Intentionally define NO clusters so explicit --rank must drive rank selection.
+        let mut orbit = Orbit::default();
+        orbit.upsert(make_node(&zero, "zero"));
+        orbit.upsert(make_node(&one, "one"));
+        let controller = Controller::new(
+            Key::from_seed(&[53; 32]).unwrap(),
+            orbit,
+            zero.temp.path().join("orbit.toml"),
+        );
+
+        let parse_push_args = || {
+            let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                &primary.display().to_string(),
+                "--to",
+                "one",
+                "--publisher-keys",
+                &profile.display().to_string(),
+                "--dangerously-approve-key",
+                &publisher.fingerprint(),
+                "--dangerously-accept-publisher",
+                &publisher.namespace,
+            ])
+            .unwrap();
+            let crate::cli::Command::Orbit(crate::cli::OrbitArgs {
+                command: crate::cli::OrbitCommand::Push(push_args),
+                ..
+            }) = parsed.command
+            else {
+                panic!("expected orbit push command");
+            };
+            push_args.run_args()
+        };
+
+        // Out-of-range --rank fails cleanly before contacting nodes.
+        let err = controller
+            .push(
+                &primary.display().to_string(),
+                &["one".into()],
+                Some(2),
+                &mut parse_push_args(),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        // Explicit --rank 1 stages ONLY rank 1 on `one`, hardlinked into blobs/.
+        controller
+            .push(
+                &primary.display().to_string(),
+                &["one".into()],
+                Some(1),
+                &mut parse_push_args(),
+                None,
+            )
+            .unwrap();
+        let primary_len = files[0].1;
+        let rank1_dir = format!("exp-explicit-tp2-{primary_len}-rank1");
+        let peer_entry = one
+            .agent
+            .resolve_orbit_entry_matching(&rank1_dir, Some(envelope))
+            .unwrap()
+            .expect("peer rank-1 entry published via --rank 1");
+        assert!(!peer_entry.directory().join("weights/tp2/rank-0.safetensors").exists());
+        let peer_w1 =
+            fs::metadata(peer_entry.directory().join("weights/tp2/rank-1.safetensors")).unwrap();
+        assert!(
+            peer_w1.nlink() >= 2,
+            "cold peer rank-1 weight must be adopted into blobs/, got nlink={}",
+            peer_w1.nlink()
+        );
+
+        // Full node-list push (`--to zero,one`) stages complete on rank 0 (deduped into blobs/)
+        // and reuses rank 1 on `one` without adding rank-0 weights there.
+        controller
+            .push(
+                &primary.display().to_string(),
+                &["zero".into(), "one".into()],
+                None,
+                &mut parse_push_args(),
+                None,
+            )
+            .unwrap();
+        let complete_dir = format!("exp-explicit-tp2-{primary_len}");
+        let zero_entry = zero
+            .agent
+            .resolve_orbit_entry_matching(&complete_dir, Some(envelope))
+            .unwrap()
+            .expect("rank-0 complete entry published");
+        for rank in 0..2 {
+            let meta = fs::metadata(
+                zero_entry
+                    .directory()
+                    .join(format!("weights/tp2/rank-{rank}.safetensors")),
+            )
+            .unwrap();
+            assert!(
+                meta.nlink() >= 2,
+                "rank-0 complete weight rank-{rank} must be adopted into blobs/, got nlink={}",
+                meta.nlink()
+            );
+        }
+        assert!(
+            one.agent
+                .resolve_orbit_entry_matching(&complete_dir, Some(envelope))
+                .unwrap()
+                .is_none(),
+            "peer must still hold only rank 1"
+        );
+        let peer_model_key = flare_helios::core::cache::model_key("owner/orbit-test").unwrap();
+        assert_eq!(
+            one.agent.core_root().unwrap().versions(&peer_model_key).unwrap().len(),
+            1,
+            "second push to peer must reuse existing rank-1 entry without creating a second version"
+        );
+    }
+
+    #[test]
+    fn orbit_push_node_held_source_stages_only_peer_rank_and_deduplicates() {
+        use crate::orbit::agent::tests::{
+            build_signed_payload_core, pair_accept_first, real_agent_harness,
+        };
+        use crate::orbit::store::Cluster;
+        use std::os::unix::fs::MetadataExt;
+
+        let zero = real_agent_harness(55);
+        let one = crate::orbit::agent::tests::Harness {
+            controller: Key::from_seed(&[55; 32]).unwrap(),
+            ..real_agent_harness(56)
+        };
+        pair_accept_first(&zero);
+        pair_accept_first(&one);
+
+        let (primary, publisher, envelope, files) = build_signed_payload_core(
+            zero.temp.path(),
+            "node-held-tp2",
+            &[2],
+            0x88,
+            24,
+            Some("exp-node-held"),
+        );
+        let profile = zero.temp.path().join("publisher.json");
+        fs::write(&profile, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+
+        let make_node = |h: &crate::orbit::agent::tests::Harness, name: &str| Node {
+            name: name.into(),
+            address: h.address.clone(),
+            public_key: h.agent.key.public().to_hex(),
+            fingerprint: h.agent.key.public().fingerprint(),
+        };
+        let mut orbit = Orbit::default();
+        orbit.upsert(make_node(&zero, "zero"));
+        orbit.upsert(make_node(&one, "one"));
+        orbit.cluster.insert(
+            "sparks".into(),
+            Cluster {
+                nodes: vec!["zero".into(), "one".into()],
+            },
+        );
+        let controller = Controller::new(
+            Key::from_seed(&[55; 32]).unwrap(),
+            orbit,
+            zero.temp.path().join("orbit.toml"),
+        );
+
+        let remote_ref = format!("zero:{}", primary.display());
+        let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "push",
+            &remote_ref,
+            "--to",
+            "one",
+            "--publisher-keys",
+            &profile.display().to_string(),
+            "--dangerously-approve-key",
+            &publisher.fingerprint(),
+            "--dangerously-accept-publisher",
+            &publisher.namespace,
+        ])
+        .unwrap();
+        let crate::cli::Command::Orbit(crate::cli::OrbitArgs {
+            command: crate::cli::OrbitCommand::Push(push_args),
+            ..
+        }) = parsed.command
+        else {
+            panic!("expected orbit push command");
+        };
+        let mut run_args = push_args.run_args();
+
+        controller
+            .push(&remote_ref, &["one".into()], None, &mut run_args, None)
+            .unwrap();
+
+        let primary_len = files[0].1;
+        let complete_dir = format!("exp-node-held-{primary_len}");
+        let rank1_dir = format!("exp-node-held-{primary_len}-rank1");
+        assert!(
+            one.agent
+                .resolve_orbit_entry_matching(&complete_dir, Some(envelope))
+                .unwrap()
+                .is_none(),
+            "peer must not receive complete replica"
+        );
+        let peer_entry = one
+            .agent
+            .resolve_orbit_entry_matching(&rank1_dir, Some(envelope))
+            .unwrap()
+            .expect("peer rank-1 entry published from node-held source");
+        assert!(!peer_entry.directory().join("weights/tp2/rank-0.safetensors").exists());
+        let w1 = fs::metadata(peer_entry.directory().join("weights/tp2/rank-1.safetensors"))
+            .unwrap();
+        assert!(w1.nlink() >= 2, "peer rank-1 weight must be hardlinked into blobs/");
+    }
+
+    #[test]
+    fn orbit_push_reuses_canonical_across_ranks_and_recovers_from_corrupt_canonical() {
+        use crate::orbit::agent::tests::{
+            build_signed_payload_core, pair_accept_first, real_agent_harness,
+        };
+        use crate::orbit::store::Cluster;
+        use std::os::unix::fs::PermissionsExt;
+
+        let zero = real_agent_harness(57);
+        let one = crate::orbit::agent::tests::Harness {
+            controller: Key::from_seed(&[57; 32]).unwrap(),
+            ..real_agent_harness(58)
+        };
+        pair_accept_first(&zero);
+        pair_accept_first(&one);
+
+        let (src_primary, publisher, envelope, _) = build_signed_payload_core(
+            zero.temp.path(),
+            "ctrl-canon-tp2",
+            &[2],
+            0x99,
+            25,
+            Some("exp-ctrl-canon"),
+        );
+        let profile = zero.temp.path().join("publisher.json");
+        fs::write(&profile, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+
+        // Install the canonical version into BOTH nodes' core caches so the source primary is
+        // the exact installed canonical primary (as in issue #739).
+        let model_key = flare_helios::core::cache::model_key("owner/orbit-test").unwrap();
+        let install_on = |root: &flare_helios::core::cache::Root, id: &str| {
+            let meta = flare_helios::core::reader::Metadata::open(&src_primary).unwrap();
+            let sel = crate::core_cache::select_deployments(
+                &meta,
+                std::slice::from_ref(&publisher),
+                &[2],
+            )
+            .unwrap();
+            let source = flare_helios::core::cache::CoreSource::open(
+                &src_primary,
+                std::slice::from_ref(&publisher),
+                sel[0],
+            )
+            .unwrap();
+            root.install_core(source, &model_key, id).unwrap()
+        };
+        let zero_root = zero.agent.core_root().unwrap();
+        let one_root = one.agent.core_root().unwrap();
+        let zero_canon = install_on(&zero_root, "sm120-tp2-canonical");
+        let one_canon = install_on(&one_root, "sm120-tp2-canonical");
+        let canon_primary = zero_canon.directory().join("model.safetensors");
+
+        let make_node = |h: &crate::orbit::agent::tests::Harness, name: &str| Node {
+            name: name.into(),
+            address: h.address.clone(),
+            public_key: h.agent.key.public().to_hex(),
+            fingerprint: h.agent.key.public().fingerprint(),
+        };
+        let mut orbit = Orbit::default();
+        orbit.upsert(make_node(&zero, "zero"));
+        orbit.upsert(make_node(&one, "one"));
+        orbit.cluster.insert(
+            "sparks".into(),
+            Cluster {
+                nodes: vec!["zero".into(), "one".into()],
+            },
+        );
+        let controller = Controller::new(
+            Key::from_seed(&[57; 32]).unwrap(),
+            orbit,
+            zero.temp.path().join("orbit.toml"),
+        );
+        let make_args = |path: &Path| {
+            let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                &path.display().to_string(),
+                "--to",
+                "one",
+                "--publisher-keys",
+                &profile.display().to_string(),
+                "--dangerously-approve-key",
+                &publisher.fingerprint(),
+                "--dangerously-accept-publisher",
+                &publisher.namespace,
+            ])
+            .unwrap();
+            let crate::cli::Command::Orbit(crate::cli::OrbitArgs {
+                command: crate::cli::OrbitCommand::Push(push_args),
+                ..
+            }) = parsed.command
+            else {
+                panic!("expected orbit push command");
+            };
+            push_args.run_args()
+        };
+
+        // 1. Push rank 1 to `one` (which holds the canonical entry): reuses in place with zero
+        // extra version dir.
+        controller
+            .push(
+                &canon_primary.display().to_string(),
+                &["one".into()],
+                None,
+                &mut make_args(&canon_primary),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            one_root.versions(&model_key).unwrap(),
+            vec!["sm120-tp2-canonical".to_owned()],
+            "rank-1 canonical reuse must not create a second version dir"
+        );
+
+        // 2. Pushing rank 0 (complete) to `one` afterward must STILL find and reuse the complete
+        // canonical entry even though `-rank1` was attached in step 1.
+        controller
+            .push(
+                &canon_primary.display().to_string(),
+                &["one".into()],
+                Some(0),
+                &mut make_args(&canon_primary),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            one_root.versions(&model_key).unwrap(),
+            vec!["sm120-tp2-canonical".to_owned()],
+            "prior rank-1 reuse must not hide the complete canonical entry"
+        );
+
+        // 3. Corrupt `zero`'s canonical entry in place; pushing from a clean copy to `zero`
+        // must disqualify the corrupt entry, reconnect, upload clean bytes, and succeed.
+        let clean_copy_dir = zero.temp.path().join("clean-copy");
+        fs::create_dir_all(&clean_copy_dir).unwrap();
+        let mut stack = vec![(zero_canon.directory().to_path_buf(), PathBuf::new())];
+        while let Some((src, rel)) = stack.pop() {
+            for item in fs::read_dir(&src).unwrap() {
+                let item = item.unwrap();
+                let next = rel.join(item.file_name());
+                if item.file_type().unwrap().is_dir() {
+                    stack.push((item.path(), next));
+                } else if !item.file_name().to_string_lossy().starts_with('.') {
+                    let dst = clean_copy_dir.join(&next);
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent).unwrap();
+                    }
+                    fs::copy(item.path(), &dst).unwrap();
+                }
+            }
+        }
+        let corrupt_weight = zero_canon
+            .directory()
+            .join("weights/tp2/rank-0.safetensors");
+        let mut bad = fs::read(&corrupt_weight).unwrap();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        fs::set_permissions(&corrupt_weight, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&corrupt_weight, &bad).unwrap();
+
+        let clean_primary = clean_copy_dir.join("model.safetensors");
+        controller
+            .push(
+                &clean_primary.display().to_string(),
+                &["zero".into()],
+                Some(0),
+                &mut make_args(&clean_primary),
+                None,
+            )
+            .unwrap();
+        let recovered_len = fs::metadata(&clean_primary).unwrap().len();
+        let recovered = zero
+            .agent
+            .resolve_orbit_entry_matching(&format!("exp-ctrl-canon-{recovered_len}"), Some(envelope))
+            .unwrap()
+            .expect("controller retry must recover from corrupt canonical entry");
+        assert_eq!(
+            fs::read(recovered.directory().join("weights/tp2/rank-0.safetensors")).unwrap(),
+            fs::read(clean_copy_dir.join("weights/tp2/rank-0.safetensors")).unwrap()
+        );
+        let _ = one_canon;
     }
 }
