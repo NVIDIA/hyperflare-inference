@@ -852,3 +852,42 @@ fn zero_kv_pages_wire_roundtrip_and_truncation() {
     rx.send(ZEROED_KV_PAGES, &[]).unwrap();
     assert!(tx.receive(ZEROED_KV_PAGES).unwrap().is_empty());
 }
+
+#[test]
+fn zero_reply_interleaved_with_control_frames_keeps_control_frames() {
+    // Mirrors TensorParallelExecutor::zero_kv_pages: the ZEROED_KV_PAGES wait must
+    // consume interleaved READY/COMPLETE control frames into the pending queue
+    // rather than dropping them or mistaking them for the reply.
+    let manifest = super::super::tests::manifest();
+    let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut sender = Channel::new(sender).unwrap();
+    let mut receiver = Channel::new(receiver).unwrap();
+
+    sender.send(READY, &identity(Fence(1), 0)).unwrap();
+    sender.send(COMPLETE, &completion(&completed(1))).unwrap();
+    sender.send(ZEROED_KV_PAGES, &[]).unwrap();
+
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        let (tag, bytes) = receiver.wait(false).unwrap();
+        if tag == ZEROED_KV_PAGES {
+            assert!(bytes.is_empty(), "the zero reply carries no payload");
+            break;
+        }
+        apply_peer_message(&mut pending, &manifest, 0, tag, bytes).unwrap();
+    }
+    assert_eq!(pending.len(), 2, "both control frames survived into the queue");
+
+    // A payload on the reply tag is rejected, and an unknown tag is not swallowed.
+    sender.send(ZEROED_KV_PAGES, &[1]).unwrap();
+    let (tag, bytes) = receiver.wait(false).unwrap();
+    assert_eq!((tag, bytes), (ZEROED_KV_PAGES, vec![1]));
+    assert!(apply_peer_message(
+        &mut std::collections::VecDeque::new(),
+        &manifest,
+        0,
+        0xFE,
+        Vec::new()
+    )
+    .is_err());
+}

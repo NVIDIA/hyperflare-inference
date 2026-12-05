@@ -2191,4 +2191,90 @@ mod confidence_tests {
         );
         assert!(coalesce_page_runs(&[0, 16], 16).is_err());
     }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn enqueue_zero_cache_pages_zeroes_reclaimed_pages_across_planes() {
+        // Exercises the path the CPU tests never reach: the async memset issued on
+        // the dedicated zero stream. Page 0 is "reclaimed" (0x7F fill, an FP8
+        // E4M3 NaN payload); page 1 must stay byte-identical.
+        use crate::runtime_core::driver::Driver;
+        const UNIT: usize = 4096;
+        const PAGES: u64 = 2;
+        let bytes = UNIT * PAGES as usize;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut addresses = [0u64; 2];
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            for address in addresses.iter_mut() {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(address, bytes))
+                    .unwrap();
+            }
+        }
+        let poison = vec![0x7Fu8; bytes];
+        for address in addresses {
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(address, poison.as_ptr().cast(), bytes),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let plane = |name: &str, address: u64| flare_selene::Plane {
+            name: name.to_owned(),
+            address,
+            unit_bytes: UNIT as u64,
+        };
+        let cache = flare_selene::CacheGeometry {
+            page_tokens: 1,
+            page_capacity: PAGES,
+            row_capacity: 1,
+            row: plane("row", addresses[0]),
+            planes: vec![plane("k", addresses[0]), plane("v", addresses[1])],
+            snapshot_pages: Vec::new(),
+            codec_fields: Vec::new(),
+            placement: flare_selene::KvCompression::Off,
+        };
+
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let runs = coalesce_page_runs(&[0], cache.page_capacity).unwrap();
+        enqueue_zero_cache_pages(&cache, &stream, &runs).unwrap();
+        stream.synchronize().unwrap();
+
+        for (index, address) in addresses.iter().enumerate() {
+            let mut host = vec![0u8; bytes];
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(host.as_mut_ptr().cast(), *address, bytes),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                host[..UNIT].iter().all(|byte| *byte == 0),
+                "plane {index} page 0 must be zeroed after enqueue_zero_cache_pages"
+            );
+            assert!(
+                host[UNIT..].iter().all(|byte| *byte == 0x7F),
+                "plane {index} page 1 must stay byte-identical"
+            );
+        }
+    }
 }
