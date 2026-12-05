@@ -729,13 +729,17 @@ When a core declares `Capacity::DEVICE_POOL` allocations and
 `Execution.async_transfers` channels, `NativeModel` rejects cores whose graphs
 also contain Copy Engine `Memory::Peer` copy nodes at load time, preventing
 unbounded Copy Engine deadlocks when in-graph demand transfers cannot yield to
-`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks reserve host RAM
+`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks read host RAM
 after subtracting planned prefix-cache offload and vision input windows
-(`host_future`), reserve `pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per
-rank for `cuMemHostRegister_v2` GPU MMU page tables and worker streams
-(covering each channel's planned pinned `HOST_POOL` and bounded internal bounce
-pool, which is disabled when channel alignment exceeds 32 MiB), and deduct the
-pinned host reservation from prefix-cache capture growth. On integrated
+(`host_future`, omitting Selene's implicit host reserve when `--pool-ram-memory`
+is explicitly configured), apply `--pool-ram-memory` host-wide before dividing
+across local discrete ranks, reserve
+`pinned_bytes.saturating_mul(discrete_ranks).div_ceil(512) + 256 MiB` of VRAM
+per rank for aggregate multi-rank UVA `cuMemHostRegister_v2` GPU MMU page tables
+and worker streams (covering each channel's planned pinned `HOST_POOL` and
+bounded internal bounce pool, which is disabled when channel alignment exceeds
+32 MiB), and deduct the pinned host reservation from prefix-cache capture
+growth. On integrated
 unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
 `DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`
 defaults to zero unless `--pool-ram-memory` is explicitly configured, explicit
@@ -753,16 +757,21 @@ and opens the 4 KiB-aligned `RankBody.external_extents` payload segments
 directly (`O_DIRECT` on Linux), allocates each channel's runtime-sized pinned
 `HOST_POOL` (clamped to the planned per-rank host ceiling from
 `allocate_caches`, with an internal pinned bounce pool when enabled), writes
-immutable startup geometry into the mapped-host `ControlHeader`, and blocks in
-`start()` until each channel worker binds its CUDA context, allocates its event
-pool, and publishes `ControlHeader.worker_state = Running` before executing
-`Execution.tuning_graphs`. All device completion writes serialize on the
-channel's single Copy Engine stream, host completion mirrors advance
-monotonically via `fetch_max`, and storage or CUDA transfer failures publish
-the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`) rather than the
-caller's requested success cookie. Partial DMA submission failures after
-`cuMemcpyHtoDAsync_v2` retain their in-flight and bounce-slot ownership until
-hardware stream drain is confirmed. Shutdown stops and drains all async
+immutable startup geometry into the mapped-host `ControlHeader`, and starts all
+rank workers concurrently, blocking in `start()` until each channel worker binds
+its CUDA context, initializes its worker-owned `io_uring` ring (`SINGLE_ISSUER`
+and `DEFER_TASKRUN` with fixed-buffer `ReadFixed` registration on Linux when
+supported), creates its high-priority demand H2D, normal-priority background
+H2D, and normal-priority D2H Copy Engine streams plus event pool, and publishes
+`ControlHeader.worker_state = Running` before executing
+`Execution.tuning_graphs`. Demand H2D, background H2D, and D2H transfers
+execute on separate non-blocking Copy Engine streams (with `cuStreamWaitEvent`
+serializing cross-stream reuse of the same completion slot), host completion
+mirrors advance monotonically via `fetch_max`, and storage or CUDA transfer
+failures publish the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`)
+rather than the caller's requested success cookie. Partial DMA submission
+failures after `cuMemcpyHtoDAsync_v2` or `cuMemcpyDtoHAsync_v2` retain their
+in-flight and bounce-slot ownership until hardware stream drain is confirmed. Shutdown stops and drains all async
 transfer channels after compute streams drain (bounding Linux `io_uring` waits
 with a kernel timespec), invalidates mapped-host control telemetry before
 unmapping device or mapped-host storage, and on unconfirmed drain transitions

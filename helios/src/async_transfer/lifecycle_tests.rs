@@ -6,7 +6,11 @@
 
 //! Bounded trace conformance against `verification/helios-lifecycle/AsyncTransfer.tla`.
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+    path::Path,
+};
 
 use super::{
     ring::{
@@ -16,12 +20,12 @@ use super::{
     scheduler::TransferScheduler,
 };
 
-/// Compact 16-integer projection shared with `AsyncTransfer.tla`.
+/// Compact 20-integer projection shared with `AsyncTransfer.tla`.
 ///
 /// `[phase, active_epoch, q_io, q_dma, in_dem_io, in_bg_io, in_dem_dma, in_bg_dma,
 ///   b_in_io, b_q_dma, b_in_dma, free_bounce, can_release, faulted_dma, unflushed_io,
-///   hw_signaled_faulted]`
-type Projection = [i64; 16];
+///   hw_signaled_faulted, q_d2h, in_d2h, faulted_d2h, hw_signaled_faulted_d2h]`
+type Projection = [i64; 20];
 
 fn project(sched: &TransferScheduler) -> Projection {
     let in_bg_io = sched.bg_io_inflight();
@@ -45,6 +49,10 @@ fn project(sched: &TransferScheduler) -> Projection {
         sched.faulted_dma_count() as i64,
         sched.unflushed_io_count() as i64,
         sched.hw_signaled_faulted_dma_count() as i64,
+        sched.queued_d2h_count() as i64,
+        sched.inflight_d2h_count() as i64,
+        sched.faulted_d2h_count() as i64,
+        sched.hw_signaled_faulted_d2h_count() as i64,
     ]
 }
 
@@ -71,6 +79,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
     let max_bg_io = 1usize;
     let max_total_dma = 2usize;
     let max_bg_dma = 1usize;
+    let max_d2h = 1usize;
     let bounce_slots = 1usize;
 
     let initial = TransferScheduler::new(
@@ -79,14 +88,16 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
         max_total_dma,
         max_bg_dma,
         bounce_slots,
-    );
+    )
+    .with_max_d2h(max_d2h);
 
     let mut edges: BTreeSet<(Projection, i64, Projection)> = BTreeSet::new();
-    let mut visited: BTreeSet<(Projection, usize, usize)> = BTreeSet::new();
-    let mut frontier: Vec<(TransferScheduler, Vec<u64>, Vec<u64>, usize)> =
-        vec![(initial, Vec::new(), Vec::new(), 0)];
+    let mut visited: BTreeSet<(Projection, (usize, usize, usize, usize), usize, usize, usize)> =
+        BTreeSet::new();
+    let mut frontier: VecDeque<(TransferScheduler, Vec<u64>, Vec<u64>, Vec<u64>, usize)> =
+        VecDeque::from([(initial, Vec::new(), Vec::new(), Vec::new(), 0)]);
 
-    while let Some((sched, io_ids, dma_ids, depth)) = frontier.pop() {
+    while let Some((sched, io_ids, dma_ids, d2h_ids, depth)) = frontier.pop_front() {
         let before = project(&sched);
         // Core safety assertions on every reachable Rust state.
         assert!(
@@ -99,19 +110,31 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
         );
         assert!(sched.inflight_io_count() <= max_total_io);
         assert!(sched.inflight_dma_count() <= max_total_dma);
+        assert!(sched.inflight_d2h_count() <= max_d2h);
         assert!(
             sched.faulted_dma_count() <= sched.inflight_dma_count(),
             "faulted DMA count exceeded inflight DMA count"
+        );
+        assert!(
+            sched.faulted_d2h_count() <= sched.inflight_d2h_count(),
+            "faulted D2H count exceeded inflight D2H count"
         );
         assert!(
             sched.hw_signaled_faulted_dma_count() <= sched.faulted_dma_count(),
             "hw-signaled faulted DMA count exceeded faulted DMA count"
         );
         assert!(
+            sched.hw_signaled_faulted_d2h_count() <= sched.faulted_d2h_count(),
+            "hw-signaled faulted D2H count exceeded faulted D2H count"
+        );
+        assert!(
             sched.unflushed_io_count() <= sched.inflight_io_count(),
             "unflushed IO count exceeded inflight IO count"
         );
-        if sched.faulted_dma_count() > 0 || sched.unflushed_io_count() > 0 {
+        if sched.faulted_dma_count() > 0
+            || sched.faulted_d2h_count() > 0
+            || sched.unflushed_io_count() > 0
+        {
             assert!(
                 !sched.can_release_memory(),
                 "faulted DMA and unflushed IO must retain inflight and bounce ownership"
@@ -125,7 +148,10 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             bounce_slots,
             "bounce slot conservation violated"
         );
-        if sched.inflight_io_count() > 0 || sched.inflight_dma_count() > 0 {
+        if sched.inflight_io_count() > 0
+            || sched.inflight_dma_count() > 0
+            || sched.inflight_d2h_count() > 0
+        {
             assert!(
                 !sched.can_release_memory(),
                 "in-flight work must block memory release"
@@ -140,6 +166,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
         if sched.state() == ChannelState::Stopped {
             assert_eq!(sched.inflight_io_count(), 0);
             assert_eq!(sched.inflight_dma_count(), 0);
+            assert_eq!(sched.inflight_d2h_count(), 0);
             assert_eq!(
                 sched.free_bounce_count(),
                 bounce_slots,
@@ -151,28 +178,37 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
         if depth >= 7 {
             continue;
         }
-        let key = (before, io_ids.len(), dma_ids.len());
+        let key = (
+            before,
+            sched.queue_shape_key(),
+            io_ids.len(),
+            dma_ids.len(),
+            d2h_ids.len(),
+        );
         if !visited.insert(key) {
             continue;
         }
 
-        let mut push_next =
-            |action: i64, next: TransferScheduler, next_io: Vec<u64>, next_dma: Vec<u64>| {
-                let after = project(&next);
-                edges.insert((before, action, after));
-                frontier.push((next, next_io, next_dma, depth + 1));
-            };
+        let mut push_next = |action: i64,
+                             next: TransferScheduler,
+                             next_io: Vec<u64>,
+                             next_dma: Vec<u64>,
+                             next_d2h: Vec<u64>| {
+            let after = project(&next);
+            edges.insert((before, action, after));
+            frontier.push_back((next, next_io, next_dma, next_d2h, depth + 1));
+        };
 
         // 1. Start
         if sched.state() == ChannelState::Idle {
             let mut n = sched.clone();
             n.start().unwrap();
-            push_next(1, n, io_ids.clone(), dma_ids.clone());
+            push_next(1, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
         }
 
         // 2. Enqueue commands while Running (bounded queue size for finite exploration).
         if sched.state() == ChannelState::Running
-            && sched.queued_io_count() + sched.queued_dma_count() < 2
+            && sched.queued_io_count() + sched.queued_dma_count() + sched.queued_d2h_count() < 2
         {
             for (prio, epoch) in [
                 (Priority::Demand, 0u64),
@@ -189,7 +225,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                     completion_slot: Some(0),
                     signal_value: 1,
                 });
-                push_next(2, n, io_ids.clone(), dma_ids.clone());
+                push_next(2, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
 
                 // HostToDev
                 let mut n = sched.clone();
@@ -202,7 +238,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                     completion_slot: Some(0),
                     signal_value: 2,
                 });
-                push_next(2, n, io_ids.clone(), dma_ids.clone());
+                push_next(2, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
 
                 // Fused DiskToDev (bounce slot)
                 let mut n = sched.clone();
@@ -215,7 +251,20 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                     completion_slot: Some(0),
                     signal_value: 3,
                 });
-                push_next(2, n, io_ids.clone(), dma_ids.clone());
+                push_next(2, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
+
+                // DevToHost
+                let mut n = sched.clone();
+                n.enqueue(ValidatedCommand::DevToHost {
+                    priority: prio,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch,
+                    completion_slot: Some(0),
+                    signal_value: 4,
+                });
+                push_next(2, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
             }
 
             // 3. CancelEpoch (0 -> 1 -> 2)
@@ -226,7 +275,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                     completion_slot: None,
                     signal_value: 0,
                 });
-                push_next(3, n, io_ids.clone(), dma_ids.clone());
+                push_next(3, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
             }
         }
 
@@ -239,7 +288,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 }
                 let mut n_io = io_ids.clone();
                 n_io.push(op.op_id);
-                push_next(4, n, n_io, dma_ids.clone());
+                push_next(4, n, n_io, dma_ids.clone(), d2h_ids.clone());
             }
         }
 
@@ -252,7 +301,20 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 }
                 let mut n_dma = dma_ids.clone();
                 n_dma.push(op.op_id);
-                push_next(5, n, io_ids.clone(), n_dma);
+                push_next(5, n, io_ids.clone(), n_dma, d2h_ids.clone());
+            }
+        }
+
+        // 13. Dispatch D2H
+        {
+            let mut n = sched.clone();
+            if let Some(op) = n.pop_next_d2h() {
+                if op.priority.is_background() {
+                    assert!(op.epoch >= sched.active_epoch());
+                }
+                let mut n_d2h = d2h_ids.clone();
+                n_d2h.push(op.op_id);
+                push_next(13, n, io_ids.clone(), dma_ids.clone(), n_d2h);
             }
         }
 
@@ -264,7 +326,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 let mut n = sched.clone();
                 let marked = n.mark_io_flushed(count);
                 assert_eq!(marked, count);
-                push_next(12, n, io_ids.clone(), dma_ids.clone());
+                push_next(12, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
             }
         }
 
@@ -294,7 +356,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 }
                 let mut n_io = io_ids.clone();
                 n_io.remove(idx);
-                push_next(6, n, n_io, dma_ids.clone());
+                push_next(6, n, n_io, dma_ids.clone(), d2h_ids.clone());
             }
         }
 
@@ -321,7 +383,34 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 }
                 let mut n_dma = dma_ids.clone();
                 n_dma.remove(idx);
-                push_next(7, n, io_ids.clone(), n_dma);
+                push_next(7, n, io_ids.clone(), n_dma, d2h_ids.clone());
+            }
+        }
+
+        // 14. Complete any in-flight D2H
+        for (idx, &op_id) in d2h_ids.iter().enumerate() {
+            let was_faulted = sched.is_d2h_faulted(op_id);
+            for ok in [true, false] {
+                let mut n = sched.clone();
+                let notice = n.complete_d2h(op_id, ok);
+                if was_faulted {
+                    assert!(
+                        notice.is_none(),
+                        "already-faulted D2H must not emit a duplicate or success notice on drain"
+                    );
+                } else if !ok {
+                    let notice = notice.expect("failed D2H must emit an error completion notice");
+                    assert_eq!(notice.error, ErrorCode::CudaFailure);
+                    assert_eq!(
+                        notice.signal_value,
+                        completion_error_sentinel(ErrorCode::CudaFailure),
+                        "failed transfer must signal error sentinel, not success value"
+                    );
+                    assert_ne!(notice.signal_value & COMPLETION_ERROR_BIT, 0);
+                }
+                let mut n_d2h = d2h_ids.clone();
+                n_d2h.remove(idx);
+                push_next(14, n, io_ids.clone(), dma_ids.clone(), n_d2h);
             }
         }
 
@@ -370,7 +459,44 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                         "faulted DMA must retain inflight and bounce ownership"
                     );
                     assert!(!n.can_release_memory());
-                    push_next(11, n, io_ids.clone(), dma_ids.clone());
+                    push_next(11, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
+                }
+            }
+
+            // 15. Mark an in-flight D2H faulted after partial CUDA submission failure.
+            for &op_id in &d2h_ids {
+                if sched.is_d2h_faulted(op_id) {
+                    continue;
+                }
+                for hardware_signaled in [false, true] {
+                    let mut n = sched.clone();
+                    let notice = n
+                        .mark_d2h_faulted(op_id, hardware_signaled)
+                        .expect("unfaulted in-flight D2H must transition to faulted");
+                    assert_eq!(notice.error, ErrorCode::CudaFailure);
+                    if hardware_signaled {
+                        assert!(
+                            notice.completion_slot.is_none(),
+                            "hardware-signaled faulted D2H must not overwrite live/reused completion slot"
+                        );
+                    } else {
+                        assert!(
+                            notice.completion_slot.is_some(),
+                            "un-signaled faulted D2H must report its completion slot for error sentinel"
+                        );
+                        assert_eq!(
+                            notice.signal_value,
+                            completion_error_sentinel(ErrorCode::CudaFailure),
+                            "failed transfer must signal error sentinel, not success value"
+                        );
+                    }
+                    assert_eq!(
+                        n.inflight_d2h_count(),
+                        sched.inflight_d2h_count(),
+                        "faulted D2H must retain inflight ownership"
+                    );
+                    assert!(!n.can_release_memory());
+                    push_next(15, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
                 }
             }
         }
@@ -379,7 +505,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
         if matches!(sched.state(), ChannelState::Idle | ChannelState::Running) {
             let mut n = sched.clone();
             n.begin_drain().unwrap();
-            push_next(8, n, io_ids.clone(), dma_ids.clone());
+            push_next(8, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
         }
 
         // 9 / 10. FinishDrain (confirmed and unconfirmed)
@@ -387,17 +513,17 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             for stream_drained in [true, false] {
                 let mut n = sched.clone();
                 let res = n.finish_drain(stream_drained);
-                if stream_drained && io_ids.is_empty() && dma_ids.is_empty() {
+                if stream_drained && io_ids.is_empty() && dma_ids.is_empty() && d2h_ids.is_empty() {
                     assert!(res.is_ok());
                     assert_eq!(n.state(), ChannelState::Stopped);
-                    push_next(9, n, io_ids.clone(), dma_ids.clone());
+                    push_next(9, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
                 } else {
                     assert!(
                         res.is_err(),
                         "unconfirmed drain must not complete into Stopped"
                     );
                     assert_eq!(n.state(), ChannelState::FailedDrain);
-                    push_next(10, n, io_ids.clone(), dma_ids.clone());
+                    push_next(10, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
                 }
             }
         }

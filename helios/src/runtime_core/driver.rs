@@ -298,6 +298,7 @@ driver! {
     context_get: "cuCtxGetCurrent"(*mut Handle);
     context_sync: "cuCtxSynchronize"();
     context_destroy: "cuCtxDestroy_v2"(Handle);
+    ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange"(*mut c_int, *mut c_int);
     context_limit: "cuCtxSetLimit"(c_int, usize);
     context_get_limit: "cuCtxGetLimit"(*mut usize, c_int);
     context_cache: "cuCtxSetCacheConfig"(c_int);
@@ -321,6 +322,8 @@ driver! {
     upload: "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
+    stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
+    stream_wait_event: "cuStreamWaitEvent"(Handle, Handle, c_uint);
     stream_query: "cuStreamQuery"(Handle);
     stream_sync: "cuStreamSynchronize"(Handle);
     stream_destroy: "cuStreamDestroy_v2"(Handle);
@@ -332,6 +335,7 @@ driver! {
     event_sync: "cuEventSynchronize"(Handle);
     event_destroy: "cuEventDestroy_v2"(Handle);
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
+    download_async: "cuMemcpyDtoHAsync_v2"(*mut c_void, u64, usize, Handle);
     zero: "cuMemsetD8_v2"(u64, u8, usize);
     memset_d8_async: "cuMemsetD8Async"(u64, u8, usize, Handle);
     memset_d16_async: "cuMemsetD16Async"(u64, u16, usize, Handle);

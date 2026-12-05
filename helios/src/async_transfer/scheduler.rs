@@ -55,6 +55,16 @@ pub enum QueuedOp {
         completion_slot: Option<u32>,
         signal_value: u64,
     },
+    DevToHost {
+        op_id: OpId,
+        priority: Priority,
+        host_offset: u64,
+        device_offset: u64,
+        nbytes: u64,
+        epoch: u64,
+        completion_slot: Option<u32>,
+        signal_value: u64,
+    },
 }
 
 impl QueuedOp {
@@ -63,7 +73,8 @@ impl QueuedOp {
         match *self {
             Self::DiskToHost { priority, .. }
             | Self::HostToDev { priority, .. }
-            | Self::DiskToDevIo { priority, .. } => priority,
+            | Self::DiskToDevIo { priority, .. }
+            | Self::DevToHost { priority, .. } => priority,
         }
     }
 
@@ -72,7 +83,8 @@ impl QueuedOp {
         match *self {
             Self::DiskToHost { epoch, .. }
             | Self::HostToDev { epoch, .. }
-            | Self::DiskToDevIo { epoch, .. } => epoch,
+            | Self::DiskToDevIo { epoch, .. }
+            | Self::DevToHost { epoch, .. } => epoch,
         }
     }
 
@@ -80,7 +92,7 @@ impl QueuedOp {
     pub const fn bounce_slot(&self) -> Option<usize> {
         match *self {
             Self::HostToDev { bounce_slot, .. } => bounce_slot,
-            Self::DiskToHost { .. } | Self::DiskToDevIo { .. } => None,
+            Self::DiskToHost { .. } | Self::DiskToDevIo { .. } | Self::DevToHost { .. } => None,
         }
     }
 }
@@ -117,9 +129,26 @@ pub struct InflightDma {
     /// True once a post-enqueue CUDA failure (`cuEventRecord`/`cuEventQuery`) has been recorded
     /// while hardware drain of `copy_stream` has not yet been confirmed.
     pub faulted: bool,
-    /// True when `cuStreamWriteValue64_v2` was already enqueued on `copy_stream` with the
+    /// True when `cuStreamWriteValue64_v2` was already enqueued on the copy stream with the
     /// caller's success cookie before the post-enqueue fault occurred, so writing an error
     /// sentinel later could clobber a completed or reused completion slot.
+    pub hardware_signaled: bool,
+}
+
+/// An active D2H DMA operation submitted to the dedicated full-duplex D2H Copy Engine stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InflightD2h {
+    pub op_id: OpId,
+    pub priority: Priority,
+    pub host_offset: u64,
+    pub device_offset: u64,
+    pub nbytes: u64,
+    pub epoch: u64,
+    pub completion_slot: Option<u32>,
+    pub signal_value: u64,
+    /// True once a post-enqueue CUDA failure has been recorded while `d2h_stream` drain is pending.
+    pub faulted: bool,
+    /// True when `cuStreamWriteValue64_v2` already executed with the success cookie before faulting.
     pub hardware_signaled: bool,
 }
 
@@ -145,10 +174,13 @@ pub struct TransferScheduler {
     max_bg_io: usize,
     max_total_dma: usize,
     max_bg_dma: usize,
+    max_d2h: usize,
     io_queues: [VecDeque<QueuedOp>; 3],
     dma_queues: [VecDeque<QueuedOp>; 3],
+    d2h_queues: [VecDeque<QueuedOp>; 3],
     inflight_io: Vec<InflightIo>,
     inflight_dma: Vec<InflightDma>,
+    inflight_d2h: Vec<InflightD2h>,
     free_bounce_slots: Vec<usize>,
     total_bounce_slots: usize,
     pub submitted_cmds: u64,
@@ -176,10 +208,13 @@ impl TransferScheduler {
             max_bg_io: max_bg_io.min(max_total_io),
             max_total_dma,
             max_bg_dma: max_bg_dma.min(max_total_dma),
+            max_d2h: 2,
             io_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             dma_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            d2h_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             inflight_io: Vec::new(),
             inflight_dma: Vec::new(),
+            inflight_d2h: Vec::new(),
             free_bounce_slots: (0..bounce_slots).rev().collect(),
             total_bounce_slots: bounce_slots,
             submitted_cmds: 0,
@@ -187,6 +222,13 @@ impl TransferScheduler {
             canceled_cmds: 0,
             rejected_cmds: 0,
         }
+    }
+
+    /// Override the maximum concurrent D2H transfers allowed on the D2H stream.
+    #[inline]
+    pub fn with_max_d2h(mut self, max_d2h: usize) -> Self {
+        self.max_d2h = max_d2h.max(1);
+        self
     }
 
     #[inline]
@@ -210,13 +252,31 @@ impl TransferScheduler {
     }
 
     #[inline]
+    pub fn inflight_d2h_count(&self) -> usize {
+        self.inflight_d2h.len()
+    }
+
+    #[inline]
     pub fn faulted_dma_count(&self) -> usize {
         self.inflight_dma.iter().filter(|op| op.faulted).count()
     }
 
     #[inline]
+    pub fn faulted_d2h_count(&self) -> usize {
+        self.inflight_d2h.iter().filter(|op| op.faulted).count()
+    }
+
+    #[inline]
     pub fn hw_signaled_faulted_dma_count(&self) -> usize {
         self.inflight_dma
+            .iter()
+            .filter(|op| op.faulted && op.hardware_signaled)
+            .count()
+    }
+
+    #[inline]
+    pub fn hw_signaled_faulted_d2h_count(&self) -> usize {
+        self.inflight_d2h
             .iter()
             .filter(|op| op.faulted && op.hardware_signaled)
             .count()
@@ -257,10 +317,25 @@ impl TransferScheduler {
     }
 
     #[inline]
+    pub fn is_d2h_faulted(&self, op_id: OpId) -> bool {
+        self.inflight_d2h
+            .iter()
+            .any(|op| op.op_id == op_id && op.faulted)
+    }
+
+    #[inline]
     pub fn bg_io_inflight(&self) -> usize {
         self.inflight_io
             .iter()
             .filter(|op| op.priority.is_background())
+            .count()
+    }
+
+    #[inline]
+    pub fn dem_io_inflight(&self) -> usize {
+        self.inflight_io
+            .iter()
+            .filter(|op| !op.priority.is_background())
             .count()
     }
 
@@ -273,6 +348,14 @@ impl TransferScheduler {
     }
 
     #[inline]
+    pub fn dem_dma_inflight(&self) -> usize {
+        self.inflight_dma
+            .iter()
+            .filter(|op| !op.priority.is_background())
+            .count()
+    }
+
+    #[inline]
     pub fn queued_io_count(&self) -> usize {
         self.io_queues.iter().map(VecDeque::len).sum()
     }
@@ -280,6 +363,11 @@ impl TransferScheduler {
     #[inline]
     pub fn queued_dma_count(&self) -> usize {
         self.dma_queues.iter().map(VecDeque::len).sum()
+    }
+
+    #[inline]
+    pub fn queued_d2h_count(&self) -> usize {
+        self.d2h_queues.iter().map(VecDeque::len).sum()
     }
 
     #[inline]
@@ -323,6 +411,26 @@ impl TransferScheduler {
         matches!(self.state, ChannelState::Idle | ChannelState::Stopped)
             && self.inflight_io.is_empty()
             && self.inflight_dma.is_empty()
+            && self.inflight_d2h.is_empty()
+    }
+
+    /// Distinguishes queued priority classes and fused bounce ops during bounded model exploration
+    /// without widening the TLA+ state projection.
+    #[cfg(test)]
+    pub(crate) fn queue_shape_key(&self) -> (usize, usize, usize, usize) {
+        let q_bg_io = self.io_queues[Priority::Prefetch.index()].len()
+            + self.io_queues[Priority::Warm.index()].len();
+        let q_fused_io = self
+            .io_queues
+            .iter()
+            .flatten()
+            .filter(|op| matches!(op, QueuedOp::DiskToDevIo { .. }))
+            .count();
+        let q_bg_dma = self.dma_queues[Priority::Prefetch.index()].len()
+            + self.dma_queues[Priority::Warm.index()].len();
+        let q_bg_d2h = self.d2h_queues[Priority::Prefetch.index()].len()
+            + self.d2h_queues[Priority::Warm.index()].len();
+        (q_bg_io, q_fused_io, q_bg_dma, q_bg_d2h)
     }
 
     /// Transition `Idle -> Running` (idempotent when already `Running`).
@@ -369,6 +477,10 @@ impl TransferScheduler {
                 }
             }
             self.dma_queues[prio] = kept;
+
+            let before_d2h = self.d2h_queues[prio].len();
+            self.d2h_queues[prio].retain(|op| op.epoch() >= min_epoch);
+            dropped += (before_d2h - self.d2h_queues[prio].len()) as u64;
         }
         self.canceled_cmds = self.canceled_cmds.saturating_add(dropped);
         dropped
@@ -483,6 +595,33 @@ impl TransferScheduler {
                 });
                 None
             }
+            ValidatedCommand::DevToHost {
+                priority,
+                host_offset,
+                device_offset,
+                nbytes,
+                epoch,
+                completion_slot,
+                signal_value,
+            } => {
+                if priority.is_background() && epoch < self.active_epoch {
+                    self.canceled_cmds = self.canceled_cmds.saturating_add(1);
+                    return None;
+                }
+                let op_id = self.next_op_id;
+                self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+                self.d2h_queues[priority.index()].push_back(QueuedOp::DevToHost {
+                    op_id,
+                    priority,
+                    host_offset,
+                    device_offset,
+                    nbytes,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                });
+                None
+            }
         }
     }
 
@@ -492,8 +631,9 @@ impl TransferScheduler {
             return None;
         }
         let bg_used = self.bg_io_inflight();
+        let dem_active = self.dem_io_inflight() > 0;
         for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
-            if prio.is_background() && bg_used >= self.max_bg_io {
+            if prio.is_background() && (dem_active || bg_used >= self.max_bg_io) {
                 continue;
             }
             let queue = &mut self.io_queues[prio.index()];
@@ -561,7 +701,7 @@ impl TransferScheduler {
                         signal_value,
                         flushed: false,
                     },
-                    QueuedOp::HostToDev { .. } => unreachable!(),
+                    QueuedOp::HostToDev { .. } | QueuedOp::DevToHost { .. } => unreachable!(),
                 };
                 self.inflight_io.push(inflight);
                 return Some(inflight);
@@ -646,8 +786,9 @@ impl TransferScheduler {
             return None;
         }
         let bg_used = self.bg_dma_inflight();
+        let dem_active = self.dem_dma_inflight() > 0;
         for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
-            if prio.is_background() && bg_used >= self.max_bg_dma {
+            if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {
                 continue;
             }
             let queue = &mut self.dma_queues[prio.index()];
@@ -772,6 +913,117 @@ impl TransferScheduler {
         })
     }
 
+    /// Pop the highest-priority eligible D2H DMA allowed by the D2H concurrency cap.
+    ///
+    /// Background D2H transfers yield while any `Demand` H2D DMA is active so eviction copies
+    /// never compete with latency-critical H2D demand loads.
+    pub fn pop_next_d2h(&mut self) -> Option<InflightD2h> {
+        if self.state != ChannelState::Running || self.inflight_d2h.len() >= self.max_d2h {
+            return None;
+        }
+        let dem_dma_active = self.dem_dma_inflight() > 0;
+        for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
+            if prio.is_background() && dem_dma_active {
+                continue;
+            }
+            let queue = &mut self.d2h_queues[prio.index()];
+            while let Some(op) = queue.pop_front() {
+                if prio.is_background() && op.epoch() < self.active_epoch {
+                    self.canceled_cmds = self.canceled_cmds.saturating_add(1);
+                    continue;
+                }
+                let QueuedOp::DevToHost {
+                    op_id,
+                    priority,
+                    host_offset,
+                    device_offset,
+                    nbytes,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                } = op
+                else {
+                    unreachable!();
+                };
+                let inflight = InflightD2h {
+                    op_id,
+                    priority,
+                    host_offset,
+                    device_offset,
+                    nbytes,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                    faulted: false,
+                    hardware_signaled: false,
+                };
+                self.inflight_d2h.push(inflight);
+                return Some(inflight);
+            }
+        }
+        None
+    }
+
+    /// Record a post-enqueue CUDA failure on an in-flight D2H DMA while retaining its
+    /// in-flight reservation until `d2h_stream` confirms drain.
+    pub fn mark_d2h_faulted(
+        &mut self,
+        op_id: OpId,
+        hardware_signaled: bool,
+    ) -> Option<CompletionNotice> {
+        if !matches!(self.state, ChannelState::Running | ChannelState::Draining) {
+            return None;
+        }
+        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;
+        if op.faulted {
+            return None;
+        }
+        op.faulted = true;
+        op.hardware_signaled = hardware_signaled;
+        let completion_slot = if hardware_signaled {
+            None
+        } else {
+            op.completion_slot
+        };
+        self.completed_cmds = self.completed_cmds.saturating_add(1);
+        Some(CompletionNotice {
+            op_id,
+            completion_slot,
+            signal_value: completion_error_sentinel(ErrorCode::CudaFailure),
+            error: ErrorCode::CudaFailure,
+            bytes_disk_to_host: 0,
+            bytes_host_to_dev: 0,
+            bytes_disk_to_dev: 0,
+        })
+    }
+
+    /// Record completion of an in-flight D2H Copy Engine transfer.
+    pub fn complete_d2h(&mut self, op_id: OpId, ok: bool) -> Option<CompletionNotice> {
+        let pos = self.inflight_d2h.iter().position(|op| op.op_id == op_id)?;
+        let op = self.inflight_d2h.swap_remove(pos);
+        if op.faulted {
+            return None;
+        }
+        self.completed_cmds = self.completed_cmds.saturating_add(1);
+        Some(CompletionNotice {
+            op_id: op.op_id,
+            completion_slot: op.completion_slot,
+            signal_value: if ok {
+                op.signal_value
+            } else {
+                completion_error_sentinel(ErrorCode::CudaFailure)
+            },
+            error: if ok {
+                ErrorCode::Ok
+            } else {
+                ErrorCode::CudaFailure
+            },
+            bytes_disk_to_host: 0,
+            bytes_host_to_dev: 0,
+            bytes_disk_to_dev: 0,
+        })
+    }
+
     /// Begin shutdown drain: transition `Running -> Draining` and drop all unstarted queued ops.
     ///
     /// Transitions `Idle -> Stopped` immediately. Returns `Err` if already `FailedDrain`.
@@ -796,6 +1048,10 @@ impl TransferScheduler {
                         dropped += 1;
                     }
                 }
+                for q in &mut self.d2h_queues {
+                    dropped += q.len() as u64;
+                    q.clear();
+                }
                 self.canceled_cmds = self.canceled_cmds.saturating_add(dropped);
                 Ok(self.state)
             }
@@ -813,7 +1069,11 @@ impl TransferScheduler {
         match self.state {
             ChannelState::Stopped => Ok(()),
             ChannelState::Draining => {
-                if stream_drained && self.inflight_io.is_empty() && self.inflight_dma.is_empty() {
+                if stream_drained
+                    && self.inflight_io.is_empty()
+                    && self.inflight_dma.is_empty()
+                    && self.inflight_d2h.is_empty()
+                {
                     self.state = ChannelState::Stopped;
                     Ok(())
                 } else {
