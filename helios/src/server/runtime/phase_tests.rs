@@ -12353,7 +12353,7 @@ fn admit_with_host_store_zeros_reclaimed_snapshot_pages_before_fetch() {
             },
             &mut store,
             HostAdmissionProbe {
-                spec: incoming.spec(),
+                spec: incoming.spec(false),
                 prefill_spans: &incoming.prompt.data.spans,
                 conditioned_images: &incoming.prompt.conditioned_inputs,
                 core_parameters: &incoming.prompt.core_parameters,
