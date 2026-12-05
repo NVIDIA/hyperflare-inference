@@ -163,7 +163,6 @@ def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch)
     monkeypatch.setattr(capture, '_warmup_stream', lambda device: stream)
     monkeypatch.setattr(capture, '_seed_warmup_workspaces', lambda stream, device: None)
     monkeypatch.setattr(capture, '_seed_auxiliary_workspaces', lambda *args, **kwargs: None)
-    monkeypatch.setattr(capture, '_seed_library_device_caches', lambda *args, **kwargs: None)
     monkeypatch.setattr(capture, '_track_capture_min_compute_sms', lambda: nullcontext({}))
     monkeypatch.setattr(capture.torch.cuda, 'stream', lambda stream: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, 'synchronize', lambda device: None)
@@ -189,44 +188,115 @@ def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch)
     assert events.index('run:spec1x6') < events.index('retain_finish') < events.index('capture_begin')
 
 
-def test_seed_library_device_caches_clears_and_seeds_once(monkeypatch):
-    import sys
-    import types
+def test_capture_removes_dead_library_cache_allowlist():
+    assert not hasattr(capture, '_seed_library_device_caches')
 
-    calls = []
 
-    def _make_cached(name):
-        def fn(*args):
-            calls.append((name, args))
-            return args
-        fn.cache_clear = lambda: calls.append((f'{name}.clear', ()))
-        return fn
+def test_core_storage_binds_b12x_device_constant_allocator_and_clears_on_close(monkeypatch):
+    import torch
+    from b12x._lib import device_constants
+    from b12x._lib.dense_gemm import buffers as dense_buffers
+    from ignition.preparation.tensor_metadata import NumericStorage
 
-    fake_contiguous = types.SimpleNamespace(_dummy_contiguous_k_tma_desc_ptrs=_make_cached('contig'))
-    fake_kernel = types.SimpleNamespace(
-        _dummy_paged_index_k_tma_desc_ptrs=_make_cached('paged'),
-        _cached_int32_scalar=_make_cached('scalar'),
+    allocations = []
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device, storage.rank, storage.world = 0, 0, 1
+    storage._scope, storage.numeric_storage = nullcontext(), NumericStorage()
+    storage._context_tokens = []
+    storage._persistent_arena = None
+    storage._persistent_closed = False
+    storage._persistent_model_owned = False
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage.cuda = SimpleNamespace(call=lambda *args: None)
+
+    def fake_persistent_empty(shape, dtype, device):
+        allocations.append((tuple(shape), dtype, torch.device(device)))
+        return torch.empty(shape, dtype=dtype, device='cpu')
+
+    monkeypatch.setattr(storage, '_allocate_device_constant', fake_persistent_empty)
+
+    with storage:
+        alpha = dense_buffers._cached_alpha_one('cpu')
+        assert dense_buffers.alpha_one_resident('cpu') is alpha
+        assert float(alpha.item()) == 1.0
+        assert len(allocations) == 1
+        assert device_constants.active_scope() is storage._device_constant_scope
+
+    # Exiting CoreStorage restores the outer scope without leaking entries.
+    assert device_constants.active_scope() is not storage._device_constant_scope
+    assert dense_buffers.alpha_one_resident('cpu') is not alpha
+
+    # Re-entering the same storage reuses its constant scope until close().
+    with storage:
+        assert dense_buffers._cached_alpha_one('cpu') is alpha
+        assert len(allocations) == 1
+
+    storage.close()
+    assert len(storage._device_constant_scope) == 0
+
+
+def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
+    import torch
+
+    blocks_state = [
+        [{'device': 0, 'segment_pool_id': (0, 77),
+          'blocks': [{'address': 0x1000, 'requested_size': 256, 'state': 'active_allocated'}]}]
+    ]
+    cleaned = []
+
+    class FakePool:
+        def __init__(self, _allocator):
+            self.id = (0, 77)
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage._retention_scope = False
+    storage._retention_pool = None
+    storage._allocator = SimpleNamespace(allocator=lambda: object())
+    storage._preparation_pools = set()
+    storage.seal_low_window = lambda: cleaned.append('seal')
+
+    monkeypatch.setattr(torch.cuda, 'MemPool', FakePool)
+    monkeypatch.setattr(torch.cuda, 'use_mem_pool', lambda pool, device=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: cleaned.append('sync'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: cleaned.append('empty_cache'))
+    monkeypatch.setattr(
+        torch.cuda, 'memory_snapshot', lambda pool_id=None, include_traces=False: blocks_state[0]
     )
-    fake_impl = types.SimpleNamespace(_cached_width_cap_tensor=_make_cached('cap'))
-    fake_pkg = types.ModuleType('b12x.attention.dsa_indexer')
-    fake_pkg.contiguous_kernel = fake_contiguous
-    fake_pkg.kernel = fake_kernel
-    fake_pkg._impl = fake_impl
-    monkeypatch.setitem(sys.modules, 'b12x', types.ModuleType('b12x'))
-    monkeypatch.setitem(sys.modules, 'b12x.attention', types.ModuleType('b12x.attention'))
-    monkeypatch.setitem(sys.modules, 'b12x.attention.dsa_indexer', fake_pkg)
-    monkeypatch.setattr(capture.torch.cuda, 'device', lambda dev: nullcontext())
-    monkeypatch.setattr(capture.torch.cuda, 'current_device', lambda: 0)
 
-    storage = SimpleNamespace(pool=object())
-    capture._seed_library_device_caches('cuda:0', warmup_storage=storage)
-    assert storage._seeded_library_caches is True
-    first_count = len(calls)
-    assert ('contig.clear', ()) in calls and ('contig', (0,)) in calls
-    assert ('paged.clear', ()) in calls and ('paged', (0,)) in calls
-    assert ('scalar', (0, 0)) in calls and ('scalar', (1, 0)) in calls
-    assert ('cap', (512, 'cuda', 0)) in calls and ('cap', (2048, 'cuda', 0)) in calls
+    # Pinned active block raises on normal exit while still releasing the pool.
+    with pytest.raises(RuntimeError, match='pinned allocation'):
+        with storage.transient():
+            pass
+    assert cleaned == ['sync', 'sync', 'empty_cache', 'seal']
 
-    # Second call with the same storage is a no-op.
-    capture._seed_library_device_caches('cuda:0', warmup_storage=storage)
-    assert len(calls) == first_count
+    # Exceptions inside the body are preserved without being masked.
+    cleaned.clear()
+    with pytest.raises(ValueError, match='inner failure'):
+        with storage.transient():
+            raise ValueError('inner failure')
+    assert cleaned == ['sync', 'empty_cache', 'seal']
+
+    # Retired-pool tuning fixtures opt in via allow_pinned=True outside retention.
+    cleaned.clear()
+    with storage.transient(allow_pinned=True):
+        pass
+    assert cleaned == ['sync', 'empty_cache', 'seal']
+
+    # Inside retain_transient_backing(), allow_pinned=True is rejected.
+    storage._retention_scope = True
+    with pytest.raises(ValueError, match='retain_transient_backing'):
+        with storage.transient(allow_pinned=True):
+            pass
+
+    # Inactive blocks pass cleanly.
+    storage._retention_scope = False
+    blocks_state[0] = [
+        {'device': 0, 'segment_pool_id': (0, 77),
+         'blocks': [{'address': 0x1000, 'requested_size': 0, 'state': 'inactive'}]}
+    ]
+    cleaned.clear()
+    with storage.transient():
+        pass
+    assert cleaned == ['sync', 'empty_cache', 'seal']

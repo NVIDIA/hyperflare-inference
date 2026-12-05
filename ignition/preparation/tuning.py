@@ -304,7 +304,8 @@ class RecordedPreparationSession(PreparationSession):
             # fixture; keeping every completed shape's inputs can exhaust GPU memory.
             self.release_benchmark_cache()
             # Retired pools release fixture segments once their final trial owner drops them.
-            with (nullcontext() if self.benchmark_storage is None else self.benchmark_storage.transient()):
+            with (nullcontext() if self.benchmark_storage is None
+                  else self.benchmark_storage.transient(allow_pinned=True)):
                 self._benchmark_resources[key] = factory()
         return self._benchmark_resources[key]
 
