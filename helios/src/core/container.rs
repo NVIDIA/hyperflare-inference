@@ -417,6 +417,9 @@ impl Container {
     pub fn format(&self) -> &str {
         &self.format
     }
+    pub(crate) fn data_start(&self) -> u64 {
+        self.data_start
+    }
     pub fn data_len(&self) -> u64 {
         self.data_len
     }
@@ -684,6 +687,17 @@ pub(crate) fn companion_prefix(nbytes: u64) -> Result<Vec<u8>> {
     Ok(prefix)
 }
 
+/// Read-only inode state captured by an in-process full payload SHA-256 verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreverifiedInode {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+}
+
 /// Hard-link the file under `payload` to `to` when that file is exactly the
 /// deterministic companion wrapper of the payload, then verify the linked file
 /// against `id`. Returns false, creating no file, when the file is not that
@@ -692,6 +706,22 @@ pub(crate) fn companion_prefix(nbytes: u64) -> Result<Vec<u8>> {
 /// is removed and the error returned; `label` names the payload in errors.
 #[cfg(target_os = "linux")]
 pub(crate) fn link_companion(payload: &Slice, id: PayloadId, to: &Path, label: &str) -> Result<bool> {
+    link_companion_verified(payload, id, to, label, None)
+}
+
+/// Hard-link `payload` to `to` like [`link_companion`]. When `preverified` matches the
+/// read-only single-link staged inode before `linkat` (including `ctime`, which cannot be forged
+/// across `chmod`/writes without privilege) and the read-only 2-link inode after `linkat` (same
+/// `(dev, ino, mtime, mtime_nsec)`, canonical header, and length), the redundant second full
+/// SHA-256 pass is skipped; any deviation falls back to hashing.
+#[cfg(target_os = "linux")]
+pub(crate) fn link_companion_verified(
+    payload: &Slice,
+    id: PayloadId,
+    to: &Path,
+    label: &str,
+    preverified: Option<PreverifiedInode>,
+) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
@@ -764,11 +794,29 @@ pub(crate) fn link_companion(payload: &Slice, id: PayloadId, to: &Path, label: &
         if header != prefix || linked_metadata.len() != wrapper_len {
             return Err(invalid("linked companion is not the payload wrapper"));
         }
-        let slice = Slice::new(Arc::new(linked), prefix.len() as u64, nbytes)?;
-        if slice.digest()? != id {
-            return Err(invalid(format!(
-                "payload {label} bytes do not match the assigned identity"
-            )));
+        let skip_rehash = preverified.is_some_and(|expected| {
+            metadata.nlink() == 1
+                && (metadata.mode() & 0o222) == 0
+                && metadata.dev() == expected.dev
+                && metadata.ino() == expected.ino
+                && metadata.mtime() == expected.mtime_sec
+                && metadata.mtime_nsec() == expected.mtime_nsec
+                && metadata.ctime() == expected.ctime_sec
+                && metadata.ctime_nsec() == expected.ctime_nsec
+                && linked_metadata.nlink() == 2
+                && (linked_metadata.mode() & 0o222) == 0
+                && linked_metadata.dev() == expected.dev
+                && linked_metadata.ino() == expected.ino
+                && linked_metadata.mtime() == expected.mtime_sec
+                && linked_metadata.mtime_nsec() == expected.mtime_nsec
+        });
+        if !skip_rehash {
+            let slice = Slice::new(Arc::new(linked), prefix.len() as u64, nbytes)?;
+            if slice.digest()? != id {
+                return Err(invalid(format!(
+                    "payload {label} bytes do not match the assigned identity"
+                )));
+            }
         }
         Ok(())
     })();
@@ -780,6 +828,17 @@ pub(crate) fn link_companion(payload: &Slice, id: PayloadId, to: &Path, label: &
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn link_companion(_payload: &Slice, _id: PayloadId, _to: &Path, _label: &str) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn link_companion_verified(
+    _payload: &Slice,
+    _id: PayloadId,
+    _to: &Path,
+    _label: &str,
+    _preverified: Option<PreverifiedInode>,
+) -> Result<bool> {
     Ok(false)
 }
 
