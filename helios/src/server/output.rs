@@ -1735,12 +1735,11 @@ impl ResponseOutput {
     pub fn finish(&mut self, cause: Termination) -> Result<Vec<Change>> {
         let mut changes = vec![];
         if drops_unfinished_call(cause)
-            && self.open.is_some()
-            && matches!(self.blocks.last(), Some(Block::Tool { .. }))
+            && let Some(index) = self.open
+            && matches!(self.blocks[index], Block::Tool { ended: false, .. })
         {
-            let last = self.blocks.len() - 1;
-            changes.push(Change::End(last));
-            self.abandoned = Some(last);
+            changes.push(Change::End(index));
+            self.abandoned = Some(index);
             self.open = None;
         }
         self.close(&mut changes)?;

@@ -4100,7 +4100,12 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
 
 #[test]
 fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
-    for cause in [Termination::OutputLimit, Termination::UserStop] {
+    for cause in [
+        Termination::OutputLimit,
+        Termination::UserStop,
+        Termination::Cancelled,
+        Termination::ExecutionError,
+    ] {
         // The first partial parses but fails the grammar; the second does not
         // parse at all.
         for partial in [r#"{"input":"nope"}"#, r#"{"input":"#] {

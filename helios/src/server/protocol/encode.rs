@@ -469,20 +469,20 @@ impl Encoder {
             }
             (Protocol::Responses, Change::End(i)) => {
                 let abandoned = self.outputs[0].is_abandoned(i);
-                let custom = matches!(&self.outputs[0].blocks[i], Block::Tool { name, .. } if self.tool(name).is_some_and(|tool| tool.custom));
-                if !abandoned
-                    && let Block::Tool {
-                        name, arguments, ..
-                    } = &self.outputs[0].blocks[i]
-                    && custom
+                let mut custom = false;
+                if let Block::Tool { name, arguments, .. } = &self.outputs[0].blocks[i]
+                    && self.tool(name).is_some_and(|tool| tool.custom)
                 {
-                    let value: Value = serde_json::from_str(arguments)
-                        .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
-                    if !value.get("input").is_some_and(Value::is_string) {
-                        return Err("custom tool input must be text".into());
-                    }
-                    if let Some(grammar) = self.tool_grammars.get(name) {
-                        grammar.validate(value["input"].as_str().unwrap())?;
+                    custom = true;
+                    if !abandoned {
+                        let value: Value = serde_json::from_str(arguments)
+                            .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
+                        if !value.get("input").is_some_and(Value::is_string) {
+                            return Err("custom tool input must be text".into());
+                        }
+                        if let Some(grammar) = self.tool_grammars.get(name) {
+                            grammar.validate(value["input"].as_str().unwrap())?;
+                        }
                     }
                 }
                 // A truncated custom call has no complete input, so its item

@@ -50,15 +50,17 @@ impl Call {
     ///
     /// A value whose `string="false"` text may still be rewritten stays private
     /// until `close_literal` decides, so published text never changes afterwards.
-    fn publish(&mut self, index: usize, events: &mut Vec<Event>) {
+    fn publish(&mut self, index: usize, events: &mut Vec<Event>) -> Result<()> {
+        self.check_size()?;
         if self.literal.is_some() || self.published_argument_bytes == self.arguments.len() {
-            return;
+            return Ok(());
         }
         events.push(Event::ToolArguments {
             index,
             text: self.arguments[self.published_argument_bytes..].to_owned(),
         });
         self.published_argument_bytes = self.arguments.len();
+        Ok(())
     }
 
     /// Retain the model's text when it cannot be decoded as a value in the argument object.
@@ -188,8 +190,7 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         }
                         call.arguments.push_str(source);
                     }
-                    call.check_size()?;
-                    call.publish(self.calls, events);
+                    call.publish(self.calls, events)?;
                 }
                 OutputAction::ToolCallArgumentsEnd { closing_text } if !repeated => {
                     let mut call = self
@@ -198,9 +199,8 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                         .ok_or("DeepSeek tool arguments have no call")?;
                     call.close_literal();
                     call.arguments.push_str(closing_text);
-                    call.check_size()?;
                     validate_arguments(&call.arguments)?;
-                    call.publish(self.calls, events);
+                    call.publish(self.calls, events)?;
                     events.push(Event::ToolEnd { index: self.calls });
                     self.calls += 1;
                 }
@@ -953,7 +953,7 @@ mod streaming_tests {
     }
 
     #[test]
-    fn a_truncated_second_call_keeps_the_completed_first_call() {
+    fn dsml_truncated_second_call_keeps_the_completed_first_call() {
         let text = "thought</think><｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"path\" string=\"true\">a.txt</｜DSML｜parameter></｜DSML｜invoke>\n<｜DSML｜invoke name=\"write\"><｜DSML｜parameter name=\"path\" string=\"true\">b";
         for cause in [
             Termination::OutputLimit,
