@@ -335,3 +335,151 @@ def check_export_warmup_pool(tmp_path):
                         graph.reset()
         finally:
             torch.backends.cuda.preferred_blas_library(previous_blas)
+
+
+def test_isolated_capture_stream_preserves_sibling_workspace_across_reset():
+    from ignition.preparation.capture import (
+        _dedicated_capture_stream,
+        capture_forwards,
+        close_captured_graphs,
+        isolated_capture_stream,
+    )
+    from ignition.preparation.execution import GraphSignature
+
+    previous_device = torch.cuda.current_device()
+    previous_blas = torch.backends.cuda.preferred_blas_library()
+    torch.cuda.set_device(0)
+    torch.backends.cuda.preferred_blas_library("cublaslt")
+    try:
+        source = torch.randn((512, 512), device="cuda").bfloat16()
+        weight = torch.randn((512, 512), device="cuda").bfloat16()
+        expected = torch.mm(source, weight)
+        serving_output = torch.empty_like(source)
+        isolated_output = torch.empty_like(source)
+
+        graph_pool = torch.cuda.MemPool()
+        pool = graph_pool.id
+        session = SimpleNamespace(capture=nullcontext)
+        transients = []
+
+        def capture_group(name, forward, stream):
+            transient = torch.cuda.MemPool()
+            transients.append(transient)
+            storage = SimpleNamespace(transient=lambda: torch.cuda.use_mem_pool(transient))
+            return capture_forwards(
+                {name: forward},
+                {name: GraphSignature("decode", 1, 1)},
+                session=session,
+                device=0,
+                stream=stream,
+                pool=pool,
+                warmup_storage=storage,
+                compile_decoder=False,
+            )
+
+        # Use a dedicated raw serving stream so earlier tests in the process cannot
+        # have left a cached cuBLASLt workspace on a round-robin pool slot.
+        serving_stream, release_serving = _dedicated_capture_stream(0)
+        serving_graphs = None
+        isolated_graphs = None
+        release_isolated = None
+        isolated_exited = False
+        try:
+            serving_graphs, _ = capture_group(
+                "serving", lambda: torch.mm(source, weight, out=serving_output), serving_stream
+            )
+            serving_blocks = _active_pool_blocks(pool)
+            assert serving_blocks, "no cuBLASLt workspace was recorded for the serving stream"
+
+            serving_output.zero_()
+            serving_graphs["serving"].replay()
+            torch.cuda.synchronize(0)
+            pre_reset_output = serving_output.clone()
+            torch.testing.assert_close(pre_reset_output, expected)
+
+            with isolated_capture_stream(0, serving_stream) as (isolated_stream, release_isolated):
+                assert isolated_stream.cuda_stream != serving_stream.cuda_stream
+                isolated_graphs, _ = capture_group(
+                    "isolated",
+                    lambda: torch.mm(source, weight, out=isolated_output),
+                    isolated_stream,
+                )
+            isolated_exited = True
+
+            both_blocks = _active_pool_blocks(pool)
+            assert set(serving_blocks) < set(both_blocks), (
+                "isolated capture did not bind its own cuBLASLt workspace in the shared pool"
+            )
+
+            def retire_isolated():
+                nonlocal release_isolated
+                release_isolated = None
+
+            isolated_released = []
+
+            def counted_release_isolated():
+                release_isolated()
+                isolated_released.append(True)
+
+            close_captured_graphs(
+                0,
+                isolated_graphs,
+                clear_owners=lambda: None,
+                release_stream=counted_release_isolated,
+                on_reset_error=retire_isolated,
+            )
+            release_isolated = None
+            assert isolated_released == [True], "isolated capture stream handle was not destroyed"
+
+            remaining = _active_pool_blocks(pool)
+            assert set(remaining) == set(serving_blocks), (
+                "resetting an isolated capture group must free only the isolated workspace "
+                "and preserve the serving stream's cuBLASLt workspace"
+            )
+
+            # Apply 32 MiB allocation pressure on serving_stream inside graph_pool so
+            # any erroneously freed serving workspace block is eligible for reuse and overwrite.
+            with torch.cuda.stream(serving_stream), torch.cuda.use_mem_pool(graph_pool):
+                scratch = torch.full((8 * 1024 * 1024,), 0x7F, dtype=torch.int32, device="cuda")
+                serving_stream.synchronize()
+                del scratch
+
+            serving_output.zero_()
+            serving_graphs["serving"].replay()
+            torch.cuda.synchronize(0)
+            assert torch.equal(serving_output, pre_reset_output)
+
+            # Verify eager BLAS remains healthy after explicit cuStreamDestroy.
+            eager_after_destroy = torch.mm(source, weight)
+            torch.cuda.synchronize(0)
+            torch.testing.assert_close(eager_after_destroy, expected)
+        finally:
+            if isolated_graphs:
+                def _retire_isolated():
+                    nonlocal release_isolated
+                    release_isolated = None
+
+                close_captured_graphs(
+                    0,
+                    isolated_graphs,
+                    clear_owners=lambda: None,
+                    release_stream=release_isolated if isolated_exited else None,
+                    on_reset_error=_retire_isolated,
+                )
+                release_isolated = None
+            if serving_graphs:
+                def _retire_serving():
+                    nonlocal release_serving
+                    release_serving = None
+
+                close_captured_graphs(
+                    0,
+                    serving_graphs,
+                    clear_owners=lambda: None,
+                    release_stream=release_serving,
+                    on_reset_error=_retire_serving,
+                )
+                release_serving = None
+    finally:
+        torch.backends.cuda.preferred_blas_library(previous_blas)
+        torch.cuda.set_device(previous_device)
