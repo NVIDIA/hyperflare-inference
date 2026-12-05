@@ -845,19 +845,23 @@ def _resolve_shared_path(root, name):
     return Path(root) / candidate
 
 
-def _share_artifacts(owned, group, ranks, root=None):
-    """Copy every rank's compiled forwards to ranks on other hosts, resolved under each host's `root`.
+def _share_artifacts(owned, group, ranks, root=None, scope=None):
+    """Copy every rank's compiled forwards to peers matching `scope`, resolved under each host's `root`.
 
     `owned[i]` lists the artifacts rank `ranks[i]` compiled. When `root` is provided,
     entries are cache-root-relative POSIX paths so hosts with different cache directories
-    exchange artifacts without assuming identical absolute paths.
+    exchange artifacts without assuming identical absolute paths. When `scope` is provided
+    (for example `self.root.name`), only ranks with the same cache scope exchange artifacts,
+    preventing mixed-SKU hosts with identical relative filenames from overwriting each other's
+    cache entries.
     """
     import torch.distributed as dist
 
     me = ranks.index(dist.get_rank())
     digests = [None] * len(ranks)
-    dist.all_gather_object(digests, {path: hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest()
-                                     for path in owned[me]}, group=group)
+    local_digests = {path: hashlib.sha256(_resolve_shared_path(root, path).read_bytes()).hexdigest()
+                     for path in owned[me]}
+    dist.all_gather_object(digests, (scope, local_digests), group=group)
 
     def current(path, digest):
         try:
@@ -865,16 +869,19 @@ def _share_artifacts(owned, group, ranks, root=None):
         except OSError:
             return False
 
-    missing = {path for index, compiled in enumerate(digests) if index != me
+    missing = {path for index, (peer_scope, compiled) in enumerate(digests)
+               if index != me and peer_scope == scope
                for path, digest in compiled.items() if not current(path, digest)}
     wanted = [None] * len(ranks)
-    dist.all_gather_object(wanted, sorted(missing), group=group)
-    wanted = set().union(*wanted)
-    for index, compiled in enumerate(digests):
-        for path in sorted(wanted.intersection(compiled)):
+    dist.all_gather_object(wanted, (scope, sorted(missing)), group=group)
+    wanted_by_scope = {}
+    for want_scope, want_paths in wanted:
+        wanted_by_scope.setdefault(want_scope, set()).update(want_paths)
+    for index, (peer_scope, compiled) in enumerate(digests):
+        for path in sorted(wanted_by_scope.get(peer_scope, ()).intersection(compiled)):
             payload = [_resolve_shared_path(root, path).read_bytes() if index == me else None]
             dist.broadcast_object_list(payload, src=ranks[index], group=group)
-            if path in missing:
+            if peer_scope == scope and path in missing:
                 target = _resolve_shared_path(root, path)
                 _atomic_write_file(target, lambda file: file.write(payload[0]))
                 missing.discard(path)
@@ -929,26 +936,29 @@ class ForwardCache:
 
     @contextmanager
     def _publication_lock(self, coordinator=None):
-        """Hold this host's cache against other launches from compilation through binding.
+        """Hold this host and GPU cache root against other launches from compilation through binding.
 
-        Cached variants share filenames, so another launch must not replace a catalog still in
-        use. Ranks on one host share its cache directory: the host's first rank holds the lock for
-        all of them. No rank compiles before every host's lock is held, and no host releases it
+        Cached variants share filenames within each GPU product-name cache root, so another launch
+        must not replace a catalog still in use. Ranks sharing a `(host, resolved_root)` pair share
+        one cache directory: the first rank in that pair holds the lock for all of them. No rank
+        compiles before every `(host, resolved_root)` lock is held, and no holder releases it
         before every rank has bound its forwards.
         """
-        host, hosts, holder = None, [None], True
+        key, keys, holder = None, [None], True
         if coordinator is not None:
             import torch.distributed as dist
 
             index = coordinator.ranks.index(dist.get_rank())
-            host = coordinator.hosts[index]
-            holder = coordinator.hosts.index(host) == index
-            hosts = sorted(set(coordinator.hosts))
+            key = (coordinator.hosts[index], str(self.root.resolve()))
+            gathered = [None] * len(coordinator.ranks)
+            dist.all_gather_object(gathered, key, group=coordinator.group)
+            holder = gathered.index(key) == index
+            keys = sorted(set(gathered))
         lock = None
         try:
-            # Hosts lock in one order, so launches sharing hosts cannot each hold a lock the other awaits.
-            for turn in hosts:
-                if holder and turn == host:
+            # Lock roots in one deterministic order so launches sharing roots cannot deadlock.
+            for turn in keys:
+                if holder and turn == key:
                     self.root.mkdir(parents=True, exist_ok=True)
                     lock = FileLock(self.root / 'publication.lock')
                     lock.acquire()
@@ -1100,29 +1110,50 @@ class ForwardCache:
         import torch.distributed as dist
         from ignition.progress import phase
         from .compile_pool import CompilePool, allocate_workers, compiler_resources
-        from .inductor_tuning import InductorSelections
+        from .inductor_tuning import InductorSelections, cuda_device_identity
 
         group, ranks = coordinator.group, coordinator.ranks
         share = ranks.index(dist.get_rank())
+        gpu_name, capability = cuda_device_identity(self.device)
+        identities = [None] * len(ranks)
+        dist.all_gather_object(identities, (gpu_name, capability, self.root.name), group=group)
+        gpu_names = [name for name, _, _ in identities]
+        capabilities = {cap for _, cap, _ in identities}
+        if len(capabilities) > 1:
+            ordered = sorted(capabilities, key=lambda cap: (cap is None, cap))
+            raise RuntimeError(
+                f"ranks span incompatible CUDA architectures: {ordered}"
+            )
+        scopes_by_gpu = {}
+        for name, _, root_scope in identities:
+            scopes_by_gpu.setdefault(name, set()).add(root_scope)
+        for name, root_scopes in scopes_by_gpu.items():
+            if len(root_scopes) > 1:
+                raise RuntimeError(
+                    f"ranks with GPU {name!r} resolved incompatible forward cache roots: {sorted(root_scopes)}"
+                )
         selections = [None] * len(ranks)
-        dist.all_gather_object(selections, {name: getattr(forward, "compilation_variant", "shared")
+        dist.all_gather_object(selections, {name: (getattr(forward, "compilation_variant", "shared"), gpu_name)
                                             for name, forward in functions.items()}, group=group)
         if any(chosen.keys() != selections[0].keys() for chosen in selections):
             raise RuntimeError("ranks prepared different forward catalogs")
         compilers = _variant_compilers(selections)
-        work = [(name, variant, functions[name]) for (name, variant), compiler in compilers.items() if compiler == share]
+        work = [(name, variant_key, functions[name])
+                for (name, variant_key), compiler in compilers.items() if compiler == share]
         selected, outcome, error, compiler, paths, lent, sent = {}, (None, None), None, None, {}, set(), []
         loans = []
         with ExitStack() as scope:
             stage = scope.enter_context(phase(progress, "Compile model forwards", total=len(work)))
             compiler_scope = scope.enter_context(ExitStack())
             # Variants that only one rank selects, such as rank zero's sampling, can leave that rank most of
-            # the catalog. Ranks on one host share its cache, so a rank lends forwards it cannot restore, whether
-            # missing or bound differently by another launch, to ranks whose compilers would otherwise finish
-            # first; the borrower compiles the owner's metadata.
+            # the catalog. Ranks sharing a host and GPU product name share one cache directory, so a rank
+            # lends forwards it cannot restore, whether missing or bound differently by another launch, to
+            # same-SKU peers on that host whose compilers would otherwise finish first; the borrower compiles
+            # the owner's metadata.
             restored, sizes_cache, missing = {}, {}, []
             try:
-                for index, (name, variant, forward) in enumerate(work):
+                for index, (name, variant_key, forward) in enumerate(work):
+                    variant = variant_key[0]
                     with _guard_code_cache(self.root / 'guards'):
                         bound, path = self._restore(forward, name=f"{name}.{variant}", signature=signatures[name],
                                                     deferred=materialize is not None,
@@ -1158,11 +1189,18 @@ class ForwardCache:
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
+                workers = allocate_workers(
+                    [resources for _, resources, _ in demand],
+                    counts,
+                    coordinator.hosts,
+                    groups=gpu_names,
+                )
                 stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
                 assigned = [[] for _ in ranks]
-                for host in dict.fromkeys(coordinator.hosts):
-                    members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                # Restrict host-local lending to peers sharing both host and GPU product name.
+                host_groups = list(zip(coordinator.hosts, gpu_names))
+                for host_group in dict.fromkeys(host_groups):
+                    members = [index for index, pair in enumerate(host_groups) if pair == host_group]
                     if not any(counts[index] for index in members):
                         continue
                     local = _balance_compilations([counts[index] for index in members],
@@ -1181,13 +1219,14 @@ class ForwardCache:
                     jobs = self.root / 'lent'
                     jobs.mkdir(parents=True, exist_ok=True)
                     for borrower, index in loans:
-                        name, variant, forward = work[index]
+                        name, variant_key, forward = work[index]
+                        variant = variant_key[0]
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
                         job = jobs / f"{path.stem}.forward"
                         _atomic_write_file(job, lambda file: pickle.dump((dumps(forward), str(path)), file))
                         sent.append((borrower, str(job)))
                         # The borrower compiles it before every rank gathers the outcome below.
-                        paths[name, variant] = path.relative_to(self.root).as_posix(), True
+                        paths[name, variant_key] = path.relative_to(self.root).as_posix(), True
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             mailed = [None] * len(ranks)
@@ -1199,7 +1238,7 @@ class ForwardCache:
                 pending = []
 
                 def finish():
-                    name, variant, bound, path = _completed(pending)
+                    name, variant_key, bound, path = _completed(pending)
                     if bound.pending is not None:
                         bound.pending.result()
                     elif materialize is None and not stream:
@@ -1207,22 +1246,23 @@ class ForwardCache:
                         selected[name] = bound
                     if name is not None:
                         # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                        paths[name, variant] = Path(path).relative_to(self.root).as_posix(), bound.pending is not None
+                        paths[name, variant_key] = Path(path).relative_to(self.root).as_posix(), bound.pending is not None
                         stage.update(advance=1)
 
-                for index, (name, variant, forward) in enumerate(work):
-                    if (name, variant) in lent:
+                for index, (name, variant_key, forward) in enumerate(work):
+                    variant = variant_key[0]
+                    if (name, variant_key) in lent:
                         continue
                     if index in restored:
                         bound, path = restored[index]
                         if stream:
-                            paths[name, variant] = Path(path).relative_to(self.root).as_posix(), False
+                            paths[name, variant_key] = Path(path).relative_to(self.root).as_posix(), False
                             stage.update(advance=1)
                             continue
                     else:
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
                         bound = BoundForward(None, forward, False, compiler.submit(forward, path))
-                    pending.append((name, variant, bound, path))
+                    pending.append((name, variant_key, bound, path))
                     if compiler is not None and len(pending) >= compiler.workers:
                         finish()
                 for job in borrowed:
@@ -1256,10 +1296,11 @@ class ForwardCache:
         restored.clear()
         bound = None
         paths = {key: value for compiled, _ in outcomes for key, value in compiled.items()}
-        # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
+        # Ranks sharing a host and GPU product name share a cache root; peers on other hosts pull only
+        # missing artifacts matching their own cache scope.
         if coordinator.spans_hosts:
             _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
-                             group, ranks, root=self.root)
+                             group, ranks, root=self.root, scope=self.root.name)
         error, sizes = None, None
         try:
             release_unused()
@@ -1269,7 +1310,10 @@ class ForwardCache:
                 name: (selected[name].capture_allocation_sizes if name in selected
                        else sizes_cache[name] if name in sizes_cache
                        else self._allocation_sizes(
-                           _resolve_shared_path(self.root, paths[name, getattr(forward, "compilation_variant", "shared")][0])))
+                           _resolve_shared_path(
+                               self.root,
+                               paths[name, (getattr(forward, "compilation_variant", "shared"), gpu_name)][0],
+                           )))
                 for name, forward in functions.items()
             }
         except Exception as failure:
@@ -1285,7 +1329,7 @@ class ForwardCache:
         with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
             for name in ordered_names:
                 forward = functions[name]
-                variant = getattr(forward, "compilation_variant", "shared")
+                variant_key = (getattr(forward, "compilation_variant", "shared"), gpu_name)
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 failure = None
                 bound = None
@@ -1293,7 +1337,7 @@ class ForwardCache:
                     if name in selected:
                         bound = selected.pop(name)
                     else:
-                        rel_path, compiled = paths[name, variant]
+                        rel_path, compiled = paths[name, variant_key]
                         local_path = _resolve_shared_path(self.root, rel_path)
                         with _guard_code_cache(self.root / 'guards'):
                             bound = self._load(forward, local_path, required=True,
@@ -1315,9 +1359,9 @@ class ForwardCache:
                 failure = None
                 try:
                     selections.freeze(bound)
-                    rel_path, _ = paths[name, variant]
+                    rel_path, _ = paths[name, variant_key]
                     local_path = _resolve_shared_path(self.root, rel_path)
-                    if compilers[name, variant] == share:
+                    if compilers[name, variant_key] == share:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
@@ -1349,7 +1393,7 @@ class ForwardCache:
                 stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
         if coordinator.spans_hosts:
-            _share_artifacts(selections._gather(published), group, ranks, root=self.root)
+            _share_artifacts(selections._gather(published), group, ranks, root=self.root, scope=self.root.name)
         return selected
 
     def _allocation_sizes(self, path):
