@@ -2249,7 +2249,7 @@ mod confidence_tests {
             planes: vec![plane("k", addresses[0]), plane("v", addresses[1])],
             snapshot_pages: Vec::new(),
             codec_fields: Vec::new(),
-            placement: flare_selene::KvCompression::Off,
+            placement: flare_selene::offload::KvCompression::Off,
         };
 
         let stream = Stream::open(context as usize, 0).unwrap();
