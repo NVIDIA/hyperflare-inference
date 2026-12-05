@@ -11,6 +11,7 @@ fn inputs(max_active: usize) -> PrepareInputs {
         input_staging: 0,
         shard: None,
         integrated: false,
+        max_sequence_pages: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn prepare_with_inputs(
             input_staging,
             shard,
             integrated: false,
+            max_sequence_pages: None,
         },
         &crate::testing::IdentityRegistrar,
     )
@@ -526,24 +528,36 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
         pool: Some(pool("unix:/run/selene.sock")),
         ..Default::default()
     };
-    for pages in [10, 512] {
+    for (pages, max_sequence_pages) in [
+        (10, None),
+        (512, None),
+        (512, std::num::NonZeroU64::new(64)),
+    ] {
         let mut ranks = vec![crate::testing::geometry(64, &[("kv", 4096)], 8192); 2];
         ranks[0].page_capacity = 8;
         ranks[1].page_capacity = pages;
         let registrar = crate::testing::TrackingRegistrar::default();
+        let test_inputs = PrepareInputs {
+            max_sequence_pages,
+            ..inputs(4)
+        };
         let Preparation::Store(prepared) = super::prepare_with_inputs(
             &options,
             [0; 32],
             ranks,
             vec![(0, 0), (1, 1)],
-            inputs(4),
+            test_inputs,
             &registrar,
         )
         .unwrap() else {
             panic!("missing capture buffer");
         };
         let layout = &prepared.layout;
-        let slots = intake_slots(layout, 4).max(pages as usize + layout.row_slots());
+        let chain_pages = max_sequence_pages.map_or(pages, |limit| pages.min(limit.get()));
+        let slots = intake_slots(layout, 4).max(chain_pages as usize + layout.row_slots());
+        if max_sequence_pages.is_some() {
+            assert!(slots < intake_slots(layout, 4).max(pages as usize + layout.row_slots()));
+        }
         let bytes = slots as u64 * layout.page_record_bytes;
         let buffer = prepared.memory_pool.as_ref().unwrap();
         assert_eq!((buffer.slot_count(), buffer.intake_slots()), (slots, 0));
@@ -554,7 +568,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
         assert!(prepared.summary().contains(&format!("pool only: capture buffer {}", gibibytes(bytes))));
         assert_eq!(
             options
-                .headroom_with_inputs(2, layout, inputs(4), Some(pages))
+                .headroom_with_inputs(2, layout, test_inputs, Some(pages))
                 .unwrap(),
             (2 * STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes)
         );
