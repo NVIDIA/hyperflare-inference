@@ -976,8 +976,14 @@ pub fn host_pool_budget(future: u64) -> Result<u64> {
 
 /// Like [`host_pool_budget`], returning `(budget_bytes, total_host_ram_bytes)`.
 pub fn host_pool_budget_and_total(future: u64) -> Result<(u64, u64)> {
+    host_pool_budget_and_total_with_reserve(future, true)
+}
+
+/// Like [`host_pool_budget_and_total`], allowing callers with an explicit host pool limit
+/// to omit the implicit service and system reserves.
+pub fn host_pool_budget_and_total_with_reserve(future: u64, apply_reserve: bool) -> Result<(u64, u64)> {
     let (available, total) = host_memory_bytes()?;
-    Ok((host_pool_budget_from(available, total, future, true), total))
+    Ok((host_pool_budget_from(available, total, future, apply_reserve), total))
 }
 
 /// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit

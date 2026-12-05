@@ -1080,7 +1080,35 @@ impl NativeModel {
             unsafe {
                 rank.prepare_async_transfers(files, core, planned_cap, global_rank)?;
             }
-            rank.start_async_transfers()?;
+        }
+        // Start all rank workers concurrently so per-rank fixed I/O buffer registration runs in
+        // parallel while guaranteeing every worker reaches `Running` before tuning graphs launch.
+        let handles = self.async_transfer_handles();
+        let mut first_err: Option<crate::Error> = None;
+        std::thread::scope(|scope| {
+            let joins: Vec<_> = handles
+                .iter()
+                .map(|ch| scope.spawn(move || ch.start()))
+                .collect();
+            for j in joins {
+                match j.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        first_err.get_or_insert(err);
+                    }
+                    Err(_) => {
+                        first_err.get_or_insert_with(|| {
+                            crate::Error::execution(
+                                crate::ExecutionError::Manifest,
+                                "async transfer startup thread panicked",
+                            )
+                        });
+                    }
+                }
+            }
+        });
+        if let Some(err) = first_err {
+            return Err(err);
         }
         let (dev_total_mapped, host_total_mapped) = self
             .ranks

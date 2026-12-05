@@ -12,7 +12,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -32,25 +32,31 @@ use super::{
     io_backend::{IoBackend, IoCompletion},
     ring::{
         ABI_VERSION, ChannelState, ControlHeader, ErrorCode, ExtentEntry,
-        FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, TransferCommand,
-        completion_error_sentinel, host_completions_offset, validate_command,
+        FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, Priority,
+        TransferCommand, ValidatedCommand, completion_error_sentinel, host_completions_offset,
+        validate_command,
     },
     scheduler::{CompletionNotice, OpId, TransferScheduler},
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const ACTIVE_SPIN_WINDOW: Duration = Duration::from_millis(50);
 const BUSY_SPIN_LIMIT: u32 = 512;
 const IDLE_SPIN_LIMIT: u32 = 4096;
 const BUSY_PARK_INTERVAL: Duration = Duration::from_micros(50);
 const IDLE_PARK_INTERVAL: Duration = Duration::from_micros(200);
-const DEFAULT_MAX_TOTAL_IO: usize = 32;
-const DEFAULT_MAX_BG_IO: usize = 8;
+const DEFAULT_MAX_TOTAL_IO: usize = 16;
+const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
 const DEFAULT_MAX_BG_DMA: usize = 4;
+const DEFAULT_MAX_D2H: usize = 2;
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
+const MAX_BOUNCE_SLOTS: usize = 32;
 pub(crate) const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
 /// Maximum pinned host bounce buffer registered by one channel (`DEFAULT_BOUNCE_SLOTS * MAX_BOUNCE_SLOT_BYTES`).
 pub(crate) const MAX_BOUNCE_POOL_BYTES: u64 = (DEFAULT_BOUNCE_SLOTS as u64) * MAX_BOUNCE_SLOT_BYTES;
+
+static NEXT_WORKER_ORDINAL: AtomicUsize = AtomicUsize::new(0);
 
 /// Upper bound on pinned bounce bytes registered by one channel with the given direct-I/O
 /// alignment. Returns `0` when `alignment` itself exceeds [`MAX_BOUNCE_SLOT_BYTES`] (or is not a
@@ -84,7 +90,9 @@ pub(crate) fn bounce_pool_geometry(max_extent_bytes: u64, alignment: u32) -> (us
     if slot_bytes > MAX_BOUNCE_SLOT_BYTES {
         return (0, 0);
     }
-    (DEFAULT_BOUNCE_SLOTS, slot_bytes)
+    let slots = (MAX_BOUNCE_POOL_BYTES / slot_bytes)
+        .clamp(DEFAULT_BOUNCE_SLOTS as u64, MAX_BOUNCE_SLOTS as u64) as usize;
+    (slots, slot_bytes)
 }
 
 /// Immutable configuration passed to [`AsyncTransferRuntime::new`].
@@ -321,9 +329,17 @@ impl EventCompletionAction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaultedStreamKind {
+    DemandH2d,
+    BgH2d,
+    D2h,
+}
+
 struct PendingEventDma {
     op_id: OpId,
     event: Handle,
+    completion_slot: Option<u32>,
     failed: bool,
     hardware_signaled: bool,
     completion_action: EventCompletionAction,
@@ -331,6 +347,7 @@ struct PendingEventDma {
 
 struct UntrackedFaultedDma {
     op_id: OpId,
+    kind: FaultedStreamKind,
     pending_notice: Option<CompletionNotice>,
     hardware_signaled: bool,
     host_mirror_on_drain: Option<(u32, u64)>,
@@ -347,6 +364,8 @@ struct WorkerStateInner {
     join_handle: Option<JoinHandle<WorkerExit>>,
     io_backend: Option<Box<dyn IoBackend>>,
     copy_stream: Handle,
+    bg_copy_stream: Handle,
+    d2h_stream: Handle,
     host_pool: PinnedHostRegion,
     bounce_pool: PinnedHostRegion,
     bounce_slot_bytes: u64,
@@ -416,20 +435,41 @@ impl AsyncTransferRuntime {
         };
 
         let mut copy_stream = null_mut();
+        let mut bg_copy_stream = null_mut();
+        let mut d2h_stream = null_mut();
         let stream_result = unsafe {
             let mut prev = null_mut();
             let had_prev = (driver.context_get)(&mut prev) == 0;
             let res = driver
                 .check("cuCtxSetCurrent", (driver.context_set)(context))
                 .and_then(|()| {
-                    driver.check(
-                        "cuStreamCreate(async_transfer)",
-                        (driver.stream_create)(&mut copy_stream, CU_STREAM_NON_BLOCKING),
-                    )
+                    let mut least_prio: std::ffi::c_int = 0;
+                    let mut greatest_prio: std::ffi::c_int = 0;
+                    let has_prio = (driver.ctx_get_stream_priority_range)(
+                        &mut least_prio,
+                        &mut greatest_prio,
+                    ) == 0
+                        && greatest_prio < least_prio;
+                    let make_stream = |out: &mut Handle, high: bool| -> Result<()> {
+                        let status = if has_prio {
+                            let prio = if high { greatest_prio } else { least_prio };
+                            (driver.stream_create_with_priority)(out, CU_STREAM_NON_BLOCKING, prio)
+                        } else {
+                            (driver.stream_create)(out, CU_STREAM_NON_BLOCKING)
+                        };
+                        driver.check("cuStreamCreate(async_transfer)", status)
+                    };
+                    make_stream(&mut copy_stream, true)?;
+                    make_stream(&mut bg_copy_stream, false)?;
+                    make_stream(&mut d2h_stream, false)
                 });
-            if res.is_err() && !copy_stream.is_null() {
-                let _ = (driver.stream_destroy)(copy_stream);
-                copy_stream = null_mut();
+            if res.is_err() {
+                for s in [&mut copy_stream, &mut bg_copy_stream, &mut d2h_stream] {
+                    if !s.is_null() {
+                        let _ = (driver.stream_destroy)(*s);
+                        *s = null_mut();
+                    }
+                }
             }
             if had_prev && prev != context {
                 let _ = (driver.context_set)(prev);
@@ -485,6 +525,8 @@ impl AsyncTransferRuntime {
                 join_handle: None,
                 io_backend: Some(io_backend),
                 copy_stream,
+                bg_copy_stream,
+                d2h_stream,
                 host_pool,
                 bounce_pool,
                 bounce_slot_bytes,
@@ -570,8 +612,12 @@ impl AsyncTransferRuntime {
             driver: self.driver.clone(),
             context: self.context as usize,
             copy_stream: inner.copy_stream as usize,
+            bg_copy_stream: inner.bg_copy_stream as usize,
+            d2h_stream: inner.d2h_stream as usize,
             host_pool_ptr: inner.host_pool.ptr as usize,
+            host_pool_len: inner.host_pool.nbytes,
             bounce_pool_ptr: inner.bounce_pool.ptr as usize,
+            bounce_pool_len: inner.bounce_pool.nbytes,
             bounce_slot_bytes: inner.bounce_slot_bytes,
             bounce_slots: inner.bounce_slots,
             use_write_value64: inner.use_write_value64,
@@ -701,9 +747,15 @@ impl AsyncTransferRuntime {
             let mut prev = null_mut();
             let had_prev = (self.driver.context_get)(&mut prev) == 0;
             if (self.driver.context_set)(self.context) == 0 {
-                if !inner.copy_stream.is_null() {
-                    let _ = (self.driver.stream_destroy)(inner.copy_stream);
-                    inner.copy_stream = null_mut();
+                for s in [
+                    &mut inner.copy_stream,
+                    &mut inner.bg_copy_stream,
+                    &mut inner.d2h_stream,
+                ] {
+                    if !s.is_null() {
+                        let _ = (self.driver.stream_destroy)(*s);
+                        *s = null_mut();
+                    }
                 }
             }
             if had_prev && prev != self.context {
@@ -748,8 +800,12 @@ struct WorkerThreadArgs {
     driver: Arc<Driver>,
     context: usize,
     copy_stream: usize,
+    bg_copy_stream: usize,
+    d2h_stream: usize,
     host_pool_ptr: usize,
+    host_pool_len: usize,
     bounce_pool_ptr: usize,
+    bounce_pool_len: usize,
     bounce_slot_bytes: u64,
     bounce_slots: usize,
     use_write_value64: bool,
@@ -759,9 +815,44 @@ struct WorkerThreadArgs {
     ready_tx: mpsc::SyncSender<Result<()>>,
 }
 
+#[inline]
+fn storage_io_priority(cmd: &ValidatedCommand) -> Option<Priority> {
+    match *cmd {
+        ValidatedCommand::DiskToHost { priority, .. }
+        | ValidatedCommand::DiskToDev { priority, .. } => Some(priority),
+        ValidatedCommand::HostToDev { .. }
+        | ValidatedCommand::DevToHost { .. }
+        | ValidatedCommand::CancelEpoch { .. } => None,
+    }
+}
+
+/// Stagger contiguous same-priority storage reads by `worker_ordinal` before scheduler admission
+/// so concurrent rank workers spread access across striped drives while keeping scheduler FIFO
+/// order strictly aligned with the kernel `io_uring` SQ ring.
+fn rotate_storage_runs(cmds: &mut [ValidatedCommand], worker_ordinal: usize) {
+    let mut start = 0usize;
+    while start < cmds.len() {
+        let Some(prio) = storage_io_priority(&cmds[start]) else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < cmds.len() && storage_io_priority(&cmds[end]) == Some(prio) {
+            end += 1;
+        }
+        let len = end - start;
+        if len > 1 {
+            cmds[start..end].rotate_left(worker_ordinal % len);
+        }
+        start = end;
+    }
+}
+
 fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let context = args.context as Handle;
     let copy_stream = args.copy_stream as Handle;
+    let bg_copy_stream = args.bg_copy_stream as Handle;
+    let d2h_stream = args.d2h_stream as Handle;
     let driver = &args.driver;
     // SAFETY: The worker binds the channel's CUDA context once for its entire lifetime.
     if let Err(err) = driver.check(
@@ -782,8 +873,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
 
     // Pre-create a bounded pool of CUDA events (CU_EVENT_DISABLE_TIMING = 0x2) before signaling
     // readiness so DMA dispatch cannot silently stall with an empty event pool.
-    let mut free_events: Vec<Handle> = Vec::with_capacity(DEFAULT_MAX_TOTAL_DMA);
-    for _ in 0..DEFAULT_MAX_TOTAL_DMA {
+    let event_pool_cap = DEFAULT_MAX_TOTAL_DMA + DEFAULT_MAX_D2H;
+    let mut free_events: Vec<Handle> = Vec::with_capacity(event_pool_cap);
+    for _ in 0..event_pool_cap {
         let mut ev = null_mut();
         let status = unsafe { (driver.event_create)(&mut ev, 0x2) };
         if let Err(err) = driver.check("cuEventCreate(async_transfer)", status) {
@@ -796,6 +888,20 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             return WorkerExit::StartupFailed(args.io_backend);
         }
         free_events.push(ev);
+    }
+
+    // Bind the I/O backend to this dedicated worker thread (enabling single-issuer deferred
+    // taskrun on Linux) and register pinned pools as fixed io_uring buffers before signaling ready.
+    let _ = args.io_backend.bind_worker_thread();
+    let mut reg_regions: Vec<(*mut u8, usize)> = Vec::with_capacity(2);
+    if args.bounce_pool_ptr != 0 && args.bounce_pool_len > 0 {
+        reg_regions.push((args.bounce_pool_ptr as *mut u8, args.bounce_pool_len));
+    }
+    if args.host_pool_ptr != 0 && args.host_pool_len > 0 {
+        reg_regions.push((args.host_pool_ptr as *mut u8, args.host_pool_len));
+    }
+    if !reg_regions.is_empty() {
+        let _ = unsafe { args.io_backend.register_buffers(&reg_regions) };
     }
 
     let header = unsafe { &*(args.config.control_address as *const ControlHeader) };
@@ -819,7 +925,8 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         DEFAULT_MAX_TOTAL_DMA,
         DEFAULT_MAX_BG_DMA,
         args.bounce_slots,
-    );
+    )
+    .with_max_d2h(DEFAULT_MAX_D2H);
     let _ = scheduler.start();
     header
         .worker_state
@@ -828,14 +935,21 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         .store(ChannelState::Running as u32, Ordering::Release);
     let _ = args.ready_tx.send(Ok(()));
 
-    let mut pending_dma_events: VecDeque<PendingEventDma> =
+    let mut pending_dem_dma_events: VecDeque<PendingEventDma> =
         VecDeque::with_capacity(DEFAULT_MAX_TOTAL_DMA);
+    let mut pending_bg_dma_events: VecDeque<PendingEventDma> =
+        VecDeque::with_capacity(DEFAULT_MAX_BG_DMA + 2);
+    let mut pending_d2h_events: VecDeque<PendingEventDma> =
+        VecDeque::with_capacity(DEFAULT_MAX_D2H);
     let mut untracked_faulted_dmas: Vec<UntrackedFaultedDma> = Vec::new();
     let mut leaked_events: Vec<Handle> = Vec::new();
     let mut io_completions: Vec<IoCompletion> = Vec::with_capacity(32);
+    let mut drained_cmds: Vec<ValidatedCommand> = Vec::with_capacity(64);
+    let worker_ordinal = NEXT_WORKER_ORDINAL.fetch_add(1, Ordering::Relaxed);
 
     let mut head = header.cmd_head.load(Ordering::Relaxed);
     let mut idle_spins: u32 = 0;
+    let mut last_active = Instant::now();
 
     let update_host_comp = |slot: u32, value: u64| {
         // SAFETY: `slot < completion_slots` was validated before enqueue; `host_comp_base` stays
@@ -845,11 +959,48 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
-    let signal_completion_slot = |slot: u32, value: u64| {
-        // All device completion writes serialize on `copy_stream` so DMA writes and host-initiated
-        // completions (`DiskToHost`, `CancelEpoch`, errors) never race across streams.
+    // Enforce cross-stream causal ordering whenever a newly submitted command reuses a completion
+    // slot that still has an in-flight write on another CUDA stream (zero overhead on distinct slots).
+    let wait_other_streams_on_slot = |target_stream: Handle,
+                                      slot: u32,
+                                      other_a: &VecDeque<PendingEventDma>,
+                                      other_b: &VecDeque<PendingEventDma>| {
+        for q in [other_a, other_b] {
+            for pending in q {
+                if pending.completion_slot == Some(slot) {
+                    let _ = unsafe { (driver.stream_wait_event)(target_stream, pending.event, 0) };
+                }
+            }
+        }
+    };
+
+    // Track the highest completion value already queued per slot across all CUDA streams so
+    // priority preemption (for example, a Demand transfer jumping ahead of a queued Prefetch
+    // transfer reusing the same slot) cannot regress `device_completions[slot]` backwards.
+    let stream_comp_max: Vec<std::cell::Cell<u64>> =
+        vec![std::cell::Cell::new(0); args.config.completion_slots as usize];
+    let should_write_stream_comp = |slot: u32, value: u64| -> bool {
+        value >= stream_comp_max[slot as usize].get()
+    };
+    let record_stream_comp = |slot: u32, value: u64| {
+        let cell = &stream_comp_max[slot as usize];
+        if value > cell.get() {
+            cell.set(value);
+        }
+    };
+
+    let signal_completion_slot = |slot: u32,
+                                  value: u64,
+                                  bg_q: &VecDeque<PendingEventDma>,
+                                  d2h_q: &VecDeque<PendingEventDma>| {
+        // Serialize host-initiated completions (`DiskToHost`, `CancelEpoch`, errors) on
+        // `copy_stream`, waiting on any in-flight `bg_copy_stream`/`d2h_stream` op using `slot`.
         if args.config.device_completions_base != 0 {
             update_host_comp(slot, value);
+            if !should_write_stream_comp(slot, value) {
+                return;
+            }
+            wait_other_streams_on_slot(copy_stream, slot, bg_q, d2h_q);
             let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
             let status = if args.use_write_value64 {
                 let write_fn = driver.stream_write_value64.unwrap();
@@ -858,7 +1009,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 let host_ptr = unsafe { host_comp_base.add(slot as usize) } as *const std::ffi::c_void;
                 unsafe { (driver.upload_async)(dev_addr, host_ptr, 8, copy_stream) }
             };
-            if status != 0 {
+            if status == 0 {
+                record_stream_comp(slot, value);
+            } else {
                 header
                     .last_error
                     .store(ErrorCode::CudaFailure as u32, Ordering::Release);
@@ -868,11 +1021,17 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             // When `device_completions_base == 0` with `cuStreamWriteValue64_v2`, route all
             // writes to `host_comp` through `copy_stream` so DMA writes and host-side completions
             // execute in strict FIFO order without CPU/Copy-Engine races.
+            if !should_write_stream_comp(slot, value) {
+                return;
+            }
+            wait_other_streams_on_slot(copy_stream, slot, bg_q, d2h_q);
             let write_fn = driver.stream_write_value64.unwrap();
             let target_addr = host_comp_gpu_base + u64::from(slot) * 8;
             let status =
                 unsafe { write_fn(copy_stream, target_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) };
-            if status != 0 {
+            if status == 0 {
+                record_stream_comp(slot, value);
+            } else {
                 header
                     .last_error
                     .store(ErrorCode::CudaFailure as u32, Ordering::Release);
@@ -883,7 +1042,10 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
-    let publish_notice = |notice: CompletionNotice, write_slot: bool| {
+    let publish_notice = |notice: CompletionNotice,
+                          write_slot: bool,
+                          bg_q: &VecDeque<PendingEventDma>,
+                          d2h_q: &VecDeque<PendingEventDma>| {
         if notice.error != ErrorCode::Ok {
             header
                 .last_error
@@ -911,7 +1073,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 } else {
                     completion_error_sentinel(notice.error)
                 };
-                signal_completion_slot(slot, value);
+                signal_completion_slot(slot, value, bg_q, d2h_q);
             }
         }
     };
@@ -932,8 +1094,10 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         header.active_inflight.store(
             (sched.inflight_io_count()
                 + sched.inflight_dma_count()
+                + sched.inflight_d2h_count()
                 + sched.queued_io_count()
-                + sched.queued_dma_count()) as u64,
+                + sched.queued_dma_count()
+                + sched.queued_d2h_count()) as u64,
             Ordering::Relaxed,
         );
     };
@@ -963,6 +1127,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             head = tail;
             did_work = true;
         } else {
+            drained_cmds.clear();
             while head < tail {
                 let slot_idx = (head & ring_mask) as usize;
                 // SAFETY: Producer wrote command before Release-storing `cmd_tail > head`.
@@ -978,14 +1143,23 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     args.config.alignment,
                     args.bounce_slot_bytes,
                 ) {
-                    Ok(validated) => {
-                        if let Some(immediate) = scheduler.enqueue(validated) {
-                            publish_notice(immediate, true);
-                        }
-                    }
+                    Ok(validated) => drained_cmds.push(validated),
                     Err(code) => {
                         scheduler.record_rejected();
                         header.last_error.store(code as u32, Ordering::Release);
+                    }
+                }
+            }
+            if !drained_cmds.is_empty() {
+                rotate_storage_runs(&mut drained_cmds, worker_ordinal);
+                for validated in drained_cmds.drain(..) {
+                    if let Some(immediate) = scheduler.enqueue(validated) {
+                        publish_notice(
+                            immediate,
+                            true,
+                            &pending_bg_dma_events,
+                            &pending_d2h_events,
+                        );
                     }
                 }
             }
@@ -1001,18 +1175,107 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             did_work = true;
             for c in io_completions.drain(..) {
                 if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
-                    publish_notice(notice, true);
+                    publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                 }
             }
         }
 
-        // 4. Harvest completed Copy Engine DMA events (in FIFO stream order).
-        while let Some(front) = pending_dma_events.front() {
-            let status = unsafe { (driver.event_query)(front.event) };
+        // 4. Harvest completed Copy Engine DMA events separately per stream so slow background
+        //    prefetches and D2H demotions never head-of-line block demand completions.
+        for is_dem in [true, false] {
+            loop {
+                let status = {
+                    let q = if is_dem {
+                        &pending_dem_dma_events
+                    } else {
+                        &pending_bg_dma_events
+                    };
+                    let Some(front) = q.front() else {
+                        break;
+                    };
+                    unsafe { (driver.event_query)(front.event) }
+                };
+                if status == CUDA_ERROR_NOT_READY {
+                    break;
+                }
+                let done = if is_dem {
+                    pending_dem_dma_events.pop_front().unwrap()
+                } else {
+                    pending_bg_dma_events.pop_front().unwrap()
+                };
+                did_work = true;
+                if status == 0 {
+                    free_events.push(done.event);
+                    if !done.failed {
+                        match done.completion_action {
+                            EventCompletionAction::None => {}
+                            EventCompletionAction::HostOnly(slot, val) => {
+                                update_host_comp(slot, val);
+                            }
+                            EventCompletionAction::HostAndDevice(slot, val) => {
+                                signal_completion_slot(
+                                    slot,
+                                    val,
+                                    &pending_bg_dma_events,
+                                    &pending_d2h_events,
+                                );
+                            }
+                        }
+                        if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
+                            publish_notice(
+                                notice,
+                                false,
+                                &pending_bg_dma_events,
+                                &pending_d2h_events,
+                            );
+                        }
+                    } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
+                        publish_notice(
+                            notice,
+                            true,
+                            &pending_bg_dma_events,
+                            &pending_d2h_events,
+                        );
+                    }
+                } else {
+                    leaked_events.push(done.event);
+                    if let Some(notice) =
+                        scheduler.mark_dma_faulted(done.op_id, done.hardware_signaled)
+                    {
+                        publish_notice(
+                            notice,
+                            !done.hardware_signaled,
+                            &pending_bg_dma_events,
+                            &pending_d2h_events,
+                        );
+                    }
+                    untracked_faulted_dmas.push(UntrackedFaultedDma {
+                        op_id: done.op_id,
+                        kind: if is_dem {
+                            FaultedStreamKind::DemandH2d
+                        } else {
+                            FaultedStreamKind::BgH2d
+                        },
+                        pending_notice: None,
+                        hardware_signaled: done.hardware_signaled,
+                        host_mirror_on_drain: done
+                            .completion_action
+                            .host_mirror_on_drain(done.hardware_signaled),
+                    });
+                }
+            }
+        }
+        loop {
+            let status = {
+                let Some(front) = pending_d2h_events.front() else {
+                    break;
+                };
+                unsafe { (driver.event_query)(front.event) }
+            };
             if status == CUDA_ERROR_NOT_READY {
                 break;
             }
-            let done = pending_dma_events.pop_front().unwrap();
+            let done = pending_d2h_events.pop_front().unwrap();
             did_work = true;
             if status == 0 {
                 free_events.push(done.event);
@@ -1020,33 +1283,37 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     match done.completion_action {
                         EventCompletionAction::None => {}
                         EventCompletionAction::HostOnly(slot, val) => {
-                            // Device word was already written in-order via cuStreamWriteValue64_v2;
-                            // advance the host mirror monotonically so slot reuse cannot regress it.
                             update_host_comp(slot, val);
                         }
                         EventCompletionAction::HostAndDevice(slot, val) => {
-                            signal_completion_slot(slot, val);
+                            signal_completion_slot(
+                                slot,
+                                val,
+                                &pending_bg_dma_events,
+                                &pending_d2h_events,
+                            );
                         }
                     }
-                    if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
-                        publish_notice(notice, false);
+                    if let Some(notice) = scheduler.complete_d2h(done.op_id, true) {
+                        publish_notice(notice, false, &pending_bg_dma_events, &pending_d2h_events);
                     }
-                } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
-                    // `cuStreamWriteValue64_v2` failed after `cuMemcpyHtoDAsync_v2` succeeded;
-                    // now that `ev` confirmed DMA completion, release the bounce slot and publish
-                    // the explicit error sentinel.
-                    publish_notice(notice, true);
+                } else if let Some(notice) = scheduler.complete_d2h(done.op_id, false) {
+                    publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                 }
             } else {
-                // Sticky CUDA error on `cuEventQuery`: retain event and bounce slot inside
-                // `scheduler.inflight_dma` until `copy_stream` confirms drain (or `FailedDrain`).
                 leaked_events.push(done.event);
-                if let Some(notice) = scheduler.mark_dma_faulted(done.op_id, done.hardware_signaled)
+                if let Some(notice) = scheduler.mark_d2h_faulted(done.op_id, done.hardware_signaled)
                 {
-                    publish_notice(notice, !done.hardware_signaled);
+                    publish_notice(
+                        notice,
+                        !done.hardware_signaled,
+                        &pending_bg_dma_events,
+                        &pending_d2h_events,
+                    );
                 }
                 untracked_faulted_dmas.push(UntrackedFaultedDma {
                     op_id: done.op_id,
+                    kind: FaultedStreamKind::D2h,
                     pending_notice: None,
                     hardware_signaled: done.hardware_signaled,
                     host_mirror_on_drain: done
@@ -1056,48 +1323,71 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
         }
         if !untracked_faulted_dmas.is_empty() {
-            let stream_status = unsafe { (driver.stream_query)(copy_stream) };
-            if stream_status == 0 {
-                did_work = true;
-                for mut item in untracked_faulted_dmas.drain(..) {
-                    let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+            let mut still_pending: Vec<UntrackedFaultedDma> = Vec::new();
+            for mut item in untracked_faulted_dmas.drain(..) {
+                let target_stream = match item.kind {
+                    FaultedStreamKind::DemandH2d => copy_stream,
+                    FaultedStreamKind::BgH2d => bg_copy_stream,
+                    FaultedStreamKind::D2h => d2h_stream,
+                };
+                let stream_status = unsafe { (driver.stream_query)(target_stream) };
+                if stream_status == 0 {
+                    did_work = true;
+                    match item.kind {
+                        FaultedStreamKind::DemandH2d | FaultedStreamKind::BgH2d => {
+                            let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+                        }
+                        FaultedStreamKind::D2h => {
+                            let _ = scheduler.complete_d2h(item.op_id, item.hardware_signaled);
+                        }
+                    }
                     if item.hardware_signaled {
-                        // Hardware already executed `cuStreamWriteValue64_v2` with the success
-                        // cookie on `copy_stream` before drain; advance the host mirror if
-                        // applicable and record `last_error` without overwriting the slot.
                         if let Some((slot, val)) = item.host_mirror_on_drain {
                             update_host_comp(slot, val);
                         }
                         if let Some(notice) = item.pending_notice.take() {
-                            publish_notice(notice, false);
+                            publish_notice(
+                                notice,
+                                false,
+                                &pending_bg_dma_events,
+                                &pending_d2h_events,
+                            );
                         }
                     } else if let Some(notice) = item.pending_notice.take() {
-                        publish_notice(notice, true);
+                        publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                     }
-                }
-            } else if stream_status != CUDA_ERROR_NOT_READY {
-                // Stream entered a sticky CUDA error: signal any unsent fault notices for
-                // non-hardware-signaled ops while keeping `untracked_faulted_dmas` pinned in
-                // `scheduler.inflight_dma` so bounce slots and host memory are never reclaimed.
-                header
-                    .last_error
-                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
-                for item in &mut untracked_faulted_dmas {
-                    if let Some(notice) = item.pending_notice.take() {
-                        did_work = true;
-                        publish_notice(notice, !item.hardware_signaled);
+                } else {
+                    if stream_status != CUDA_ERROR_NOT_READY {
+                        header
+                            .last_error
+                            .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                        if let Some(notice) = item.pending_notice.take() {
+                            did_work = true;
+                            publish_notice(
+                                notice,
+                                !item.hardware_signaled,
+                                &pending_bg_dma_events,
+                                &pending_d2h_events,
+                            );
+                        }
                     }
+                    still_pending.push(item);
                 }
             }
+            untracked_faulted_dmas = still_pending;
         }
 
-        // 5. Submit highest-priority eligible Copy Engine DMAs (DEMAND jumps ahead of background).
-        // Pause new DMA submissions while any untracked partial-DMA failure awaits `copy_stream` drain.
-        while untracked_faulted_dmas.is_empty() && !free_events.is_empty() {
+        // 5. Submit highest-priority eligible H2D DMAs onto priority-separated streams.
+        let has_faulted_h2d = untracked_faulted_dmas
+            .iter()
+            .any(|f| f.kind != FaultedStreamKind::D2h);
+        while !has_faulted_h2d && !free_events.is_empty() {
             let Some(dma) = scheduler.pop_next_dma() else {
                 break;
             };
             did_work = true;
+            let is_dem = !dma.priority.is_background();
+            let target_stream = if is_dem { copy_stream } else { bg_copy_stream };
             let ev = free_events.pop().unwrap();
             let src_ptr = match (dma.host_offset, dma.bounce_slot) {
                 (Some(off), _) => (args.host_pool_ptr + off as usize) as *const std::ffi::c_void,
@@ -1108,21 +1398,19 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 (None, None) => {
                     free_events.push(ev);
                     if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
-                        publish_notice(notice, true);
+                        publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                     }
                     continue;
                 }
             };
             let dst_addr = args.config.device_pool_base + dma.device_offset;
             let copy_status = unsafe {
-                (driver.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
+                (driver.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, target_stream)
             };
             if copy_status != 0 {
-                // `cuMemcpyHtoDAsync_v2` rejected submission; no Copy Engine DMA reads `src_ptr`,
-                // so recycling `ev` and the bounce slot immediately is safe.
                 free_events.push(ev);
                 if let Some(notice) = scheduler.complete_dma(dma.op_id, false) {
-                    publish_notice(notice, true);
+                    publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                 }
                 continue;
             }
@@ -1131,50 +1419,179 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let mut signal_status = 0;
             let mut hardware_signaled = false;
             if let Some(slot) = dma.completion_slot {
-                if args.use_write_value64 {
-                    let writes_device_word = args.config.device_completions_base != 0;
-                    let target_addr = if writes_device_word {
-                        args.config.device_completions_base + u64::from(slot) * 8
+                if should_write_stream_comp(slot, dma.signal_value) {
+                    if is_dem {
+                        wait_other_streams_on_slot(
+                            target_stream,
+                            slot,
+                            &pending_bg_dma_events,
+                            &pending_d2h_events,
+                        );
                     } else {
-                        host_comp_gpu_base
-                            .checked_add(u64::from(slot) * 8)
-                            .filter(|_| host_comp_gpu_base != 0)
-                            .unwrap_or(0)
-                    };
-                    if target_addr != 0 {
-                        let write_fn = driver.stream_write_value64.unwrap();
-                        signal_status = unsafe {
-                            write_fn(
-                                copy_stream,
-                                target_addr,
-                                dma.signal_value,
-                                CU_STREAM_WRITE_VALUE_DEFAULT,
-                            )
+                        wait_other_streams_on_slot(
+                            target_stream,
+                            slot,
+                            &pending_dem_dma_events,
+                            &pending_d2h_events,
+                        );
+                    }
+                    if args.use_write_value64 {
+                        let writes_device_word = args.config.device_completions_base != 0;
+                        let target_addr = if writes_device_word {
+                            args.config.device_completions_base + u64::from(slot) * 8
+                        } else {
+                            host_comp_gpu_base
+                                .checked_add(u64::from(slot) * 8)
+                                .filter(|_| host_comp_gpu_base != 0)
+                                .unwrap_or(0)
                         };
-                        if signal_status == 0 {
-                            hardware_signaled = true;
-                            if writes_device_word {
-                                completion_action =
-                                    EventCompletionAction::HostOnly(slot, dma.signal_value);
+                        if target_addr != 0 {
+                            let write_fn = driver.stream_write_value64.unwrap();
+                            signal_status = unsafe {
+                                write_fn(
+                                    target_stream,
+                                    target_addr,
+                                    dma.signal_value,
+                                    CU_STREAM_WRITE_VALUE_DEFAULT,
+                                )
+                            };
+                            if signal_status == 0 {
+                                record_stream_comp(slot, dma.signal_value);
+                                hardware_signaled = true;
+                                if writes_device_word {
+                                    completion_action =
+                                        EventCompletionAction::HostOnly(slot, dma.signal_value);
+                                }
                             }
+                        } else {
+                            completion_action =
+                                EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                         }
                     } else {
                         completion_action =
                             EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                     }
-                } else {
-                    completion_action =
-                        EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                 }
             }
 
-            // Always record `ev` on `copy_stream` after a successful `cuMemcpyHtoDAsync_v2` even
-            // when `signal_status != 0` so bounce-slot reclamation waits for hardware DMA finish.
-            let rec_status = unsafe { (driver.event_record)(ev, copy_stream) };
+            let rec_status = unsafe { (driver.event_record)(ev, target_stream) };
             if rec_status == 0 {
-                pending_dma_events.push_back(PendingEventDma {
+                let entry = PendingEventDma {
                     op_id: dma.op_id,
                     event: ev,
+                    completion_slot: dma.completion_slot,
+                    failed: signal_status != 0,
+                    hardware_signaled,
+                    completion_action: if signal_status == 0 {
+                        completion_action
+                    } else {
+                        EventCompletionAction::None
+                    },
+                };
+                if is_dem {
+                    pending_dem_dma_events.push_back(entry);
+                } else {
+                    pending_bg_dma_events.push_back(entry);
+                }
+            } else {
+                free_events.push(ev);
+                let host_mirror_on_drain =
+                    completion_action.host_mirror_on_drain(hardware_signaled);
+                let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
+                untracked_faulted_dmas.push(UntrackedFaultedDma {
+                    op_id: dma.op_id,
+                    kind: if is_dem {
+                        FaultedStreamKind::DemandH2d
+                    } else {
+                        FaultedStreamKind::BgH2d
+                    },
+                    pending_notice,
+                    hardware_signaled,
+                    host_mirror_on_drain,
+                });
+                break;
+            }
+        }
+
+        // 5b. Submit full-duplex D2H transfers onto dedicated `d2h_stream`.
+        let has_faulted_d2h = untracked_faulted_dmas
+            .iter()
+            .any(|f| f.kind == FaultedStreamKind::D2h);
+        while !has_faulted_d2h && !free_events.is_empty() {
+            let Some(d2h) = scheduler.pop_next_d2h() else {
+                break;
+            };
+            did_work = true;
+            let ev = free_events.pop().unwrap();
+            let dst_ptr = (args.host_pool_ptr + d2h.host_offset as usize) as *mut std::ffi::c_void;
+            let src_addr = args.config.device_pool_base + d2h.device_offset;
+            let copy_status = unsafe {
+                (driver.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
+            };
+            if copy_status != 0 {
+                free_events.push(ev);
+                if let Some(notice) = scheduler.complete_d2h(d2h.op_id, false) {
+                    publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
+                }
+                continue;
+            }
+
+            let mut completion_action = EventCompletionAction::None;
+            let mut signal_status = 0;
+            let mut hardware_signaled = false;
+            if let Some(slot) = d2h.completion_slot {
+                if should_write_stream_comp(slot, d2h.signal_value) {
+                    wait_other_streams_on_slot(
+                        d2h_stream,
+                        slot,
+                        &pending_dem_dma_events,
+                        &pending_bg_dma_events,
+                    );
+                    if args.use_write_value64 {
+                        let writes_device_word = args.config.device_completions_base != 0;
+                        let target_addr = if writes_device_word {
+                            args.config.device_completions_base + u64::from(slot) * 8
+                        } else {
+                            host_comp_gpu_base
+                                .checked_add(u64::from(slot) * 8)
+                                .filter(|_| host_comp_gpu_base != 0)
+                                .unwrap_or(0)
+                        };
+                        if target_addr != 0 {
+                            let write_fn = driver.stream_write_value64.unwrap();
+                            signal_status = unsafe {
+                                write_fn(
+                                    d2h_stream,
+                                    target_addr,
+                                    d2h.signal_value,
+                                    CU_STREAM_WRITE_VALUE_DEFAULT,
+                                )
+                            };
+                            if signal_status == 0 {
+                                record_stream_comp(slot, d2h.signal_value);
+                                hardware_signaled = true;
+                                if writes_device_word {
+                                    completion_action =
+                                        EventCompletionAction::HostOnly(slot, d2h.signal_value);
+                                }
+                            }
+                        } else {
+                            completion_action =
+                                EventCompletionAction::HostAndDevice(slot, d2h.signal_value);
+                        }
+                    } else {
+                        completion_action =
+                            EventCompletionAction::HostAndDevice(slot, d2h.signal_value);
+                    }
+                }
+            }
+
+            let rec_status = unsafe { (driver.event_record)(ev, d2h_stream) };
+            if rec_status == 0 {
+                pending_d2h_events.push_back(PendingEventDma {
+                    op_id: d2h.op_id,
+                    event: ev,
+                    completion_slot: d2h.completion_slot,
                     failed: signal_status != 0,
                     hardware_signaled,
                     completion_action: if signal_status == 0 {
@@ -1184,15 +1601,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     },
                 });
             } else {
-                // `cuEventRecord` failed while Copy Engine DMA is still in flight on `copy_stream`.
-                // Retain `dma` and its bounce slot in `scheduler.inflight_dma` until `copy_stream`
-                // confirms drain (or permanently into `FailedDrain`).
                 free_events.push(ev);
                 let host_mirror_on_drain =
                     completion_action.host_mirror_on_drain(hardware_signaled);
-                let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
+                let pending_notice = scheduler.mark_d2h_faulted(d2h.op_id, hardware_signaled);
                 untracked_faulted_dmas.push(UntrackedFaultedDma {
-                    op_id: dma.op_id,
+                    op_id: d2h.op_id,
+                    kind: FaultedStreamKind::D2h,
                     pending_notice,
                     hardware_signaled,
                     host_mirror_on_drain,
@@ -1212,7 +1627,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
                 (None, None) => {
                     if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
-                        publish_notice(notice, true);
+                        publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
                     }
                     continue;
                 }
@@ -1235,7 +1650,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     scheduler.mark_io_flushed(flushed_now);
                 }
             } else if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
-                publish_notice(notice, true);
+                publish_notice(notice, true, &pending_bg_dma_events, &pending_d2h_events);
             }
         }
         // Flush unconditionally whenever new reads were staged or earlier SQEs remain queued
@@ -1259,12 +1674,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         if did_work {
             sync_telemetry(&scheduler);
             idle_spins = 0;
+            last_active = Instant::now();
         } else {
             idle_spins = idle_spins.saturating_add(1);
-            let has_inflight =
-                scheduler.inflight_io_count() > 0 || scheduler.inflight_dma_count() > 0;
-            if has_inflight {
-                if idle_spins < BUSY_SPIN_LIMIT {
+            let has_inflight = scheduler.inflight_io_count() > 0
+                || scheduler.inflight_dma_count() > 0
+                || scheduler.inflight_d2h_count() > 0;
+            // Active-spin during serving bursts so per-layer demand doorbells avoid OS sleep
+            // latency, then back off cleanly when idle between requests.
+            if has_inflight || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
+                if idle_spins < BUSY_SPIN_LIMIT || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
                     std::hint::spin_loop();
                 } else if idle_spins < IDLE_SPIN_LIMIT {
                     thread::yield_now();
@@ -1279,7 +1698,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     }
 
-    // Shutdown drain sequence: drop queued work, cancel/drain storage I/O, drain Copy Engine stream.
+    // Shutdown drain sequence: drop queued work, cancel/drain storage I/O, drain all Copy Engine streams.
     let _ = scheduler.begin_drain();
     header
         .worker_state
@@ -1306,22 +1725,40 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let mut stream_drained = false;
     loop {
         let copy_status = unsafe { (driver.stream_query)(copy_stream) };
-        if copy_status == 0 {
+        let bg_status = unsafe { (driver.stream_query)(bg_copy_stream) };
+        let d2h_status = unsafe { (driver.stream_query)(d2h_stream) };
+        if copy_status == 0 && bg_status == 0 && d2h_status == 0 {
             stream_drained = true;
             break;
         }
-        if copy_status != CUDA_ERROR_NOT_READY || Instant::now() >= deadline {
+        let all_ok = [copy_status, bg_status, d2h_status]
+            .into_iter()
+            .all(|s| s == 0 || s == CUDA_ERROR_NOT_READY);
+        if !all_ok || Instant::now() >= deadline {
             break;
         }
         thread::sleep(Duration::from_millis(1));
     }
     if stream_drained {
-        while let Some(done) = pending_dma_events.pop_front() {
-            let _ = scheduler.complete_dma(done.op_id, !done.failed);
+        for q in [&mut pending_dem_dma_events, &mut pending_bg_dma_events] {
+            while let Some(done) = q.pop_front() {
+                let _ = scheduler.complete_dma(done.op_id, !done.failed);
+                free_events.push(done.event);
+            }
+        }
+        while let Some(done) = pending_d2h_events.pop_front() {
+            let _ = scheduler.complete_d2h(done.op_id, !done.failed);
             free_events.push(done.event);
         }
         for item in untracked_faulted_dmas.drain(..) {
-            let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+            match item.kind {
+                FaultedStreamKind::DemandH2d | FaultedStreamKind::BgH2d => {
+                    let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
+                }
+                FaultedStreamKind::D2h => {
+                    let _ = scheduler.complete_d2h(item.op_id, item.hardware_signaled);
+                }
+            }
         }
         for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
             unsafe {
@@ -1653,6 +2090,144 @@ mod cuda_tests {
             }
             assert_eq!(readback, patterns[2]);
 
+            // Exercise Opcode::DevToHost round-trip (dev slot 1 -> host slot 3) followed by
+            // Prefetch H2D on `bg_copy_stream`, cross-stream same-slot reuse by Demand H2D on
+            // `copy_stream` (slot 6: 7007 -> 7008), and simultaneous Prefetch+Demand preemption
+            // on slot 7 (7009 + 7010) verifying monotonic non-regression of `device_completions`.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DevToHost as u32,
+                    priority: Priority::Warm as u32,
+                    extent_id: 1,
+                    completion_slot: 5,
+                    host_offset: 3 * extent_bytes as u64,
+                    device_offset: extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 6006,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(5, 6006);
+            wait_host_comp(ctrl_ptr as usize, 5, 6006);
+
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Prefetch as u32,
+                    extent_id: 1,
+                    completion_slot: 6,
+                    host_offset: 3 * extent_bytes as u64,
+                    device_offset: 4 * extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 7007,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(6, 7007);
+            wait_host_comp(ctrl_ptr as usize, 6, 7007);
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 2,
+                    completion_slot: 6,
+                    host_offset: extent_bytes as u64,
+                    device_offset: 5 * extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 7008,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(6, 7008);
+            wait_host_comp(ctrl_ptr as usize, 6, 7008);
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(d2h_roundtrip)",
+                        (driver.download)(
+                            readback.as_mut_ptr().cast(),
+                            dev_pool + 4 * extent_bytes as u64,
+                            extent_bytes,
+                        ),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(readback, patterns[1]);
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(dual_stream_dem)",
+                        (driver.download)(
+                            readback.as_mut_ptr().cast(),
+                            dev_pool + 5 * extent_bytes as u64,
+                            extent_bytes,
+                        ),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(readback, patterns[2]);
+
+            // Enqueue Prefetch (7009) and Demand (7010) simultaneously on slot 7 followed by a
+            // trailing Prefetch barrier on slot 8 (7011). Even when Demand preempts Prefetch in
+            // the priority queue, slot 7 must remain at 7010 and never regress to 7009.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Prefetch as u32,
+                    extent_id: 1,
+                    completion_slot: 7,
+                    host_offset: 3 * extent_bytes as u64,
+                    device_offset: 4 * extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 7009,
+                    _reserved: 0,
+                },
+            );
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 2,
+                    completion_slot: 7,
+                    host_offset: extent_bytes as u64,
+                    device_offset: 5 * extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 7010,
+                    _reserved: 0,
+                },
+            );
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Prefetch as u32,
+                    extent_id: 1,
+                    completion_slot: 8,
+                    host_offset: 3 * extent_bytes as u64,
+                    device_offset: 4 * extent_bytes as u64,
+                    nbytes: extent_bytes as u64,
+                    epoch: 2,
+                    signal_value: 7011,
+                    _reserved: 0,
+                },
+            );
+            wait_dev_comp(7, 7010);
+            wait_dev_comp(8, 7011);
+            wait_host_comp(ctrl_ptr as usize, 7, 7010);
+            wait_host_comp(ctrl_ptr as usize, 8, 7011);
+            // Confirm slot 7 did not regress after bg_copy_stream finished 7009 and 7011.
+            wait_dev_comp(7, 7010);
+
             // Out-of-range extent is rejected cleanly without harming the channel.
             push_cmd(
                 ctrl_ptr as usize,
@@ -1712,7 +2287,7 @@ mod cuda_tests {
             assert_eq!(snap.rejected_cmds, 1);
             assert_eq!(snap.last_error, ErrorCode::ExtentOutOfRange as u32);
             assert_eq!(snap.bytes_disk_to_host, 2 * extent_bytes as u64);
-            assert_eq!(snap.bytes_host_to_dev, extent_bytes as u64);
+            assert_eq!(snap.bytes_host_to_dev, 6 * extent_bytes as u64);
             assert_eq!(snap.bytes_disk_to_dev, extent_bytes as u64);
 
             rt.stop().unwrap();
@@ -1853,10 +2428,14 @@ mod unit_tests {
 
     #[test]
     fn bounce_pool_geometry_rounds_before_capping_and_never_exceeds_reserve() {
-        // Normal 4 KiB alignment with 16 MiB extent stays bounded below 512 MiB.
+        // Normal 4 KiB alignment with 16 MiB extent fits 32 bounce slots within 512 MiB.
         assert_eq!(
             bounce_pool_geometry(16 << 20, 4096),
-            (DEFAULT_BOUNCE_SLOTS, 16 << 20)
+            (MAX_BOUNCE_SLOTS, 16 << 20)
+        );
+        assert_eq!(
+            bounce_pool_geometry(32 << 20, 4096),
+            (DEFAULT_BOUNCE_SLOTS, 32 << 20)
         );
         assert_eq!(max_bounce_pool_bytes(4096), MAX_BOUNCE_POOL_BYTES);
 

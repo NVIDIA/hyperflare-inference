@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 16)]
+           "ASYNC_TRANSFER_EDGE ", 20)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -402,7 +402,8 @@ def main():
                  "FinishDrainOk(before, after) ==\n"
                  "    /\\ before.phase = DRAINING\n"
                  "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
-                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0",
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0\n"
+                 "    /\\ before.inD2h = 0",
                  "FinishDrainOk(before, after) ==\n"
                  "    /\\ before.phase = DRAINING",
                  "StoppedHasZeroInflight"),
@@ -452,6 +453,23 @@ def main():
                  "                !.faultedDma = @ - wasFaulted,\n"
                  "                !.hwSignaledFaulted = @])",
                  "HwSignaledFaultedSafe"),
+                ("AsyncTransfer",
+                 "MarkD2hFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedD2h < before.inD2h\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedD2h = @ + 1,\n"
+                 "                !.hwSignaledFaultedD2h = @ + hwSignaled])",
+                 "MarkD2hFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedD2h < before.inD2h\n"
+                 "    /\\ \\E hwSignaled \\in 0..1 :\n"
+                 "          after = WithRelease([before EXCEPT\n"
+                 "                !.faultedD2h = @ + 1,\n"
+                 "                !.hwSignaledFaultedD2h = @ + hwSignaled,\n"
+                 "                !.inD2h = 0])",
+                 "FaultedDmaRetainsOwnership"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -791,11 +809,11 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
-                 "if stream_drained && self.inflight_io.is_empty() && self.inflight_dma.is_empty() {",
-                 "if true {",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
+                 "if true",
                  "unconfirmed drain must not complete into Stopped"),
                 ("exceeded background DMA cap",
-                 "if prio.is_background() && bg_used >= self.max_bg_dma {",
+                 "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
                  "background DMA depth exceeded cap"),
                 ("leaked bounce slot on drain",
@@ -811,21 +829,29 @@ def main():
                  "                    signal_value: op.signal_value,",
                  "failed transfer must signal error sentinel, not success value"),
                 ("failed dma signaled success cookie",
-                 "                completion_error_sentinel(ErrorCode::CudaFailure)\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
-                 "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
+                 "                completion_error_sentinel(ErrorCode::CudaFailure)\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },\n            bytes_disk_to_host: 0,\n            bytes_host_to_dev: if ok && !op.from_disk { op.nbytes } else { 0 },",
+                 "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },\n            bytes_disk_to_host: 0,\n            bytes_host_to_dev: if ok && !op.from_disk { op.nbytes } else { 0 },",
                  "failed transfer must signal error sentinel, not success value"),
                 ("faulted dma freed bounce slot early",
-                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;",
-                 "        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }",
                  "faulted DMA must retain inflight and bounce ownership"),
                 ("unflushed io completed ok before flush",
                  "        if ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
                  "        if false && ok && !self.inflight_io[pos].flushed {\n            return None;\n        }",
                  "unflushed IO must not complete with ok=true before kernel submission"),
                 ("hardware-signaled faulted dma clobbered completion slot",
-                 "        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
-                 "        let completion_slot = op.completion_slot;",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
+                ("inflight d2h allowed stopped drain",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()",
+                 "unconfirmed drain must not complete into Stopped"),
+                ("hardware-signaled faulted d2h clobbered completion slot",
+                 "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
+                 "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
+                 "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)

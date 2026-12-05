@@ -34,13 +34,13 @@ pub(super) struct PlannedHostBudgets {
     pub async_transfer_host_caps: Vec<u64>,
 }
 
-/// Per-rank `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
+/// Per-host `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
 /// pools after reserving `host_future` bytes for prefix-cache offload and vision input windows.
-fn async_transfer_host_ram(discrete_ranks: usize, host_future: u64) -> (u64, u64) {
-    let discrete_ranks = discrete_ranks.max(1) as u64;
-    let (host_available, host_total) =
-        flare_selene::offload::host_pool_budget_and_total(host_future).unwrap_or((0, 0));
-    (host_available / discrete_ranks, host_total / discrete_ranks)
+/// When `apply_reserve` is false (explicit `--pool-ram-memory`), Selene's implicit service and
+/// system reserves are omitted so the caller's reserve or byte ceiling is not double-subtracted.
+fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
+    flare_selene::offload::host_pool_budget_and_total_with_reserve(host_future, apply_reserve)
+        .unwrap_or((0, 0))
 }
 
 /// Per-rank memory reservations planned for declared `Execution.async_transfers` channels.
@@ -60,18 +60,23 @@ struct AsyncTransferBudget {
 /// channels.
 ///
 /// Registering pinned host memory with `cuMemHostRegister_v2` consumes 2 MiB of device VRAM per
-/// GiB (`bytes / 512`) for GPU MMU page tables. On discrete GPUs, `device_reserve` accounts for
-/// those page tables plus [`ASYNC_TRANSFER_DEVICE_MARGIN_BYTES`], while `host_reserve` accounts
-/// for `HOST_POOL + bounce_pool` in host RAM (coordinated against `host_future`). On integrated
-/// (unified-DRAM) GPUs such as GB10 and Jetson, `HOST_POOL`, `bounce_pool`, `DEVICE_POOL`, and KV
-/// caches share one physical DRAM pool: `HOST_POOL` defaults to 0 unless `--pool-ram-memory` is
-/// explicitly specified, explicit requests are bounded so `host_pool + bounce + page_tables +
-/// margin <= host_ram_available`, and `device_reserve` deducts the full `host_pool + bounce_pool
-/// + page_tables + margin` from the unified DRAM budget.
+/// GiB (`bytes / 512`) for GPU MMU page tables. On discrete GPUs, `host_ram_available` and
+/// `host_ram_total` are host-wide totals shared across `local_ranks` discrete ranks: any
+/// `--pool-ram-memory` limit applies host-wide before dividing across `local_ranks`,
+/// `device_reserve` charges GPU MMU page tables for the aggregate host-pinned footprint across
+/// peer UVA contexts (`pinned * local_ranks / 512`) plus [`ASYNC_TRANSFER_DEVICE_MARGIN_BYTES`],
+/// and `host_reserve` accounts for this rank's `HOST_POOL + bounce_pool` in host RAM (coordinated
+/// against `host_future`). On integrated (unified-DRAM) GPUs such as GB10 and Jetson,
+/// `HOST_POOL`, `bounce_pool`, `DEVICE_POOL`, and KV caches share one physical DRAM pool:
+/// `HOST_POOL` defaults to 0 unless `--pool-ram-memory` is explicitly specified, explicit requests
+/// are bounded so `host_pool + bounce + page_tables + margin <= host_ram_available`, and
+/// `device_reserve` deducts the full `host_pool + bounce_pool + page_tables + margin` from the
+/// unified DRAM budget.
 fn async_transfer_device_reserve(
     core: &Core,
     host_ram_available: u64,
     host_ram_total: u64,
+    local_ranks: usize,
     pool_ram_limit: Option<super::PoolMemoryLimit>,
     integrated: bool,
 ) -> AsyncTransferBudget {
@@ -92,6 +97,7 @@ fn async_transfer_device_reserve(
             channel.alignment,
         ))
     });
+    let ranks = local_ranks.max(1) as u64;
     let cap = if integrated {
         match pool_ram_limit {
             None => 0,
@@ -107,11 +113,18 @@ fn async_transfer_device_reserve(
             }
         }
     } else {
-        let max_host_pool = host_ram_available.saturating_sub(total_bounce);
+        let host_bounce = total_bounce.saturating_mul(ranks);
+        let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
         match pool_ram_limit {
-            Some(limit) => limit
-                .cap_bytes(host_ram_available, host_ram_total)
-                .min(max_host_pool),
+            Some(limit) => {
+                let host_cap = match limit.0 {
+                    MemoryLimit::Reserve(reserve) => host_ram_available
+                        .saturating_sub(host_bounce)
+                        .saturating_sub(reserve),
+                    _ => limit.cap_bytes(host_ram_available, host_ram_total),
+                };
+                (host_cap / ranks).min(max_host_pool)
+            }
             None => max_host_pool,
         }
     };
@@ -128,7 +141,13 @@ fn async_transfer_device_reserve(
         host_pools = host_pools.saturating_add(host_pool);
     }
     let pinned = host_pools.saturating_add(total_bounce);
-    let page_tables = pinned.div_ceil(512);
+    // On multi-GPU UVA processes with peer access enabled, pinning host memory creates GPU MMU
+    // page-table entries across peer contexts; charge the aggregate host-pinned footprint.
+    let page_tables = if integrated {
+        pinned.div_ceil(512)
+    } else {
+        pinned.saturating_mul(ranks).div_ceil(512)
+    };
     let device_reserve = if integrated {
         pinned
             .saturating_add(page_tables)
@@ -1338,7 +1357,7 @@ impl NativeModel {
         let async_transfer_host_caps = if has_async_transfers {
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
             let (discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(discrete_ranks, host_future)
+                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
             } else {
                 (0, 0)
             };
@@ -1349,18 +1368,20 @@ impl NativeModel {
                 .zip(cores.iter())
                 .enumerate()
             {
-                let (ram_avail, ram_total) = if rank.integrated {
+                let (ram_avail, ram_total, local_ranks) = if rank.integrated {
                     (
                         avail.saturating_sub(min_kv_reserve[idx]),
                         observations[idx].total,
+                        1,
                     )
                 } else {
-                    (discrete_avail, discrete_total)
+                    (discrete_avail, discrete_total, discrete_ranks)
                 };
                 let planned = async_transfer_device_reserve(
                     core,
                     ram_avail,
                     ram_total,
+                    local_ranks,
                     options.pool_ram_limit,
                     rank.integrated,
                 );
@@ -2662,7 +2683,7 @@ mod tests {
 
         // No async transfer channels -> zero device reserve and zero host cap.
         assert_eq!(
-            async_transfer_device_reserve(&p, 256 * gib, 512 * gib, None, false),
+            async_transfer_device_reserve(&p, 256 * gib, 512 * gib, 1, None, false),
             AsyncTransferBudget {
                 device_reserve: 0,
                 host_reserve: 0,
@@ -2689,6 +2710,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(160 * gib))),
             false,
         );
@@ -2705,6 +2727,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
             false,
         );
@@ -2715,18 +2738,51 @@ mod tests {
             bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
         );
 
-        // Negative RAM reserve reduces the planned host cap without double-subtracting.
+        // Negative RAM reserve leaves the full reserve free after accounting for bounce staging.
         let bres = async_transfer_device_reserve(
             &p,
             100 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Reserve(20 * gib))),
             false,
         );
-        assert_eq!(bres.host_cap, 80 * gib);
+        assert_eq!(bres.host_cap, 80 * gib - bounce);
+        assert_eq!(bres.host_reserve, 80 * gib);
         assert_eq!(
             bres.device_reserve,
-            (80 * gib + bounce).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+            (80 * gib).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
+
+        // Per-host limits divide across local discrete ranks after applying the host-wide limit
+        // or reserve, and multi-rank UVA charges page tables for the aggregate host-pinned bytes.
+        let b_tp8_res = async_transfer_device_reserve(
+            &p,
+            224 * gib,
+            256 * gib,
+            8,
+            Some(PoolMemoryLimit(MemoryLimit::Reserve(8 * gib))),
+            false,
+        );
+        assert_eq!(b_tp8_res.host_cap, (224 * gib - 8 * bounce - 8 * gib) / 8);
+        assert_eq!(b_tp8_res.host_reserve * 8, 216 * gib);
+        assert_eq!(
+            b_tp8_res.device_reserve,
+            (216 * gib).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
+        let b_tp8_abs = async_transfer_device_reserve(
+            &p,
+            224 * gib,
+            256 * gib,
+            8,
+            Some(PoolMemoryLimit(MemoryLimit::Bytes(64 * gib))),
+            false,
+        );
+        assert_eq!(b_tp8_abs.host_cap, 8 * gib);
+        assert_eq!(b_tp8_abs.host_reserve, 8 * gib + bounce);
+        assert_eq!(
+            b_tp8_abs.device_reserve,
+            ((8 * gib + bounce) * 8).div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
         );
 
         // Large alignment (> 32 MiB) disables bounce staging, so reserve charges zero bounce bytes.
@@ -2735,6 +2791,7 @@ mod tests {
             &p,
             200 * gib,
             256 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
             false,
         );
@@ -2745,7 +2802,7 @@ mod tests {
         // and leaves bounce-pool headroom in host RAM.
         p.execution.as_mut().unwrap().async_transfers[0].alignment = 4096;
         p.execution.as_mut().unwrap().async_transfers[0].max_host_pool_bytes = 512 * gib;
-        let b512 = async_transfer_device_reserve(&p, 700 * gib, 1024 * gib, None, false);
+        let b512 = async_transfer_device_reserve(&p, 700 * gib, 1024 * gib, 1, None, false);
         assert_eq!(b512.host_cap, 700 * gib - bounce);
         assert_eq!(b512.host_reserve, 512 * gib + bounce);
         assert_eq!(
@@ -2754,7 +2811,7 @@ mod tests {
         );
 
         // Discrete GPU with tight host RAM reserves bounce pool first so host_pool + bounce <= avail.
-        let b_tight = async_transfer_device_reserve(&p, 2 * gib, 64 * gib, None, false);
+        let b_tight = async_transfer_device_reserve(&p, 2 * gib, 64 * gib, 1, None, false);
         assert!(b_tight.host_reserve <= 2 * gib);
         assert_eq!(b_tight.host_cap, 2 * gib - bounce);
     }
@@ -2787,7 +2844,7 @@ mod tests {
         // pool + page tables + stream margin is deducted from unified DRAM.
         let avail_above_kv = 76 * gib;
         let default_gb10 =
-            async_transfer_device_reserve(&p, avail_above_kv, 128 * gib, None, true);
+            async_transfer_device_reserve(&p, avail_above_kv, 128 * gib, 1, None, true);
         assert_eq!(default_gb10.host_cap, 0);
         let expected_bounce_only =
             bounce + bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
@@ -2800,6 +2857,7 @@ mod tests {
             &p,
             avail_above_kv,
             128 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(16 * gib))),
             true,
         );
@@ -2818,6 +2876,7 @@ mod tests {
             &p,
             avail_above_kv,
             128 * gib,
+            1,
             Some(PoolMemoryLimit(MemoryLimit::Bytes(100 * gib))),
             true,
         );

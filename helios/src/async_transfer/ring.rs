@@ -60,6 +60,8 @@ pub enum Opcode {
     DiskToDev = 3,
     /// Raise the active cancellation epoch, dropping queued non-demand commands from older epochs.
     CancelEpoch = 4,
+    /// Copy a byte range from the device pool to the runtime-sized host pool via Copy Engine DMA.
+    DevToHost = 5,
 }
 
 impl Opcode {
@@ -70,6 +72,7 @@ impl Opcode {
             2 => Some(Self::HostToDev),
             3 => Some(Self::DiskToDev),
             4 => Some(Self::CancelEpoch),
+            5 => Some(Self::DevToHost),
             _ => None,
         }
     }
@@ -250,6 +253,15 @@ pub enum ValidatedCommand {
     },
     CancelEpoch {
         min_epoch: u64,
+        completion_slot: Option<u32>,
+        signal_value: u64,
+    },
+    DevToHost {
+        priority: Priority,
+        host_offset: u64,
+        device_offset: u64,
+        nbytes: u64,
+        epoch: u64,
         completion_slot: Option<u32>,
         signal_value: u64,
     },
@@ -482,6 +494,27 @@ pub fn validate_command(
                 signal_value: cmd.signal_value,
             })
         }
+        Opcode::DevToHost => {
+            let (priority, _) = validate_transfer_header(cmd.priority, alignment)?;
+            if cmd.nbytes == 0 {
+                return Err(ErrorCode::LengthMismatch);
+            }
+            if !fits_range(cmd.host_offset, cmd.nbytes, host_pool_bytes) {
+                return Err(ErrorCode::HostRangeOutOfBounds);
+            }
+            if !fits_range(cmd.device_offset, cmd.nbytes, device_pool_bytes) {
+                return Err(ErrorCode::DeviceRangeOutOfBounds);
+            }
+            Ok(ValidatedCommand::DevToHost {
+                priority,
+                host_offset: cmd.host_offset,
+                device_offset: cmd.device_offset,
+                nbytes: cmd.nbytes,
+                epoch: cmd.epoch,
+                completion_slot,
+                signal_value: cmd.signal_value,
+            })
+        }
     }
 }
 
@@ -635,6 +668,46 @@ mod tests {
         assert_eq!(
             completion_error_sentinel(ErrorCode::CudaFailure),
             COMPLETION_ERROR_BIT | (ErrorCode::CudaFailure as u64)
+        );
+        // DevToHost enforces nonzero length, host bounds, device bounds, and signal_value bit 63.
+        let mut d2h = TransferCommand {
+            opcode: Opcode::DevToHost as u32,
+            priority: Priority::Warm as u32,
+            extent_id: 0,
+            completion_slot: 2,
+            host_offset: 4096,
+            device_offset: 8192,
+            nbytes: 4096,
+            epoch: 3,
+            signal_value: 77,
+            _reserved: 0,
+        };
+        assert!(matches!(
+            validate_command(&d2h, &extents, 16384, 16384, 8, 4096, 8192),
+            Ok(ValidatedCommand::DevToHost {
+                priority: Priority::Warm,
+                host_offset: 4096,
+                device_offset: 8192,
+                nbytes: 4096,
+                ..
+            })
+        ));
+        d2h.nbytes = 0;
+        assert_eq!(
+            validate_command(&d2h, &extents, 16384, 16384, 8, 4096, 8192),
+            Err(ErrorCode::LengthMismatch)
+        );
+        d2h.nbytes = 4096;
+        d2h.host_offset = 16384;
+        assert_eq!(
+            validate_command(&d2h, &extents, 16384, 16384, 8, 4096, 8192),
+            Err(ErrorCode::HostRangeOutOfBounds)
+        );
+        d2h.host_offset = 4096;
+        d2h.device_offset = 16384;
+        assert_eq!(
+            validate_command(&d2h, &extents, 16384, 16384, 8, 4096, 8192),
+            Err(ErrorCode::DeviceRangeOutOfBounds)
         );
     }
 

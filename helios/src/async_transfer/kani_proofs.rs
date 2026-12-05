@@ -196,6 +196,26 @@ fn validate_command_guarantees_bounds_and_alignment_for_all_inputs() {
                 assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
             }
         }
+        Ok(ValidatedCommand::DevToHost {
+            priority,
+            host_offset,
+            device_offset,
+            nbytes,
+            completion_slot,
+            signal_value,
+            ..
+        }) => {
+            assert_eq!(cmd.opcode, Opcode::DevToHost as u32);
+            assert!(Priority::from_u32(cmd.priority) == Some(priority));
+            assert!(alignment >= MIN_ALIGNMENT && alignment.is_power_of_two());
+            assert!(nbytes > 0);
+            assert!((host_offset as u128) + (nbytes as u128) <= (host_pool_bytes as u128));
+            assert!((device_offset as u128) + (nbytes as u128) <= (device_pool_bytes as u128));
+            if let Some(slot) = completion_slot {
+                assert!(slot < completion_slots);
+                assert_eq!(signal_value & COMPLETION_ERROR_BIT, 0);
+            }
+        }
         Ok(ValidatedCommand::DiskToDev {
             priority,
             extent,
