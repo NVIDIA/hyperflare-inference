@@ -833,3 +833,22 @@ fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
     manifest.graphs[0].token_capacity = 1;
     assert!(uses_speculative_agreement(&manifest.graphs[0]));
 }
+
+#[test]
+fn zero_kv_pages_wire_roundtrip_and_truncation() {
+    let pages = [7u32, 0, 42, 1024, u32::MAX];
+    let encoded = wire::encode_page_ids(&pages).unwrap();
+    assert_eq!(wire::decode_page_ids(&encoded).unwrap(), pages);
+    assert_eq!(wire::decode_page_ids(&[]).unwrap(), Vec::<u32>::new());
+    assert!(wire::decode_page_ids(&[1, 2, 3]).is_err());
+
+    let (client, server) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut tx = Channel::new(client).unwrap();
+    let mut rx = Channel::new(server).unwrap();
+    tx.send(ZERO_KV_PAGES, &encoded).unwrap();
+    let (tag, body) = rx.wait(false).unwrap();
+    assert_eq!(tag, ZERO_KV_PAGES);
+    assert_eq!(wire::decode_page_ids(&body).unwrap(), pages);
+    rx.send(ZEROED_KV_PAGES, &[]).unwrap();
+    assert!(tx.receive(ZEROED_KV_PAGES).unwrap().is_empty());
+}

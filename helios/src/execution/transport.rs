@@ -570,6 +570,7 @@ impl InputCopyBatches {
 struct Resources {
     model: Stream,
     copy: Stream,
+    zero: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
@@ -622,6 +623,7 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        let zero = Stream::open(manifest.context, manifest.device)?;
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
@@ -718,6 +720,7 @@ impl GraphExecutor {
             resources: Some(Resources {
                 model,
                 copy,
+                zero,
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
@@ -1351,6 +1354,42 @@ impl GraphExecutor {
         }))
     }
 
+    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<bool> {
+        if pages.is_empty() {
+            return Ok(false);
+        }
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let Some(cache) = self.manifest.cache.as_ref() else {
+            return Ok(false);
+        };
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let runs = coalesce_page_runs(pages, cache.page_capacity)?;
+        enqueue_zero_cache_pages(cache, &resources.zero, &runs)?;
+        Ok(!cache.planes.is_empty())
+    }
+
+    pub(super) fn sync_zero_kv_pages(&self) -> Result<()> {
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        resources.zero.with_context(|| resources.zero.synchronize())
+    }
+
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if self.enqueue_zero_kv_pages(pages)? {
+            self.sync_zero_kv_pages()?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -1361,6 +1400,7 @@ impl GraphExecutor {
         }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
+        let zero = resources.zero.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
@@ -1373,10 +1413,12 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained =
+            compute.is_ok() && copy.is_ok() && zero.is_ok() && engram.is_ok() && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
+            .or(zero.err())
             .or(engram.err())
             .or(worker.err())
             .or(self.poison.take());
@@ -1395,6 +1437,74 @@ impl Drop for GraphExecutor {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub(super) fn coalesce_page_runs(pages: &[u32], capacity: u64) -> Result<Vec<(u64, u64)>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for page in sorted {
+        let page = u64::from(page);
+        if page >= capacity {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("reclaimed KV page {page} exceeds cache page capacity {capacity}"),
+            ));
+        }
+        if let Some((start, count)) = runs.last_mut()
+            && *start + *count == page
+        {
+            *count += 1;
+        } else {
+            runs.push((page, 1));
+        }
+    }
+    Ok(runs)
+}
+
+pub(super) fn enqueue_zero_cache_pages(
+    cache: &flare_selene::CacheGeometry,
+    stream: &Stream,
+    runs: &[(u64, u64)],
+) -> Result<()> {
+    if runs.is_empty() || cache.planes.is_empty() {
+        return Ok(());
+    }
+    stream.with_context(|| {
+        for plane in &cache.planes {
+            if plane.unit_bytes == 0 {
+                continue;
+            }
+            for &(start, count) in runs {
+                let offset = start.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address offset overflow")
+                })?;
+                let dst = plane.address.checked_add(offset).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address overflow")
+                })?;
+                let total_bytes = count.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page zero byte length overflow")
+                })?;
+                let nbytes = usize::try_from(total_bytes).map_err(|_| {
+                    Error::execution(
+                        ExecutionError::State,
+                        "KV page zero byte length exceeds usize",
+                    )
+                })?;
+                // SAFETY: `start + count <= cache.page_capacity`, all reclaimed pages were retired
+                // past their last GPU fence before `release_snapshot` freed them, and no new kernel
+                // or host restore has been submitted against them yet.
+                unsafe {
+                    stream.memset_d8_async(dst, 0, nbytes)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2049,5 +2159,22 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn coalesce_page_runs_sorts_dedups_merges_and_bounds_checks() {
+        assert_eq!(
+            coalesce_page_runs(&[], 16).unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            coalesce_page_runs(&[5, 2, 3, 2, 7, 4, 8], 16).unwrap(),
+            vec![(2, 4), (7, 2)]
+        );
+        assert_eq!(
+            coalesce_page_runs(&[0, 15], 16).unwrap(),
+            vec![(0, 1), (15, 1)]
+        );
+        assert!(coalesce_page_runs(&[0, 16], 16).is_err());
     }
 }
