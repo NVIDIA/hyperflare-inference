@@ -591,7 +591,7 @@ impl CompositeStore {
         let composite_rates = self.memory.fits(chain_slots).then(|| {
             (
                 self.disk_inbound_rate.get().max(1.0),
-                self.memory.stats().inbound_rate.max(1.0),
+                self.memory.active_inbound_rate().max(1.0),
             )
         });
         loop {
@@ -630,7 +630,7 @@ impl CompositeStore {
     ) -> (bool, u64) {
         let raw_bytes = self.standalone_nvme_bytes(key, row);
         let disk_rate = self.disk_inbound_rate.get().max(1.0);
-        let dram_rate = self.memory.stats().inbound_rate.max(1.0);
+        let dram_rate = self.memory.active_inbound_rate().max(1.0);
         let transfer_seconds = raw_bytes as f64 / disk_rate + raw_bytes as f64 / dram_rate;
         if crate::store::standalone_spill_profitable(transfer_seconds, prefill_saved_ns) {
             return (true, raw_bytes);
@@ -9598,6 +9598,150 @@ mod tests {
         // Once the parked spills commit, large becomes eligible again (no lost wakeup).
         poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
         assert!(store.can_retry_slabs(&large));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn nvme_spill_profitability_uses_active_inbound_rate_while_hit_uses_wall_rate() {
+        struct SplitTimingCopier {
+            layout: Layout,
+            inner: crate::copier::SharedCopier,
+            wall_elapsed: Duration,
+            active_elapsed: Duration,
+        }
+        impl crate::copier::PageCopier for SplitTimingCopier {
+            fn layout(&self) -> &Layout {
+                &self.layout
+            }
+            fn submit(&mut self, job: crate::copier::Job) -> Result<()> {
+                self.inner.lock().unwrap().submit(job)
+            }
+            fn poll(&mut self, replies: &mut Vec<crate::copier::Reply>) {
+                let start = replies.len();
+                self.inner.lock().unwrap().poll(replies);
+                for reply in &mut replies[start..] {
+                    if reply.direction == crate::copier::Direction::In && reply.result.is_ok() {
+                        reply.elapsed = self.wall_elapsed;
+                        reply.active_elapsed = Some(self.active_elapsed);
+                    }
+                }
+            }
+            fn in_flight(&self) -> usize {
+                self.inner.lock().unwrap().in_flight()
+            }
+            fn close(&mut self) -> Result<()> {
+                self.inner.lock().unwrap().close()
+            }
+        }
+
+        let Some(directory) = test_directory("composite", "active-vs-wall-rate") else {
+            return;
+        };
+        let geom = geometry();
+        let layout = Layout::new(&geom).unwrap();
+        let pool = SlabPool::new(layout.page_record_bytes, 24, 4).unwrap();
+        let (base_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mem_copier: crate::copier::SharedCopier =
+            Arc::new(std::sync::Mutex::new(SplitTimingCopier {
+                layout,
+                inner: base_copier,
+                wall_elapsed: Duration::from_millis(500),
+                active_elapsed: Duration::from_micros(10),
+            }));
+        let (disk_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let disk = DiskStore::new(
+            crate::testing::directory_lock(&directory).unwrap(),
+            IDENTITY,
+            crate::geometry::fingerprint(&geom),
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("active-vs-wall-rate").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let h = history(2 * PAGE_TOKENS);
+        let cp = checkpoint(
+            &mut ids,
+            &h,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.disk.index().contains(&cp.key));
+
+        // Run a real DRAM restore whose reply reports 500 ms wall elapsed (contended)
+        // and 10 us active elapsed (fast hardware copy).
+        let hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert_eq!(hit.tier, crate::Tier::Dram);
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp.key,
+                    pages: pages(10..12),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        events.clear();
+        poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
+
+        // Online restore admission pricing (CompositeStore::hit) keeps wall-clock inbound_rate (#628).
+        let contended_hit = store.lookup(&h, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "CompositeStore::hit should reflect contended wall-clock inbound_rate: estimated={}s",
+            contended_hit.estimated_seconds
+        );
+
+        // Parked write-side NVMe spill profitability uses active_inbound_rate (#694/#741).
+        assert!(
+            store
+                .spill_eligible_nvme(&cp.key, None, true, 100_000_000)
+                .0,
+            "spill_eligible_nvme should use active_inbound_rate, not contended wall inbound_rate"
+        );
+
+        // Streamed temporary-pin write-side path (store_excluding_reclaiming_dram_only) also
+        // prices DRAM upload with active_inbound_rate when the record fits in memory.
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let toks2: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(37) + 19)
+            .collect();
+        h2.append(&toks2, &[]).unwrap();
+        let mut cp2 = checkpoint(
+            &mut ids,
+            &h2,
+            2 * PAGE_TOKENS,
+            None,
+            pages(20..22),
+            2,
+            StateSlotId(3),
+        );
+        cp2.prefill_saved_ns = 100_000_000;
+        let streamed_outcome = store
+            .store_excluding_reclaiming_dram_only(&cp2, None)
+            .unwrap();
+        assert_eq!(
+            streamed_outcome,
+            StoreOutcome::Queued,
+            "streamed NVMe spill should remain profitable under fast active_inbound_rate"
+        );
+
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();

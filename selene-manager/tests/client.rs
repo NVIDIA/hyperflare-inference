@@ -719,6 +719,7 @@ fn flare_restores_mixed_manager_records_through_shm_and_tcp() {
                 result: Ok(()),
                 bytes: packets.iter().map(|p| p.unit.stored_length).sum(),
                 elapsed: Duration::from_millis(1),
+                active_elapsed: None,
             });
             Ok(())
         }
