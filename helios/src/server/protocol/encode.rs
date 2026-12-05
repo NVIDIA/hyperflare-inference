@@ -10,7 +10,7 @@ use crate::{
     output::{Event, Termination},
     server::{
         inference::{Tool, ToolChoice},
-        output::{Accumulator, Block, Change, ResponseOutput},
+        output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
     },
 };
 use serde_json::{Value, json};
@@ -473,22 +473,27 @@ impl Encoder {
                 frames.push(self.named(name, data));
             }
             (Protocol::Responses, Change::End(i)) => {
-                if let Block::Tool {
-                    name, arguments, ..
-                } = &self.outputs[0].blocks[i]
+                let abandoned = self.outputs[0].is_abandoned(i);
+                let custom = matches!(&self.outputs[0].blocks[i], Block::Tool { name, .. } if self.tool(name).is_some_and(|tool| tool.custom));
+                if !abandoned
+                    && let Block::Tool {
+                        name, arguments, ..
+                    } = &self.outputs[0].blocks[i]
+                    && custom
                 {
-                    if self.tool(name).is_some_and(|tool| tool.custom) {
-                        let value: Value = serde_json::from_str(arguments)
-                            .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
-                        if !value.get("input").is_some_and(Value::is_string) {
-                            return Err("custom tool input must be text".into());
-                        }
-                        if let Some(grammar) = self.tool_grammars.get(name) {
-                            grammar.validate(value["input"].as_str().unwrap())?;
-                        }
+                    let value: Value = serde_json::from_str(arguments)
+                        .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
+                    if !value.get("input").is_some_and(Value::is_string) {
+                        return Err("custom tool input must be text".into());
+                    }
+                    if let Some(grammar) = self.tool_grammars.get(name) {
+                        grammar.validate(value["input"].as_str().unwrap())?;
                     }
                 }
-                let item = self.item(i, true);
+                // A truncated custom call has no complete input, so its item
+                // reports an empty string instead of the partial arguments.
+                let complete = !(abandoned && custom);
+                let item = self.item(i, complete);
                 match &self.outputs[0].blocks[i] {
                     Block::Text(text) | Block::Reasoning(text) => {
                         let name = if matches!(&self.outputs[0].blocks[i], Block::Text(_)) {
@@ -508,8 +513,10 @@ impl Encoder {
                             if !item["input"].is_string() {
                                 return Err("custom tool input must be text".into());
                             }
-                            frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
-                            frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
+                            if !abandoned {
+                                frames.push(self.named("response.custom_tool_call_input.delta",json!({"item_id":self.item_id(i),"output_index":i,"delta":item["input"]})));
+                                frames.push(self.named("response.custom_tool_call_input.done",json!({"item_id":self.item_id(i),"output_index":i,"input":item["input"]})));
+                            }
                         } else {
                             frames.push(self.named("response.function_call_arguments.done",json!({"item_id":self.item_id(i),"output_index":i,"arguments":item["arguments"]})));
                         }
@@ -677,15 +684,31 @@ impl Encoder {
         let stop = if self.tool_limit_reached { None } else { stop };
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
+            if drops_unfinished_call(cause) {
+                self.chats[index].discard_unfinished_call();
+            }
             self.chats[index].finish()?;
         }
-        for change in self.outputs[index].finish()? {
-            if self.protocol == Protocol::Responses && cause == Termination::OutputLimit {
-                if let Change::End(i) = change {
-                    self.incomplete_item = Some(i);
+        let mut abandoned = false;
+        for change in self.outputs[index].finish(cause)? {
+            if self.protocol == Protocol::Responses
+                && let Change::End(i) = &change
+            {
+                // An abandoned block is incomplete whatever ended it. Any other
+                // block is incomplete only when the output limit cut it short.
+                let truncated = self.outputs[index].is_abandoned(*i);
+                if truncated || cause == Termination::OutputLimit {
+                    self.incomplete_item = Some(*i);
                 }
+                abandoned |= truncated;
             }
             frames.extend(self.change(change)?);
+        }
+        self.outputs[index].discard_abandoned();
+        // The buffered response is rendered after this returns, so the marking
+        // outlives the change that set it unless the item is gone.
+        if abandoned {
+            self.incomplete_item = None;
         }
         if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
             && !self.outputs[index].has_tools()
