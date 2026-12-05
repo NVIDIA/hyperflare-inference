@@ -191,6 +191,8 @@ impl CopyEngineGate {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if Self::offload_must_wait(&state) {
             state.offload_batches_waiting += 1;
+            #[cfg(test)]
+            self.changed.notify_all();
             while Self::offload_must_wait(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
@@ -207,6 +209,27 @@ impl CopyEngineGate {
             return None;
         }
         Some(self.take_offload_lease(&mut state))
+    }
+
+    /// Wait until at least `count` offload batches are blocked inside
+    /// [`Self::enter_offload_batch`], panicking if `timeout` elapses first.
+    #[cfg(test)]
+    pub(crate) fn wait_offload_waiting(&self, count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.offload_batches_waiting < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out after {timeout:?} waiting for {count} offload batch(es) at CopyEngineGate (saw {})",
+                state.offload_batches_waiting
+            );
+            let (guard, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+        }
     }
 }
 

@@ -1845,6 +1845,22 @@ down and allow upward recovery when throughput improves. `CompositeStore`
 maintains an end-to-end `disk_inbound_rate` over `read_into` and
 `read_into_packed` completions.
 
+On `MemoryStore`, `StoreStats.inbound_rate` (and online restore admission pricing in
+`MemoryStore::lookup`, `CompositeStore::hit`, `worth_restore`, and `RestoreWait::defer`)
+retains wall-clock submission-to-completion time from `Reply::elapsed`, matching
+`DiskStore` and `PooledStore` so admission and wait budgeting reflect real contention.
+Separately, `Transfers` reports `Reply::active_elapsed` on successful transfers (the
+slowest participating rank's execution time from dequeue to reply, including per-rank
+codec work and stream synchronization, while excluding worker channel queue wait,
+`CopyEngineGate` wait behind peer-access GPU graphs, and host poll delay). `MemoryStore`
+tracks this as an internal active inbound rate that `CompositeStore` uses for write-side
+NVMe spill profitability on records that fit DRAM (`spill_eligible_nvme` and the
+DRAM-fitting branch of `store_excluding_reclaiming_dram_only`), keeping composite NVMe
+spill durability anchored to hardware transfer capability instead of collapsing under
+transient GPU contention. Standalone `DiskStore` (`--prefix-cache-memory 0`), oversize
+composite records that bypass DRAM, and `PooledStore` continue to price spills from
+their end-to-end wall-time rates.
+
 The `Direct` transport design adds two measurements when it is implemented:
 inbound latency against the staged transport on the same prefixes, and fabric
 bandwidth from each NVMe root complex to each GPU root complex.

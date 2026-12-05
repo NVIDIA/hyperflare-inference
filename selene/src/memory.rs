@@ -384,6 +384,7 @@ struct Core {
     stats: StoreStats,
     outbound_rate: Rate,
     inbound_rate: Rate,
+    active_inbound_rate: Rate,
     next_job: u64,
     /// Eviction hands records to the pool's manager instead of dropping them.
     spill: bool,
@@ -455,6 +456,7 @@ impl Core {
             stats: StoreStats::default(),
             outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
             inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
+            active_inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
             next_job: 1,
             spill: false,
             retiring: Vec::new(),
@@ -2303,6 +2305,7 @@ impl Core {
         }
         if chain.pages > 0 {
             self.inbound_rate.started();
+            self.active_inbound_rate.started();
         }
         self.inbound.insert(
             id,
@@ -2459,6 +2462,7 @@ impl Core {
         }
         if chain.pages > 0 {
             self.inbound_rate.started();
+            self.active_inbound_rate.started();
         }
         self.inbound.insert(
             id,
@@ -2482,6 +2486,8 @@ impl Core {
         } else if let Some(inbound) = self.inbound.get_mut(&reply.id) {
             if inbound.pages > 0 && reply.result.is_ok() {
                 self.inbound_rate.observe(reply.bytes, reply.elapsed);
+                self.active_inbound_rate
+                    .observe(reply.bytes, reply.active_elapsed());
             }
             inbound.pending.absorb(reply);
         }
@@ -3551,6 +3557,12 @@ impl MemoryStore {
         self.core.fits(slots)
     }
 
+    /// Active DRAM-to-GPU inbound transfer rate (excluding worker queue wait,
+    /// execution-gate wait, and host poll delay when reported by the copier).
+    pub(crate) fn active_inbound_rate(&self) -> f64 {
+        self.core.active_inbound_rate.get()
+    }
+
     pub(crate) fn shortfall(&self, slots: usize) -> usize {
         self.core.shortfall(slots)
     }
@@ -4489,6 +4501,7 @@ mod tests {
             result,
             bytes,
             elapsed: Duration::from_millis(1),
+            active_elapsed: None,
         }
     }
 
@@ -8156,6 +8169,7 @@ mod tests {
             result: Ok(()),
             bytes: ROW,
             elapsed: Duration::from_millis(50),
+            active_elapsed: Some(Duration::from_millis(1)),
         });
         let mut events = Vec::new();
         core.settle(&mut events);
@@ -8167,6 +8181,11 @@ mod tests {
             core.stats().inbound_rate,
             INITIAL_MEMORY_RATE,
             "row-only restore must not train bulk DRAM inbound_rate"
+        );
+        assert_eq!(
+            core.active_inbound_rate.get(),
+            INITIAL_MEMORY_RATE,
+            "row-only restore must not train bulk DRAM active_inbound_rate"
         );
 
         // A bulk restore (`pages > 0`) still trains `inbound_rate`.
@@ -8191,10 +8210,30 @@ mod tests {
             result: Ok(()),
             bytes: 2 * PAGE + ROW,
             elapsed: Duration::from_millis(50),
+            active_elapsed: Some(Duration::from_micros(50)),
         });
         events.clear();
         core.settle(&mut events);
-        assert!(core.stats().inbound_rate != INITIAL_MEMORY_RATE);
+        let wall_rate = core.stats().inbound_rate;
+        let active_rate = core.active_inbound_rate.get();
+        assert!(wall_rate != INITIAL_MEMORY_RATE);
+        assert!(
+            active_rate > wall_rate * 100.0,
+            "active_inbound_rate ({active_rate}) should track active_elapsed independently of wall inbound_rate ({wall_rate})"
+        );
+        // Online hit pricing still uses wall-clock inbound_rate (not active_inbound_rate).
+        let priced_hit = core.lookup(&full, 0, u64::MAX).unwrap();
+        let expected_wall_seconds = priced_hit.bytes as f64 / wall_rate.max(1.0);
+        let active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
+        assert!(
+            priced_hit.estimated_seconds >= expected_wall_seconds * 0.95
+                && priced_hit.estimated_seconds <= expected_wall_seconds * 1.01
+                && priced_hit.estimated_seconds > active_seconds * 100.0,
+            "MemoryStore::lookup must keep wall-clock inbound_rate pricing: estimated={}, expected_wall={}, active={}",
+            priced_hit.estimated_seconds,
+            expected_wall_seconds,
+            active_seconds
+        );
     }
 
     #[test]
@@ -9168,6 +9207,7 @@ mod tests {
                     result: Ok(()),
                     bytes,
                     elapsed: Duration::from_micros(1),
+                    active_elapsed: None,
                 });
                 Ok(())
             }

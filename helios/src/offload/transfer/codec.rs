@@ -157,7 +157,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&super::super::CopyEngineGate>,
+        copy_gate: Option<&TimedGate<'_>>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
@@ -224,7 +224,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&super::super::CopyEngineGate>,
+        copy_gate: Option<&TimedGate<'_>>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -536,7 +536,7 @@ impl RankCodec {
         batch_spans: &[(usize, &[DeviceSpan])],
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&super::super::CopyEngineGate>,
+        copy_gate: Option<&TimedGate<'_>>,
         stats: &mut DecodeStats,
     ) -> Result<()> {
         let pool = cpu_pool()?;
@@ -592,7 +592,7 @@ impl RankCodec {
         spans: &[DeviceSpan],
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&super::super::CopyEngineGate>,
+        copy_gate: Option<&TimedGate<'_>>,
         stats: &mut DecodeStats,
     ) -> Result<usize> {
         let n = self.original_bytes(row);
@@ -663,7 +663,7 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
-        copy_gate: Option<&super::super::CopyEngineGate>,
+        copy_gate: Option<&TimedGate<'_>>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -879,11 +879,11 @@ fn partition_restore_pages_by(
 /// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
 /// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
 fn with_gpu_codec_locked<T, R>(
-    copy_gate: Option<&super::super::CopyEngineGate>,
+    copy_gate: Option<&TimedGate<'_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
+    let _ce = copy_gate.map(TimedGate::enter_offload_batch);
     let mut guard = codec.lock().unwrap();
     f(&mut guard)
 }
@@ -893,7 +893,7 @@ fn with_gpu_codec_locked<T, R>(
 /// thread holds the codec mutex or a peer-copy graph blocks the gate, allowing foreground
 /// restores to fall back immediately to CPU decoding without deadlock.
 fn try_with_gpu_codec_locked<T, R>(
-    copy_gate: Option<&super::super::CopyEngineGate>,
+    copy_gate: Option<&TimedGate<'_>>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Option<Result<R>> {
@@ -1062,7 +1062,7 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
-    copy_gate: Option<&super::super::CopyEngineGate>,
+    copy_gate: Option<&TimedGate<'_>>,
     direction: Direction,
     batch: &[(usize, S)],
     host: u64,
@@ -1698,28 +1698,27 @@ mod tests {
         let codec_mutex = Arc::new(Mutex::new(0usize));
         let peer_guard = gate.enter_peer_graph().unwrap();
 
-        let entering = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let gate_c = Arc::clone(&gate);
         let mutex_c = Arc::clone(&codec_mutex);
-        let entering_c = Arc::clone(&entering);
         let finished_c = Arc::clone(&finished);
 
         // Exercises the production capture lock helper while a peer-copy graph holds CopyEngineGate.
         let capture = std::thread::spawn(move || {
-            entering_c.store(true, Ordering::Release);
-            with_gpu_codec_locked(Some(&gate_c), &mutex_c, |count| {
+            let timed_gate = TimedGate::new(&gate_c);
+            with_gpu_codec_locked(Some(&timed_gate), &mutex_c, |count| {
                 *count += 1;
                 Ok(())
             })
             .unwrap();
             finished_c.store(true, Ordering::Release);
+            timed_gate.wait()
         });
 
-        while !entering.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        gate.wait_offload_waiting(1, Duration::from_secs(10));
+        let hold_started = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let hold_elapsed = hold_started.elapsed();
         assert!(!finished.load(Ordering::Acquire));
         // Waiting background capture must not hold the codec mutex while blocked on CopyEngineGate.
         assert!(
@@ -1729,9 +1728,10 @@ mod tests {
 
         // While PeerGraphGuard is held, foreground try_with_gpu_codec_locked must return None
         // immediately (without blocking on CopyEngineGate) so CPU decode runs in parallel.
+        let foreground_gate = TimedGate::new(&gate);
         let try_start = Instant::now();
         assert!(
-            try_with_gpu_codec_locked(Some(&gate), &codec_mutex, |count| {
+            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
                 *count += 1;
                 Ok(())
             })
@@ -1744,14 +1744,18 @@ mod tests {
         );
 
         drop(peer_guard);
-        capture.join().unwrap();
+        let gate_wait = capture.join().unwrap();
+        assert!(
+            gate_wait >= hold_elapsed / 2,
+            "expected gate_wait to capture CopyEngineGate block ({hold_elapsed:?}), got {gate_wait:?}"
+        );
         assert!(finished.load(Ordering::Acquire));
         assert_eq!(*codec_mutex.lock().unwrap(), 1);
 
         // Contended codec.try_lock() returns None without blocking or touching CopyEngineGate.
         let held = codec_mutex.lock().unwrap();
         assert!(
-            try_with_gpu_codec_locked(Some(&gate), &codec_mutex, |count| {
+            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
                 *count += 1;
                 Ok(())
             })
@@ -1763,7 +1767,7 @@ mod tests {
 
         // Uncontended foreground try-lock succeeds through the same helper.
         assert_eq!(
-            try_with_gpu_codec_locked(Some(&gate), &codec_mutex, |count| {
+            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
                 *count += 1;
                 Ok(*count)
             })

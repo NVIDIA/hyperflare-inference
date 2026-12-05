@@ -50,6 +50,20 @@ pub struct Reply {
     pub bytes: u64,
     /// Wall time from submission to the last rank's completion.
     pub elapsed: Duration,
+    /// Active transfer time on the slowest participating rank for a successful
+    /// transfer, excluding worker queue wait, execution-gate wait, and host poll
+    /// delay. Includes per-rank codec work and stream synchronization. `None`
+    /// (for copiers that do not report it or on failed replies) falls back to
+    /// [`Self::elapsed`].
+    pub active_elapsed: Option<Duration>,
+}
+
+impl Reply {
+    /// Active transfer duration for hardware capability pricing, falling back
+    /// to wall-clock [`Self::elapsed`] when the copier does not report one.
+    pub fn active_elapsed(&self) -> Duration {
+        self.active_elapsed.unwrap_or(self.elapsed)
+    }
 }
 
 /// Copies the pages and row a job names between GPU ids and host slots.
