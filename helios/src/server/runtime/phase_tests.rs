@@ -12245,3 +12245,152 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         assert_eq!(chunks.last().unwrap()["usage"]["completion_tokens"], 3);
     }
 }
+
+#[test]
+fn admit_with_host_store_zeros_reclaimed_snapshot_pages_before_fetch() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct RecordingStore {
+        inner: FakeStore,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl flare_selene::HostStore for RecordingStore {
+        fn lookup(
+            &mut self,
+            h: &dyn flare_selene::History,
+            r: u64,
+            b: u64,
+        ) -> Option<flare_selene::HostHit> {
+            self.inner.lookup(h, r, b)
+        }
+        fn fetch(
+            &mut self,
+            hit: flare_selene::HostHit,
+            ticket: flare_selene::InboundTicket,
+        ) -> flare_selene::Result<()> {
+            self.events.borrow_mut().push("fetch");
+            self.inner.fetch(hit, ticket)
+        }
+        fn store(
+            &mut self,
+            p: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<flare_selene::StoreOutcome> {
+            self.inner.store(p)
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            self.inner.poll(events)
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            self.inner.stats()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            self.inner.close()
+        }
+    }
+
+    for inject_zero_error in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 512;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = prompt_capture_worker(&fixture, receiver);
+        let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = if graph.kind == GraphKind::Snapshot {
+                10
+            } else if graph.kind.is_prefill() {
+                30_000_000_000
+            } else {
+                1000
+            };
+        }
+        worker.scheduler.measured_graph_durations(&graphs).unwrap();
+        // Snapshots 0 and 1 each alias 6 disjoint KV pages (4..10 and 10..16), while
+        // remaining snapshots alias 4..16, so two cached checkpoints tie up pages 4..16
+        // and leave only 2 free KV pages.
+        let mut aliases = vec![4..16; 16];
+        aliases[0] = 4..10;
+        aliases[1] = 10..16;
+        worker.scheduler.share_snapshot_pages(&aliases).unwrap();
+
+        // Populate and retire two cached checkpoints holding snapshots 0 and 1 (backing 4..16).
+        let _gen1 = capture_store_prompt(&fixture, &mut worker, &sender, 7, 1, 1);
+        assert!(worker.publish().unwrap());
+        let _gen2 = capture_store_prompt(&fixture, &mut worker, &sender, 8, 1, 10);
+        assert!(worker.publish().unwrap());
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(worker.scheduler.stats().snapshot_backing_pages, 12);
+        assert_eq!(worker.scheduler.free_page_count(), 2);
+        assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+
+        // Admit a 320-token (5-page) host hit: allocating its 5 pages requires evicting
+        // snapshots 0 and 1, reclaiming pages 4..16.
+        let (incoming, _gen3, hit) = incoming_with_hit(&fixture, vec![9; 320], 4, 320);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let zeroed_pages = Rc::new(RefCell::new(Vec::<u32>::new()));
+        let mut store = RecordingStore {
+            inner: FakeStore::new(Some(hit)),
+            events: Rc::clone(&events),
+        };
+        let events_zero = Rc::clone(&events);
+        let pages_zero = Rc::clone(&zeroed_pages);
+        let mut restore_wait = RestoreWait::default();
+        let result = admit_with_host_store(
+            &mut worker.scheduler,
+            |pages| {
+                events_zero.borrow_mut().push("zero");
+                pages_zero.borrow_mut().extend_from_slice(pages);
+                if inject_zero_error {
+                    return Err(Error::execution(
+                        ExecutionError::State,
+                        "injected zero_kv_pages failure",
+                    ));
+                }
+                Ok(())
+            },
+            &mut store,
+            HostAdmissionProbe {
+                spec: incoming.spec(),
+                prefill_spans: &incoming.prompt.data.spans,
+                conditioned_images: &incoming.prompt.conditioned_inputs,
+                core_parameters: &incoming.prompt.core_parameters,
+                pool_lookup: None,
+                queued_plan: None,
+                plan_refreshed: false,
+                accounting: None,
+            },
+            worker.prefill_rate,
+            &mut worker.row_restore_latency,
+            worker.metrics,
+            &mut restore_wait,
+        );
+
+        if !inject_zero_error {
+            assert!(result.is_ok(), "unexpected admission result: {result:?}");
+        }
+        let mut actual_zeroed = zeroed_pages.borrow().clone();
+        actual_zeroed.sort_unstable();
+        let expected_reclaimed: Vec<u32> = (4..16).collect();
+        assert_eq!(actual_zeroed, expected_reclaimed, "result={result:?}");
+        assert!(worker.scheduler.take_reclaimed_snapshot_pages().is_empty());
+        if inject_zero_error {
+            assert!(result.is_err());
+            assert_eq!(*events.borrow(), vec!["zero"]);
+            assert!(store.inner.fetched.is_empty());
+        } else {
+            let (_handle, outcome) = result.unwrap();
+            assert_eq!(outcome, Some(crate::offload::LookupOutcome::Admitted));
+            assert_eq!(*events.borrow(), vec!["zero", "fetch"]);
+            assert_eq!(store.inner.fetched.len(), 1);
+            // The inbound ticket reused pages reclaimed from the evicted snapshots, which were already zeroed.
+            let fetched_pages = &store.inner.fetched[0].1.pages;
+            assert!(
+                fetched_pages.iter().any(|&p| (4..16).contains(&p.0)),
+                "expected inbound restore to allocate at least one reclaimed snapshot page, got {fetched_pages:?}"
+            );
+        }
+    }
+}

@@ -96,6 +96,56 @@ fn read_identity(bytes: &[u8]) -> Result<(Fence, usize)> {
     Ok(value)
 }
 
+fn apply_peer_message(
+    pending: &mut VecDeque<Pending>,
+    manifest: &ExecutionManifest,
+    index: usize,
+    tag: u8,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    if tag == READY {
+        let (fence, graph) = read_identity(&bytes)?;
+        ready_frame(pending, index, fence, graph)?;
+    } else if tag == COMPLETE {
+        let mut reader = Reader(&bytes);
+        let fence = Fence(reader.number()? as u64);
+        let graph = reader.number()?;
+        let timing = wire::timing(&mut reader)?;
+        let proposal_confidence = wire::proposal_confidence(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        let speculative_survival = wire::speculative_survival(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        if reader.0.len() != manifest.completion_bytes() {
+            return Err(invalid("rank completion size differs from its ABI"));
+        }
+        let completion = FrameCompletion {
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence,
+            speculative_survival,
+            fence,
+            graph_index: graph,
+            timing,
+            records: super::transport::decode_records(
+                reader.0,
+                fence,
+                manifest.request_capacity(),
+                manifest.completion_fields(),
+            )?,
+        };
+        protocol::record_peer_completion(pending, index, completion)?;
+    } else {
+        return Err(invalid("unexpected rank message"));
+    }
+    Ok(())
+}
+
 /// Rank zero owns request scheduling; peer processes execute identical graph steps.
 /// Two frame slots include preparation and unconsumed all-rank completions.
 pub struct TensorParallelExecutor {
@@ -234,6 +284,49 @@ impl TensorParallelExecutor {
             && self.local.can_submit(grammar)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        let result = (|| -> Result<()> {
+            let payload = wire::encode_page_ids(pages)?;
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(false)?;
+                peer.channel.send(ZERO_KV_PAGES, &payload)?;
+            }
+            self.local.zero_kv_pages(pages)?;
+            let manifest = self.local.manifest();
+            for (index, peer) in self.peers.iter_mut().enumerate() {
+                let deadline = std::time::Instant::now() + TIMEOUT;
+                loop {
+                    let (tag, bytes) = peer.channel.wait(false)?;
+                    if tag == ZEROED_KV_PAGES {
+                        if !bytes.is_empty() {
+                            return Err(invalid("unexpected zero_kv_pages reply payload"));
+                        }
+                        break;
+                    }
+                    apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(invalid("rank zero_kv_pages deadline expired"));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     pub fn next_fence(&self) -> Result<Fence> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -322,31 +415,12 @@ impl TensorParallelExecutor {
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
+        let manifest = self.local.manifest();
         for (index, peer) in self.peers.iter_mut().enumerate() {
             peer.channel.nonblocking(true)?;
             let result = (|| -> Result<()> {
                 while let Some((tag, bytes)) = peer.channel.poll()? {
-                    if tag == READY {
-                        let (fence, graph) = read_identity(&bytes)?;
-                        ready_frame(&mut self.pending, index, fence, graph)?;
-                    } else if tag == COMPLETE {
-                        let mut reader = Reader(&bytes);
-                        let fence = Fence(reader.number()? as u64);
-                        let graph = reader.number()?;
-                        let timing = wire::timing(&mut reader)?;
-                        let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
-                        if reader.0.len() != self.local.manifest().completion_bytes() {
-                            return Err(invalid("rank completion size differs from its ABI"));
-                        }
-                        let completion = FrameCompletion {
-                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
-                            fence, graph_index: graph, timing,
-                            records: super::transport::decode_records(reader.0, fence,
-                                self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
-                        };
-                        protocol::record_peer_completion(&mut self.pending, index, completion)?;
-                    } else { return Err(invalid("unexpected rank message")); }
+                    apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
                 }
                 Ok(())
             })();
@@ -669,6 +743,11 @@ pub unsafe fn serve_rank(
                             }
                             leases.track(Some(fence), guard);
                             started.push_back(Instant::now());
+                        }
+                        ZERO_KV_PAGES => {
+                            let pages = wire::decode_page_ids(&bytes)?;
+                            executor.zero_kv_pages(&pages)?;
+                            channel.send(ZEROED_KV_PAGES, &[])?;
                         }
                         _ => return Err(invalid("unexpected rank command")),
                     }
