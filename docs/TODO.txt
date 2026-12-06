@@ -227,10 +227,6 @@
     failure: when one rank fails a store, rank zero unlinks the other ranks'
     files. Only the bookkeeping has unit coverage.
 
-[ ] Test record sharing between a pooled instance whose ranks span hosts and a
-    single-process instance of the same TP width: restore a record written by
-    one into the other.
-
 [ ] Qualify two Flare instances sharing a compressed pool namespace across
     heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
     instance and restore it through the other after arena release, comparing
