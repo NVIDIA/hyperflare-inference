@@ -24,8 +24,24 @@ fn peer_registration_budget_fails_startup() {
 
     let mut manager = Manager::new();
     manager.run();
+    #[cfg(target_os = "linux")]
+    let host_bytes = ["arena", "staging"]
+        .into_iter()
+        .map(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(manager.shm_directory().join(name)).unwrap();
+            let bytes = metadata.len();
+            bytes.saturating_sub(metadata.blocks().saturating_mul(512).min(bytes))
+        })
+        .sum::<u64>();
+    #[cfg(not(target_os = "linux"))]
+    let host_bytes = 16 << 20;
     for rejection in 0..3 {
-        let reject = rejection != 2;
+        let reject = match rejection {
+            0 => host_bytes > 1,
+            1 => true,
+            _ => false,
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let zero_stream = listener.accept().unwrap().0;

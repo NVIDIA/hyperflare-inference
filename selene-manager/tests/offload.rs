@@ -17,7 +17,20 @@ fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
 
     let mut manager = selene_manager::testing::Manager::new();
     manager.run();
-    for local_approved in [true, false] {
+    #[cfg(target_os = "linux")]
+    let host_bytes = ["arena", "staging"]
+        .into_iter()
+        .map(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(manager.shm_directory().join(name)).unwrap();
+            let bytes = metadata.len();
+            bytes.saturating_sub(metadata.blocks().saturating_mul(512).min(bytes))
+        })
+        .sum::<u64>();
+    #[cfg(not(target_os = "linux"))]
+    let host_bytes = 16 << 20;
+    for zero_host in [false, true] {
+        let local_approved = !zero_host || host_bytes == 0;
         let options = pool(&manager.address());
         let geometry = vec![geometry(64, &[("kv", 4096)], 4096)];
         let registrar = Arc::new(TrackingRegistrar::default());
@@ -32,7 +45,7 @@ fn startup_fails_and_releases_registration_when_a_rank_rejects_the_pool() {
                     gpu_uuids: vec![[1; 16]],
                     registration_context: 0,
                     budget: Budget {
-                        host: Ok(if local_approved { u64::MAX } else { 0 }),
+                        host: Ok(if zero_host { 0 } else { u64::MAX }),
                         devices: vec![(u64::MAX, false), (u64::MAX, true)],
                     },
                     peers: None,

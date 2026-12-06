@@ -79,31 +79,50 @@ fn start(
 fn over_budget_startup_fails_before_registering_memory() {
     let mut manager = Manager::new();
     manager.run();
-    for (budget, expected) in [
-        (
-            Budget {
-                host: Ok(0),
-                ..unlimited()
-            },
-            "host budget has 0 bytes left",
-        ),
-        (
-            Budget {
-                devices: vec![(1, false)],
-                ..unlimited()
-            },
-            "budget has 1 bytes left",
-        ),
-    ] {
+    #[cfg(target_os = "linux")]
+    let host_bytes = ["arena", "staging"]
+        .into_iter()
+        .map(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(manager.shm_directory().join(name)).unwrap();
+            let bytes = metadata.len();
+            bytes.saturating_sub(metadata.blocks().saturating_mul(512).min(bytes))
+        })
+        .sum::<u64>();
+    #[cfg(not(target_os = "linux"))]
+    let host_bytes = 16 << 20;
+    let device_case = (
+        Budget {
+            devices: vec![(1, false)],
+            ..unlimited()
+        },
+        "budget has 1 bytes left",
+    );
+    let cases = if host_bytes > 0 {
+        vec![
+            (
+                Budget {
+                    host: Ok(0),
+                    ..unlimited()
+                },
+                "host budget has 0 bytes left",
+            ),
+            device_case,
+        ]
+    } else {
+        vec![device_case]
+    };
+    for (budget, expected) in cases {
         let registrar = Arc::new(Registrar::default());
         let reason = start(&manager, registrar.clone(), budget)
             .err()
             .expect("an unapproved pool must fail startup")
             .to_string();
+        let needs = format!("needs {host_bytes} host bytes");
         for text in [
             "arena 8388608 bytes",
             "staging 8388608 bytes",
-            "needs 16777216 host bytes",
+            needs.as_str(),
             expected,
             "free host/device memory",
             "remove --prefix-cache-pool",
