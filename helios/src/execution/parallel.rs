@@ -7,6 +7,8 @@
 //! Native rank coordination over process-local CUDA executors and control sockets.
 
 #[cfg(test)]
+mod socket_tests;
+#[cfg(test)]
 mod tests;
 mod wire;
 
@@ -122,6 +124,12 @@ trait ParallelRankEngine {
         grammar: bool,
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
+    fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
+        Ok(())
+    }
+    fn finish_startup(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -161,6 +169,12 @@ impl ParallelRankEngine for GraphExecutor {
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
     }
+    fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+        GraphExecutor::run_tuning_graph(self, index)
+    }
+    fn finish_startup(&mut self) -> Result<()> {
+        GraphExecutor::finish_startup(self)
+    }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
     }
@@ -190,6 +204,20 @@ impl TensorParallelExecutor {
     /// distinct prepared rank in order 1..world; every owner includes its b12x IPC
     /// runtime and remains retained until coordinated shutdown confirms drain.
     pub unsafe fn new(manifest: ExecutionManifest, sockets: Vec<RankStream>) -> Result<Self> {
+        ParallelCoordinator::new_with(manifest, sockets, |manifest| {
+            // SAFETY: The caller retains all rank-local prepared resources through drain.
+            unsafe { GraphExecutor::new_unstarted(manifest) }
+        })
+        .map(Self)
+    }
+}
+
+impl<E: ParallelRankEngine> ParallelCoordinator<E> {
+    fn new_with(
+        manifest: ExecutionManifest,
+        sockets: Vec<RankStream>,
+        make_local: impl FnOnce(ExecutionManifest) -> Result<E>,
+    ) -> Result<Self> {
         let world = sockets.len() + 1;
         if world > 16 {
             return Err(invalid("tensor parallelism supports at most sixteen ranks"));
@@ -220,7 +248,7 @@ impl TensorParallelExecutor {
             });
         }
         // SAFETY: The caller retains all rank-local prepared resources through drain.
-        let mut local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let mut local = make_local(manifest)?;
         let startup = (|| -> Result<()> {
             for index in local.manifest().referenced_tuning_graphs() {
                 let mut bytes = Vec::new();
@@ -297,7 +325,7 @@ impl TensorParallelExecutor {
                 std::process::abort();
             },
         )?;
-        Ok(Self(ParallelCoordinator {
+        Ok(Self {
             local,
             peers,
             pending: VecDeque::with_capacity(2),
@@ -306,9 +334,11 @@ impl TensorParallelExecutor {
             poison: None,
             shutdown: None,
             timeout: TIMEOUT,
-        }))
+        })
     }
+}
 
+impl TensorParallelExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
@@ -725,7 +755,7 @@ pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) 
     Ok(())
 }
 
-fn startup_message(channel: &mut Channel, executor: &mut GraphExecutor, expected: u8) -> Result<Option<Vec<u8>>> {
+fn startup_message<E: ParallelRankEngine>(channel: &mut Channel, executor: &mut E, expected: u8) -> Result<Option<Vec<u8>>> {
     let (tag, bytes) = channel.wait(false)?;
     if tag == DRAIN && bytes.is_empty() {
         let shutdown = executor.close();
@@ -885,7 +915,7 @@ pub unsafe fn serve_rank(
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
-    let mut leases = crate::offload::PeerGraphLeases::new(
+    let leases = crate::offload::PeerGraphLeases::new(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
@@ -899,6 +929,20 @@ pub unsafe fn serve_rank(
         }
     };
     executor.copy_logprobs = false;
+    serve_rank_with(socket, rank, world, leases, executor)
+}
+
+fn serve_rank_with<E: ParallelRankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+) -> Shutdown {
+    // Rebind in original serve_rank declaration order so local-variable LIFO drop
+    // guarantees executor always drops before leases on return, error, or unwind.
+    let mut leases = leases;
+    let mut executor = executor;
     let watchdog_state = Arc::new(WatchdogState::new());
     let mut watchdog: Option<RankWedgeWatchdog> = None;
     let result = (|| -> Result<()> {
