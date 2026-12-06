@@ -14,13 +14,16 @@
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
 
-[ ] Qualify core-declared FP32 `core_parameters` on GPU: export and serve a
-    core that declares `core_parameters` through `flare run` (including
-    mixed-parameter batches and speculative decoding), verify loading and
-    serving a pre-existing declaration-free core on the same runtime, and
-    verify `--direct` GPU execution with a recipe that declares
-    `core_parameters`. Close when those GPU runs pass and the qualification
-    notes in docs/api.md and docs/direct-execution.md are updated.
+[ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
+    run a fresh in-tree `ignition export`, verify joint per-row output parity
+    inside a proven co-batched `batch >= 2` native `flare run` wave, and
+    verify full-recipe `--direct` GPU execution. Pre-exported SM120 `flare run`
+    serving (declaring core + pre-existing declaration-free core) and
+    fixture-based `DirectServer` CUDA-graph / `--eager` GPU runs are covered in
+    tests/server/test_core_parameters.py and
+    tests/direct/test_core_parameters_cuda.py. Close when the remaining GPU
+    runs pass and the notes in docs/api.md and docs/direct-execution.md are
+    updated.
 
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available

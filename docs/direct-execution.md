@@ -84,9 +84,13 @@ tokens, speculative rounds and outcome.
 requests accept the same top-level `core_parameters` object as native serving;
 omitting it or passing `null` uses declared defaults, and the direct scheduler
 resolves defaults and ranges before prefix lookup. Direct core-parameter
-resolution, packing, and checkpoint isolation are verified by CPU tests; live
-GPU direct execution with a recipe that declares `core_parameters` remains
-pending qualification.
+resolution, packing, and checkpoint isolation are verified by CPU tests, and
+live SM120 GPU direct execution (`DirectServer` in both CUDA-graph replay and
+`--eager` modes, covering co-batched mixed-parameter steps, speculative
+decoding, and prefix-cache isolation) is qualified in
+`tests/direct/test_core_parameters_cuda.py` with a CUDA-graph-captured
+`PreparedModel` fixture; full-recipe `--direct` GPU execution remains tracked
+in `docs/TODO.txt`.
 
 ## Design
 

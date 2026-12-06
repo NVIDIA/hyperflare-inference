@@ -938,8 +938,15 @@ resolved values cannot share checkpoints. For cores without declared core
 parameters, the prefix root hashes only the domain tag and core identity. CPU
 tests cover the wire contract, request decoding, prefix-cache identity, and
 packing paths, and Kani harnesses cover declaration validation and resolution.
-Live GPU export and serving with a core that declares `core_parameters` remain
-pending qualification.
+Live SM120 GPU serving through `flare run` is exercised in
+`tests/server/test_core_parameters.py` with both a pre-exported core declaring
+`core_parameters` and speculative decoding (all four HTTP generation protocols,
+cross-value forward logprob effect, warm solo vs concurrent top-1 logprob
+checks, a concurrent mixed-parameter wave recording `batch >= 2` speculative
+rounds, prefix-cache isolation, signed-zero canonicalization, and range
+clamping) and a pre-existing declaration-free core on the same runtime; fresh
+in-tree `ignition export` and joint per-row parity within a proven co-batched
+native speculative step remain tracked in `docs/TODO.txt`.
 
 The recipes use these default-mode settings. Parameters without an interval in
 the table are fixed at their defaults. Bounds span the minimum and maximum values
