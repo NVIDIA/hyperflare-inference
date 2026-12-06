@@ -252,6 +252,19 @@ impl AuthorizedCore {
             .chain(contract.served_names.iter().map(String::as_str)).collect())
     }
 
+    /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
+    pub fn deployment_id(&self) -> Option<&str> {
+        match &self.kind {
+            AuthorizedKind::Legacy { .. } => None,
+            AuthorizedKind::Payload(core) => core
+                .source
+                .authorized
+                .verified()
+                .deployment()
+                .map(|deployment| deployment.deployment_id.as_str()),
+        }
+    }
+
     /// SHA-256 of the exact signed envelope bytes this copy verified.
     pub fn envelope_digest(&self) -> [u8; 32] {
         match &self.kind {
@@ -786,6 +799,198 @@ impl VerifiedCore {
             payload_auth::Selection::Deployment { deployment, rank },
         )
     }
+    /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
+    pub fn deployment_id(&self) -> Option<&str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Payload(core) => core
+                .verified
+                .deployment()
+                .map(|deployment| deployment.deployment_id.as_str()),
+        }
+    }
+
+    /// Open one specific payload deployment by its exact authenticated `deployment_id`.
+    pub fn open_deployment_id(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: &str,
+        rank: Option<u32>,
+    ) -> Result<Self> {
+        let profiles = payload_publisher_profiles(publishers)?;
+        let metadata = payload_reader::Metadata::open(path)?;
+        let verified = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let mut available = Vec::with_capacity(verified.deployment_count());
+        let mut found = None;
+        for index in 0..verified.deployment_count() {
+            let body = verified.deployment_body(index)?;
+            if body.deployment_id == deployment_id {
+                found = Some(index);
+                break;
+            }
+            available.push(body.deployment_id);
+        }
+        let deployment = found.ok_or_else(|| {
+            invalid(format!(
+                "core has no deployment named {deployment_id:?} (available: {available:?})"
+            ))
+        })?;
+        Self::open_selected(
+            path,
+            &profiles,
+            payload_auth::Selection::Deployment { deployment, rank },
+        )
+    }
+
+    /// Authenticate deployment and rank metadata for every deployment in a payload core without
+    /// opening bulk payload companions, returning their structural capability profiles.
+    pub fn deployment_capabilities(
+        path: &Path,
+        publishers: &[Publisher],
+        rank: Option<u32>,
+    ) -> Result<Vec<super::DeploymentCapabilities>> {
+        let profiles = payload_publisher_profiles(publishers)?;
+        let metadata = payload_reader::Metadata::open(path)?;
+        let catalog = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let mut out = Vec::with_capacity(catalog.deployment_count());
+        for index in 0..catalog.deployment_count() {
+            let verified = catalog.verify_deployment(index, rank)?;
+            let deployment = verified
+                .deployment()
+                .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+            out.push(super::DeploymentCapabilities::from_bodies(
+                index,
+                &verified.core().hardware_identity,
+                deployment,
+                verified.ranks(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Open a core using capability-based deployment selection against target device hardware
+    /// and effective serving [`LoadOptions`](super::LoadOptions).
+    ///
+    /// For legacy cores or payload cores with one matching deployment, behaves identically to
+    /// [`VerifiedCore::open`] / [`VerifiedCore::open_tensor_parallel`]. For multi-deployment
+    /// payload cores, evaluates all authenticated deployments matching `(architecture, tp)` by
+    /// capabilities and pre-context memory feasibility without opening bulk payload companions
+    /// for unselected deployments.
+    pub fn open_for_capabilities(
+        path: &Path,
+        publishers: &[Publisher],
+        selection: &super::CapabilitySelection,
+        tensor_parallel: Option<u32>,
+        rank: Option<usize>,
+    ) -> Result<(Self, Option<super::SelectedDeployment>)> {
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => {
+                Ok((Self::Legacy(LegacyVerified::open(path, publishers, rank)?), None))
+            }
+            crate::runtime_core::CoreFormat::Payload => {
+                let rank_u32 = rank
+                    .map(|r| {
+                        u32::try_from(r)
+                            .map_err(|_| invalid("rank id exceeds the core rank domain"))
+                    })
+                    .transpose()?;
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                let catalog = payload_auth::verify_metadata(
+                    &metadata,
+                    &profiles,
+                    payload_auth::Selection::Catalog,
+                )?;
+                let mut candidates = Vec::with_capacity(catalog.deployment_count());
+                for index in 0..catalog.deployment_count() {
+                    let body = catalog.deployment_body(index)?;
+                    if tensor_parallel.is_some_and(|tp| body.tensor_parallel != tp) {
+                        continue;
+                    }
+                    let verified = catalog.verify_deployment(index, rank_u32)?;
+                    let deployment = verified
+                        .deployment()
+                        .ok_or_else(|| invalid("verified deployment lacks a body"))?;
+                    candidates.push(super::DeploymentCapabilities::from_bodies(
+                        index,
+                        &verified.core().hardware_identity,
+                        deployment,
+                        verified.ranks(),
+                    )?);
+                }
+                if candidates.is_empty() && tensor_parallel.is_some() {
+                    let available: Vec<u32> = (0..catalog.deployment_count())
+                        .map(|index| catalog.deployment_body(index).map(|b| b.tensor_parallel))
+                        .collect::<Result<Vec<_>>>()?;
+                    return Err(invalid(format!(
+                        "core has no tensor-parallel size {} deployment (available: {available:?})",
+                        tensor_parallel.unwrap()
+                    )));
+                }
+                let chosen = super::deployment_select::select_deployment(
+                    &candidates,
+                    tensor_parallel,
+                    rank_u32,
+                    selection,
+                )?;
+                let opened = Self::open_selected(
+                    path,
+                    &profiles,
+                    payload_auth::Selection::Deployment {
+                        deployment: chosen.index,
+                        rank: rank_u32,
+                    },
+                )?;
+                Ok((opened, Some(chosen)))
+            }
+        }
+    }
+
+    /// Return the authenticated model ID and serving aliases from a core's catalog without
+    /// selecting a deployment or opening payload companions.
+    pub fn catalog_model_names(path: &Path, publishers: &[Publisher]) -> Result<Vec<String>> {
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => {
+                let verified = LegacyVerified::open(path, publishers, None)?;
+                let contract = verified
+                    .index
+                    .contract
+                    .as_ref()
+                    .ok_or_else(|| invalid("core has no serving contract"))?;
+                Ok(std::iter::once(contract.model_id.clone())
+                    .chain(contract.served_names.iter().cloned())
+                    .collect())
+            }
+            crate::runtime_core::CoreFormat::Payload => {
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                let catalog = payload_auth::verify_metadata(
+                    &metadata,
+                    &profiles,
+                    payload_auth::Selection::Catalog,
+                )?;
+                if catalog.deployment_count() == 0 {
+                    return Ok(vec![catalog.core().model_identity.clone()]);
+                }
+                let deployment = catalog.deployment_body(0)?;
+                let Some(contract) = deployment.contract.as_ref() else {
+                    return Ok(vec![catalog.core().model_identity.clone()]);
+                };
+                Ok(std::iter::once(contract.model_id.clone())
+                    .chain(contract.served_names.iter().cloned())
+                    .collect())
+            }
+        }
+    }
+
     /// Number of authenticated ranks: legacy index rank count or the selected
     /// payload deployment's ranks.
     pub fn rank_count(&self) -> usize {
@@ -1714,6 +1919,7 @@ impl PayloadSource {
         for rank in self.authorized.verified().ranks() {
             rank.visit_payload_uses(|use_| match use_ {
                 crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
                 | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_)
                     if use_.role == payload_wire::PayloadRole::InitialState as i32 =>
                 {
@@ -1728,6 +1934,7 @@ impl PayloadSource {
                     }
                 }
                 crate::core::schema::RankPayloadUse::Initializer(..)
+                | crate::core::schema::RankPayloadUse::StridedInitializer(..)
                 | crate::core::schema::RankPayloadUse::ModuleGlobal(_, None)
                 | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
                 | crate::core::schema::RankPayloadUse::ExternalExtentSegment(..)
@@ -1752,6 +1959,7 @@ impl PayloadSource {
             for rank in self.authorized.verified().ranks() {
                 rank.visit_payload_uses(|use_| match use_ {
                     crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
                     | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
                     | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
                         if let Some(slice) = use_.slice.as_ref() {
@@ -1760,6 +1968,7 @@ impl PayloadSource {
                     }
                     crate::core::schema::RankPayloadUse::ModuleGlobal(..)
                     | crate::core::schema::RankPayloadUse::Initializer(_, None)
+                    | crate::core::schema::RankPayloadUse::StridedInitializer(_, None)
                     | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
                     | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}
                 });
@@ -1995,6 +2204,21 @@ impl super::payload::Files for PayloadSource {
                 && self.span(core, key)?.nbytes != allocation.stored_bytes() as u64
             {
                 return Err(invalid("allocation payload size differs from its spans"));
+            }
+        }
+        for strided in &core.strided_initializers {
+            let payload = self.span(core, &strided.resource)?;
+            let total = (strided.record_stride as u64)
+                .checked_mul(strided.record_count as u64)
+                .ok_or_else(|| invalid("strided initializer source size overflow"))?;
+            if strided
+                .offset
+                .checked_add(total)
+                .is_none_or(|end| end > payload.nbytes)
+            {
+                return Err(invalid(
+                    "strided initializer source exceeds its payload resource",
+                ));
             }
         }
         Ok(())
@@ -2649,7 +2873,8 @@ impl PayloadAuthorizedCore {
                     .iter()
                     .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
                     .map(|allocation| allocation.nbytes as u64)
-                    .sum(),
+                    .sum::<u64>()
+                    .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
             })
             .collect()
     }
@@ -4622,6 +4847,7 @@ mod payload_core_tests {
                     sizing: Some(crate::runtime_core::wire::Sizing {
                         capacity: crate::runtime_core::wire::Capacity::DevicePool as i32,
                         unit_bytes: 4096,
+                        minimum: 0,
                         maximum: 4,
                     }),
                     relocations: vec![],

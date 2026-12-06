@@ -1513,7 +1513,20 @@ fn prepare_allocations(
             }
         })
         .collect();
-    let zero = storage_ranges(&request.zero_ranges)?;
+    let mut zero_inputs = request.zero_ranges.clone();
+    for init in &request.strided_initializers {
+        if init.record_count == 0 {
+            return Err(invalid("strided_initializers record_count must be positive"));
+        }
+        for field in &init.fields {
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided_initializers field span overflow"))?;
+            zero_inputs.push((field.address, span));
+        }
+    }
+    let zero = storage_ranges(&zero_inputs)?;
     for allocation in &mut allocations {
         without_zero_ranges(allocation, &zero);
     }
@@ -2214,7 +2227,21 @@ fn resolve_weight_payload(
     let Some(declaration) = request.weight_payload.clone() else {
         return Ok(None);
     };
-    let declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let mut declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let mut strided_ranges = Vec::new();
+    for init in &request.strided_initializers {
+        if init.record_count > 0 {
+            for field in &init.fields {
+                if let Some(span) = (init.record_count - 1)
+                    .checked_mul(field.destination_stride)
+                    .and_then(|n| n.checked_add(field.nbytes))
+                {
+                    strided_ranges.push((field.address, span));
+                }
+            }
+        }
+    }
+    weight_payload::exclude_covered_views(&mut declaration.views, &strided_ranges)?;
     let allocations = weight_allocations(all_allocations);
     if allocations.is_empty() {
         return Err(invalid(
@@ -2237,6 +2264,7 @@ fn resolve_weight_payload(
     let retained_allocations = weight_allocations(&output.allocations);
     let retained = retained_allocations.iter().map(|a| a.name.as_str()).collect();
     let mut zero_ranges = request.zero_ranges.clone();
+    zero_ranges.extend_from_slice(&strided_ranges);
     for allocation in &output.allocations {
         if allocation.initialize == "zero"
             && allocation.memory != "peer"
@@ -2928,6 +2956,99 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
+fn resolve_strided_initializers(
+    allocations: &[Allocation],
+    inputs: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<super::ResolvedStridedInitializer>> {
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for init in inputs {
+        let file_nbytes = fs::metadata(&init.source_path)
+            .map_err(|e| {
+                invalid(format!(
+                    "strided initializer source {}: {e}",
+                    init.source_path.display()
+                ))
+            })?
+            .len();
+        let avail = file_nbytes.checked_sub(init.source_offset).ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source_offset {} exceeds file length {file_nbytes}",
+                init.source_offset
+            ))
+        })?;
+        helios_core::core::schema::validate_strided_source(
+            init.record_stride,
+            init.record_count,
+            avail,
+        )
+        .ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source {} geometry exceeds file length {file_nbytes}",
+                init.source_path.display()
+            ))
+        })?;
+        if init.fields.is_empty() {
+            return Err(invalid("strided initializer requires at least one field"));
+        }
+        let mut fields = Vec::with_capacity(init.fields.len());
+        for field in &init.fields {
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
+            let owner = allocations
+                .iter()
+                .find(|a| {
+                    field.address >= a.address
+                        && field
+                            .address
+                            .checked_add(span)
+                            .is_some_and(|end| end <= a.address + a.nbytes)
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "strided initializer address 0x{:x} (+{span}) lies outside captured allocations",
+                        field.address
+                    ))
+                })?;
+            if owner.sizing.is_some() || owner.memory == "peer" {
+                return Err(invalid(
+                    "strided initializer cannot target runtime-sized or peer allocations",
+                ));
+            }
+            let destination_offset = field.address - owner.address;
+            helios_core::core::schema::validate_strided_field(
+                init.record_stride,
+                init.record_count,
+                destination_offset,
+                field.destination_stride,
+                field.source_offset,
+                field.nbytes,
+                owner.nbytes,
+            )
+            .ok_or_else(|| {
+                invalid("strided initializer field geometry violates allocation or record bounds")
+            })?;
+            fields.push(super::ResolvedStridedField {
+                allocation: owner.name.clone(),
+                destination_offset,
+                destination_stride: field.destination_stride,
+                source_offset: field.source_offset,
+                nbytes: field.nbytes,
+            });
+        }
+        resolved.push(super::ResolvedStridedInitializer {
+            source_path: init.source_path.clone(),
+            source_offset: init.source_offset,
+            record_stride: init.record_stride,
+            record_count: init.record_count,
+            fields,
+            payload_name: init.payload_name.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
 fn validate_external_extents(
     execution: &wire::Execution,
     external_extents: &[super::ExternalExtentInput],
@@ -3521,9 +3642,16 @@ pub(crate) fn capture_rank(
         weight_payload: None,
         hardware: None,
         external_extents: vec![],
+        strided_initializers: vec![],
+        deployment_id: request.deployment_id.clone(),
         payload_leases: Default::default(),
     };
     let mut roots = request.roots.clone();
+    for init in &request.strided_initializers {
+        for field in &init.fields {
+            roots.push(reference(&allocations, field.address, 1)?.allocation);
+        }
+    }
     roots.extend(
         allocations
             .iter()
@@ -3843,6 +3971,10 @@ pub(crate) fn capture_rank(
             Ok(())
         },
     )?;
+    if !request.strided_initializers.is_empty() {
+        output.strided_initializers =
+            resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
+    }
     downloader.drain()?;
     cuda.synchronize()?;
     storage_phase.finish(format!("{scanned} bytes scanned, {} bytes downloaded, {stored_bytes} bytes stored; {} allocations omitted", downloader.downloaded - storage_download_start + committed_downloads, allocations.len() - output.allocations.len()));
@@ -4072,6 +4204,8 @@ mod tests {
             staging: Some(directory.join("stage")),
             weight_payload: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         };
         fs::create_dir_all(directory.join("stage"))?;
         Ok((request, output))
@@ -6005,6 +6139,81 @@ mod tests {
             assert_eq!(kernel.module, function.module);
             assert!(modules.contains_key(&kernel.module));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_strided_initializers_validates_bounds_and_allocation_kinds() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_000.bin");
+        fs::write(&seg, vec![0xABu8; 4096])?;
+
+        let fixed = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let pooled = Allocation {
+            name: "pool".into(),
+            address: 0x20000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: Some(serde_json::json!({
+                "capacity": "device_pool",
+                "unit_bytes": 256,
+                "maximum": 4,
+                "minimum": 1,
+            })),
+        };
+        let valid = crate::export::StridedInitializerInput {
+            source_path: seg.clone(),
+            source_offset: 0,
+            record_stride: 512,
+            record_count: 4,
+            fields: vec![
+                crate::export::StridedFieldInput {
+                    address: 0x10000,
+                    destination_stride: 128,
+                    source_offset: 0,
+                    nbytes: 128,
+                },
+                crate::export::StridedFieldInput {
+                    address: 0x10200,
+                    destination_stride: 64,
+                    source_offset: 128,
+                    nbytes: 64,
+                },
+            ],
+            payload_name: Some("extents-tiered_moe-seg-0".into()),
+        };
+        let resolved = resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[valid.clone()])?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].fields.len(), 2);
+        assert_eq!(resolved[0].fields[0].allocation, "weights");
+        assert_eq!(resolved[0].fields[0].destination_offset, 0);
+        assert_eq!(resolved[0].fields[1].destination_offset, 0x200);
+
+        // Runtime-sized pool allocation is rejected.
+        let mut to_pool = valid.clone();
+        to_pool.fields[0].address = 0x20000;
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[to_pool]).is_err());
+
+        // Source extending past file length is rejected.
+        let mut past_eof = valid;
+        past_eof.source_offset = 4096 - 512;
+        assert!(resolve_strided_initializers(&[fixed, pooled], &[past_eof]).is_err());
         Ok(())
     }
 }

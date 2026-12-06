@@ -419,14 +419,16 @@ Before compilation and capture, preparation prints a persistent graph catalog
 with counts, batch and prefill capacities, logical widths, physical target rows,
 and draft depths, including when `--verbose` is omitted.
 Ignition captures batch capacities from its preparation catalog
-(`1, 2, 4, 6, 8, 12, 16, 24, 32, 64`) through the padded concurrency limit
+(`1, 2, 4, 6, 8, 16, 32, 64`) through the padded concurrency limit
 and width one at every bucket; Helios enumerates whatever valid batch
 capacities a loaded core declares rather than requiring a fixed bucket list. Rectangular speculative and verification shapes
-require `batch * width <= speculative_token_capacity`; the preparation flag
+require `batch * width <= speculative_token_capacity` across geometric sparse
+widths (`1, 2, 4, ..., K_max + 1`); the preparation flag
 `--speculative-token-capacity` defaults to 128 physical target rows except for
-Gemma 4's derived capacity and Muse Spark's 32 rows. Packed recipes use the
-shared capacity selection
-described under DeepSeek V4.1 rather than rectangular `batch * width` shapes.
+Gemma 4's derived capacity and Muse Spark's 32 rows. Packed recipes (including
+Qwen3.8 and DeepSeek V4.1) use `packed_speculative_shapes`, which selects a
+tile-aligned ladder per bucket by default (`--speculative-graph-budget` refines
+or overrides that count) rather than rectangular `batch * width` shapes.
 Flare can reduce concurrency at load time. Rectangular catalogs permit smaller
 positive draft limits; packed catalogs require their captured positive depth or
 zero. Prefill capacity stays prepared.
@@ -457,11 +459,12 @@ Select a subset of a core's captured execution capacities:
 
 `--mtp-draft-tokens N` limits each round to N drafts plus its pending input.
 `--mtp-draft-tokens 0` selects ordinary prefill, decode, and prefix-cache graphs
-without draft execution or draft-state updates. Speculative exports contain
-these ordinary graphs by default. Ignition's `--mtp-only` omits their construction,
-tuning, compilation, and capture, reducing preparation resources and core graph
-count. It requires positive draft depth and rejects `--no-mtp`; cores exported
-with it reject native `--mtp-draft-tokens 0`. Adaptive width-one rounds retain draft state so
+without draft execution or draft-state updates. Speculative exports omit these
+ordinary graphs by default to reduce preparation resources and core graph count;
+cores exported without `--include-no-mtp` reject native `--mtp-draft-tokens 0`.
+Ignition's `--include-no-mtp` additionally constructs, tunes, compiles, and
+captures the MTP-disabled execution mode; it requires positive draft depth and
+rejects `--no-mtp`. Adaptive width-one rounds retain draft state so
 later rounds can resume speculation. Ignition's `--no-mtp` excludes the draft model
 during preparation. `--mtp-adaptive-verification` selects among the loaded
 widths; `--no-mtp-adaptive-verification` selects the fixed width where captured,

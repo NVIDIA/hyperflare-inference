@@ -536,7 +536,7 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
         )
         .unwrap();
     let step = scheduler.plan().unwrap();
-    assert_eq!((step.token_capacity, step.lanes[0].tokens), (128, 17));
+    assert_eq!((step.token_capacity, step.lanes[0].tokens), (256, 17));
     scheduler.commit(&step, Fence(3)).unwrap();
     assert_eq!(scheduler.request(handle).unwrap().pages().count(), 9);
     scheduler
@@ -580,7 +580,7 @@ fn prefill_uses_only_declared_capacities() {
 #[test]
 fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents() {
     for (chunk_size, tail, tail_capacity) in
-        [(4096, 17, 128), (3072, 2050, 2560), (8192, 513, 1024)]
+        [(4096, 17, 256), (3072, 2050, 2560), (8192, 513, 1024)]
     {
         let mut scheduler = RequestScheduler::new(
             [9; 32],
@@ -2541,16 +2541,14 @@ fn scheduler_uses_only_loaded_verification_shapes() {
 fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
-    assert_eq!(capacities(1000), [128, 256, 512, 1000]);
+    assert_eq!(capacities(1000), [256, 512, 1000]);
     assert_eq!(
         capacities(4096),
-        [128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
+        [256, 512, 1024, 2048, 3072, 4096]
     );
     assert_eq!(
         capacities(8192),
-        [
-            128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192
-        ]
+        [256, 512, 1024, 2048, 4096, 6144, 8192]
     );
 }
 

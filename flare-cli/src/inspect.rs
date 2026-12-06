@@ -37,6 +37,7 @@ pub fn run(mut args: Inspect) -> Result<()> {
             all: options.all,
             rank: args.rank,
             tensor_parallel: args.tensor_parallel,
+            deployment: args.deployment.clone(),
             publisher_keys: args.publisher_keys.clone(),
             trust_store: args.trust_store.clone(),
         },
@@ -349,6 +350,23 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
         canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        let has_pool = deployment["has_device_pool"].as_bool() == Some(true);
+        let has_async = deployment["has_async_transfers"].as_bool() == Some(true);
+        let has_extents = deployment["has_external_extents"].as_bool() == Some(true);
+        let capabilities = match (has_pool, has_async, has_extents) {
+            (false, false, false) => "resident".to_string(),
+            (true, true, true) => "pooled + async offload".to_string(),
+            (true, true, false) => "pooled + async".to_string(),
+            (true, false, _) => "pooled".to_string(),
+            (false, true, _) => "async".to_string(),
+            (false, false, true) => "external extents".to_string(),
+        };
+        canvas.row("Capabilities", &capabilities);
+        if let Some(strided) = deployment["strided_initializers"].as_u64()
+            && strided > 0
+        {
+            canvas.row("Strided loads", &thousands(strided));
+        }
         canvas.row("Vocabulary", &number(&deployment["vocabulary"]));
         canvas.row(
             "Context",

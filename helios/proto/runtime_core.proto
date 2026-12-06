@@ -787,7 +787,13 @@ message Allocation {
   Sizing sizing = 9;
 }
 enum Capacity { STATE_ROWS = 0; KV_PAGES = 1; DEVICE_POOL = 2; }
-message Sizing { Capacity capacity = 1; uint64 unit_bytes = 2; uint64 maximum = 3; }
+message Sizing {
+  Capacity capacity = 1;
+  uint64 unit_bytes = 2;
+  uint64 maximum = 3;
+  // Minimum required units for runtime-sized allocations; zero means unspecified.
+  uint64 minimum = 4;
+}
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }
 message Function {

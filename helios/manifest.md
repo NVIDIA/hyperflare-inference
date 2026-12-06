@@ -177,7 +177,7 @@ Each `AsyncTransfer` entry declares:
 
 - `name`: unique nonempty channel name on the rank.
 - `device_pool`: name of a fixed-VA `Capacity::DEVICE_POOL` allocation on the
-  rank, sized at startup from free VRAM and `--pool-vram-memory`.
+  rank, sized at startup from free VRAM and `--pool-vram`.
 - `control` and `control_bytes`: 64-byte-aligned `Reference` inside a fixed
   `Memory::MappedHost` allocation holding a 256-byte `ControlHeader` (four
   cache lines: startup geometry, producer doorbells `cmd_tail`/`active_epoch`,

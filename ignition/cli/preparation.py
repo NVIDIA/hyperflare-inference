@@ -51,6 +51,7 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
         root=model.recipe.parameters,
         defaults=model.recipe.parameters,
         explicit_flags=explicit_flags_from_args(args),
+        command=getattr(args, "command", None),
     )
     resolved = model.recipe.parameters.resolve(args, configuration, model.checkpoint.alias, context)
     if multi_host != resolved.multi_host:

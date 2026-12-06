@@ -454,7 +454,7 @@ class CoreStorage:
         self.host_regions.append(region)
         return region
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
         from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
@@ -463,6 +463,8 @@ class CoreStorage:
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
         if not 0 < units <= maximum or shape[0] > maximum:
             raise ValueError("dynamic storage exceeds its virtual extent")
+        if type(minimum) is not int or not 0 <= minimum <= maximum:
+            raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
         extent = (maximum * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         nbytes = (units * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         address = self._device_cursor
@@ -470,7 +472,7 @@ class CoreStorage:
             raise MemoryError("dynamic storage address range exhausted")
         region = DeviceRegion(self.cuda, address, nbytes, self.device)
         region.name, region.group = name, group
-        region.unit_bytes, region.maximum, region.extent = unit_bytes, maximum, extent
+        region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
         self.dynamic_regions.append(region)
         self._device_cursor += extent
         return _tensor_from_pointer(address, shape=shape, dtype=dtype,

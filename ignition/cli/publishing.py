@@ -168,6 +168,7 @@ def _publisher(args, configuration):
 def combine(args):
     import json
     from google.protobuf.message import DecodeError
+    from ignition import development
     from ignition.cli.config import Configuration
     from ignition.preparation.core_snapshot import payload_combine, payload_form
 
@@ -176,7 +177,12 @@ def combine(args):
         for source in args.sources:
             if payload_form(source) == 'legacy':
                 raise UsageError('combine accepts payload-format cores only; re-export legacy models first')
-        publisher = _publisher(args, configuration)
+        values = configuration.values.get('publishing', {})
+        has_production = any(
+            getattr(args, field, None) or values.get(field)
+            for field in ('signing_key', 'namespace', 'official_source')
+        )
+        publisher = _publisher(args, configuration) if has_production else development.publisher(configuration)
         profiles = _public_profiles(args, configuration)
         result = payload_combine(args.sources, args.output, publisher=publisher, profiles=profiles,
                                  accepted=publisher.namespace, target_accepted=publisher.namespace)

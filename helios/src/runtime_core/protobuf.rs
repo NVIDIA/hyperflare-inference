@@ -589,6 +589,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
         })?,
         execution: value.execution,
         external_extents: vec![],
+        strided_initializers: vec![],
     };
     Ok(core)
 }
@@ -1534,6 +1535,32 @@ pub(super) fn payload_rank(
         });
     }
 
+    let mut strided_initializers = Vec::with_capacity(rank.strided_initializers.len());
+    for (strided_index, strided) in rank.strided_initializers.iter().enumerate() {
+        let source_use = strided
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("strided initializer has no source"))?;
+        let resource = span_for(format!("strided/{strided_index}"), source_use)?;
+        let mut fields = Vec::with_capacity(strided.fields.len());
+        for field in &strided.fields {
+            fields.push(StridedField {
+                allocation: field.allocation.clone(),
+                destination_offset: size(field.destination_offset)?,
+                destination_stride: size(field.destination_stride)?,
+                source_offset: size(field.source_offset)?,
+                nbytes: size(field.nbytes)?,
+            });
+        }
+        strided_initializers.push(StridedInitializer {
+            resource,
+            offset: 0,
+            record_stride: size(strided.record_stride)?,
+            record_count: size(strided.record_count)?,
+            fields,
+        });
+    }
+
     let context = rank
         .context
         .clone()
@@ -1563,6 +1590,7 @@ pub(super) fn payload_rank(
         },
         events: rank.events.clone(),
         external_extents,
+        strided_initializers,
     };
     Ok(core)
 }
@@ -1674,6 +1702,7 @@ mod payload_tests {
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],
+            strided_initializers: vec![],
         }
     }
 
@@ -1868,6 +1897,7 @@ mod payload_tests {
                 events: vec![],
                 architecture: [10, 3],
                 external_extents: vec![],
+                strided_initializers: vec![],
                 allocations: vec![
                     Allocation {
                         name: "device_buf".into(),

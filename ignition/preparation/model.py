@@ -169,6 +169,8 @@ class PreparedModel(PreparedExecution):
         self.serving_graphs = self.tuning_graphs = self.tuned_bindings = MappingProxyType({})
         self.persistent_workers = ()
         self.async_transfers = ()
+        self.strided_initializers = ()
+        self.deployment_id = None
         self.forwards = None
         self.benchmark_state = self.benchmark_pool = self.benchmark_requests = self.benchmark_rounds = None
         self.benchmark_prefills = None

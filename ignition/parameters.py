@@ -723,6 +723,16 @@ class ParameterGroup:
             parts.extend(subgroup.status_parts(context))
         return parts
 
+    def unified_export_variants(
+        self, context: ParameterContext, *, kernel_cache: Any,
+    ) -> tuple[tuple[str, ParameterGroup, tuple[str, ...], tuple[str, ...]], ...] | None:
+        """Return ordered ``(label, group, strip_flags, extra_args)`` when one export builds multiple deployments."""
+        return None
+
+    def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
+        """Optionally adjust omitted defaults on the resolved root parameters."""
+        return root
+
 
 # ---------------------------------------------------------------------------
 # Four Helios GraphOperation ABI opt-in ParameterGroups
@@ -801,11 +811,12 @@ class SpeculationParameters(ParameterGroup):
         requires_speculation=True,
         help="learned proposal method",
     )
-    mtp_only: bool = param(
-        False,
-        flag="--mtp-only",
+    mtp_only: bool | None = param(
+        None,
+        negated_flag="--include-no-mtp",
         requires_speculation=True,
-        help="omit MTP-disabled execution graphs; exported core requires speculation at runtime",
+        default_label="MTP-only graphs",
+        help="also capture MTP-disabled execution graphs so flare run --mtp-draft-tokens 0 can disable speculation at runtime",
     )
     # Domain constraints declared by the recipe (never CLI flags or manifest entries).
     max_draft_tokens: int | None = None
@@ -814,8 +825,10 @@ class SpeculationParameters(ParameterGroup):
     def __post_init__(self):
         if self.max_draft_tokens is None:
             object.__setattr__(self, "max_draft_tokens", self.draft_tokens)
+        if self.mtp_only is None:
+            object.__setattr__(self, "mtp_only", self.draft_tokens >= 1)
         if self.mtp_only and self.draft_tokens < 1:
-            raise ValueError("--mtp-only requires positive learned draft depth")
+            raise ValueError("MTP-only graph catalog requires positive learned draft depth")
         if self.method is not None and not valid_speculative_method_name(self.method):
             raise ValueError("speculative method must be omitted or a lowercase identifier")
         if any(not valid_speculative_method_name(name) for name in self.supported_methods):
@@ -834,8 +847,12 @@ class SpeculationParameters(ParameterGroup):
 
     @property
     def widths(self) -> tuple[int, ...]:
-        """Verification widths: each draft count from zero through `draft_tokens`, plus the pending input."""
-        return tuple(range(1, self.draft_tokens + 2))
+        """Verification widths: full integer range for packed rounds, geometric sparse steps for rectangular."""
+        if self.packed_verification:
+            return tuple(range(1, self.draft_tokens + 2))
+        from ignition.components.capacity import sparse_speculative_widths
+
+        return sparse_speculative_widths(self.draft_tokens)
 
     @property
     def fixed_width(self) -> int | None:
@@ -845,6 +862,19 @@ class SpeculationParameters(ParameterGroup):
         from ignition.components.capacity import speculative_token_capacity
 
         return speculative_token_capacity(max_concurrency, self.draft_tokens + 1, self.token_capacity)
+
+    def effective_graph_budget(self, max_concurrency: int) -> int | None:
+        if not (self.packed_verification and self.draft_tokens > 0):
+            return None
+        if self.graph_budget is not None:
+            return self.graph_budget
+        from ignition.components.capacity import default_packed_graph_budget
+
+        return default_packed_graph_budget(
+            max_concurrency,
+            self.draft_tokens + 1,
+            self.effective_token_capacity(max_concurrency),
+        )
 
     def add_arguments(self, parser: argparse.ArgumentParser, context: ParameterContext, *,
                       include_multi_host: bool = True) -> None:
@@ -912,9 +942,15 @@ class SpeculationParameters(ParameterGroup):
         if type(drafts) is not int or not 0 <= drafts <= limit:
             raise UsageError(f"--mtp-draft-tokens must be 0 through {limit}; --no-mtp disables speculation")
 
-        mtp_only = self.mtp_only or bool(getattr(args, "mtp_only", False))
-        if mtp_only and drafts == 0:
-            raise UsageError("--mtp-only requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
+        include_no_mtp = bool(getattr(args, "include_no_mtp", False))
+        if include_no_mtp and drafts == 0:
+            raise UsageError("--include-no-mtp requires positive learned draft depth; --mtp-draft-tokens 0 already builds MTP-disabled graphs")
+        if drafts == 0:
+            mtp_only = False
+        elif include_no_mtp:
+            mtp_only = False
+        else:
+            mtp_only = True if self.draft_tokens == 0 else bool(self.mtp_only)
 
         adaptive = self.adaptive and not bool(getattr(args, "no_mtp_adaptive_verification", False))
 
@@ -962,7 +998,7 @@ class SpeculationParameters(ParameterGroup):
         if not 0 <= self.draft_tokens <= limit:
             raise UsageError(f"--mtp-draft-tokens must be 0 through {limit}; --no-mtp disables speculation")
         if self.mtp_only and self.draft_tokens == 0:
-            raise UsageError("--mtp-only requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
+            raise UsageError("MTP-only graph catalog requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
         if self.method is not None and context.recipe is not None:
             default_spec = (
                 context.defaults.speculation if context.defaults is not None
@@ -989,9 +1025,8 @@ class SpeculationParameters(ParameterGroup):
                 raise UsageError(f"--speculative-graph-budget: {error}") from error
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
-        if self.packed_verification and self.draft_tokens > 0 and self.graph_budget is None:
-            raise ValueError("packed speculative preparation metadata requires an explicit graph budget")
         assert context.root is not None
+        budget = self.effective_graph_budget(context.root.max_concurrency)
         entries: list[tuple[str, ParameterScope, Any]] = [
             ("speculation.has_draft", ParameterScope.DRAFT_WEIGHT, True),
             ("speculation.adaptive", ParameterScope.DEPLOYMENT, bool(self.adaptive)),
@@ -1006,8 +1041,8 @@ class SpeculationParameters(ParameterGroup):
         ]
         if self.draft_prefix_selection:
             entries.append(("speculation.draft_prefix_selection", ParameterScope.DEPLOYMENT, self.draft_prefix_selection))
-        if self.graph_budget is not None:
-            entries.append(("speculation.graph_budget", ParameterScope.DEPLOYMENT, int(self.graph_budget)))
+        if budget is not None:
+            entries.append(("speculation.graph_budget", ParameterScope.DEPLOYMENT, int(budget)))
         if self.method is not None:
             entries.append(("speculation.method", ParameterScope.DRAFT_WEIGHT, self.method))
         return entries
@@ -1018,16 +1053,17 @@ class SpeculationParameters(ParameterGroup):
         if self.method is not None:
             args.extend(["--speculative-method", self.method])
         args.extend(["--mtp-draft-tokens", str(self.draft_tokens)])
-        if self.mtp_only:
-            args.append("--mtp-only")
+        if self.draft_tokens > 0 and not self.mtp_only:
+            args.append("--include-no-mtp")
         if not self.adaptive:
             args.append("--no-mtp-adaptive-verification")
         if self.draft_tokens > 0:
             cap = self.effective_token_capacity(context.root.max_concurrency)
             if cap:
                 args.extend(["--speculative-token-capacity", str(cap)])
-            if self.packed_verification and self.graph_budget is not None:
-                args.extend(["--speculative-graph-budget", str(self.graph_budget)])
+            budget = self.effective_graph_budget(context.root.max_concurrency)
+            if self.packed_verification and budget is not None:
+                args.extend(["--speculative-graph-budget", str(budget)])
         return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
@@ -1450,6 +1486,8 @@ class RecipeParameters(ParameterGroup):
         resolved = replace(self, **updates) if updates else self
         if no_mtp:
             resolved = resolved.without_speculation()
+        for _, subgroup in resolved._subgroups():
+            resolved = subgroup.adjust_resolved(resolved, sub_ctx)
         return resolved
 
     def without_speculation(self) -> RecipeParameters:
@@ -1622,6 +1660,25 @@ class RecipeParameters(ParameterGroup):
             if dc_field.name not in ("vision", "speculation"):
                 options.extend(subgroup.capacity_relief_options(attempt, ctx))
         return options
+
+    def unified_export_plan(
+        self, context: ParameterContext, *, kernel_cache: Any,
+    ) -> tuple[tuple[str, RecipeParameters, tuple[str, ...], tuple[str, ...]], ...] | None:
+        """Return ordered child deployment specs when one export combines multiple deployments."""
+        ctx = replace(context, root=self)
+        for dc_field, subgroup in self._subgroups():
+            variants = subgroup.unified_export_variants(ctx, kernel_cache=kernel_cache)
+            if variants is not None:
+                return tuple(
+                    (
+                        label,
+                        child_group.adjust_resolved(replace(self, **{dc_field.name: child_group}), ctx),
+                        strip_flags,
+                        extra_args,
+                    )
+                    for label, child_group, strip_flags, extra_args in variants
+                )
+        return None
 
 
 def known_core_abi_flags() -> frozenset[str]:

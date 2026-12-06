@@ -99,7 +99,7 @@ class BasePreparationConfig:
     def speculative_graph_budget(self) -> int | None:
         if self.parameters.speculation is None:
             return None
-        return self.parameters.speculation.graph_budget
+        return self.parameters.speculation.effective_graph_budget(self.parameters.max_concurrency)
 
     @property
     def prompt_logprobs(self) -> bool:

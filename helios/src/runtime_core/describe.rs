@@ -645,6 +645,7 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
+                "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
             }))
@@ -753,7 +754,7 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
                 .map_err(|_| invalid("unknown allocation capacity"))?;
             Ok(
                 json!({"capacity": capacity.as_str_name(), "unit_bytes": s.unit_bytes,
-            "maximum": s.maximum}),
+            "minimum": s.minimum, "maximum": s.maximum}),
             )
         })
         .transpose()?;
@@ -872,6 +873,48 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
     detail
 }
 
+fn strided_initializer_detail(
+    body: &pwire::RankBody,
+    locations: &pwire::LocationSet,
+) -> Vec<Value> {
+    let placed: BTreeMap<&[u8], (&str, &str)> = locations
+        .locations
+        .iter()
+        .map(|location| {
+            (
+                location.payload_id.as_slice(),
+                (location.file.as_str(), location.tensor.as_str()),
+            )
+        })
+        .collect();
+    body.strided_initializers
+        .iter()
+        .filter_map(|init| {
+            let slice = init.source.as_ref().and_then(|use_| use_.slice.as_ref())?;
+            let (file, tensor) = placed
+                .get(slice.payload_id.as_slice())
+                .copied()
+                .unwrap_or(("", ""));
+            Some(json!({
+                "payload_id": hex_bytes(&slice.payload_id),
+                "source_offset": slice.offset,
+                "source_nbytes": slice.nbytes,
+                "record_stride": init.record_stride,
+                "record_count": init.record_count,
+                "file": file,
+                "tensor": tensor,
+                "fields": init.fields.iter().map(|field| json!({
+                    "allocation": field.allocation,
+                    "destination_offset": field.destination_offset,
+                    "destination_stride": field.destination_stride,
+                    "source_offset": field.source_offset,
+                    "nbytes": field.nbytes,
+                })).collect::<Vec<_>>(),
+            }))
+        })
+        .collect()
+}
+
 fn core_memory_wire(memory: CoreMemory) -> Memory {
     match memory {
         CoreMemory::Device => Memory::Device,
@@ -903,6 +946,7 @@ fn payload_rank_json(
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
+                "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": core_memory_wire(a.memory).as_str_name(),
             }))
@@ -985,6 +1029,7 @@ fn payload_rank_json(
             "reservations": reservations,
             "buffers": execution.map(|e| &e.buffers),
             "initializers": initializer_detail(body, locations),
+            "strided_initializers": strided_initializer_detail(body, locations),
         });
     }
     if !options.all {
@@ -1017,10 +1062,14 @@ fn payload_allocation_json(
         }
         None => nbytes,
     };
-    let stored_bytes = data_spans.iter().try_fold(0u64, |n, s| {
-        n.checked_add(s.nbytes)
-            .ok_or_else(|| invalid("stored allocation size overflow"))
-    })?;
+    let stored_bytes = data_spans
+        .iter()
+        .try_fold(0u64, |n, s| {
+            n.checked_add(s.nbytes)
+                .ok_or_else(|| invalid("stored allocation size overflow"))
+        })?
+        .checked_add(core.strided_destination_bytes(&a.name) as u64)
+        .ok_or_else(|| invalid("stored allocation size overflow"))?;
     let sizing = a
         .sizing
         .as_ref()
@@ -1030,6 +1079,7 @@ fn payload_allocation_json(
             Ok(json!({
                 "capacity": capacity.as_str_name(),
                 "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
                 "maximum": s.maximum,
             }))
         })
@@ -1242,6 +1292,7 @@ mod tests {
                     Some(wire::Sizing {
                         capacity: wire::Capacity::KvPages as i32,
                         unit_bytes: 4096,
+                        minimum: 0,
                         maximum: 1000,
                     }),
                 ),

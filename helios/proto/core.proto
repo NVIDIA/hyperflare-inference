@@ -175,6 +175,8 @@ message RankBody {
   CompressedPreparedWeightCatalog compressed_prepared_weights = 17;
   // Authenticated read-only byte extents addressed by index through `Execution.async_transfers`.
   repeated ExternalExtentTable external_extents = 18;
+  // Fixed-stride records scattered from authenticated payloads into destination allocations.
+  repeated StridedInitializer strided_initializers = 19;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
@@ -201,6 +203,26 @@ message Initializer {
   string allocation = 1;
   uint64 destination_offset = 2;
   PayloadUse source = 3;
+}
+
+// One contiguous slice extracted from each fixed-stride record of a StridedInitializer source
+// and written into a target allocation.
+message StridedField {
+  string allocation = 1;
+  uint64 destination_offset = 2;
+  uint64 destination_stride = 3;
+  uint64 source_offset = 4;
+  uint64 nbytes = 5;
+}
+
+// Streams `record_count` contiguous fixed-stride records from `source` and scatters each
+// record's declared fields into destination allocations. Destination spans across all
+// initializers and strided initializers must be pairwise disjoint and in bounds.
+message StridedInitializer {
+  PayloadUse source = 1;
+  uint64 record_stride = 2;
+  uint64 record_count = 3;
+  repeated StridedField fields = 4;
 }
 
 enum ExecutableKind {

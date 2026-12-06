@@ -226,6 +226,71 @@ class AsyncTransferChannel:
             )
 
 
+@dataclass(frozen=True)
+class StridedFieldSpec:
+    """One tensor slice scattered from each fixed-stride record of a shared file payload."""
+
+    address: int
+    destination_stride: int
+    source_offset: int
+    nbytes: int
+
+    def __post_init__(self):
+        if type(self.address) is not int or self.address <= 0:
+            raise ValueError("strided field address must be a positive integer")
+        if type(self.nbytes) is not int or self.nbytes <= 0:
+            raise ValueError("strided field nbytes must be a positive integer")
+        if type(self.destination_stride) is not int or self.destination_stride < self.nbytes:
+            raise ValueError("strided field destination_stride must be >= nbytes")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided field source_offset must be nonnegative")
+
+
+@dataclass(frozen=True)
+class StridedInitializerSpec:
+    """File-backed fixed-stride record table scattered into resident GPU/host allocations at load."""
+
+    source_path: str
+    record_stride: int
+    record_count: int
+    fields: tuple[StridedFieldSpec, ...]
+    source_offset: int = 0
+    payload_name: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.source_path, str) or not self.source_path.strip():
+            raise ValueError("strided initializer requires a nonempty source_path")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided initializer source_offset must be nonnegative")
+        if type(self.record_stride) is not int or self.record_stride <= 0:
+            raise ValueError("strided initializer record_stride must be positive")
+        if type(self.record_count) is not int or self.record_count <= 0:
+            raise ValueError("strided initializer record_count must be positive")
+        if not self.fields or any(not isinstance(f, StridedFieldSpec) for f in self.fields):
+            raise ValueError("strided initializer requires at least one StridedFieldSpec")
+        for f in self.fields:
+            if f.source_offset + f.nbytes > self.record_stride:
+                raise ValueError("strided field source range exceeds record_stride")
+
+    def to_native_dict(self) -> dict[str, Any]:
+        return {
+            "source_path": self.source_path,
+            "source_offset": self.source_offset,
+            "record_stride": self.record_stride,
+            "record_count": self.record_count,
+            "fields": [
+                {
+                    "address": f.address,
+                    "destination_stride": f.destination_stride,
+                    "source_offset": f.source_offset,
+                    "nbytes": f.nbytes,
+                }
+                for f in self.fields
+            ],
+            "payload_name": self.payload_name,
+        }
+
+
 class PreparedExecution(PreparedGraphBundle):
     """Retain immutable graph ownership and export the matching native ABI.
 
@@ -238,7 +303,8 @@ class PreparedExecution(PreparedGraphBundle):
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
                  tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
-                 async_transfers=(), **kwargs):
+                 async_transfers=(), strided_initializers=(), deployment_id: str | None = None,
+                 **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -355,6 +421,10 @@ class PreparedExecution(PreparedGraphBundle):
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
         self.export_events = dict(export_events or {})
+        self.strided_initializers = tuple(strided_initializers or ())
+        if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
+            raise TypeError("strided_initializers entries must be StridedInitializerSpec objects")
+        self.deployment_id = deployment_id
 
     def manifest(self, *, all_variants=False) -> dict[str, Any]:
         return self._manifest(all_variants=all_variants, export_graphs=False)

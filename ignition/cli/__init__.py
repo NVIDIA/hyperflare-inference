@@ -113,6 +113,8 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help="public publisher profile authenticating the cached weight source")
     exporting.add_argument("--repo-id", metavar="NAMESPACE/REPOSITORY",
                            help="Hugging Face target used to organize local exports (default: recipe target)")
+    exporting.add_argument("--_export-destination", dest="export_destination", type=Path,
+                           help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
 
@@ -358,6 +360,8 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
             if flag in known_other_flags:
                 raise UsageError(f"{flag} is not supported by {checkpoint.alias}")
         dynamic_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
+    args._raw_argv = tuple(tokens)
+    args._option_arities = dict(_parser_option_arities(dynamic_sub))
     return args
 
 

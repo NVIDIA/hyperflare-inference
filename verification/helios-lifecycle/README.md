@@ -503,6 +503,13 @@ alignment maximality), and
 (`validate_command` across all opcodes, priorities, completion slots, bounce
 sentinels, and two-entry extent slices).
 
+Three harnesses in `core/schema.rs` (`core::schema::kani_proofs`) verify
+checked sizing and strided-initializer arithmetic against independent `u128`
+oracles across all `u64` inputs: `align_up_product_matches_u128_oracle`
+(`align_up_product`), `strided_source_matches_u128_oracle`
+(`validate_strided_source`), and `strided_field_matches_u128_oracle`
+(`validate_strided_field`).
+
 Run the accompanying manifest-lookup and diagnostic test:
 
 ```sh

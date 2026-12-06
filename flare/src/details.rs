@@ -116,13 +116,19 @@ fn populate(detail: &mut ModelDetailView, document: &Value, gpu: Option<&GpuInfo
         .as_u64()
         .filter(|value| *value > 0);
     let deployments = document["deployments"].as_array();
-    let ambiguous = deployments.is_some_and(|values| values.len() > 1)
+    let distinct_tps: BTreeSet<u64> = deployments
+        .into_iter()
+        .flatten()
+        .filter_map(|deployment| deployment["tensor_parallel"].as_u64())
+        .collect();
+    let ambiguous = distinct_tps.len() > 1
         && document["core"]["tensor_parallel"].is_null()
         && document["selected_tensor_parallel"].is_null();
     if !ambiguous {
-        detail.rank_count = document["rank_count"]
+        detail.rank_count = document["core"]["ranks"]
             .as_u64()
-            .or_else(|| document["core"]["ranks"].as_u64())
+            .or_else(|| (distinct_tps.len() == 1).then(|| *distinct_tps.iter().next().unwrap()))
+            .or_else(|| document["rank_count"].as_u64())
             .or_else(|| document["ranks"].as_array().map(|ranks| ranks.len() as u64))
             .and_then(|value| u32::try_from(value).ok())
             .filter(|value| *value > 0);

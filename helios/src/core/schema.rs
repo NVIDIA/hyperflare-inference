@@ -23,6 +23,7 @@ pub mod wire {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RankPayloadUse<'a> {
     Initializer(&'a wire::Initializer, Option<&'a wire::PayloadUse>),
+    StridedInitializer(&'a wire::StridedInitializer, Option<&'a wire::PayloadUse>),
     ModuleGlobal(&'a wire::ModuleGlobal, Option<&'a wire::PayloadUse>),
     ExternalExtentDirectory(&'a wire::ExternalExtentTable, Option<&'a wire::PayloadUse>),
     ExternalExtentSegment(&'a wire::ExternalExtentTable, &'a wire::PayloadUse),
@@ -34,6 +35,7 @@ impl<'a> RankPayloadUse<'a> {
     pub fn payload_use(self) -> Option<&'a wire::PayloadUse> {
         match self {
             Self::Initializer(_, use_)
+            | Self::StridedInitializer(_, use_)
             | Self::ModuleGlobal(_, use_)
             | Self::ExternalExtentDirectory(_, use_) => use_,
             Self::ExternalExtentSegment(_, use_) => Some(use_),
@@ -45,6 +47,7 @@ impl<'a> RankPayloadUse<'a> {
     pub fn slice(self) -> Option<&'a wire::PayloadSlice> {
         match self {
             Self::Initializer(_, use_)
+            | Self::StridedInitializer(_, use_)
             | Self::ModuleGlobal(_, use_)
             | Self::ExternalExtentDirectory(_, use_) => {
                 use_.and_then(|value| value.slice.as_ref())
@@ -91,6 +94,7 @@ impl wire::RankBody {
             prepared_weights: _,
             compressed_prepared_weights: _,
             external_extents,
+            strided_initializers,
         } = self;
 
         for initializer in initializers {
@@ -100,6 +104,15 @@ impl wire::RankBody {
                 source,
             } = initializer;
             visit(RankPayloadUse::Initializer(initializer, source.as_ref()))?;
+        }
+        for strided in strided_initializers {
+            let wire::StridedInitializer {
+                source,
+                record_stride: _,
+                record_count: _,
+                fields: _,
+            } = strided;
+            visit(RankPayloadUse::StridedInitializer(strided, source.as_ref()))?;
         }
         for module in modules {
             let wire::Module {
@@ -653,6 +666,35 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
     Ok(())
 }
 
+/// Compute `(unit_bytes * count)` rounded up to power-of-two `alignment`, returning `None`
+/// on invalid alignment or `u64` overflow.
+pub(crate) fn align_up_product(unit_bytes: u64, count: u64, alignment: u64) -> Option<u64> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    let mask = alignment - 1;
+    let raw = unit_bytes.checked_mul(count)?;
+    Some(raw.checked_add(mask)? & !mask)
+}
+
+/// Compute aligned `(minimum_bytes, maximum_bytes)` for a runtime-sized allocation.
+///
+/// Returns `None` when the alignment is not a non-zero power of two, `unit_bytes` or `maximum`
+/// is zero, `minimum > maximum`, or either aligned product overflows `u64`.
+pub(crate) fn sizing_bounds_bytes(
+    unit_bytes: u64,
+    minimum: u64,
+    maximum: u64,
+    alignment: u64,
+) -> Option<(u64, u64)> {
+    if !alignment.is_power_of_two() || unit_bytes == 0 || maximum == 0 || minimum > maximum {
+        return None;
+    }
+    let min_bytes = align_up_product(unit_bytes, minimum, alignment)?;
+    let max_bytes = align_up_product(unit_bytes, maximum, alignment)?;
+    Some((min_bytes, max_bytes))
+}
+
 fn allocation_extent(allocation: &wire::Allocation) -> Result<u64> {
     match &allocation.sizing {
         Some(sizing) => {
@@ -661,19 +703,17 @@ fn allocation_extent(allocation: &wire::Allocation) -> Result<u64> {
                 || !allocation.relocations.is_empty()
                 || allocation.memory != runtime::Memory::Device as i32
                 || !matches!(sizing.capacity, 0 | 1 | 2)
-                || sizing.unit_bytes == 0
-                || sizing.maximum == 0
             {
                 return Err(invalid("invalid runtime-sized allocation"));
             }
-            let bytes = sizing
-                .unit_bytes
-                .checked_mul(sizing.maximum)
-                .ok_or_else(|| invalid("runtime-sized allocation overflow"))?;
-            bytes
-                .div_ceil(allocation.alignment)
-                .checked_mul(allocation.alignment)
-                .ok_or_else(|| invalid("runtime-sized allocation extent overflow"))
+            let (_, max_bytes) = sizing_bounds_bytes(
+                sizing.unit_bytes,
+                sizing.minimum,
+                sizing.maximum,
+                allocation.alignment,
+            )
+            .ok_or_else(|| invalid("invalid runtime-sized allocation"))?;
+            Ok(max_bytes)
         }
         None => Ok(allocation.nbytes),
     }
@@ -923,6 +963,49 @@ pub fn validate_rank_prepared_weights(
     validate_prepared_weights(weights, &ordered)
 }
 
+/// Maximum fields per `StridedInitializer` record.
+pub const MAX_STRIDED_FIELDS: usize = 64;
+
+/// Validate fixed-stride source geometry and return the consumed source byte length.
+pub fn validate_strided_source(
+    record_stride: u64,
+    record_count: u64,
+    source_slice_nbytes: u64,
+) -> Option<u64> {
+    if record_stride == 0 || record_count == 0 {
+        return None;
+    }
+    let total = record_stride.checked_mul(record_count)?;
+    (total <= source_slice_nbytes).then_some(total)
+}
+
+/// Validate one `StridedField` against its record stride, record count, and destination
+/// allocation extent. Returns the half-open destination envelope `[start, end)`.
+pub fn validate_strided_field(
+    record_stride: u64,
+    record_count: u64,
+    destination_offset: u64,
+    destination_stride: u64,
+    source_offset: u64,
+    nbytes: u64,
+    allocation_extent: u64,
+) -> Option<(u64, u64)> {
+    if record_stride == 0 || record_count == 0 || nbytes == 0 {
+        return None;
+    }
+    if source_offset.checked_add(nbytes)? > record_stride {
+        return None;
+    }
+    if destination_stride < nbytes {
+        return None;
+    }
+    let span = (record_count - 1)
+        .checked_mul(destination_stride)?
+        .checked_add(nbytes)?;
+    let end = destination_offset.checked_add(span)?;
+    (end <= allocation_extent).then_some((destination_offset, end))
+}
+
 fn validate_initializers(
     body: &wire::RankBody,
     extents: &BTreeMap<&str, u64>,
@@ -960,6 +1043,54 @@ fn validate_initializers(
             .entry(initializer.allocation.as_str())
             .or_default()
             .push((initializer.destination_offset, end));
+    }
+    if !body.strided_initializers.is_empty() {
+        let alloc_meta: BTreeMap<&str, &wire::Allocation> = body
+            .allocations
+            .iter()
+            .map(|a| (a.name.as_str(), a))
+            .collect();
+        for strided in &body.strided_initializers {
+            let source = strided
+                .source
+                .as_ref()
+                .ok_or_else(|| invalid("strided initializer has no source"))?;
+            catalog.check_use(source, &roles)?;
+            let slice_nbytes = source
+                .slice
+                .as_ref()
+                .map_or(0, |slice| slice.nbytes);
+            validate_strided_source(strided.record_stride, strided.record_count, slice_nbytes)
+                .ok_or_else(|| invalid("strided initializer source geometry exceeds its payload slice"))?;
+            if strided.fields.is_empty() || strided.fields.len() > MAX_STRIDED_FIELDS {
+                return Err(invalid("strided initializer field count is out of bounds"));
+            }
+            for field in &strided.fields {
+                let extent = extents
+                    .get(field.allocation.as_str())
+                    .ok_or_else(|| invalid("strided initializer field names an absent allocation"))?;
+                let alloc = alloc_meta[field.allocation.as_str()];
+                if alloc.sizing.is_some() || alloc.memory == runtime::Memory::Peer as i32 {
+                    return Err(invalid(
+                        "strided initializer cannot target runtime-sized or peer allocations",
+                    ));
+                }
+                let (start, end) = validate_strided_field(
+                    strided.record_stride,
+                    strided.record_count,
+                    field.destination_offset,
+                    field.destination_stride,
+                    field.source_offset,
+                    field.nbytes,
+                    *extent,
+                )
+                .ok_or_else(|| invalid("strided initializer field geometry is invalid or out of bounds"))?;
+                ranges
+                    .entry(field.allocation.as_str())
+                    .or_default()
+                    .push((start, end));
+            }
+        }
     }
     for (name, mut spans) in ranges {
         spans.sort_unstable();
@@ -1508,6 +1639,7 @@ mod tests {
                 capacity: 1,
                 unit_bytes: u64::MAX / 2,
                 maximum: 2,
+                minimum: 0,
             }),
             relocations: vec![],
         };
@@ -1517,8 +1649,11 @@ mod tests {
             capacity: 1,
             unit_bytes: 300,
             maximum: 100,
+            minimum: 10,
         });
         assert_eq!(allocation_extent(&ok).unwrap(), 32768);
+        ok.sizing.as_mut().unwrap().minimum = 101;
+        assert!(allocation_extent(&ok).is_err());
     }
 
     #[test]
@@ -2237,6 +2372,7 @@ mod tests {
     fn visit_payload_uses_covers_all_rank_payload_categories() {
         let (mut rank, _) = module_rank();
         let init_id = vec![0x11; 32];
+        let strided_id = vec![0x12; 32];
         let dir_id = vec![0x22; 32];
         let seg0_id = vec![0x33; 32];
         let seg1_id = vec![0x44; 32];
@@ -2251,6 +2387,25 @@ mod tests {
                 }),
                 role: wire::PayloadRole::Weights as i32,
             }),
+        });
+        rank.strided_initializers.push(wire::StridedInitializer {
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: strided_id.clone(),
+                    offset: 0,
+                    nbytes: 64,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            record_stride: 32,
+            record_count: 2,
+            fields: vec![wire::StridedField {
+                allocation: "weights".into(),
+                destination_offset: 64,
+                destination_stride: 16,
+                source_offset: 0,
+                nbytes: 16,
+            }],
         });
         rank.external_extents.push(wire::ExternalExtentTable {
             channel: "experts".into(),
@@ -2286,6 +2441,7 @@ mod tests {
         rank.visit_payload_uses(|use_| {
             let tag = match use_ {
                 RankPayloadUse::Initializer(..) => "init",
+                RankPayloadUse::StridedInitializer(..) => "strided",
                 RankPayloadUse::ModuleGlobal(..) => "global",
                 RankPayloadUse::ExternalExtentDirectory(..) => "ext_dir",
                 RankPayloadUse::ExternalExtentSegment(..) => "ext_seg",
@@ -2321,7 +2477,11 @@ mod tests {
                 )
             })
             .collect();
-        let mut expected = vec![("init", existing_init), ("init", init_id)];
+        let mut expected = vec![
+            ("init", existing_init),
+            ("init", init_id),
+            ("strided", strided_id),
+        ];
         expected.extend(existing_globals);
         expected.extend([
             ("ext_dir", dir_id),
@@ -2398,5 +2558,225 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("multiple of entry size"), "{err}");
+    }
+
+    #[test]
+    fn validate_strided_initializers_bounds_padding_and_overlap() {
+        let (mut rank, mut catalog) = module_rank();
+        // Existing rank has a 64-byte "weights" allocation initialized at [0..64].
+        // Add two separate destination allocations for scattered fields.
+        rank.allocations.push(wire::Allocation {
+            name: "w1".into(),
+            nbytes: 128,
+            alignment: 64,
+            address: Some(0x2000_0000),
+            memory: runtime::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        rank.allocations.push(wire::Allocation {
+            name: "w2".into(),
+            nbytes: 64,
+            alignment: 64,
+            address: Some(0x2000_1000),
+            memory: runtime::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        let slab_id = vec![0x88; 32];
+        // 4 records of 64 bytes each (32B w1 + 16B w2 + 16B tail padding).
+        catalog
+            .insert(&wire::PayloadDescriptor {
+                id: slab_id.clone(),
+                nbytes: 256,
+            })
+            .unwrap();
+        rank.strided_initializers.push(wire::StridedInitializer {
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: slab_id.clone(),
+                    offset: 0,
+                    nbytes: 256,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            record_stride: 64,
+            record_count: 4,
+            fields: vec![
+                wire::StridedField {
+                    allocation: "w1".into(),
+                    destination_offset: 0,
+                    destination_stride: 32,
+                    source_offset: 0,
+                    nbytes: 32,
+                },
+                wire::StridedField {
+                    allocation: "w2".into(),
+                    destination_offset: 0,
+                    destination_stride: 16,
+                    source_offset: 32,
+                    nbytes: 16,
+                },
+            ],
+        });
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+
+        // Source record_count * record_stride exceeding slice must fail.
+        let mut bad_count = rank.clone();
+        bad_count.strided_initializers[0].record_count = 5;
+        assert!(validate_rank(&bad_count, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Destination stride smaller than field nbytes must fail.
+        let mut bad_stride = rank.clone();
+        bad_stride.strided_initializers[0].fields[0].destination_stride = 16;
+        assert!(validate_rank(&bad_stride, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Field overflowing destination allocation must fail.
+        let mut bad_dest = rank.clone();
+        bad_dest.strided_initializers[0].fields[0].destination_offset = 1;
+        assert!(validate_rank(&bad_dest, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Overlapping with a plain initializer on the same allocation must fail.
+        let mut bad_overlap = rank.clone();
+        bad_overlap.initializers.push(wire::Initializer {
+            allocation: "w1".into(),
+            destination_offset: 64,
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: slab_id,
+                    offset: 0,
+                    nbytes: 16,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+        });
+        let err = validate_rank(&bad_overlap, 1, &mut catalog.clone(), &mut BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlap"), "{err}");
+
+        // Targeting a runtime-sized allocation must fail.
+        let mut bad_sized = rank.clone();
+        bad_sized.allocations.push(wire::Allocation {
+            name: "pool".into(),
+            nbytes: 0,
+            alignment: 4096,
+            address: Some(0x2001_0000),
+            memory: runtime::Memory::Device as i32,
+            sizing: Some(runtime::Sizing {
+                capacity: runtime::Capacity::DevicePool as i32,
+                unit_bytes: 4096,
+                maximum: 4,
+                minimum: 1,
+            }),
+            relocations: vec![],
+        });
+        bad_sized.strided_initializers[0].fields[0].allocation = "pool".into();
+        assert!(validate_rank(&bad_sized, 1, &mut catalog, &mut BTreeSet::new()).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{align_up_product, validate_strided_field, validate_strided_source};
+
+    #[kani::proof]
+    fn align_up_product_matches_u128_oracle() {
+        let unit_bytes: u64 = kani::any();
+        let count: u64 = kani::any();
+        let alignment: u64 = kani::any();
+
+        let got = align_up_product(unit_bytes, count, alignment);
+
+        let expected = if alignment.is_power_of_two() {
+            let raw = (unit_bytes as u128) * (count as u128);
+            let mask = (alignment - 1) as u128;
+            let aligned = (raw + mask) & !mask;
+            if aligned <= u64::MAX as u128 {
+                Some(aligned as u64)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        assert_eq!(got, expected);
+        if let Some(bytes) = got {
+            let raw = (unit_bytes as u128) * (count as u128);
+            assert_eq!(bytes & (alignment - 1), 0);
+            assert!(bytes as u128 >= raw);
+            assert!((bytes as u128) < raw + (alignment as u128));
+        }
+    }
+
+    #[kani::proof]
+    fn strided_source_matches_u128_oracle() {
+        let record_stride: u64 = kani::any();
+        let record_count: u64 = kani::any();
+        let slice_nbytes: u64 = kani::any();
+
+        let got = validate_strided_source(record_stride, record_count, slice_nbytes);
+
+        let total = (record_stride as u128) * (record_count as u128);
+        let expected =
+            record_stride > 0 && record_count > 0 && total <= (slice_nbytes as u128);
+
+        match got {
+            Some(bytes) => {
+                assert!(expected);
+                assert_eq!(bytes as u128, total);
+            }
+            None => {
+                assert!(!expected);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn strided_field_matches_u128_oracle() {
+        let record_stride: u64 = kani::any();
+        let record_count: u64 = kani::any();
+        let dst_offset: u64 = kani::any();
+        let dst_stride: u64 = kani::any();
+        let src_offset: u64 = kani::any();
+        let nbytes: u64 = kani::any();
+        let alloc_extent: u64 = kani::any();
+
+        let got = validate_strided_field(
+            record_stride,
+            record_count,
+            dst_offset,
+            dst_stride,
+            src_offset,
+            nbytes,
+            alloc_extent,
+        );
+
+        let src_end = (src_offset as u128) + (nbytes as u128);
+        let span_end = if record_count > 0 {
+            (dst_offset as u128)
+                + ((record_count - 1) as u128) * (dst_stride as u128)
+                + (nbytes as u128)
+        } else {
+            0
+        };
+        let expected = record_stride > 0
+            && record_count > 0
+            && nbytes > 0
+            && src_end <= (record_stride as u128)
+            && dst_stride >= nbytes
+            && span_end <= (alloc_extent as u128);
+
+        match got {
+            Some((start, end)) => {
+                assert!(expected);
+                assert_eq!(start, dst_offset);
+                assert_eq!(end as u128, span_end);
+            }
+            None => {
+                assert!(!expected);
+            }
+        }
     }
 }

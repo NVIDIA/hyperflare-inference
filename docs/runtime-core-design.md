@@ -725,14 +725,37 @@ process exit.
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
 
+When a payload core contains multiple deployments for the selected tensor-parallel
+size (for example, a fixed-residency deployment and a runtime-sized `DEVICE_POOL` /
+`ExternalExtentTable` deployment sharing weight payloads), `deployment_select::select_deployment`
+selects one deployment purely from structural capabilities, pre-context GPU memory
+probes (`NativeResources::visible_device_capabilities`), and configured options
+(`--memory-limit`, `--pool-vram`, `--pool-ram`, `--prefix-cache-memory`),
+without interpreting `deployment_id` names. Candidates are ranked by
+`(has_external_extents, has_async_transfers, has_device_pool, deployment_id)`
+ascending so fixed-residency deployments are preferred whenever their fixed VRAM
+requirement, minimum KV cache, and reserve fit within the available memory budget
+and no explicit pool-memory flag restricts execution to a pooled deployment. When
+fixed residency does not fit or an explicit pool flag is set, selection falls back
+to a pooled/async deployment whose `Sizing.minimum` fits within the GPU budget.
+Under automatic host-pool sizing (`--pool-ram` omitted), Linux `host_memory_bytes`
+clamps available host RAM to cgroup v2 memory ceilings (`memory.max`,
+`memory.current`, and reclaimable `inactive_file`) and `prepare_async_transfers`
+steps down `HOST_POOL` (halving aligned to 2 MiB down to `0`) if host pinning
+fails, producing a zero-flag `resident -> RAM offload -> disk offload` waterfall.
+Explicit `--pool-ram` values fail without step-down if pinning fails.
+
 When a core declares `Capacity::DEVICE_POOL` allocations and
 `Execution.async_transfers` channels, `NativeModel` rejects cores whose graphs
 also contain Copy Engine `Memory::Peer` copy nodes at load time, preventing
 unbounded Copy Engine deadlocks when in-graph demand transfers cannot yield to
-`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks read host RAM
+`CopyEngineGate`. Each `Sizing` record may specify an optional `minimum` unit
+floor (`0 <= minimum <= maximum`); `allocate_caches` enforces the aligned
+per-pool floor across `check_memory_limit`, prefix-cache sizing, multi-pool
+sequential allocation, and `validate_agreed_device_pools`. During `allocate_caches`, discrete-GPU ranks read host RAM
 after subtracting planned prefix-cache offload and vision input windows
-(`host_future`, omitting Selene's implicit host reserve when `--pool-ram-memory`
-is explicitly configured), apply `--pool-ram-memory` host-wide before dividing
+(`host_future`, omitting Selene's implicit host reserve when `--pool-ram`
+is explicitly configured), apply `--pool-ram` host-wide before dividing
 across local discrete ranks, reserve
 `pinned_bytes.saturating_mul(discrete_ranks).div_ceil(512) + 256 MiB` of VRAM
 per rank for aggregate multi-rank UVA `cuMemHostRegister_v2` GPU MMU page tables
@@ -742,12 +765,12 @@ bounded internal bounce pool, which is disabled when channel alignment exceeds
 growth. On integrated
 unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
 `DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`
-defaults to zero unless `--pool-ram-memory` is explicitly configured, explicit
+defaults to zero unless `--pool-ram` is explicitly configured, explicit
 host-pool limits are bounded above the minimum KV cache requirement, and the
 full `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
 unified cache budget before sizing `DEVICE_POOL`. Helios then sizes each
 `DEVICE_POOL` (leaving room for execution state rows and the minimum KV cache
-requirement, bounded by `--pool-vram-memory` / `[memory] pool_vram`), agrees on
+requirement, bounded by `--pool-vram` / `[memory] pool_vram`), agrees on
 the elementwise minimum across local ranks and across multi-host cluster ranks
 through `CacheAgreement::device_pools`, maps each pool at its fixed reserved
 CUDA virtual address, and rewrites `Execution.buffers` views backed by that
@@ -834,7 +857,7 @@ selection flags. Unspecified values retain core defaults. A concurrency limit
 of three requires the batch-four bucket. Zero drafts selects ordinary prefill,
 decode, mixed, resume, and prefix-cache operations. The optional
 `speculation_enabled` field selects complete serving modes for shared operations.
-Preparation includes ordinary programs unless `--mtp-only` is selected. Width-one
+Preparation omits ordinary programs when speculation is enabled unless `--include-no-mtp` is selected. Width-one
 speculative programs preserve draft context in both catalogs. Selection removes
 unused variants before reading graph bodies; captured weights and storage remain
 shared. There are no standalone

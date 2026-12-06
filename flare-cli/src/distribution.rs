@@ -68,6 +68,9 @@ struct Plan {
     platform: String,
     #[serde(default)]
     tensor_parallel: u32,
+    /// Authenticated deployment ID selected by rank zero for payload cores.
+    #[serde(default)]
+    deployment_id: String,
     /// SHA-256 of rank zero's exact authenticated signed envelope.
     expected_envelope: [u8; 32],
     publisher: Publisher,
@@ -281,6 +284,7 @@ fn root_on(
                 model: signed.model.clone(),
                 platform: platform.clone(),
                 tensor_parallel: signed.tensor_parallel,
+                deployment_id: core.deployment_id().unwrap_or_default().to_owned(),
                 expected_envelope,
                 primary: primary.clone(),
                 directory,
@@ -481,7 +485,9 @@ fn peer_on(
             .map_err(|e| e.to_string())?
             .entry_for_path(path)
             .map_err(|e| e.to_string())?;
-        let (authorized, _) = trust::load(path, args, progress, None).map_err(|e| e.to_string())?;
+        let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+        let (authorized, _) =
+            trust::load_deployment(path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
         verify_local_core(&authorized, &plan)?;
         write(&mut control, &"verified")?;
         expect(&mut control, "serve")?;
@@ -505,7 +511,9 @@ fn peer_on(
     let profile = profiles.join(format!("{}.json", plan.publisher.fingerprint()));
     fs::write(&profile, serde_json::to_vec(&vec![&plan.publisher])?)?;
     args.serving.publisher_keys.push(profile);
-    let (authorized, _) = trust::load(&path, args, progress, None).map_err(|e| e.to_string())?;
+    let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
+    let (authorized, _) =
+        trust::load_deployment(&path, args, progress, None, dep_id).map_err(|e| e.to_string())?;
     if runtime_core::core_cluster(&authorized) != Some((plan.topology.links.len(), plan.export)) {
         return Err("received core differs from rank zero's export".into());
     }
@@ -554,6 +562,14 @@ fn verify_plan_metadata(
     // the compatibility constructor. Both keep their normal signature/rank verification.
     let rank_id = u32::try_from(rank).map_err(|_| "rank id exceeds the core rank domain")?;
     let core = match NativeResources::core_format(path).map_err(|e| e.to_string())? {
+        CoreFormat::Payload if !plan.deployment_id.is_empty() => {
+            runtime_core::VerifiedCore::open_deployment_id(
+                path,
+                std::slice::from_ref(&plan.publisher),
+                &plan.deployment_id,
+                Some(rank_id),
+            )
+        }
         CoreFormat::Payload => runtime_core::VerifiedCore::open_tensor_parallel(
             path,
             std::slice::from_ref(&plan.publisher),
@@ -1584,6 +1600,7 @@ mod tests {
             model: identity.model,
             platform: String::new(),
             tensor_parallel: identity.tensor_parallel,
+            deployment_id: String::new(),
             expected_envelope: authorized.envelope_digest(),
             publisher: publishers[0].clone(),
             topology,
@@ -1750,6 +1767,7 @@ mod tests {
                             model: "fixture".into(),
                             platform: "gb202".into(),
                             tensor_parallel: world as u32,
+                            deployment_id: String::new(),
                             expected_envelope: [0; 32],
                             publisher: Publisher {
                                 name: "Fixture".into(),
@@ -1868,6 +1886,7 @@ mod tests {
             model: "fixture".into(),
             platform: "gb10".into(),
             tensor_parallel: 2,
+            deployment_id: String::new(),
             expected_envelope: envelope,
             publisher: Publisher {
                 name: "Fixture".into(),

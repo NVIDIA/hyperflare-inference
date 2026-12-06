@@ -63,6 +63,7 @@ fn main() {
                 ".flare.runtime.PersistentWorker.metrics_count",
                 "#[serde(default)]",
             )
+            .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
@@ -74,6 +75,7 @@ fn main() {
             .protoc_arg("--experimental_allow_proto3_optional")
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
+            .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
             .extern_path(".flare.runtime", "crate::runtime_core::wire")
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");

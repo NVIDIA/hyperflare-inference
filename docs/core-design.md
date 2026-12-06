@@ -421,7 +421,7 @@ For Qwen at concurrency four:
 | Decode request capacities | 1, 2, 4 |
 | Prefill scheduling | One request per chunk, interleaved with decode |
 | Maximum prefill chunk | 4,096 tokens |
-| Prefill capacities | 128, 256, and every multiple of 512 through 4,096 tokens |
+| Prefill capacities | 256, 512, 1,024, 2,048, 3,072, and 4,096 tokens |
 | Tail placement | Every eligible captured capacity competes by useful service and measured cost |
 | Context limit | 262,144 tokens |
 | Main KV / GDN recurrence | BF16 / FP32 |
@@ -434,9 +434,10 @@ For Qwen at concurrency four:
 Ignition's `--prefill-chunk-size` selects a multiple of 64 between 64 and the
 context limit. `prefill_capacities` in
 [capacity.py](../ignition/components/capacity.py) derives the captured
-capacities: they double from 128 tokens up to a step of at least 512 tokens and
-about one eighth of the chunk, advance by that step, and end with the chunk
-size itself; a limit of 64 captures one 64-token graph. Helios's
+capacities: they double from 256 tokens up to a step of at least 512 tokens and
+one quarter of the chunk (rounded down to a multiple of 512), advance by that
+step, and end with the chunk size itself; a limit of 64 or 128 captures one
+graph at that limit. Helios's
 `prefill_capacities` in `helios/src/scheduler.rs` computes the same list. Preparation
 validates every operator geometry and workspace envelope. An unsupported
 capacity fails instead of silently shrinking the chunk or omitting a variant.

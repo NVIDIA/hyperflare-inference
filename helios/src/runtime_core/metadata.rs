@@ -37,20 +37,32 @@ pub fn unverified_metadata(
     unverified_metadata_selected(path, options, rank, None)
 }
 
-/// Unverified inspection with an optional payload deployment selection.
+/// Unverified inspection with an optional payload deployment selection by tensor-parallel size.
 pub fn unverified_metadata_selected(
     path: &Path,
     options: InspectionOptions,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
 ) -> Result<Value> {
+    unverified_metadata_for_deployment(path, options, rank, tensor_parallel, None)
+}
+
+/// Unverified inspection with optional payload deployment selection by tensor-parallel size or
+/// exact `deployment_id`.
+pub fn unverified_metadata_for_deployment(
+    path: &Path,
+    options: InspectionOptions,
+    rank: Option<usize>,
+    tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
+) -> Result<Value> {
     let primary = core_primary(path)?;
     if super::NativeResources::core_format(&primary)? == super::CoreFormat::Payload {
-        return unverified_payload(&primary, options, rank, tensor_parallel);
+        return unverified_payload(&primary, options, rank, tensor_parallel, deployment_id);
     }
-    if tensor_parallel.is_some() {
+    if tensor_parallel.is_some() || deployment_id.is_some() {
         return Err(invalid(
-            "tensor-parallel selection applies only to payload cores",
+            "deployment selection applies only to payload cores",
         ));
     }
     let path = &primary;
@@ -125,6 +137,7 @@ fn unverified_payload(
     options: InspectionOptions,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
 ) -> Result<Value> {
     use prost::Message as _;
     let metadata = crate::core::reader::Metadata::open(path)?;
@@ -145,7 +158,42 @@ fn unverified_payload(
     let all_rank_count = envelope.ranks.len();
     let mut selected_deployment_index: Option<u32> = None;
     let deployments: Vec<crate::core::schema::wire::DeploymentBody> =
-        if let Some(tensor_parallel) = tensor_parallel {
+        if let Some(target_id) = deployment_id {
+            let matching: Vec<usize> = deployments
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, body))| body.deployment_id == target_id)
+                .map(|(index, _)| index)
+                .collect();
+            match matching.as_slice() {
+                [index] => {
+                    let (dep_index, selected) = deployments.remove(*index);
+                    if tensor_parallel.is_some_and(|tp| selected.tensor_parallel != tp) {
+                        return Err(invalid(format!(
+                            "deployment {target_id:?} has tensor-parallel size {}, not {}",
+                            selected.tensor_parallel,
+                            tensor_parallel.unwrap()
+                        )));
+                    }
+                    selected_deployment_index = Some(dep_index);
+                    vec![selected]
+                }
+                [] => {
+                    let available: Vec<&str> = deployments
+                        .iter()
+                        .map(|(_, body)| body.deployment_id.as_str())
+                        .collect();
+                    return Err(invalid(format!(
+                        "core has no deployment named {target_id:?}; available: {available:?}"
+                    )));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "core repeats deployment id {target_id:?}"
+                    )));
+                }
+            }
+        } else if let Some(tensor_parallel) = tensor_parallel {
             let matching: Vec<usize> = deployments
                 .iter()
                 .enumerate()
@@ -168,8 +216,12 @@ fn unverified_payload(
                     )));
                 }
                 _ => {
+                    let ids: Vec<&str> = matching
+                        .iter()
+                        .map(|&index| deployments[index].1.deployment_id.as_str())
+                        .collect();
                     return Err(invalid(format!(
-                        "core has several deployments with tensor-parallel size {tensor_parallel}; inspect the catalog"
+                        "core has several deployments with tensor-parallel size {tensor_parallel} ({ids:?}); select one with --deployment or omit --tensor-parallel to inspect the catalog"
                     )));
                 }
             }
@@ -273,6 +325,32 @@ fn unverified_payload(
         };
         #[allow(deprecated)]
         let rebuild = &body.rebuild;
+        let dep_ranks: Vec<&crate::core::schema::wire::RankBody> = rank_bodies
+            .iter()
+            .filter(|rank| rank.deployment_id == body.deployment_id)
+            .collect();
+        let has_device_pool = dep_ranks.iter().any(|r| {
+            r.allocations.iter().any(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == wire::Capacity::DevicePool as i32)
+            })
+        });
+        let has_async_transfers = dep_ranks.iter().any(|r| {
+            r.execution
+                .as_ref()
+                .is_some_and(|e| !e.async_transfers.is_empty())
+        });
+        let has_external_extents = dep_ranks.iter().any(|r| {
+            !r.external_extents.is_empty()
+                || r.execution
+                    .as_ref()
+                    .is_some_and(|e| e.async_transfers.iter().any(|c| !c.extents.is_empty()))
+        });
+        let strided_initializer_count: usize = dep_ranks
+            .iter()
+            .map(|r| r.strided_initializers.len())
+            .sum();
         deployment_values.push(json!({
             "id": body.deployment_id,
             "preparation": body.preparation.as_ref().map(super::preparation::preparation_json),
@@ -281,6 +359,10 @@ fn unverified_payload(
             "vision": vision_detail,
             "tensor_parallel": body.tensor_parallel,
             "architecture": body.architecture,
+            "has_device_pool": has_device_pool,
+            "has_async_transfers": has_async_transfers,
+            "has_external_extents": has_external_extents,
+            "strided_initializers": strided_initializer_count,
             "pages": contract.map(|c| c.pages),
             "state_rows": contract.map(|c| c.state_rows),
             "max_sequence_tokens": contract.map(|c| c.max_sequence_tokens),
@@ -354,6 +436,21 @@ fn unverified_payload(
                     "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                     "offset": slice.offset, "nbytes": slice.nbytes,
                 })),
+            })).collect::<Vec<_>>());
+            entry["strided_initializers"] = json!(body.strided_initializers.iter().map(|init| json!({
+                "record_stride": init.record_stride,
+                "record_count": init.record_count,
+                "payload": init.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
+                    "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                    "offset": slice.offset, "nbytes": slice.nbytes,
+                })),
+                "fields": init.fields.iter().map(|field| json!({
+                    "allocation": field.allocation,
+                    "destination_offset": field.destination_offset,
+                    "destination_stride": field.destination_stride,
+                    "source_offset": field.source_offset,
+                    "nbytes": field.nbytes,
+                })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>());
             entry["execution_buffers"] = json!(body.execution.as_ref().map(|execution| execution.buffers.iter().map(|buffer| json!({
                 "name": buffer.name, "nbytes": buffer.nbytes, "dtype": buffer.dtype,

@@ -31,7 +31,7 @@ def speculation(settings, *, brief: bool = False, recipe=None, source: str | Non
     drafts = settings.draft_tokens
     depth = f"{'up to' if settings.adaptive else 'exactly'} {drafts} draft token{'' if drafts == 1 else 's'}"
     selection = " · GPU prefix selection" if settings.draft_prefix_selection == "gpu" else ""
-    catalog = " · MTP-only graphs" if settings.mtp_only else ""
+    catalog = " · includes no-MTP graphs" if drafts > 0 and not settings.mtp_only else ""
     if brief:
         return depth + selection + catalog
     if source is None:

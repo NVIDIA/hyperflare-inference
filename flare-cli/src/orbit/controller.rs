@@ -261,6 +261,8 @@ pub struct ResolvedCore {
     pub envelope_digest: [u8; 32],
     /// Selected tensor-parallel deployment size, when known.
     pub tensor_parallel: Option<u32>,
+    /// Selected authenticated deployment ID, when known.
+    pub deployment_id: Option<String>,
     /// The primary file, then its companions.
     pub files: Vec<CoreEntry>,
     /// Each member's files and ranges, indexed by rank.
@@ -755,11 +757,6 @@ impl Controller {
         }
         let executable = read_executable(options.executable.as_deref())?;
         let repository = crate::hub::is_repository(Path::new(&core));
-        let resolved = if repository {
-            None
-        } else {
-            Some(self.resolve_core(&core, &mut options.run_args, verify_weights)?)
-        };
 
         // The banner circles while the nodes are read and the group placed; nothing else is
         // printed until it has completed a revolution.
@@ -811,16 +808,30 @@ impl Controller {
         if let Some(banner) = banner {
             banner.finish();
         }
-        let resolved = match resolved {
-            Some(resolved) => resolved,
-            None => self.resolve_repository(
+        let pool_ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &candidates,
+            gpus: &gpus,
+        };
+        let resolved = if repository {
+            self.resolve_repository(
                 &core,
                 &nodes,
                 &statuses,
                 &gpus,
+                &candidates,
                 &mut options.run_args,
                 verify_weights,
-            )?,
+            )?
+        } else {
+            self.resolve_core_with_pool(
+                &core,
+                &mut options.run_args,
+                verify_weights,
+                None,
+                Some(&pool_ctx),
+            )?
         };
         if repository {
             statuses = all(parallel(&nodes, |_, node| self.query_status(node, None)))?;
@@ -1081,7 +1092,7 @@ impl Controller {
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
     ) -> Result<ResolvedCore, Failure> {
-        self.resolve_core_from(reference, run_args, verify_weights, None)
+        self.resolve_core_with_pool(reference, run_args, verify_weights, None, None)
     }
 
     fn resolve_repository(
@@ -1090,6 +1101,7 @@ impl Controller {
         nodes: &[Node],
         statuses: &[NodeStatus],
         gpus: &[u32],
+        candidates: &[String],
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
     ) -> Result<ResolvedCore, Failure> {
@@ -1150,15 +1162,22 @@ impl Controller {
             .ok_or("DOWNLOAD reply lacks a path")?;
         let reference = format!("{}:{path}", node.name);
         let (id, _) = crate::hub::repository(source).map_err(|e| e.to_string())?;
-        self.resolve_core_from(&reference, run_args, verify_weights, Some(id))
+        let pool_ctx = PoolPlacementContext {
+            nodes,
+            statuses,
+            candidates,
+            gpus,
+        };
+        self.resolve_core_with_pool(&reference, run_args, verify_weights, Some(id), Some(&pool_ctx))
     }
 
-    fn resolve_core_from(
+    fn resolve_core_with_pool(
         &self,
         reference: &str,
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
         origin: Option<&str>,
+        pool: Option<&PoolPlacementContext<'_>>,
     ) -> Result<ResolvedCore, Failure> {
         // The controller computes every rank's ranges, so it verifies every rank's index.
         run_args.rank = None;
@@ -1168,7 +1187,9 @@ impl Controller {
                     format!("cannot access core {reference}: {e}; a node-held core is NODE:/ABSOLUTE/PATH with NODE an orbit node")
                 })?;
                 run_args.serving.verify_weights = verify_weights;
-                let (authorized, publisher) = verify(&primary, run_args, origin, false)?;
+                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let (authorized, publisher) =
+                    verify(&primary, run_args, origin, false, dep_id.as_deref())?;
                 describe(
                     &authorized,
                     &primary,
@@ -1189,7 +1210,9 @@ impl Controller {
                     .mirror_core(&node, &path, &mirror.0)
                     .map_err(|e| at(&node.name, e))?;
                 run_args.serving.verify_weights = false;
-                let (authorized, publisher) = verify(&primary, run_args, origin, true)?;
+                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let (authorized, publisher) =
+                    verify(&primary, run_args, origin, true, dep_id.as_deref())?;
                 describe(
                     &authorized,
                     &primary,
@@ -1396,6 +1419,7 @@ impl Controller {
                 },
                 envelope_digest: core.envelope_digest,
                 tensor_parallel: core.tensor_parallel,
+                deployment_id: core.deployment_id.clone(),
             },
             members: nodes
                 .iter()
@@ -2530,18 +2554,120 @@ pub fn parse_core_reference(text: &str, is_node: impl Fn(&str) -> bool) -> CoreR
     }
 }
 
+struct PoolPlacementContext<'a> {
+    nodes: &'a [Node],
+    statuses: &'a [NodeStatus],
+    candidates: &'a [String],
+    gpus: &'a [u32],
+}
+
+/// For multi-deployment payload cores with multiple deployments at the same tensor-parallel size,
+/// evaluate candidate deployments in pure structural residency order (`resident` before pooled
+/// offload) against the queried pool statuses and serving options.
+fn select_pool_deployment(
+    primary: &Path,
+    args: &crate::cli::Run,
+    pool: Option<&PoolPlacementContext<'_>>,
+) -> Result<Option<String>, Failure> {
+    if !matches!(
+        runtime_core::NativeResources::core_format(primary),
+        Ok(runtime_core::CoreFormat::Payload)
+    ) {
+        return Ok(None);
+    }
+    let profiles = crate::trust::publishers(
+        &args.publisher_keys,
+        true,
+        crate::environment::home_directory,
+    )
+    .map_err(|e| e.to_string())?;
+    let Ok(mut candidates) = runtime_core::VerifiedCore::deployment_capabilities(primary, &profiles, None)
+    else {
+        return Ok(None);
+    };
+    let requested_tp = args.hub.tensor_parallel.first().copied();
+    if let Some(tp) = requested_tp {
+        candidates.retain(|c| c.tensor_parallel == tp);
+    }
+    if candidates.len() <= 1 {
+        return Ok(None);
+    }
+    let options = args.load_options();
+    candidates.retain(|c| {
+        if let Some(active) = options.max_concurrency
+            && c.max_active < active as u64
+        {
+            return false;
+        }
+        if let Some(draft) = options.mtp_draft_tokens
+            && draft > 0
+            && !c.speculative_widths.contains(&(draft as u64))
+        {
+            return false;
+        }
+        if options.pool_vram_limit.is_some() && !c.has_device_pool {
+            return false;
+        }
+        if options.pool_ram_limit.is_some() && !c.has_async_transfers {
+            return false;
+        }
+        true
+    });
+    if candidates.is_empty() {
+        return Err("no deployment in core satisfies the requested serving capabilities".into());
+    }
+    candidates.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
+    let Some(pool) = pool else {
+        return Ok(Some(candidates[0].deployment_id.clone()));
+    };
+    let names: Vec<String> = pool.nodes.iter().map(|n| n.name.clone()).collect();
+    let constraints = plan::Constraints {
+        nodes: pool.candidates.to_vec(),
+        gpus: pool.gpus.to_vec(),
+    };
+    for cand in &candidates {
+        let rank_bytes: Vec<u64> = cand
+            .ranks
+            .iter()
+            .map(|r| {
+                let min_pool = runtime_core::DeploymentCapabilities::min_device_pool_bytes(r)
+                    .unwrap_or(0);
+                r.fixed_device_bytes.saturating_add(min_pool)
+            })
+            .collect();
+        let needs = plan::Needs {
+            revision: super::gpu::core_revision(
+                &cand.hardware_identity,
+                cand.architecture[0],
+                cand.architecture[1],
+            ),
+            multi_host: cand.cluster_world.is_some(),
+            rank_bytes,
+            reserve_bytes: cand.reserve_bytes,
+            complete_directory: String::new(),
+            rank_directories: vec![String::new(); cand.ranks.len()],
+            source_node: None,
+        };
+        if plan::plan(&needs, &names, pool.statuses, &constraints).is_ok() {
+            return Ok(Some(cand.deployment_id.clone()));
+        }
+    }
+    Ok(Some(candidates[0].deployment_id.clone()))
+}
+
 /// Verify a core and obtain publisher acceptance as `flare run` does.
 fn verify(
     primary: &Path,
     args: &crate::cli::Run,
     origin: Option<&str>,
     metadata_only: bool,
+    deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher), Failure> {
     let mut progress = StartupProgress::silent();
     let loaded = if metadata_only {
-        crate::trust::load_metadata(primary, args, &mut progress, origin)
+        crate::trust::load_metadata_deployment(primary, args, &mut progress, origin, deployment_id)
     } else {
-        crate::trust::load(primary, args, &mut progress, origin)
+        crate::trust::load_deployment(primary, args, &mut progress, origin, deployment_id)
     };
     loaded.map_err(|e| Failure::from(e.to_string()))
 }
@@ -2572,6 +2698,7 @@ fn describe(
     let identity = authorized.identity().map_err(|e| e.to_string())?;
     let envelope_digest = authorized.envelope_digest();
     let tensor_parallel = (identity.tensor_parallel > 0).then_some(identity.tensor_parallel);
+    let deployment_id = authorized.deployment_id().map(str::to_owned);
     let needs = CoreNeeds {
         revision: super::gpu::core_revision(
             &identity.hardware,
@@ -2648,6 +2775,7 @@ fn describe(
         export,
         envelope_digest,
         tensor_parallel,
+        deployment_id,
         files,
         ranks,
         needs,
@@ -3131,6 +3259,7 @@ mod tests {
             export: "export".into(),
             envelope_digest: [0u8; 32],
             tensor_parallel: None,
+            deployment_id: None,
             files: vec![CoreEntry {
                 name: "model.safetensors".into(),
                 size: bytes.len() as u64,

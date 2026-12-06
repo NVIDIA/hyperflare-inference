@@ -211,12 +211,13 @@ not substitutes for identifiers.
 | --- | --- |
 | `CoreBody` | Format version, core identity, publisher identity, shared frontend contract and payload descriptors, deployment IDs and commitments to their serialized bodies. |
 | `DeploymentBody` | Deployment ID, target architecture, TP topology, prepared contract and capacities, rank IDs and commitments to their serialized bodies. |
-| `RankBody` | Rank ID, context and address reservations, allocations, initializers, modules, functions, graph catalog, events, peer/transport bindings, referenced payload descriptors, optional prepared-weight catalog, and optional `external_extents` tables. |
+| `RankBody` | Rank ID, context and address reservations, allocations, initializers, strided initializers, modules, functions, graph catalog, events, peer/transport bindings, referenced payload descriptors, optional prepared-weight catalog, and optional `external_extents` tables. |
 | `PayloadDescriptor` | Content ID equal to SHA-256 of exact stored bytes and byte length. Conflicting lengths for one ID are rejected. |
 | `PayloadSlice` | Payload ID, byte offset within the payload tensor, and byte length. |
 | `PayloadUse` | One `PayloadSlice` and its use role: weights, tuned weights, initial state, kernels, graphs, or frontend. |
 | `Allocation` | Name, memory kind, recorded address, byte length, alignment, declared runtime sizing, and supported typed relocations. |
 | `Initializer` | Allocation name, destination offset, source `PayloadUse`. |
+| `StridedInitializer` | Fixed-stride record source (`PayloadUse` with `Weights` or `TunedWeights` role, `record_stride`, `record_count`) and per-record `StridedField` descriptors (`allocation`, `destination_offset`, `destination_stride`, `source_offset`, `nbytes`). Scatters contiguous per-record fields directly into fixed `Device` or `MappedHost` allocations at load without overlap with plain `Initializer`s or sibling strided fields, allowing a fixed-residency deployment to share 4 KiB-aligned payload slabs with an `ExternalExtentTable` deployment in one combined core. |
 | `ExecutableResource` | Preassigned resource ID, kind, stored compressed `PayloadSlice`, signed decoded length, 4 MiB chunk metadata, and compressed chunk commitments. |
 | `Module` / `Function` | Cubin resource reference; module reference, symbol, parameter layout and launch attributes. |
 | `Graph` | Graph name, instantiation flags, compressed graph resource reference, node and edge counts, function dependencies, and optional per-graph SM bounds (`min_compute_sms`, `max_cluster_size`, with `0` meaning unspecified). Graph bytes encode nodes, edges, parameters, and dependencies. The rank's `flare.runtime.Execution` record carries each graph's operation kind, capacities, and input bindings. |
@@ -550,7 +551,12 @@ primary in either canonical form.
 
 The Rust combiner (`combine` in `helios/src/core/conversion.rs`, invoked by
 `ignition combine`) consumes independently exported deployments and their prepared
-weight catalogs. It checks compatible model/checkpoint and hardware identities,
+weight catalogs. Multiple deployments may share a tensor-parallel size when they
+carry distinct `deployment_id` values (for example, a fixed-residency deployment
+and a runtime-sized `DEVICE_POOL` / `ExternalExtentTable` deployment sharing
+routed-expert slab payloads by SHA-256 content ID). Deployments are ordered
+canonically by `(tensor_parallel, has_external_extents, has_async_transfers,
+has_device_pool, source, deployment)`. It checks compatible model/checkpoint and hardware identities,
 matches semantic owners, intersects logical source regions, and proposes byte
 relations from the declared packing and padding. Each deployment records its own
 preparer source revision, and those revisions may differ; declared checkpoint,

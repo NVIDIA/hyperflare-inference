@@ -869,13 +869,16 @@ impl NativeModel {
             };
             model.check_memory_limit(&cores, options, &initial, embedding_host_bytes)?;
             let (mut gpu_bytes, mut host_bytes, mut payload_bytes) = (0u64, 0u64, 0u64);
-            for allocation in cores.iter().flat_map(|core| &core.allocations) {
-                match allocation.memory {
-                    Memory::Device => gpu_bytes += allocation.nbytes as u64,
-                    Memory::MappedHost => host_bytes += allocation.nbytes as u64,
-                    Memory::Peer => {}
+            for core in &cores {
+                for allocation in &core.allocations {
+                    match allocation.memory {
+                        Memory::Device => gpu_bytes += allocation.nbytes as u64,
+                        Memory::MappedHost => host_bytes += allocation.nbytes as u64,
+                        Memory::Peer => {}
+                    }
+                    payload_bytes += allocation.stored_bytes() as u64;
                 }
-                payload_bytes += allocation.stored_bytes() as u64;
+                payload_bytes = payload_bytes.saturating_add(core.strided_read_bytes());
             }
             let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
             // Reservations cover all ranks and must exist before parallel mapping.
@@ -1055,6 +1058,7 @@ impl NativeModel {
                 &files,
                 &cores,
                 &planned.async_transfer_host_caps,
+                options.pool_ram_limit.is_none(),
                 progress,
             )?;
         }
@@ -1068,6 +1072,7 @@ impl NativeModel {
         files: &F,
         cores: &[Core],
         planned_host_caps: &[u64],
+        allow_host_pool_stepdown: bool,
         progress: &StartupProgress,
     ) -> Result<()> {
         let total_channels: usize = cores
@@ -1079,16 +1084,55 @@ impl NativeModel {
             return Ok(());
         }
         let phase = progress.phase("Prepare async transfers", None);
+        let planned_host_total: u64 = cores
+            .iter()
+            .enumerate()
+            .map(|(idx, core)| {
+                let cap = planned_host_caps.get(idx).copied().unwrap_or(0);
+                let mut rem = cap;
+                let mut rank_host = 0u64;
+                if let Some(exec) = core.execution.as_ref() {
+                    for ch in &exec.async_transfers {
+                        let bytes = crate::async_transfer::resolve_pool_bytes(
+                            rem,
+                            None,
+                            ch.max_host_pool_bytes,
+                            2 << 20,
+                        );
+                        rem = rem.saturating_sub(bytes);
+                        rank_host = rank_host.saturating_add(bytes);
+                    }
+                }
+                rank_host
+            })
+            .sum();
+        if planned_host_total > 0 {
+            phase.detail(format!(
+                "pinning {:.1} GiB host pool",
+                planned_host_total as f64 / (1u64 << 30) as f64
+            ));
+        } else {
+            phase.detail("mapping extent table");
+        }
         let cluster_rank = self.cluster.as_ref().map(|cluster| cluster.rank);
+        let mut total_extent_bytes = 0u64;
         for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter()).enumerate() {
             let planned_cap = planned_host_caps.get(idx).copied().unwrap_or(0);
             let global_rank = cluster_rank.unwrap_or(idx);
-            unsafe {
-                rank.prepare_async_transfers(files, core, planned_cap, global_rank)?;
-            }
+            let rank_extents = unsafe {
+                rank.prepare_async_transfers(
+                    files,
+                    core,
+                    planned_cap,
+                    allow_host_pool_stepdown,
+                    global_rank,
+                )?
+            };
+            total_extent_bytes = total_extent_bytes.saturating_add(rank_extents);
         }
         // Start all rank workers concurrently so per-rank fixed I/O buffer registration runs in
         // parallel while guaranteeing every worker reaches `Running` before tuning graphs launch.
+        phase.detail("starting transfer workers");
         let handles = self.async_transfer_handles();
         let mut first_err: Option<crate::Error> = None;
         std::thread::scope(|scope| {
@@ -1123,11 +1167,23 @@ impl NativeModel {
             .fold((0u64, 0u64), |(dev, host), s| {
                 (dev + s.device_pool_bytes, host + s.host_pool_bytes)
             });
+        let tier = if total_extent_bytes == 0 || dev_total_mapped >= total_extent_bytes {
+            "VRAM pool resident"
+        } else if host_total_mapped >= total_extent_bytes
+            || dev_total_mapped.saturating_add(host_total_mapped) >= total_extent_bytes
+        {
+            "RAM offload"
+        } else if host_total_mapped > 0 {
+            "RAM + disk offload"
+        } else {
+            "disk offload"
+        };
         phase.finish(format!(
-            "{total_channels} channel{} · {:.2} GiB VRAM pool · {:.2} GiB RAM pool",
+            "{total_channels} channel{} · {:.2} GiB VRAM pool · {:.2} GiB RAM pool · {:.2} GiB extents ({tier})",
             if total_channels == 1 { "" } else { "s" },
             dev_total_mapped as f64 / (1u64 << 30) as f64,
             host_total_mapped as f64 / (1u64 << 30) as f64,
+            total_extent_bytes as f64 / (1u64 << 30) as f64,
         ));
         Ok(())
     }
@@ -1538,6 +1594,7 @@ mod tests {
                                     sizing: (owned && dynamic).then_some(wire::Sizing {
                                         capacity: 1,
                                         unit_bytes: 2 << 20,
+                                        minimum: 0,
                                         maximum: 4,
                                     }),
                                     ..Default::default()
@@ -1631,6 +1688,7 @@ mod tests {
                 sizing: dynamic.then_some(wire::Sizing {
                     capacity: 1,
                     unit_bytes: 2 << 20,
+                    minimum: 0,
                     maximum: 4,
                 }),
                 ..Default::default()
@@ -2144,6 +2202,7 @@ mod identity_tests {
                 ..Default::default()
             }),
             context: super::super::format::Context::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
         };
         let plain_core = || Core {

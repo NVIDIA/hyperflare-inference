@@ -72,6 +72,7 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
         },
     )
     .unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
     super::tests::permissive_checkpoint_costs(&mut s, 4, None);
     if mtp {
         s.enable_speculation(&[1, 2, 4, 8]).unwrap();
@@ -178,6 +179,7 @@ fn measured_work_can_fund_more_than_eight_checkpoint_cuts() {
     let mut s = RequestScheduler::new([9; 32], SchedulerLimits {
         max_active: 32, request_slots: 32, ..template.limits
     }, template.capabilities.clone()).unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
     linear_checkpoint_costs(&mut s, 0.05);
     let mut request = spec(None, 2048, 3);
     request.message_boundaries = (128..2048).step_by(128).collect();

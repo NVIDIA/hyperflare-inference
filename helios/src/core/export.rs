@@ -693,16 +693,18 @@ fn publish_inner(
         public_key: request.public_key,
         development: core.publisher.as_ref().is_some_and(|p| p.development),
     };
-    let verified = crate::core::protection::verify_with_bodies(
-        &signed.manifest,
-        signed.body_store(),
-        std::slice::from_ref(&publisher),
-        crate::core::protection::Selection::Deployment {
-            deployment: 0,
-            rank: None,
-        },
-    )?;
-    verified.authorize(&request.accepted)?;
+    for deployment in 0..request.deployments.len() {
+        let verified = crate::core::protection::verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            std::slice::from_ref(&publisher),
+            crate::core::protection::Selection::Deployment {
+                deployment,
+                rank: None,
+            },
+        )?;
+        verified.authorize(&request.accepted)?;
+    }
     let set = wire::LocationSet {
         version: schema::FORMAT_VERSION,
         locations,
@@ -2846,6 +2848,7 @@ mod tests {
                     }),
                 },
             ],
+            strided_initializers: vec![],
             payloads: vec![],
             resources: vec![],
             modules: vec![wire::Module {

@@ -313,6 +313,10 @@ pub struct Inspect {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub tensor_parallel: Option<u32>,
 
+    /// Select a specific deployment ID from a multi-deployment payload core.
+    #[arg(long, value_name = "ID")]
+    pub deployment: Option<String>,
+
     /// Additional publisher verification profiles (JSON).
     /// Development cores default to ~/.config/flare/development-publisher.json.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
@@ -967,7 +971,7 @@ pub struct ServingOptions {
         value_name = "LIMIT",
         help_heading = "Serving options"
     )]
-    pub pool_vram_memory: Option<PoolMemoryLimit>,
+    pub pool_vram: Option<PoolMemoryLimit>,
 
     /// Per-host pinned RAM pool budget for async extent transfers: size (32G), zero (0),
     /// free reserve (-16G), or fraction of system RAM (0.5).
@@ -977,7 +981,7 @@ pub struct ServingOptions {
         value_name = "LIMIT",
         help_heading = "Serving options"
     )]
-    pub pool_ram_memory: Option<PoolMemoryLimit>,
+    pub pool_ram: Option<PoolMemoryLimit>,
 
     /// Route RoCE rails and fabric transfers only over subnets every rank holds, as on a switch
     /// alone, leaving direct cables between ranks unused.
@@ -1187,11 +1191,11 @@ impl ServingOptions {
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
-        if let Some(limit) = self.pool_vram_memory {
-            options.push(format!("--pool-vram-memory={limit}"));
+        if let Some(limit) = self.pool_vram {
+            options.push(format!("--pool-vram={limit}"));
         }
-        if let Some(limit) = self.pool_ram_memory {
-            options.push(format!("--pool-ram-memory={limit}"));
+        if let Some(limit) = self.pool_ram {
+            options.push(format!("--pool-ram={limit}"));
         }
         match shape {
             Shape::Mesh => {}
@@ -1310,8 +1314,8 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             memory_limit: self.memory_limit,
-            pool_vram_limit: self.pool_vram_memory,
-            pool_ram_limit: self.pool_ram_memory,
+            pool_vram_limit: self.pool_vram,
+            pool_ram_limit: self.pool_ram,
             embedding_table_storage: self.embedding_table_storage,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
@@ -2505,9 +2509,9 @@ mod tests {
                 "flare",
                 "run",
                 "model.safetensors",
-                "--pool-vram-memory",
+                "--pool-vram",
                 vram,
-                "--pool-ram-memory",
+                "--pool-ram",
                 ram,
             ]);
             assert_eq!(
@@ -2531,7 +2535,7 @@ mod tests {
                     "flare",
                     "run",
                     "model.safetensors",
-                    "--pool-vram-memory",
+                    "--pool-vram",
                     bad
                 ])
                 .is_err()
@@ -2541,7 +2545,7 @@ mod tests {
                     "flare",
                     "run",
                     "model.safetensors",
-                    "--pool-ram-memory",
+                    "--pool-ram",
                     bad
                 ])
                 .is_err()

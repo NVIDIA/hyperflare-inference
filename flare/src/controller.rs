@@ -1321,6 +1321,8 @@ impl Worker {
                                             trust_store: job.settings.trust_store.clone(),
                                             tensor_parallel: Some(1),
                                             rank: None,
+                                            deployment_id: None,
+                                            capability_selection: None,
                                         })
                                         .map_err(|error| error.to_string())?;
                                     let (reply, response) = mpsc::sync_channel(1);
@@ -1811,6 +1813,13 @@ fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetada
             .collect();
         let selected = match single_gpu.as_slice() {
             [deployment] => Some(*deployment),
+            [first, rest @ ..]
+                if rest
+                    .iter()
+                    .all(|d| d["max_sequence_tokens"] == first["max_sequence_tokens"]) =>
+            {
+                Some(*first)
+            }
             [] if ready.len() == 1 => ready.first().copied(),
             _ => None,
         };
@@ -2737,16 +2746,40 @@ impl Worker {
         self.state(SessionState::Loading, "Authenticate model metadata");
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
+        let base_options = TrustOptions {
+            publisher_keys: self.settings.publisher_keys.clone(),
+            profiles: self.persistent.publisher_profiles.clone(),
+            hub: self.settings.hub.clone(),
+            trust_store: self.settings.trust_store.clone(),
+            tensor_parallel: Some(1),
+            rank: None,
+            deployment_id: None,
+            capability_selection: None,
+        };
+        let model_names = store
+            .resolve(&source)
+            .ok()
+            .and_then(|resolved| crate::trust::catalog_model_names(&resolved.path, &base_options).ok())
+            .unwrap_or_default();
+        let name_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let load_options = self
+            .settings
+            .load_options(&name_refs)
+            .unwrap_or_default();
+        let capability_selection = Some(flare_helios::runtime_core::CapabilitySelection {
+            devices: flare_helios::runtime_core::NativeResources::visible_device_capabilities(
+                &[0],
+            )
+            .unwrap_or_default(),
+            host_ram: None,
+            options: load_options,
+        });
         let review = store
             .review_trust(
                 &source,
                 &TrustOptions {
-                    publisher_keys: self.settings.publisher_keys.clone(),
-                    profiles: self.persistent.publisher_profiles.clone(),
-                    hub: self.settings.hub.clone(),
-                    trust_store: self.settings.trust_store.clone(),
-                    tensor_parallel: Some(1),
-                    rank: None,
+                    capability_selection,
+                    ..base_options
                 },
             )
             .map_err(|e| e.to_string())?;

@@ -15,8 +15,8 @@ use std::{
 pub struct RuntimeSettings {
     pub gpu: i32,
     pub memory_limit: String,
-    pub pool_vram_memory: String,
-    pub pool_ram_memory: String,
+    pub pool_vram: String,
+    pub pool_ram: String,
     pub kv_cache_limit: String,
     pub host: String,
     pub port: u16,
@@ -38,8 +38,8 @@ impl Default for RuntimeSettings {
         Self {
             gpu: 0,
             memory_limit: String::new(),
-            pool_vram_memory: String::new(),
-            pool_ram_memory: String::new(),
+            pool_vram: String::new(),
+            pool_ram: String::new(),
             kv_cache_limit: "context".into(),
             host: "127.0.0.1".into(),
             port: 8000,
@@ -88,8 +88,8 @@ impl RuntimeSettings {
         self.bind()?;
         for (name, value) in [
             ("memory limit", &self.memory_limit),
-            ("VRAM pool memory", &self.pool_vram_memory),
-            ("RAM pool memory", &self.pool_ram_memory),
+            ("VRAM pool", &self.pool_vram),
+            ("RAM pool", &self.pool_ram),
             ("KV limit", &self.kv_cache_limit),
             ("prefix memory", &self.prefix_cache_memory),
             ("prefix disk limit", &self.prefix_cache_disk_limit),
@@ -111,11 +111,11 @@ impl RuntimeSettings {
         if !self.memory_limit.trim().is_empty() {
             base.memory_limit = Some(self.memory_limit.parse::<MemoryLimit>()?);
         }
-        if !self.pool_vram_memory.trim().is_empty() {
-            base.pool_vram_limit = Some(self.pool_vram_memory.parse::<PoolMemoryLimit>()?);
+        if !self.pool_vram.trim().is_empty() {
+            base.pool_vram_limit = Some(self.pool_vram.parse::<PoolMemoryLimit>()?);
         }
-        if !self.pool_ram_memory.trim().is_empty() {
-            base.pool_ram_limit = Some(self.pool_ram_memory.parse::<PoolMemoryLimit>()?);
+        if !self.pool_ram.trim().is_empty() {
+            base.pool_ram_limit = Some(self.pool_ram.parse::<PoolMemoryLimit>()?);
         }
         base.kv_cache_limit = self.kv_cache_limit.trim().parse::<KvCacheLimit>()?;
         if let Some(n) = self.max_concurrency {

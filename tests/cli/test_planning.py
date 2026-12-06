@@ -311,13 +311,13 @@ def test_weight_adjustment_hook_sizes_gpus_and_records_manifest(monkeypatch):
         ),
     )
     pair_gpus = (_gpu(0), _gpu(1))
-    draft_only = replace(DRAFTING, mtp_only=True)
+    with_no_mtp = replace(DRAFTING, mtp_only=False)
 
     for (prompt_lp, spec), expected_layers in (
-        ((False, DRAFTING), 17),
-        ((False, draft_only), 19),
-        ((True, DRAFTING), 37),
-        ((True, draft_only), 35),
+        ((False, with_no_mtp), 17),
+        ((False, DRAFTING), 19),
+        ((True, with_no_mtp), 37),
+        ((True, DRAFTING), 35),
     ):
         base_params = replace(
             supported.parameters,

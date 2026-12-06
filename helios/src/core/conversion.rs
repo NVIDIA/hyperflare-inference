@@ -3038,7 +3038,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
     }
     let result = (|| {
         let mut deployment_ids = BTreeSet::new();
-        let mut entries: Vec<(usize, usize, u32)> = Vec::new();
+        let mut entries: Vec<(usize, usize, u32, bool, bool, bool)> = Vec::new();
         for (source_index, source) in sources.iter().enumerate() {
             for (deployment_index, deployment) in source.deployments.iter().enumerate() {
                 if !deployment_ids.insert(deployment.body.deployment_id.clone()) {
@@ -3049,11 +3049,40 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                 } else {
                     deployment.body.tensor_parallel
                 };
-                entries.push((source_index, deployment_index, tp));
+                let has_device_pool = deployment.ranks.iter().any(|r| {
+                    r.allocations.iter().any(|a| {
+                        a.sizing
+                            .as_ref()
+                            .is_some_and(|s| s.capacity == runtime::Capacity::DevicePool as i32)
+                    })
+                });
+                let has_async_transfers = deployment.ranks.iter().any(|r| {
+                    r.execution
+                        .as_ref()
+                        .is_some_and(|e| !e.async_transfers.is_empty())
+                });
+                let has_external_extents = deployment.ranks.iter().any(|r| {
+                    !r.external_extents.is_empty()
+                        || r.execution.as_ref().is_some_and(|e| {
+                            e.async_transfers.iter().any(|c| !c.extents.is_empty())
+                        })
+                });
+                entries.push((
+                    source_index,
+                    deployment_index,
+                    tp,
+                    has_external_extents,
+                    has_async_transfers,
+                    has_device_pool,
+                ));
             }
         }
-        entries.sort_by_key(|(source, deployment, tp)| (*tp, *source, *deployment));
-        let (canonical_source_index, canonical_deployment_index, canonical_tp) = entries[0];
+        entries.sort_by_key(
+            |(source, deployment, tp, has_extents, has_async, has_pool)| {
+                (*tp, *has_extents, *has_async, *has_pool, *source, *deployment)
+            },
+        );
+        let (canonical_source_index, canonical_deployment_index, canonical_tp, _, _, _) = entries[0];
         if canonical_tp == 0 {
             return Err(invalid("source deployment has no tensor-parallel size"));
         }
@@ -3115,7 +3144,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                 }
             }
         }
-        for (source_index, deployment_index, _) in entries {
+        for (source_index, deployment_index, _, _, _, _) in entries {
             let source = &sources[source_index];
             let deployment = &source.deployments[deployment_index];
             let canonical_ref = if (source_index, deployment_index) == canonical_entry {
@@ -3675,6 +3704,7 @@ fn publish_rank(
     let mut roles: BTreeMap<Vec<u8>, i32> = BTreeMap::new();
     body.visit_payload_uses(|use_| match use_ {
         schema::RankPayloadUse::Initializer(_, Some(use_))
+        | schema::RankPayloadUse::StridedInitializer(_, Some(use_))
         | schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
         | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
         | schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
@@ -3683,6 +3713,7 @@ fn publish_rank(
             }
         }
         schema::RankPayloadUse::Initializer(_, None)
+        | schema::RankPayloadUse::StridedInitializer(_, None)
         | schema::RankPayloadUse::ModuleGlobal(_, None)
         | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
         | schema::RankPayloadUse::ExecutableResource(..) => {}
@@ -9931,6 +9962,298 @@ mod tests {
             let mut got_seg = vec![0u8; seg_bytes.len()];
             files.get(seg_id.as_bytes()).unwrap().read_at(0, &mut got_seg).unwrap();
             assert_eq!(got_seg, seg_bytes);
+        }
+    }
+
+    #[test]
+    fn pack_unpack_and_combine_deduplicate_strided_initializers_with_external_extents() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+
+        let scratch = Scratch::new("strided-combine");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        // Shared 4 KiB-aligned slab payload: 4 records * 4096 B (each: 2048 B w1, 1024 B w2, 1024 B tail pad).
+        let shared_slab: Vec<u8> = (0..(4 * 4096)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let slab_id = PayloadId::of(&shared_slab);
+        let small_weights: Vec<u8> = (0..64).map(|i| (i as u8).wrapping_mul(3)).collect();
+        let small_id = PayloadId::of(&small_weights);
+        let mut dir_bytes = Vec::with_capacity(24);
+        dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+        dir_bytes.extend_from_slice(&0u64.to_le_bytes());
+        dir_bytes.extend_from_slice(&(shared_slab.len() as u64).to_le_bytes());
+        let dir_id = PayloadId::of(&dir_bytes);
+
+        let write_blob = |name: &str, data: &[u8]| -> PathBuf {
+            let p = scratch.join(name);
+            fs::write(&p, data).unwrap();
+            p
+        };
+
+        let publish_one = |name: &str, dep_id: &str, seed: u8, pooled: bool| -> PathBuf {
+            let cubin_path = write_blob(&format!("{name}.cubin"), b"CUBIN");
+            let graph_path = write_blob(&format!("{name}.graph"), b"GRAPH");
+            let small_path = write_blob(&format!("{name}.small"), &small_weights);
+            let slab_path = write_blob(&format!("{name}.slab"), &shared_slab);
+            let mut payloads = vec![
+                PublishPayload {
+                    role: wire::PayloadRole::Weights,
+                    relative: "weights/small.safetensors".into(),
+                    source: crate::core::export::pin_file(&small_path, small_weights.len() as u64)
+                        .unwrap(),
+                    id: small_id,
+                    tensor: None,
+                },
+                PublishPayload {
+                    role: wire::PayloadRole::Weights,
+                    relative: "weights/extents-000.safetensors".into(),
+                    source: crate::core::export::pin_file(&slab_path, shared_slab.len() as u64)
+                        .unwrap(),
+                    id: slab_id,
+                    tensor: None,
+                },
+            ];
+            let mut allocations = vec![wire::Allocation {
+                name: "small".into(),
+                nbytes: 64,
+                alignment: 256,
+                address: Some(0x1000),
+                memory: runtime::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+            }];
+            let mut strided_initializers = Vec::new();
+            let mut external_extents = Vec::new();
+            if pooled {
+                let dir_path = write_blob(&format!("{name}.dir"), &dir_bytes);
+                payloads.push(PublishPayload {
+                    role: wire::PayloadRole::Weights,
+                    relative: format!("deployments/{dep_id}/rank-0/extents-dir.safetensors"),
+                    source: crate::core::export::pin_file(&dir_path, dir_bytes.len() as u64)
+                        .unwrap(),
+                    id: dir_id,
+                    tensor: None,
+                });
+                external_extents.push(wire::ExternalExtentTable {
+                    channel: "experts".into(),
+                    directory: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: dir_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: dir_bytes.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                    segments: vec![wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: slab_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: shared_slab.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }],
+                });
+            } else {
+                allocations.push(wire::Allocation {
+                    name: "w1".into(),
+                    nbytes: 4 * 2048,
+                    alignment: 256,
+                    address: Some(0x10_0000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                });
+                allocations.push(wire::Allocation {
+                    name: "w2".into(),
+                    nbytes: 4 * 1024,
+                    alignment: 256,
+                    address: Some(0x20_0000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                });
+                strided_initializers.push(wire::StridedInitializer {
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: slab_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: shared_slab.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                    record_stride: 4096,
+                    record_count: 4,
+                    fields: vec![
+                        wire::StridedField {
+                            allocation: "w1".into(),
+                            destination_offset: 0,
+                            destination_stride: 2048,
+                            source_offset: 0,
+                            nbytes: 2048,
+                        },
+                        wire::StridedField {
+                            allocation: "w2".into(),
+                            destination_offset: 0,
+                            destination_stride: 1024,
+                            source_offset: 2048,
+                            nbytes: 1024,
+                        },
+                    ],
+                });
+            }
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: dep_id.into(),
+                context: Some(runtime::Context::default()),
+                allocations,
+                initializers: vec![wire::Initializer {
+                    allocation: "small".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: small_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: small_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                strided_initializers,
+                modules: vec![wire::Module {
+                    name: "kernel".into(),
+                    cubin: 0,
+                    globals: vec![],
+                }],
+                functions: vec![wire::Function {
+                    module: "kernel".into(),
+                    symbol: "decode".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 1,
+                    node_count: 1,
+                    functions: vec![0],
+                    ..Default::default()
+                }],
+                external_extents,
+                ..Default::default()
+            };
+            let out_dir = scratch.join(&format!("{name}-core"));
+            fs::create_dir_all(&out_dir).unwrap();
+            let request = PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "example/unified-model".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(runtime::FrontendSettings::default()),
+                    sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://huggingface.co/example/unified-model".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: dep_id.into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(runtime::ServingContract::default()),
+                        ..Default::default()
+                    },
+                    ranks: vec![PublishRank {
+                        body: rank,
+                        payloads,
+                        resources: vec![
+                            PublishResource {
+                                kind: wire::ExecutableKind::Cubin,
+                                path: cubin_path,
+                                nbytes: 5,
+                            },
+                            PublishResource {
+                                kind: wire::ExecutableKind::Graph,
+                                path: graph_path,
+                                nbytes: 5,
+                            },
+                        ],
+                    }],
+                    payloads: vec![],
+                }],
+                core_id: [seed; 32],
+                public_key,
+                accepted: "example".into(),
+                no_weights: false,
+            };
+            crate::core::export::publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+            out_dir
+        };
+
+        let resident = publish_one("resident", "sm120-tp1-fixed", 31, false);
+        let pooled = publish_one("pooled", "sm120-tp1-pooled", 32, true);
+
+        // Combine resident (StridedInitializer) and pooled (ExternalExtentTable) into one core.
+        let combined = scratch.join("combined");
+        combine(&CombineRequest {
+            sources: &[resident.clone(), pooled.clone()],
+            output: &combined,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+
+        // Pack and unpack the combined core to verify strided_initializers survive keyless conversion.
+        let packed = scratch.join("combined.safetensors");
+        pack(&combined, &packed).unwrap();
+        let unpacked = scratch.join("unpacked");
+        unpack(&packed, &unpacked).unwrap();
+
+        let metadata = Metadata::open(&unpacked).unwrap();
+        // The shared slab payload must appear exactly once in LocationSet (zero duplication).
+        let slab_locations: Vec<_> = metadata
+            .locations
+            .locations
+            .iter()
+            .filter(|loc| loc.payload_id == slab_id.as_bytes())
+            .collect();
+        assert_eq!(slab_locations.len(), 1);
+
+        for deployment in 0..2 {
+            let verified = protect::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&publisher),
+                protect::Selection::Deployment {
+                    deployment,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let required = reader::required_payloads(&verified).unwrap();
+            assert!(required.contains(slab_id.as_bytes().as_slice()));
+            let files = metadata
+                .payloads(verified.catalog(), required.iter().map(Vec::as_slice))
+                .unwrap();
+            files.verify().unwrap();
+            let mut got = vec![0u8; shared_slab.len()];
+            files.get(slab_id.as_bytes()).unwrap().read_at(0, &mut got).unwrap();
+            assert_eq!(got, shared_slab);
         }
     }
 }

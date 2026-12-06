@@ -993,7 +993,8 @@ fn receive_rank(
                 }
             }
             super::RankSourcePath::ExternalExtentDirectory { path, .. }
-            | super::RankSourcePath::ExternalExtentSegment { path, .. } => {
+            | super::RankSourcePath::ExternalExtentSegment { path, .. }
+            | super::RankSourcePath::StridedInitializer { path, .. } => {
                 if manifest.files[path].size == 0 {
                     return Err(invalid("rank export external extent source file is empty"));
                 }
@@ -1365,6 +1366,8 @@ mod tests {
             staging: None,
             weight_payload: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         }
     }
     fn roundtrip(
@@ -2243,6 +2246,8 @@ mod tests {
                 engram: None,
             }),
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
             payload_leases: Default::default(),
         };
 
@@ -2318,5 +2323,48 @@ mod tests {
         assert_eq!(reloaded.external_extents.len(), 1);
         assert_eq!(reloaded.external_extents[0].directory, transferred.directory);
         assert_eq!(reloaded.external_extents[0].segments, transferred.segments);
+    }
+
+    #[test]
+    fn rank_export_transfers_and_rewrites_strided_initializers() {
+        let directory = Directory::new();
+        let sender_dir = directory.0.join("sender");
+        fs::create_dir_all(&sender_dir).unwrap();
+        let payload_path = sender_dir.join("rank.payload");
+        let seg_path = sender_dir.join("seg_000.bin");
+        let payload_bytes = b"rank-local-payload".to_vec();
+        let seg_bytes = vec![0x5Au8; 4096];
+        fs::write(&payload_path, &payload_bytes).unwrap();
+        fs::write(&seg_path, &seg_bytes).unwrap();
+
+        let mut source = output(payload_path.clone(), payload_bytes.len() as u64);
+        source.deployment_id = Some("gb202-tp2-fixed".into());
+        source.strided_initializers = vec![super::super::ResolvedStridedInitializer {
+            source_path: seg_path.clone(),
+            source_offset: 0,
+            record_stride: 1024,
+            record_count: 4,
+            fields: vec![super::super::ResolvedStridedField {
+                allocation: "weights".into(),
+                destination_offset: 0,
+                destination_stride: 256,
+                source_offset: 0,
+                nbytes: 256,
+            }],
+            payload_name: Some("extents-tiered_moe-seg-0".into()),
+        }];
+
+        let received = roundtrip(&directory, "rank0.sources", &source, false).unwrap();
+        assert_eq!(received.output.deployment_id.as_deref(), Some("gb202-tp2-fixed"));
+        assert_eq!(received.output.strided_initializers.len(), 1);
+        let transferred = &received.output.strided_initializers[0];
+        assert_ne!(transferred.source_path, seg_path);
+        fs::remove_dir_all(&sender_dir).unwrap();
+        assert_eq!(fs::read(&transferred.source_path).unwrap(), seg_bytes);
+
+        let reloaded = super::super::core::read_sources(&directory.0.join("rank0.sources")).unwrap();
+        assert_eq!(reloaded.deployment_id.as_deref(), Some("gb202-tp2-fixed"));
+        assert_eq!(reloaded.strided_initializers.len(), 1);
+        assert_eq!(reloaded.strided_initializers[0].source_path, transferred.source_path);
     }
 }

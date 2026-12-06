@@ -78,8 +78,8 @@ impl Configuration {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
                         .map(MemoryLimit::Reserve);
                 }
-                if serving.pool_vram_memory.is_none() {
-                    serving.pool_vram_memory = nonempty(self.memory.pool_vram.as_deref())
+                if serving.pool_vram.is_none() {
+                    serving.pool_vram = nonempty(self.memory.pool_vram.as_deref())
                         .map(|value| {
                             value
                                 .parse::<PoolMemoryLimit>()
@@ -87,8 +87,8 @@ impl Configuration {
                         })
                         .transpose()?;
                 }
-                if serving.pool_ram_memory.is_none() {
-                    serving.pool_ram_memory = nonempty(self.memory.pool_ram.as_deref())
+                if serving.pool_ram.is_none() {
+                    serving.pool_ram = nonempty(self.memory.pool_ram.as_deref())
                         .map(|value| {
                             value
                                 .parse::<PoolMemoryLimit>()
@@ -915,17 +915,17 @@ namespace = "publisher"
     fn pool_memory_configuration_and_flag_precedence() {
         let args = ["flare", "run", "model.safetensors"];
         let (_, empty) = configured("", &args, &[]);
-        assert_eq!(empty.pool_vram_memory, None);
-        assert_eq!(empty.pool_ram_memory, None);
+        assert_eq!(empty.pool_vram, None);
+        assert_eq!(empty.pool_ram, None);
 
         let text = "[memory]\npool_vram = '12G'\npool_ram = '-16G'\n";
         let (_, from_cfg) = configured(text, &args, &[]);
         assert_eq!(
-            from_cfg.pool_vram_memory,
+            from_cfg.pool_vram,
             Some("12G".parse::<PoolMemoryLimit>().unwrap())
         );
         assert_eq!(
-            from_cfg.pool_ram_memory,
+            from_cfg.pool_ram,
             Some("-16G".parse::<PoolMemoryLimit>().unwrap())
         );
 
@@ -935,25 +935,25 @@ namespace = "publisher"
                 "flare",
                 "run",
                 "model.safetensors",
-                "--pool-vram-memory",
+                "--pool-vram",
                 "0",
-                "--pool-ram-memory",
+                "--pool-ram",
                 "0.5",
             ],
             &[],
         );
         assert_eq!(
-            overridden.pool_vram_memory,
+            overridden.pool_vram,
             Some("0".parse::<PoolMemoryLimit>().unwrap())
         );
         assert_eq!(
-            overridden.pool_ram_memory,
+            overridden.pool_ram,
             Some("0.5".parse::<PoolMemoryLimit>().unwrap())
         );
 
         let (_, blank) = configured("[memory]\npool_vram = ''\npool_ram = '  '\n", &args, &[]);
-        assert_eq!(blank.pool_vram_memory, None);
-        assert_eq!(blank.pool_ram_memory, None);
+        assert_eq!(blank.pool_vram, None);
+        assert_eq!(blank.pool_ram, None);
 
         for invalid in ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "2P"] {
             assert!(

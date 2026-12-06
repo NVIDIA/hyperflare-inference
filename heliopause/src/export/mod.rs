@@ -165,6 +165,52 @@ pub(crate) struct ExternalExtentInput {
     pub segments: Vec<PathBuf>,
 }
 
+/// One destination tensor slice scattered from each fixed-stride record of a shared slab payload.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StridedFieldInput {
+    pub address: u64,
+    pub destination_stride: u64,
+    pub source_offset: u64,
+    pub nbytes: u64,
+}
+
+/// Request-side declaration for one `RankBody.strided_initializers` entry, referencing a shared
+/// file-backed payload and device/host addresses resolved against captured allocations.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct StridedInitializerInput {
+    pub source_path: PathBuf,
+    #[serde(default)]
+    pub source_offset: u64,
+    pub record_stride: u64,
+    pub record_count: u64,
+    pub fields: Vec<StridedFieldInput>,
+    #[serde(default)]
+    pub payload_name: Option<String>,
+}
+
+/// Capture-resolved destination field naming its owning allocation and byte offset.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ResolvedStridedField {
+    pub allocation: String,
+    pub destination_offset: u64,
+    pub destination_stride: u64,
+    pub source_offset: u64,
+    pub nbytes: u64,
+}
+
+/// Capture-resolved strided initializer carried on [`RankOutput`] through transfer and publication.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ResolvedStridedInitializer {
+    pub source_path: PathBuf,
+    #[serde(default)]
+    pub source_offset: u64,
+    pub record_stride: u64,
+    pub record_count: u64,
+    pub fields: Vec<ResolvedStridedField>,
+    #[serde(default)]
+    pub payload_name: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct CaptureRequest {
     pub path: PathBuf,
@@ -215,6 +261,10 @@ pub(crate) struct CaptureRequest {
     pub execution: Option<serde_json::Value>,
     #[serde(default)]
     pub external_extents: Vec<ExternalExtentInput>,
+    #[serde(default)]
+    pub strided_initializers: Vec<StridedInitializerInput>,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     pub server: Option<serde_json::Value>,
     #[serde(default)]
     pub transports: Vec<serde_json::Value>,
@@ -387,6 +437,12 @@ pub(crate) struct RankOutput {
     /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
     #[serde(default)]
     pub external_extents: Vec<ExternalExtentInput>,
+    /// File-backed strided scatter initializers emitted into `RankBody.strided_initializers`.
+    #[serde(default)]
+    pub strided_initializers: Vec<ResolvedStridedInitializer>,
+    /// Optional explicit deployment ID override for multi-deployment exports.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     /// Live object leases; serialized rank sources carry none.
     #[serde(skip)]
     pub payload_leases: PayloadLeases,
@@ -409,6 +465,10 @@ pub(crate) enum RankSourcePath<'a> {
         segment_index: usize,
         path: &'a PathBuf,
     },
+    StridedInitializer {
+        index: usize,
+        path: &'a PathBuf,
+    },
 }
 
 impl<'a> RankSourcePath<'a> {
@@ -416,7 +476,8 @@ impl<'a> RankSourcePath<'a> {
         match self {
             Self::PayloadPart { path, .. }
             | Self::ExternalExtentDirectory { path, .. }
-            | Self::ExternalExtentSegment { path, .. } => path,
+            | Self::ExternalExtentSegment { path, .. }
+            | Self::StridedInitializer { path, .. } => path,
         }
     }
 }
@@ -449,6 +510,8 @@ impl RankOutput {
             weight_payload: _,
             hardware: _,
             external_extents,
+            strided_initializers,
+            deployment_id: _,
             payload_leases: _,
         } = self;
 
@@ -486,6 +549,20 @@ impl RankOutput {
                 })?;
             }
         }
+        for (index, init) in strided_initializers.iter().enumerate() {
+            let ResolvedStridedInitializer {
+                source_path,
+                source_offset: _,
+                record_stride: _,
+                record_count: _,
+                fields: _,
+                payload_name: _,
+            } = init;
+            visit(RankSourcePath::StridedInitializer {
+                index,
+                path: source_path,
+            })?;
+        }
         Ok(())
     }
 
@@ -501,6 +578,8 @@ impl RankOutput {
             weight_payload: _,
             hardware: _,
             external_extents,
+            strided_initializers,
+            deployment_id: _,
             payload_leases: _,
         } = self;
 
@@ -526,6 +605,17 @@ impl RankOutput {
             for path in segments {
                 visit(path);
             }
+        }
+        for init in strided_initializers {
+            let ResolvedStridedInitializer {
+                source_path,
+                source_offset: _,
+                record_stride: _,
+                record_count: _,
+                fields: _,
+                payload_name: _,
+            } = init;
+            visit(source_path);
         }
     }
 }

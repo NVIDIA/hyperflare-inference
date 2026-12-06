@@ -12,7 +12,7 @@ use super::{
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
     path::Path,
@@ -231,6 +231,12 @@ struct Sources {
     /// External 4 KiB-aligned extent tables published per rank for `Execution.async_transfers`.
     #[serde(default)]
     external_extents: Vec<super::ExternalExtentInput>,
+    /// File-backed strided scatter initializers emitted into `RankBody.strided_initializers`.
+    #[serde(default)]
+    strided_initializers: Vec<super::ResolvedStridedInitializer>,
+    /// Optional explicit deployment ID override for multi-deployment exports.
+    #[serde(default)]
+    deployment_id: Option<String>,
 }
 pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
     let length = validate_payload(&rank.payload)?;
@@ -246,6 +252,8 @@ pub(crate) fn write_sources(path: &Path, rank: &RankOutput) -> Result<()> {
             weight_payload: rank.weight_payload.clone(),
             hardware: rank.hardware.clone(),
             external_extents: rank.external_extents.clone(),
+            strided_initializers: rank.strided_initializers.clone(),
+            deployment_id: rank.deployment_id.clone(),
         },
     )?;
     output.flush()?;
@@ -296,6 +304,8 @@ pub(crate) fn read_sources(path: &Path) -> Result<RankOutput> {
         staging: None,
         weight_payload: record.weight_payload,
         external_extents: record.external_extents,
+        strided_initializers: record.strided_initializers,
+        deployment_id: record.deployment_id,
     })
 }
 pub(crate) fn validate_payload(parts: &[FilePart]) -> Result<u64> {
@@ -583,6 +593,8 @@ fn export_write_sources(
                 staging: None,
                 weight_payload,
                 external_extents: vec![],
+                strided_initializers: vec![],
+                deployment_id: None,
             },
         )
     })
@@ -734,11 +746,33 @@ fn publish_payload_with_fd_limits(
         let hardware_identity = platform
             .clone()
             .unwrap_or_else(|| UNKNOWN_DEVICE.to_string());
-        let deployment_id = cluster
-            .as_ref()
-            .map(|c| c.export_id.clone())
+        let has_dynamic_extents = ranks.iter().any(|rank| {
+            !rank.external_extents.is_empty()
+                || rank.index.ranks.first().is_some_and(|bundle| {
+                    bundle.allocations.iter().any(|alloc| {
+                        alloc.sizing.as_ref().is_some_and(|s| {
+                            s.capacity == wire::Capacity::DevicePool as i32
+                        })
+                    })
+                })
+        });
+        let deployment_id = ranks[0]
+            .deployment_id
+            .clone()
             .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| format!("{hardware_identity}-tp{rank_count}"));
+            .or_else(|| {
+                cluster
+                    .as_ref()
+                    .map(|c| c.export_id.clone())
+                    .filter(|id| !id.is_empty())
+            })
+            .unwrap_or_else(|| {
+                if has_dynamic_extents {
+                    format!("{hardware_identity}-tp{rank_count}-pool")
+                } else {
+                    format!("{hardware_identity}-tp{rank_count}")
+                }
+            });
         let mut core_payloads = Vec::new();
         let mut assets = Vec::new();
         for (position, asset) in root_rank.assets.iter().enumerate() {
@@ -1415,7 +1449,8 @@ fn estimated_export_fds(
         rank.visit_source_paths(|source| match source {
             super::RankSourcePath::PayloadPart { .. } => {}
             super::RankSourcePath::ExternalExtentDirectory { .. }
-            | super::RankSourcePath::ExternalExtentSegment { .. } => {
+            | super::RankSourcePath::ExternalExtentSegment { .. }
+            | super::RankSourcePath::StridedInitializer { .. } => {
                 if has_cache {
                     external_extent_cached_leases += 1;
                 } else {
@@ -2426,6 +2461,70 @@ fn rank_plan(
         });
     }
 
+    let mut seen_strided: HashMap<PathBuf, (helios_core::core::PayloadId, u64)> = HashMap::new();
+    let mut strided_initializers = Vec::with_capacity(rank.strided_initializers.len());
+    for (strided_idx, init) in rank.strided_initializers.iter().enumerate() {
+        let (seg_id, seg_nbytes) = if let Some(&cached) = seen_strided.get(&init.source_path) {
+            cached
+        } else {
+            let (id, nbytes, source) = resolve_extent_file(&init.source_path, leases)?;
+            let stem = match &init.payload_name {
+                Some(name) if !name.is_empty() => safe_group(name)?,
+                _ => format!("strided-seg-{strided_idx}"),
+            };
+            let relative = if canonical {
+                format!("weights/{stem}.safetensors")
+            } else {
+                format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
+            };
+            payloads.push(payload_export::PublishPayload {
+                role: pwire::PayloadRole::Weights,
+                relative,
+                source,
+                id,
+                tensor: None,
+            });
+            seen_strided.insert(init.source_path.clone(), (id, nbytes));
+            (id, nbytes)
+        };
+        let total_nbytes = init
+            .record_stride
+            .checked_mul(init.record_count)
+            .ok_or_else(|| invalid("strided initializer source extent overflow"))?;
+        let end = init
+            .source_offset
+            .checked_add(total_nbytes)
+            .ok_or_else(|| invalid("strided initializer source extent overflow"))?;
+        if end > seg_nbytes {
+            return Err(invalid(
+                "strided initializer source extent exceeds segment file length",
+            ));
+        }
+        strided_initializers.push(pwire::StridedInitializer {
+            source: Some(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: seg_id.as_bytes().to_vec(),
+                    offset: init.source_offset,
+                    nbytes: total_nbytes,
+                }),
+                role: pwire::PayloadRole::Weights as i32,
+            }),
+            record_stride: init.record_stride,
+            record_count: init.record_count,
+            fields: init
+                .fields
+                .iter()
+                .map(|f| pwire::StridedField {
+                    allocation: f.allocation.clone(),
+                    destination_offset: f.destination_offset,
+                    destination_stride: f.destination_stride,
+                    source_offset: f.source_offset,
+                    nbytes: f.nbytes,
+                })
+                .collect(),
+        });
+    }
+
     payload_export::coalesce_initializers(&mut initializers)?;
     let mut body = pwire::RankBody {
             rank: rank_index,
@@ -2434,6 +2533,7 @@ fn rank_plan(
             reservations: bundle.reservations.clone(),
             allocations,
             initializers,
+            strided_initializers,
             payloads: vec![],
             resources: vec![],
             modules,
@@ -3056,6 +3156,8 @@ mod payload_export_tests {
             staging: None,
             weight_payload: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         }
     }
 
@@ -5472,6 +5574,8 @@ mod payload_export_tests {
             module_globals: Vec::new(),
             external: Vec::new(),
             external_extents: Vec::new(),
+            strided_initializers: Vec::new(),
+            deployment_id: None,
             staging: None,
             weight_payload: None,
         };
@@ -5761,6 +5865,8 @@ mod payload_export_tests {
             staging: None,
             weight_payload: None,
             external_extents: Vec::new(),
+            strided_initializers: Vec::new(),
+            deployment_id: None,
         };
         let mut engram_rank = bare_rank.clone();
         engram_rank.index.engram = Some(engram);
@@ -6389,6 +6495,8 @@ mod payload_export_tests {
             staging: None,
             weight_payload: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         }
     }
 

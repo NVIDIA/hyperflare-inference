@@ -8,7 +8,7 @@ use flare_helios::{
     },
     runtime_core::{
         AuthorizedCore, CoreClaim, InspectionOptions, Publisher, VerifiedCore,
-        unverified_metadata_selected,
+        unverified_metadata_for_deployment,
     },
     startup::StartupProgress,
 };
@@ -67,6 +67,7 @@ pub struct InspectOptions {
     pub all: bool,
     pub rank: Option<usize>,
     pub tensor_parallel: Option<u32>,
+    pub deployment: Option<String>,
     pub publisher_keys: Vec<PathBuf>,
     pub trust_store: Option<PathBuf>,
 }
@@ -260,11 +261,12 @@ impl ModelStore {
             all: options.all,
         };
         let mut value = if options.unverified {
-            unverified_metadata_selected(
+            unverified_metadata_for_deployment(
                 &resolved.path,
                 sections,
                 options.rank,
                 options.tensor_parallel,
+                options.deployment.as_deref(),
             )?
         } else {
             let claim = CoreClaim::read(&resolved.path)?;
@@ -283,16 +285,20 @@ impl ModelStore {
                     profiles.push(profile);
                 }
             }
-            let verified = match options.tensor_parallel {
-                Some(size) => {
-                    let rank = options
-                        .rank
-                        .map(u32::try_from)
-                        .transpose()
-                        .map_err(|_| "rank exceeds the core rank domain")?;
-                    VerifiedCore::open_tensor_parallel(&resolved.path, &profiles, size, rank)
+            let rank = options
+                .rank
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| "rank exceeds the core rank domain")?;
+            let verified = if let Some(deployment_id) = &options.deployment {
+                VerifiedCore::open_deployment_id(&resolved.path, &profiles, deployment_id, rank)
+            } else {
+                match options.tensor_parallel {
+                    Some(size) => {
+                        VerifiedCore::open_tensor_parallel(&resolved.path, &profiles, size, rank)
+                    }
+                    None => VerifiedCore::open(&resolved.path, &profiles, options.rank),
                 }
-                None => VerifiedCore::open(&resolved.path, &profiles, options.rank),
             }?;
             verified.describe(sections)?
         };
@@ -568,6 +574,8 @@ mod tests {
             trust_store: Some(temp.path().join("trust.toml")),
             tensor_parallel: Some(1),
             rank: None,
+            deployment_id: None,
+            capability_selection: None,
         };
         let review = store.review_trust(&source, &options).unwrap();
         assert_eq!(review.disclosure.fingerprint, publisher.fingerprint());

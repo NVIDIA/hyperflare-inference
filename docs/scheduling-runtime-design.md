@@ -40,7 +40,7 @@ For learned proposals D counts produced candidate positions, including greedy
 proposals.
 
 Ignition captures request buckets from its preparation catalog
-(`1, 2, 4, 6, 8, 12, 16, 24, 32, 64`) through padded concurrency; Helios
+(`1, 2, 4, 6, 8, 16, 32, 64`) through padded concurrency; Helios
 enumerates and schedules whatever valid batch capacities (`1..=request_slots`)
 the loaded core declares.
 The `--speculative-token-capacity R` envelope bounds aggregate target rows for

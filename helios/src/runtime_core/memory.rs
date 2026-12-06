@@ -38,65 +38,45 @@ pub(super) struct PlannedHostBudgets {
 
 /// Per-host `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
 /// pools after reserving `host_future` bytes for prefix-cache offload and vision input windows.
-/// When `apply_reserve` is false (explicit `--pool-ram-memory`), Selene's implicit service and
+/// When `apply_reserve` is false (explicit `--pool-ram`), Selene's implicit service and
 /// system reserves are omitted so the caller's reserve or byte ceiling is not double-subtracted.
-fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
+pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
     flare_selene::offload::host_pool_budget_and_total_with_reserve(host_future, apply_reserve)
         .unwrap_or((0, 0))
 }
 
 /// Per-rank memory reservations planned for declared `Execution.async_transfers` channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AsyncTransferBudget {
+pub(super) struct AsyncTransferBudget {
     /// Bytes deducted from the rank's device (or unified DRAM) cache budget before sizing
     /// `DEVICE_POOL` and KV caches.
-    device_reserve: u64,
+    pub(super) device_reserve: u64,
     /// Host RAM (or unified DRAM) bytes reserved for `prepare_async_transfers` so prefix-cache
     /// offload and capture sizing do not double-spend the same physical memory.
-    host_reserve: u64,
+    pub(super) host_reserve: u64,
     /// Host-pool ceiling forwarded to `NativeResources::prepare_async_transfers`.
-    host_cap: u64,
+    pub(super) host_cap: u64,
 }
 
-/// Compute device and host reservations for one rank's declared `Execution.async_transfers`
-/// channels.
-///
-/// Registering pinned host memory with `cuMemHostRegister_v2` consumes 2 MiB of device VRAM per
-/// GiB (`bytes / 512`) for GPU MMU page tables. On discrete GPUs, `host_ram_available` and
-/// `host_ram_total` are host-wide totals shared across `local_ranks` discrete ranks: any
-/// `--pool-ram-memory` limit applies host-wide before dividing across `local_ranks`,
-/// `device_reserve` charges GPU MMU page tables for the aggregate host-pinned footprint across
-/// peer UVA contexts (`pinned * local_ranks / 512`) plus [`ASYNC_TRANSFER_DEVICE_MARGIN_BYTES`],
-/// and `host_reserve` accounts for this rank's `HOST_POOL + bounce_pool` in host RAM (coordinated
-/// against `host_future`). On integrated (unified-DRAM) GPUs such as GB10 and Jetson,
-/// `HOST_POOL`, `bounce_pool`, `DEVICE_POOL`, and KV caches share one physical DRAM pool:
-/// `HOST_POOL` defaults to 0 unless `--pool-ram-memory` is explicitly specified, explicit requests
-/// are bounded so `host_pool + bounce + page_tables + margin <= host_ram_available`, and
-/// `device_reserve` deducts the full `host_pool + bounce_pool + page_tables + margin` from the
-/// unified DRAM budget.
-fn async_transfer_device_reserve(
-    core: &Core,
+/// Compute device and host reservations from `(alignment, max_host_pool_bytes)` pairs.
+pub(super) fn async_transfer_device_reserve_from_specs(
+    channels: &[(u32, u64)],
     host_ram_available: u64,
     host_ram_total: u64,
     local_ranks: usize,
     pool_ram_limit: Option<super::PoolMemoryLimit>,
     integrated: bool,
 ) -> AsyncTransferBudget {
-    let Some(channels) = core
-        .execution
-        .as_ref()
-        .map(|exec| exec.async_transfers.as_slice())
-        .filter(|channels| !channels.is_empty())
-    else {
+    if channels.is_empty() {
         return AsyncTransferBudget {
             device_reserve: 0,
             host_reserve: 0,
             host_cap: 0,
         };
-    };
-    let total_bounce = channels.iter().fold(0u64, |acc, channel| {
+    }
+    let total_bounce = channels.iter().fold(0u64, |acc, &(alignment, _)| {
         acc.saturating_add(crate::async_transfer::worker::max_bounce_pool_bytes(
-            channel.alignment,
+            alignment,
         ))
     });
     let ranks = local_ranks.max(1) as u64;
@@ -132,11 +112,11 @@ fn async_transfer_device_reserve(
     };
     let mut remaining = cap;
     let mut host_pools = 0u64;
-    for channel in channels {
+    for &(_, max_host_pool_bytes) in channels {
         let host_pool = crate::async_transfer::resolve_pool_bytes(
             remaining,
             None,
-            channel.max_host_pool_bytes,
+            max_host_pool_bytes,
             2 << 20,
         );
         remaining = remaining.saturating_sub(host_pool);
@@ -165,18 +145,65 @@ fn async_transfer_device_reserve(
     }
 }
 
-/// Validate cluster-agreed `DEVICE_POOL` byte sizes against local proposals and alignments.
+/// Compute device and host reservations for one rank's declared `Execution.async_transfers`
+/// channels.
+fn async_transfer_device_reserve(
+    core: &Core,
+    host_ram_available: u64,
+    host_ram_total: u64,
+    local_ranks: usize,
+    pool_ram_limit: Option<super::PoolMemoryLimit>,
+    integrated: bool,
+) -> AsyncTransferBudget {
+    let Some(channels) = core
+        .execution
+        .as_ref()
+        .map(|exec| exec.async_transfers.as_slice())
+        .filter(|channels| !channels.is_empty())
+    else {
+        return AsyncTransferBudget {
+            device_reserve: 0,
+            host_reserve: 0,
+            host_cap: 0,
+        };
+    };
+    let specs: Vec<(u32, u64)> = channels
+        .iter()
+        .map(|c| (c.alignment, c.max_host_pool_bytes))
+        .collect();
+    async_transfer_device_reserve_from_specs(
+        &specs,
+        host_ram_available,
+        host_ram_total,
+        local_ranks,
+        pool_ram_limit,
+        integrated,
+    )
+}
+
+/// Validate cluster-agreed `DEVICE_POOL` byte sizes against local proposals, minimums, and alignments.
 fn validate_agreed_device_pools(
     agreed: &[u64],
     local: &[u64],
+    minimums: &[u64],
     alignments: &[u64],
 ) -> Result<()> {
-    if agreed.len() != local.len() || agreed.len() != alignments.len() {
+    if agreed.len() != local.len()
+        || agreed.len() != minimums.len()
+        || agreed.len() != alignments.len()
+    {
         return Err(invalid(
             "ranks agreed on a different number of device pools than this rank declared",
         ));
     }
-    for ((&chosen, &max_local), &align) in agreed.iter().zip(local).zip(alignments) {
+    for (((&chosen, &max_local), &min_local), &align) in
+        agreed.iter().zip(local).zip(minimums).zip(alignments)
+    {
+        if chosen < min_local {
+            return Err(invalid(
+                "ranks agreed on a device pool size below its required minimum",
+            ));
+        }
         if chosen > max_local {
             return Err(invalid(
                 "ranks agreed on a device pool size this rank cannot back",
@@ -187,6 +214,25 @@ fn validate_agreed_device_pools(
         }
     }
     Ok(())
+}
+
+/// Aligned minimum byte footprint required by all `Capacity::DEVICE_POOL` allocations on `core`.
+pub(super) fn min_device_pool_bytes(core: &Core) -> Result<u64> {
+    core.allocations
+        .iter()
+        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 2).map(|s| (a, s)))
+        .try_fold(0u64, |total, (a, s)| {
+            let (min_bytes, _) = crate::core::schema::sizing_bounds_bytes(
+                s.unit_bytes,
+                s.minimum,
+                s.maximum,
+                a.alignment as u64,
+            )
+            .ok_or_else(|| invalid("device pool minimum extent overflow"))?;
+            total
+                .checked_add(min_bytes)
+                .ok_or_else(|| invalid("minimum device pool footprint overflow"))
+        })
 }
 // A GPU that allocates from system memory (GB10, GA10B) shares it with the operating system and
 // with the server's host allocations made after sizing: frontend workers, tokenizers and request
@@ -496,8 +542,8 @@ fn integrated_offload_host_budget(
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
 /// taken before loading model resources; on integrated GPUs it includes host allocations too.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MemorySnapshot {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemorySnapshot {
     pub free: u64,
     pub total: u64,
 }
@@ -538,7 +584,7 @@ fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
         })
 }
 
-fn limited_budget(
+pub(super) fn limited_budget(
     memory: MemorySnapshot,
     loaded: u64,
     limit: Option<MemoryLimit>,
@@ -883,14 +929,21 @@ impl NativeModel {
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.integrated)
                     .try_fold(0u64, |total, (p, _)| {
-                        fixed_bytes(p, true).and_then(|n| {
-                            total
-                                .checked_add(n)
-                                .ok_or_else(|| invalid("shared fixed memory overflow"))
-                        })
+                        fixed_bytes(p, true)
+                            .and_then(|n| {
+                                n.checked_add(min_device_pool_bytes(p)?)
+                                    .ok_or_else(|| invalid("shared fixed memory overflow"))
+                            })
+                            .and_then(|n| {
+                                total
+                                    .checked_add(n)
+                                    .ok_or_else(|| invalid("shared fixed memory overflow"))
+                            })
                     })?
             } else {
                 fixed_bytes(core, false)?
+                    .checked_add(min_device_pool_bytes(core)?)
+                    .ok_or_else(|| invalid("fixed memory and device pool minimum overflow"))?
             };
             let current = unsafe { rank.memory_snapshot()? };
             let loaded = fixed
@@ -1285,6 +1338,7 @@ impl NativeModel {
                 .map(|core| {
                     row_backing_bytes(core, 1 + active as u64 * width)?
                         .checked_add(bytes(core, 1, minimum_pages)?)
+                        .and_then(|n| n.checked_add(min_device_pool_bytes(core).ok()?))
                         .ok_or_else(|| invalid("minimum cache footprint overflow"))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -1371,6 +1425,14 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let min_pool_reserve = if has_async_transfers || !device_pool_names.is_empty() {
+            cores
+                .iter()
+                .map(min_device_pool_bytes)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
         let mut async_transfer_host_total = 0u64;
         let async_transfer_host_caps = if has_async_transfers {
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
@@ -1388,7 +1450,9 @@ impl NativeModel {
             {
                 let (ram_avail, ram_total, local_ranks) = if rank.integrated {
                     (
-                        avail.saturating_sub(min_kv_reserve[idx]),
+                        avail.saturating_sub(
+                            min_kv_reserve[idx].saturating_add(min_pool_reserve[idx]),
+                        ),
                         observations[idx].total,
                         1,
                     )
@@ -1413,26 +1477,22 @@ impl NativeModel {
             vec![0; cores.len()]
         };
         // Size, agree cluster-wide, and map any `Capacity::DEVICE_POOL` allocations before
-        // choosing KV page count, leaving room for execution state rows and minimum KV cache.
+        // choosing KV page count, leaving room for execution state rows, minimum KV cache, and
+        // minimum footprints of any remaining device pools.
         let mut device_pool_integrated_bytes = 0u64;
         if !device_pool_names.is_empty() {
-            let mut remaining_for_pools = available.clone();
-            let mut local_pools = Vec::with_capacity(device_pool_names.len());
-            let mut pool_alignments = Vec::with_capacity(device_pool_names.len());
+            let mut per_pool_bounds: Vec<(u64, Vec<(u64, u64)>)> =
+                Vec::with_capacity(device_pool_names.len());
             for pool_name in &device_pool_names {
-                let mut local_min = u64::MAX;
                 let mut pool_align = 0u64;
-                for (idx, core) in cores.iter().enumerate() {
+                let mut bounds = Vec::with_capacity(cores.len());
+                for core in cores.iter() {
                     let alloc = core
                         .allocations
                         .iter()
                         .find(|a| a.name == *pool_name)
                         .ok_or_else(|| invalid("rank lacks matching device pool allocation"))?;
                     let sizing = alloc.sizing.as_ref().unwrap();
-                    let max_pool = sizing
-                        .unit_bytes
-                        .checked_mul(sizing.maximum)
-                        .ok_or_else(|| invalid("device pool extent overflow"))?;
                     let align = alloc.alignment as u64;
                     if pool_align == 0 {
                         pool_align = align;
@@ -1441,8 +1501,36 @@ impl NativeModel {
                             "ranks disagree on device pool allocation alignment",
                         ));
                     }
-                    let avail_for_pool =
-                        remaining_for_pools[idx].saturating_sub(min_kv_reserve[idx]);
+                    let (min_pool, max_pool) = crate::core::schema::sizing_bounds_bytes(
+                        sizing.unit_bytes,
+                        sizing.minimum,
+                        sizing.maximum,
+                        align,
+                    )
+                    .ok_or_else(|| invalid("device pool extent overflow"))?;
+                    bounds.push((min_pool, max_pool));
+                }
+                per_pool_bounds.push((pool_align, bounds));
+            }
+            let mut remaining_for_pools = available.clone();
+            let mut local_pools = Vec::with_capacity(device_pool_names.len());
+            let mut pool_alignments = Vec::with_capacity(device_pool_names.len());
+            let mut pool_minimums = Vec::with_capacity(device_pool_names.len());
+            for (pool_idx, (pool_name, (pool_align, bounds))) in
+                device_pool_names.iter().zip(&per_pool_bounds).enumerate()
+            {
+                let mut local_min = u64::MAX;
+                let mut pool_min_bytes = 0u64;
+                for (idx, &(min_pool, max_pool)) in bounds.iter().enumerate() {
+                    let later_min_pools: u64 = per_pool_bounds[pool_idx + 1..]
+                        .iter()
+                        .try_fold(0u64, |acc, (_, later)| {
+                            acc.checked_add(later[idx].0)
+                                .ok_or_else(|| invalid("minimum device pool footprint overflow"))
+                        })?;
+                    pool_min_bytes = pool_min_bytes.max(min_pool);
+                    let reserved = min_kv_reserve[idx].saturating_add(later_min_pools);
+                    let avail_for_pool = remaining_for_pools[idx].saturating_sub(reserved);
                     let cap = options
                         .pool_vram_limit
                         .map(|limit| limit.cap_bytes(avail_for_pool, observations[idx].total));
@@ -1450,8 +1538,15 @@ impl NativeModel {
                         avail_for_pool,
                         cap,
                         max_pool,
-                        align,
+                        *pool_align,
                     );
+                    if chosen < min_pool {
+                        return Err(invalid(format!(
+                            "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
+                            min_pool >> 20,
+                            chosen >> 20,
+                        )));
+                    }
                     local_min = local_min.min(chosen);
                 }
                 if local_min == u64::MAX {
@@ -1461,10 +1556,16 @@ impl NativeModel {
                     *rem = rem.saturating_sub(local_min);
                 }
                 local_pools.push(local_min);
-                pool_alignments.push(pool_align);
+                pool_alignments.push(*pool_align);
+                pool_minimums.push(pool_min_bytes);
             }
             let agreed_pools = agree.device_pools(&local_pools)?;
-            validate_agreed_device_pools(&agreed_pools, &local_pools, &pool_alignments)?;
+            validate_agreed_device_pools(
+                &agreed_pools,
+                &local_pools,
+                &pool_minimums,
+                &pool_alignments,
+            )?;
             for (pool_name, agreed_bytes) in device_pool_names.iter().zip(agreed_pools) {
                 let mapped_usize = usize::try_from(agreed_bytes)
                     .map_err(|_| invalid("device pool size exceeds usize"))?;
@@ -2308,6 +2409,7 @@ mod tests {
             reservations: vec![],
             execution: None,
             context: Context::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
             allocations: [
                 ("state", 0, row_bytes, 4096),
@@ -2327,6 +2429,7 @@ mod tests {
                 sizing: Some(Sizing {
                     capacity,
                     unit_bytes,
+                    minimum: 0,
                     maximum,
                 }),
             })
@@ -2350,6 +2453,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 1,
                 unit_bytes: 4096,
+                minimum: 0,
                 maximum: 100000,
             }),
         });
@@ -2412,6 +2516,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 0,
                 unit_bytes: 4096,
+                minimum: 0,
                 maximum: 16,
             }),
         });
@@ -2688,6 +2793,7 @@ mod tests {
             sizing: Some(Sizing {
                 capacity: 2,
                 unit_bytes: 2_764_800,
+                minimum: 0,
                 maximum: 24576,
             }),
         });
@@ -2895,7 +3001,7 @@ mod tests {
             ..Default::default()
         });
 
-        // On GB10/Jetson (integrated == true) with no explicit --pool-ram-memory, HOST_POOL
+        // On GB10/Jetson (integrated == true) with no explicit --pool-ram, HOST_POOL
         // defaults to 0 so unified DRAM goes to direct DEVICE_POOL + KV cache, while full bounce
         // pool + page tables + stream margin is deducted from unified DRAM.
         let avail_above_kv = 76 * gib;
@@ -2907,7 +3013,7 @@ mod tests {
         assert_eq!(default_gb10.device_reserve, expected_bounce_only);
         assert_eq!(default_gb10.host_reserve, expected_bounce_only);
 
-        // Explicit --pool-ram-memory 16G deducts full 16 GiB + bounce + page tables + margin
+        // Explicit --pool-ram 16G deducts full 16 GiB + bounce + page tables + margin
         // from unified DRAM so DEVICE_POOL + HOST_POOL + bounce + KV cannot exceed physical DRAM.
         let explicit_16g = async_transfer_device_reserve(
             &p,
@@ -2926,7 +3032,7 @@ mod tests {
         assert_eq!(explicit_16g.host_reserve, expected_16g);
         assert!(explicit_16g.device_reserve <= avail_above_kv);
 
-        // Oversized explicit --pool-ram-memory 100G clamps so unified DRAM reserve never eats
+        // Oversized explicit --pool-ram 100G clamps so unified DRAM reserve never eats
         // into min_kv_reserve.
         let oversized = async_transfer_device_reserve(
             &p,
@@ -2948,28 +3054,45 @@ mod tests {
     #[test]
     fn validate_agreed_device_pools_enforces_bounds_count_and_alignment() {
         let align = 2u64 << 20;
-        validate_agreed_device_pools(&[32 << 20, 0], &[64 << 20, 16 << 20], &[align, align])
-            .unwrap();
+        validate_agreed_device_pools(
+            &[32 << 20, 0],
+            &[64 << 20, 16 << 20],
+            &[16 << 20, 0],
+            &[align, align],
+        )
+        .unwrap();
+        // Below required minimum fails.
+        assert!(
+            validate_agreed_device_pools(&[8 << 20], &[64 << 20], &[16 << 20], &[align])
+                .unwrap_err()
+                .to_string()
+                .contains("below its required minimum")
+        );
         // Exceeding local proposal fails.
         assert!(
-            validate_agreed_device_pools(&[80 << 20], &[64 << 20], &[align])
+            validate_agreed_device_pools(&[80 << 20], &[64 << 20], &[0], &[align])
                 .unwrap_err()
                 .to_string()
                 .contains("cannot back")
         );
         // Misaligned size fails.
         assert!(
-            validate_agreed_device_pools(&[(32 << 20) + 4096], &[64 << 20], &[align])
+            validate_agreed_device_pools(&[(32 << 20) + 4096], &[64 << 20], &[0], &[align])
                 .unwrap_err()
                 .to_string()
                 .contains("unaligned")
         );
         // Length mismatch fails.
         assert!(
-            validate_agreed_device_pools(&[32 << 20], &[64 << 20, 16 << 20], &[align, align])
-                .unwrap_err()
-                .to_string()
-                .contains("different number")
+            validate_agreed_device_pools(
+                &[32 << 20],
+                &[64 << 20, 16 << 20],
+                &[0, 0],
+                &[align, align],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("different number")
         );
     }
 
@@ -3114,5 +3237,48 @@ SwapTotal:              0 kB
         // Missing meminfo (including discrete GPU / non-OOM caller paths) leaves the error unchanged.
         let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None);
         assert!(!no_info.to_string().contains("MemFree"), "{no_info}");
+    }
+
+    #[test]
+    fn min_device_pool_bytes_rounds_up_to_alignment_and_sums_pools() {
+        let mut p = core(4096, 4096, 16);
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 0);
+        // 128 * 2_764_800 = 353_894_400 B (337.5 MiB) rounds up to 338 MiB at 2 MiB alignment.
+        p.allocations.push(Allocation {
+            name: "pool_a".into(),
+            memory: Memory::Device,
+            address: Some(0x8900_0000_0000),
+            nbytes: 0,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: Some(Sizing {
+                capacity: 2,
+                unit_bytes: 2_764_800,
+                minimum: 128,
+                maximum: 24576,
+            }),
+        });
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 338 << 20);
+        p.allocations.push(Allocation {
+            name: "pool_b".into(),
+            memory: Memory::Device,
+            address: Some(0x8A00_0000_0000),
+            nbytes: 0,
+            alignment: 2 << 20,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            sizing: Some(Sizing {
+                capacity: 2,
+                unit_bytes: 4096,
+                minimum: 1,
+                maximum: 1024,
+            }),
+        });
+        assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
     }
 }

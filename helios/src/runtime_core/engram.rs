@@ -706,6 +706,7 @@ mod tests {
                 async_transfers: vec![],
             }),
             context: Default::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
             events: vec!["engram_1_ready".into()],
         };
@@ -937,6 +938,7 @@ mod tests {
                         sizing: None,
                     },
                 ],
+                strided_initializers: vec![],
                 modules: vec![],
                 functions: vec![],
                 graphs: vec![],

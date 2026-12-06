@@ -1992,6 +1992,7 @@ mod tests {
                     wire::PayloadRole::Weights,
                 )),
             }],
+            strided_initializers: vec![],
             payloads: vec![],
             resources: vec![{
                 let (stored, compressed) = fixture_executable();

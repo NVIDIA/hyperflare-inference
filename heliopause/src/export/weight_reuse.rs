@@ -136,6 +136,7 @@ pub(crate) fn open_source(
             rank.try_visit_payload_uses(|use_| -> Result<()> {
                 let source = match use_ {
                     RankPayloadUse::Initializer(_, source)
+                    | RankPayloadUse::StridedInitializer(_, source)
                     | RankPayloadUse::ExternalExtentDirectory(_, source) => source,
                     RankPayloadUse::ExternalExtentSegment(_, source) => Some(source),
                     RankPayloadUse::ModuleGlobal(..) | RankPayloadUse::ExecutableResource(..) => {
@@ -360,6 +361,7 @@ impl Source {
             &self.publishers,
             protection::Selection::Catalog,
         )?;
+        let mut incompatible = false;
         for deployment in 0..shared.deployment_count() {
             let body = shared.deployment_body(deployment)?;
             if body.tensor_parallel as usize != request.world_size
@@ -367,16 +369,18 @@ impl Source {
             {
                 continue;
             }
-            let previous = helios_core::runtime_core::resolve_preparation(
+            let Some(previous) = helios_core::runtime_core::resolve_preparation(
                 body.preparation.as_ref(),
                 body.rebuild.as_ref(),
             )?
-            .ok_or_else(|| invalid("cached deployment has no preparation input metadata"))?;
+            else {
+                incompatible = true;
+                continue;
+            };
             if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
             {
-                return Err(invalid(
-                    "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
-                ));
+                incompatible = true;
+                continue;
             }
             return Ok(protection::verify_with_bodies(
                 &self.envelope,
@@ -387,6 +391,11 @@ impl Source {
                     rank: Some(request.rank as u32),
                 },
             )?);
+        }
+        if incompatible {
+            return Err(invalid(
+                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
+            ));
         }
         Err(invalid(
             "--reuse-weights has no cached deployment with the requested architecture and tensor-parallel size",
@@ -985,6 +994,8 @@ mod tests {
             weight_payload: None,
             hardware: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
             payload_leases: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {
@@ -1158,6 +1169,8 @@ mod tests {
             weight_payload: None,
             hardware: None,
             external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
             payload_leases: Default::default(),
         };
         output.index.ranks.push(wire::BundleIndex {

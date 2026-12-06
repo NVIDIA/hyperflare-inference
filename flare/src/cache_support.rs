@@ -188,14 +188,17 @@ fn select_verified_deployments(
             .push(index);
     }
     let selected = if sizes.is_empty() {
-        match count {
+        match found.len() {
             0 => return Err("core holds no prepared deployment".into()),
-            1 => vec![protection::Selection::Deployment {
-                deployment: 0,
-                rank: None,
-            }],
+            1 => (0..count)
+                .map(|deployment| protection::Selection::Deployment {
+                    deployment,
+                    rank: None,
+                })
+                .collect(),
             _ => {
                 available.sort_unstable();
+                available.dedup();
                 return Err(format!(
                     "core holds {count} deployments; select a tensor-parallel size with --tensor-parallel or --gpus (available: {available:?})"
                 )
@@ -208,18 +211,11 @@ fn select_verified_deployments(
             let indices = found.get(size).ok_or_else(|| {
                 format!("core exports no deployment with tensor-parallel size {size}")
             })?;
-            match indices.as_slice() {
-                [index] => selected.push(protection::Selection::Deployment {
-                    deployment: *index,
+            for &index in indices {
+                selected.push(protection::Selection::Deployment {
+                    deployment: index,
                     rank: None,
-                }),
-                _ => {
-                    return Err(format!(
-                        "core exports {} deployments with tensor-parallel size {size}",
-                        indices.len()
-                    )
-                    .into());
-                }
+                });
             }
         }
         selected

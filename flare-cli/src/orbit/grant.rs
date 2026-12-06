@@ -93,6 +93,9 @@ pub struct Core {
     /// Selected tensor-parallel deployment size for multi-deployment payload cores.
     #[serde(default)]
     pub tensor_parallel: Option<u32>,
+    /// Selected authenticated deployment ID for multi-deployment payload cores.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
 }
 
 impl Core {
@@ -240,6 +243,7 @@ mod tests {
                 source: None,
                 envelope_digest: [7u8; 32],
                 tensor_parallel: Some(2),
+                deployment_id: None,
             },
             members: vec![Member {
                 rank: 0,

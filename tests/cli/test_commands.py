@@ -152,7 +152,7 @@ def test_derive_and_base_preparation_config_embed_parameters(tmp_path):
     assert config.parameters is plan.parameters
     assert config.prefill_chunk_size == 4096
     assert config.max_active == 4
-    assert config.speculative_widths == (1, 2, 3, 4)
+    assert config.speculative_widths == (1, 2, 4)
 
 
 def test_custom_recipe_parameters_forward_through_serve_and_bench(tmp_path, monkeypatch):

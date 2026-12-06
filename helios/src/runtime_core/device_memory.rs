@@ -11,6 +11,20 @@ use super::{NativeResources, driver::Driver, format::invalid, memory::MemorySnap
 use crate::Result;
 use crate::nvml::Nvml;
 
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+
+/// Hardware attributes and memory snapshot observed for one CUDA device before context creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceCapability {
+    pub architecture: [i32; 2],
+    pub integrated: bool,
+    pub memory: MemorySnapshot,
+    pub multi_processor_count: u32,
+}
+
 fn nvml_error(operation: &str, status: c_int) -> crate::Error {
     invalid(format!(
         "occupied memory accounting: {operation} failed with NVML error {status}"
@@ -35,14 +49,75 @@ unsafe fn discrete_free(pci: &[c_char]) -> Result<u64> {
 
 impl NativeResources {
     pub(super) unsafe fn memory_before_context(ordinal: i32) -> Result<MemorySnapshot> {
+        Ok(unsafe { Self::device_capability_before_context_strict(ordinal, true)? }.memory)
+    }
+
+    /// Query compute capability, integrated-memory status, multiprocessor count, and current
+    /// memory snapshot for CUDA device `ordinal` without creating a CUDA context.
+    ///
+    /// If NVML is unavailable on a discrete GPU, falls back to the device's total memory so
+    /// pre-context capability selection remains usable outside NVML environments.
+    pub fn device_capability_before_context(ordinal: i32) -> Result<DeviceCapability> {
+        unsafe { Self::device_capability_before_context_strict(ordinal, false) }
+    }
+
+    /// Query [`DeviceCapability`] for each requested CUDA device ordinal, or for every visible
+    /// CUDA device when `ordinals` is empty.
+    pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
         let driver = Driver::load()?;
         unsafe {
             driver.check("cuInit", (driver.init)(0))?;
-            let (mut device, mut integrated, mut total) = (0, 0, 0usize);
+            let targets: Vec<i32> = if ordinals.is_empty() {
+                let mut count = 0;
+                driver.check("cuDeviceGetCount", (driver.device_count)(&mut count))?;
+                (0..count).collect()
+            } else {
+                ordinals.to_vec()
+            };
+            targets
+                .into_iter()
+                .map(|ordinal| Self::device_capability_before_context_strict(ordinal, false))
+                .collect()
+        }
+    }
+
+    unsafe fn device_capability_before_context_strict(
+        ordinal: i32,
+        require_nvml: bool,
+    ) -> Result<DeviceCapability> {
+        let driver = Driver::load()?;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0))?;
+            let (mut device, mut integrated, mut major, mut minor, mut sms, mut total) =
+                (0, 0, 0, 0, 0, 0usize);
             driver.check("cuDeviceGet", (driver.device)(&mut device, ordinal))?;
             driver.check(
                 "cuDeviceGetAttribute(INTEGRATED)",
-                (driver.device_attribute)(&mut integrated, 18, device),
+                (driver.device_attribute)(&mut integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device),
+            )?;
+            driver.check(
+                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)",
+                (driver.device_attribute)(
+                    &mut major,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                    device,
+                ),
+            )?;
+            driver.check(
+                "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)",
+                (driver.device_attribute)(
+                    &mut minor,
+                    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                    device,
+                ),
+            )?;
+            driver.check(
+                "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+                (driver.device_attribute)(
+                    &mut sms,
+                    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                    device,
+                ),
             )?;
             driver.check(
                 "cuDeviceTotalMem_v2",
@@ -54,7 +129,11 @@ impl NativeResources {
                     "cuDeviceGetPCIBusId",
                     (driver.device_pci_bus_id)(pci.as_mut_ptr(), pci.len() as c_int, device),
                 )?;
-                discrete_free(&pci)?.min(total as u64)
+                match discrete_free(&pci) {
+                    Ok(free) => free.min(total as u64),
+                    Err(err) if require_nvml => return Err(err),
+                    Err(_) => total as u64,
+                }
             } else {
                 #[cfg(unix)]
                 {
@@ -78,17 +157,27 @@ impl NativeResources {
                         "cuDeviceGetPCIBusId",
                         (driver.device_pci_bus_id)(pci.as_mut_ptr(), pci.len() as c_int, device),
                     )?;
+                    let carveout = match discrete_free(&pci) {
+                        Ok(free) => free,
+                        Err(err) if require_nvml => return Err(err),
+                        Err(_) => 0,
+                    };
                     // Both remain bounded by the commit this process can obtain.
                     status
                         .ullAvailPhys
-                        .saturating_add(discrete_free(&pci)?)
+                        .saturating_add(carveout)
                         .min(total as u64)
                         .min(super::memory::commit_available()?)
                 }
             };
-            Ok(MemorySnapshot {
-                free,
-                total: total as u64,
+            Ok(DeviceCapability {
+                architecture: [major, minor],
+                integrated: integrated != 0,
+                memory: MemorySnapshot {
+                    free,
+                    total: total as u64,
+                },
+                multi_processor_count: sms.max(0) as u32,
             })
         }
     }

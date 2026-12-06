@@ -326,7 +326,7 @@ fn convert_cache_at(
     }
     let mut core_source = CoreSource::open(Path::new(source), &publishers, selections[0])?;
     if selections.len() > 1 {
-        core_source = core_source.union(&publishers, &selections[1..])?;
+        core_source = core_source.union(&publishers, &selections)?;
     }
     let model = core_source
         .verified()
@@ -670,6 +670,217 @@ mod tests {
             root.ref_entry(&model).unwrap().as_deref(),
             Some("unknown-device-tp1-202610170923-2")
         );
+    }
+
+    #[test]
+    fn cache_conversion_installs_all_deployments_of_a_combined_core() {
+        use helios_core::core::{PayloadId, container, export as payload_export, schema::wire};
+        let scratch = tempfile::tempdir().unwrap();
+        let publisher = Publisher::from_seed(
+            &[7u8; 32],
+            "t".into(),
+            "https://huggingface.co/t/model".into(),
+            false,
+            None,
+        )
+        .unwrap();
+        let source = scratch.path().join("combined");
+        std::fs::create_dir_all(&source).unwrap();
+        let shared = b"shared-slab-bytes".to_vec();
+        let shared_id = PayloadId::of(&shared);
+        let shared_path = scratch.path().join("shared.bin");
+        std::fs::write(&shared_path, &shared).unwrap();
+        let res_only = b"resident-only-state".to_vec();
+        let res_id = PayloadId::of(&res_only);
+        let res_path = scratch.path().join("res.bin");
+        std::fs::write(&res_path, &res_only).unwrap();
+        let pool_only = b"pooled-only-state".to_vec();
+        let pool_id = PayloadId::of(&pool_only);
+        let pool_path = scratch.path().join("pool.bin");
+        std::fs::write(&pool_path, &pool_only).unwrap();
+        let graph_path = scratch.path().join("graph.bin");
+        std::fs::write(&graph_path, b"graph-bytes").unwrap();
+
+        let make_dep = |dep_id: &str, unique_id: PayloadId, unique_len: u64, unique_path: &std::path::Path| {
+            let runtime = helios_core::runtime_core::wire::ServingContract {
+                model_id: "t/model".into(),
+                identity: "t/model".into(),
+                max_sequence_tokens: 8,
+                prefill_chunk_size: 1,
+                pages: 1,
+                state_rows: 1,
+                page_tokens: 1,
+                model_contract: Some(helios_core::runtime_core::wire::ModelContract {
+                    vocabulary: 8,
+                    graphs: vec![helios_core::runtime_core::wire::GraphContract {
+                        graph: "decode".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: dep_id.into(),
+                context: Some(Default::default()),
+                allocations: vec![
+                    wire::Allocation {
+                        name: "shared".into(),
+                        nbytes: shared.len() as u64,
+                        alignment: 4096,
+                        ..Default::default()
+                    },
+                    wire::Allocation {
+                        name: "unique".into(),
+                        nbytes: unique_len,
+                        alignment: 4096,
+                        ..Default::default()
+                    },
+                ],
+                initializers: vec![
+                    wire::Initializer {
+                        allocation: "shared".into(),
+                        destination_offset: 0,
+                        source: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: shared_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: shared.len() as u64,
+                            }),
+                            role: wire::PayloadRole::Weights as i32,
+                        }),
+                    },
+                    wire::Initializer {
+                        allocation: "unique".into(),
+                        destination_offset: 0,
+                        source: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: unique_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: unique_len,
+                            }),
+                            role: wire::PayloadRole::InitialState as i32,
+                        }),
+                    },
+                ],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            payload_export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: dep_id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(runtime),
+                    ..Default::default()
+                },
+                ranks: vec![payload_export::PublishRank {
+                    body: rank,
+                    resources: vec![payload_export::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path.clone(),
+                        nbytes: 11,
+                    }],
+                    payloads: vec![
+                        payload_export::PublishPayload {
+                            role: wire::PayloadRole::InitialState,
+                            relative: format!("deployments/{dep_id}/rank-0/initial-state.safetensors"),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(unique_path).unwrap()),
+                                0,
+                                unique_len,
+                            )
+                            .unwrap(),
+                            id: unique_id,
+                        },
+                    ],
+                }],
+            }
+        };
+        let request = payload_export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "t/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(helios_core::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    helios_core::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "t".into(),
+                    official_source: "https://huggingface.co/t/model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![payload_export::PublishPayload {
+                role: wire::PayloadRole::Weights,
+                relative: String::new(),
+                tensor: Some("weights.shared".into()),
+                source: container::Slice::new(
+                    std::sync::Arc::new(std::fs::File::open(&shared_path).unwrap()),
+                    0,
+                    shared.len() as u64,
+                )
+                .unwrap(),
+                id: shared_id,
+            }],
+            deployments: vec![
+                make_dep("sm120-tp1", res_id, res_only.len() as u64, &res_path),
+                make_dep("sm120-tp1-pool", pool_id, pool_only.len() as u64, &pool_path),
+            ],
+            core_id: [52u8; 32],
+            public_key: publisher.public_key().try_into().unwrap(),
+            accepted: "t".into(),
+            no_weights: false,
+        };
+        payload_export::publish(
+            &request,
+            publisher.signing_key(),
+            payload_export::Destination::Directory(&source),
+        )
+        .unwrap();
+
+        let cache = scratch.path().join("cache");
+        convert_cache_at(
+            &source.display().to_string(),
+            &cache.display().to_string(),
+            "",
+            &profiles(&publisher),
+            "directory",
+            fixed_time(),
+        )
+        .unwrap();
+
+        let root = helios_core::core::cache::Root::open(&cache).unwrap();
+        let model = helios_core::core::cache::model_key("t/model").unwrap();
+        let entry_id = root.ref_entry(&model).unwrap().unwrap();
+        let entry = root.entry(&model, &entry_id).unwrap();
+        let publishers = payload_publishers(&profiles(&publisher)).unwrap();
+        let installed = helios_core::core::reader::Metadata::open(entry.directory()).unwrap();
+        for dep_idx in 0..2 {
+            let verified = helios_core::core::protection::verify_metadata(
+                &installed,
+                &publishers,
+                helios_core::core::protection::Selection::Deployment {
+                    deployment: dep_idx,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let required = helios_core::core::reader::required_payloads(&verified).unwrap();
+            let files = installed
+                .payloads(verified.catalog(), required.iter().map(Vec::as_slice))
+                .unwrap();
+            files.verify().unwrap();
+        }
     }
 
 }

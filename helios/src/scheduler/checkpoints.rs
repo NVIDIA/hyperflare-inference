@@ -1847,6 +1847,7 @@ mod tests {
     #[test]
     fn measured_prefill_and_snapshot_costs_keep_extras_available_after_idle() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
         linear_costs(&mut scheduler);
         scheduler
             .advance_to(scheduler.policy.estimate_ttl_ns)
@@ -1873,6 +1874,7 @@ mod tests {
     fn joint_storage_selection_keeps_supplementaries_nearest_anchor() {
         for snapshots in [2, 3] {
             let mut scheduler = super::super::tests::scheduler(1, 128, snapshots);
+            scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
             linear_costs(&mut scheduler);
             let mut spec = super::super::tests::spec(1024, 3);
             spec.message_boundaries = (128..1024).step_by(128).collect();
@@ -1983,6 +1985,7 @@ mod tests {
     #[test]
     fn joint_split_ledger_prices_interacting_cuts_and_keeps_spent_work_on_stale_quote() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
         scheduler
             .configure_policy(PolicyConfig {
                 checkpoint_extra_work_fraction: 0.5,
@@ -3250,6 +3253,7 @@ mod tests {
         // (51_200 ns) falls back to 1024, while 0.15 (153_600 ns) keeps 200 and accounts for
         // its 128_000 ns split cost.
         let mut nonzero_scheduler = super::super::tests::scheduler(2, 128, 16);
+        nonzero_scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
         linear_costs(&mut nonzero_scheduler);
         nonzero_scheduler
             .configure_policy(PolicyConfig {
@@ -4525,6 +4529,7 @@ mod tests {
     #[test]
     fn default_fraction_anchor_guard_revocation_preserves_charged_anchor_split() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
         scheduler
             .configure_policy(PolicyConfig {
                 checkpoint_extra_work_fraction: 0.5,
@@ -4672,6 +4677,7 @@ mod tests {
     #[test]
     fn anchor_only_multi_chunk_prefill_preserves_split_cost_and_budget() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
         for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
             measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
         }

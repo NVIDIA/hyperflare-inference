@@ -276,25 +276,25 @@ compact recurrence requires complete-round measurements.
 ## Graph catalog, control and scheduling
 
 The chain catalog has request capacities `B` from Ignition's preparation catalog
-(`batch_capacities` in `ignition/components/capacity.py`, currently
-`1, 2, 4, 6, 8, 12, 16, 24, 32, 64` through the padded concurrency limit;
+(`batch_capacities` in `ignition/components/capacity.py`:
+`1, 2, 4, 6, 8, 16, 32, 64` through the padded concurrency limit;
 Helios enumerates whatever valid batch capacities a loaded core declares) and integer verification widths `1 <= W <= K_max + 1`, where `K=W-1`.
 Each recipe's `PreparationConfig.speculative_widths` lists the prepared widths; its largest entry is
 `K_max + 1`, and its default gives five drafts for Qwen and GLM.
-`speculative_shapes` in the same module selects the captured shapes: width one
-at every batch capacity, and each wider width where `B × W` fits the
-speculative token capacity. That capacity is `--speculative-token-capacity`,
-128 rows by default for Qwen and GLM.
-With concurrency four and five drafts, every batch and width fits: eighteen
-speculative graphs.
+Rectangular recipes select geometric sparse widths (`1, 2, 4, ..., K_max + 1`)
+where `B × W` fits the speculative token capacity (`--speculative-token-capacity`,
+128 rows by default for GLM). Packed recipes (including Qwen) select a
+tile-aligned ladder of aggregate target-row capacities `P` per bucket via
+`packed_speculative_shapes` (or refined to an explicit `--speculative-graph-budget`).
 Flare reduces concurrency and draft depth by selecting the required subset
 before loading GPU resources; adaptive or fixed verification is a serving policy.
 
-Unless it was exported with `--mtp-only`, a core also captures ordinary
+When exported with `--include-no-mtp`, a core also captures ordinary
 prefill, decode, resume, and prefix-cache
 operations without draft computation or state maintenance.
 `flare run --mtp-draft-tokens 0`
-selects those operations and disables speculative scheduling.
+selects those operations and disables speculative scheduling; speculative exports
+omit them by default.
 `ignition export --mtp-draft-tokens 0` instead prepares only width-one
 speculative rounds, which retain draft state. Width one
 inside an enabled speculative catalog maintains draft state, allowing the next

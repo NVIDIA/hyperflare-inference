@@ -130,7 +130,7 @@ flare-cli/target/release/flare run CORE --gpus 0
 ```
 flare run [CORE] [flags]               serve locally, join a rank, or launch peer agents
 flare download REPOSITORY [flags]         download a prepared core
-flare inspect CORE|MODEL[@VERSION] [--tensor-parallel N] [--rank N] [--unverified] [--memory-map] [--graphs] [--frontend] [--all] [--json | --plain]
+flare inspect CORE|MODEL[@VERSION] [--tensor-parallel N] [--deployment ID] [--rank N] [--unverified] [--memory-map] [--graphs] [--frontend] [--all] [--json | --plain]
 flare doctor [--gpus N[,N...]] [--json | --plain]  check Linux PCIe TP>1 settings and DGX Spark CX7 readiness
 flare agent [--listen IP:PORT]            run this host's rank agent
 flare agent install [--join-code CODE | --accept-first] [--listen IP:PORT]
@@ -480,7 +480,7 @@ precedence.
 | `--prompt-logprobs` | Capture separate scored prefill graphs for raw prompt token logprobs. Available on recipes declaring `PromptLogprobsParameters`. See [the logprob contract](logprobs-design.md#prompt-scoring). Command line only. | Disabled |
 | `--speculative-method METHOD` | Select the recipe's learned proposal method from the choices declared on `SpeculationParameters.supported_methods`. Command line only. Recorded in `PreparationManifest`; native serving replays the exported graphs. | Recipe declaration |
 | `--no-mtp` | Disable multi-token speculation: load no draft model, keep no verification rows, and decode one token per step. Available on recipes declaring `SpeculationParameters`. | Speculation on |
-| `--mtp-only` | Omit MTP-disabled prefill, decode, maintenance, and mixed graphs during preparation. Retain width-one speculative rounds and vision graphs. Requires positive draft depth; rejects `--no-mtp`. The core cannot load with native `--mtp-draft-tokens 0`. | Capture both execution modes |
+| `--include-no-mtp` | Also capture MTP-disabled prefill, decode, maintenance, and mixed graphs alongside speculative graphs so `flare run --mtp-draft-tokens 0` can disable speculation at runtime. Requires positive draft depth; rejects `--no-mtp`. | Omit MTP-disabled graphs (MTP-only) |
 | `--mtp-draft-tokens N` | Most draft tokens verified in one round; see `MODEL --help` for its limit. Verification capacities cover counts from 0 through `N` within the speculative token capacity. Each complete speculative program records its actual proposal depth independently of target width and aggregate rows. Prefix selection uses measured complete-program cost and completed acceptance or confidence. Zero retains draft state with width-one execution; `--no-mtp` excludes draft weights and state. | Recipe declaration |
 | `--speculative-token-capacity N` | Maximum physical target-token rows in wider speculative graphs; width one covers every request bucket. Applies to every recipe declaring `SpeculationParameters`. Command line only. | Recipe declaration (or derived from concurrency and draft depth when omitted) |
 | `--speculative-graph-budget N` | Maximum packed round graphs to capture, independently of physical target-token rows. Excludes mandatory width-one and ordinary graphs; requires packed learned speculation at positive draft depth. Must cover both physical-row endpoints for every eligible request bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 with 128 target rows, or 20 at concurrency 64). Command line only. | Recipe declaration (64 for packed recipes) |
@@ -551,9 +551,9 @@ are mutually exclusive and require a packed adaptive catalog.
 A catalog containing only combined packed rounds and width-one continuations
 allows a runtime row budget below the selected padded batch capacity. Batches
 without a retained combined round use their width-one graphs. For the default DeepSeek V4.1 catalog (concurrency 32, 128 target rows, and 64
-packed graphs across the nine request buckets 1, 2, 4, 6, 8, 12, 16, 24, and 32),
+packed graphs across the seven request buckets 1, 2, 4, 6, 8, 16, and 32),
 a maximum budget of eight retains every captured combined capacity at or below
-eight across batches 1, 2, 4, and 6, while batches 8, 12, 16, 24, and 32 retain
+eight across batches 1, 2, 4, and 6, while batches 8, 16, and 32 retain
 width-one execution. An exact budget of four retains batches 1 and 2 at four
 rows each, while batches 4 through 32 retain width-one execution. At least one
 combined round must remain, and an uncaptured exact capacity fails selection.
@@ -763,8 +763,8 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
-| `--pool-vram-memory LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
-| `--pool-ram-memory LIMIT` | Per-host ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers` (divided evenly across local discrete ranks): nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
+| `--pool-vram LIMIT` | Per-GPU ceiling for runtime-sized `Capacity::DEVICE_POOL` allocations on cores declaring async transfer pools: nonnegative size (`0`, `12G`), free-memory reserve (`-8G`), or fraction of total GPU memory (`0.25`); ignored on cores without `DEVICE_POOL` allocations | `[memory] pool_vram`, otherwise available VRAM above minimum KV reserve |
+| `--pool-ram LIMIT` | Per-host ceiling for runtime-sized pinned `AsyncTransfer` host pools on cores declaring `Execution.async_transfers` (divided evenly across local discrete ranks): nonnegative size (`0`, `32G`), free-memory reserve (`-16G`), or fraction of total host RAM (`0.5`); ignored on cores without async transfer channels | `[memory] pool_ram`, otherwise available host RAM |
 | `--mtp-draft-tokens N` | Reduce the maximum draft count; zero selects ordinary execution without draft generation, absorption, or draft-state maintenance | Core default |
 | `--mtp-adaptive-verification` / `--no-mtp-adaptive-verification` | Adaptive or fixed selection among captured widths | Core default |
 | `--mtp-adaptive-verification-alpha ALPHA` | Positive finite exponent on completed prefix-survival scheduling scores; below 1 favors longer verification prefixes | `1.0` |
@@ -1649,12 +1649,16 @@ weights, decodes no executables, initializes no GPU, and requests no license
 acceptance. Verification uses no network access. `--rank N` selects one rank of a
 multi-host core, including a copy holding only that rank's payloads.
 
-A payload core may contain several tensor-parallel deployments.
-`--tensor-parallel N` selects one by its authenticated prepared size. With no
-selector, a single-deployment core selects its one deployment and a core with
-several deployments fails with the available sizes. An absent size lists the
-available sizes; a duplicated size fails rather than choosing one. `--rank`
-selects a rank within the chosen deployment.
+A payload core may contain several deployments, including multiple deployments
+with the same tensor-parallel size and distinct structural capabilities (such as
+fixed residency alongside a runtime-sized `DEVICE_POOL` / `ExternalExtentTable`
+deployment). `--deployment ID` selects one deployment directly by its signed
+`deployment_id`, and `--tensor-parallel N` selects by prepared rank count when
+unique for that size. With no selector, a single-deployment core selects its one
+deployment and a multi-deployment core fails listing the available deployment IDs
+and sizes. `--rank` selects a rank within the chosen deployment.
+`flare run` does not accept `--deployment`; it chooses among same-TP deployments
+automatically from hardware memory and serving flags.
 
 Detail flags are additive:
 

@@ -404,3 +404,45 @@ def test_async_transfer_channel_rejects_external_extents_alignment_above_contain
             extent_directory="/tmp/ext.dir",
             extent_segments=("/tmp/ext.seg",),
         )
+
+
+def test_strided_initializer_spec_validates_geometry_and_serializes():
+    from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
+
+    f0 = StridedFieldSpec(address=0x10000, destination_stride=128, source_offset=0, nbytes=128)
+    f1 = StridedFieldSpec(address=0x20000, destination_stride=64, source_offset=128, nbytes=64)
+    spec = StridedInitializerSpec(
+        source_path="/tmp/seg_000.bin",
+        record_stride=256,
+        record_count=4,
+        fields=(f0, f1),
+        source_offset=4096,
+        payload_name="extents-tiered_moe-seg-0",
+    )
+    assert spec.to_native_dict() == {
+        "source_path": "/tmp/seg_000.bin",
+        "source_offset": 4096,
+        "record_stride": 256,
+        "record_count": 4,
+        "fields": [
+            {"address": 0x10000, "destination_stride": 128, "source_offset": 0, "nbytes": 128},
+            {"address": 0x20000, "destination_stride": 64, "source_offset": 128, "nbytes": 64},
+        ],
+        "payload_name": "extents-tiered_moe-seg-0",
+    }
+
+    with pytest.raises(ValueError, match="destination_stride"):
+        StridedFieldSpec(address=0x10000, destination_stride=64, source_offset=0, nbytes=128)
+    with pytest.raises(ValueError, match="exceeds record_stride"):
+        StridedInitializerSpec(
+            source_path="/tmp/seg_000.bin",
+            record_stride=160,
+            record_count=4,
+            fields=(f0, f1),
+        )
+    with pytest.raises(ValueError, match="record_count"):
+        StridedInitializerSpec(source_path="/tmp/seg_000.bin", record_stride=256, record_count=0, fields=(f0,))
+
+    execution = _execution(strided_initializers=(spec,), deployment_id="gb202-tp1-fixed")
+    assert execution.strided_initializers == (spec,)
+    assert execution.deployment_id == "gb202-tp1-fixed"

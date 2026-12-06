@@ -129,7 +129,195 @@ def _check_host_shape(args) -> None:
         raise UsageError(error)
 
 
+def _rewrite_export_argv(
+    tokens,
+    *,
+    arities,
+    strip_flags,
+    extra_args,
+    destination,
+) -> list[str]:
+    """Rewrite a parent `ignition export` argv for one standalone child deployment."""
+    strip = frozenset(strip_flags) | {"--_export-destination"}
+    out: list[str] = []
+    i = 0
+    n = len(tokens)
+    after_double_dash = False
+    while i < n:
+        tok = tokens[i]
+        if after_double_dash:
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            out.append(tok)
+            i += 1
+            continue
+        if tok.startswith("--"):
+            flag, eq, _ = tok.partition("=")
+            if flag in strip:
+                arity = arities.get(flag)
+                if eq:
+                    i += 1
+                elif arity is not None and arity.min_args == 1:
+                    i += 2 if i + 1 < n else 1
+                elif arity is not None and arity.max_args == 1 and arity.optional_choices is not None:
+                    if i + 1 < n and not tokens[i + 1].startswith("-") and tokens[i + 1] in arity.optional_choices:
+                        i += 2
+                    else:
+                        i += 1
+                else:
+                    i += 1
+                continue
+        out.append(tok)
+        i += 1
+    out.extend(extra_args)
+    out.extend(["--_export-destination", str(destination)])
+    return out
+
+
+def _child_command(child_argv: list[str]) -> list[str]:
+    import os
+    from pathlib import Path
+
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and Path(argv0).is_file() and os.access(argv0, os.X_OK):
+        return [argv0, *child_argv]
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if spec is not None and getattr(spec, "name", None):
+        return [sys.executable, "-m", spec.name, *child_argv]
+    return [sys.executable, argv0, *child_argv]
+
+
+def _run_unified_child(cmd: list[str], *, label: str) -> None:
+    import subprocess
+
+    proc = subprocess.run(cmd, stdout=sys.stderr, check=False)
+    if proc.returncode != 0:
+        raise PreparationError(f"{label} deployment export failed with exit code {proc.returncode}")
+
+
+def _export_unified(
+    args,
+    configuration: Configuration,
+    model,
+    plan_specs,
+    *,
+    cache,
+    repository: str | None,
+    runner=_run_unified_child,
+) -> int:
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from ignition import development
+    from ignition.preparation.core_snapshot import payload_combine, payload_convert_cache
+    from ignition.progress import StartupProgress, phase
+    from .publishing import _public_profiles
+
+    if args.ranks > 1:
+        raise UsageError(
+            "unified multi-deployment export is supported on single-host exports; "
+            "for multi-host cores, export each deployment and run ignition combine"
+        )
+    if getattr(args, "reuse_weights", False):
+        raise UsageError("--reuse-weights cannot accompany unified multi-deployment export")
+
+    progress = StartupProgress()
+    hub_cache = configuration.directory("hub_cache")
+    host = Host.discover()
+    explicit = explicit_flags_from_args(args)
+    # Validate every child deployment's GPU memory plan up front before running any preparation.
+    with phase(progress, "Plan unified deployments") as stage:
+        labels = []
+        plans = {}
+        for label, child_params, _strip, _extra in plan_specs:
+            try:
+                plans[label] = derive(
+                    configuration, model, host, gpus=args.gpus, parameters=child_params,
+                    tuning_gpus=args.tuning_gpus, explicit_flags=explicit,
+                )
+            except CapacityError as error:
+                if label == "resident":
+                    raise CapacityError(
+                        f"{error}\nUnified export requires GPUs large enough for the resident deployment; "
+                        "add GPUs or pass --enable-offload --offload-only for an offload-only core."
+                    ) from error
+                raise
+            labels.append(label)
+        stage.update(" + ".join(labels))
+
+    if not model.cached(hub_cache):
+        if model.directory is not None:
+            raise UsageError(f"{model.directory} lacks tensor files named by its safetensors index")
+        with phase(progress, "Download checkpoint"):
+            fetch(model, hub_cache, progress_bars=False)
+            model.verify(hub_cache)
+
+    publisher = _publisher(configuration, args, model, hub_cache)
+    if publisher.development:
+        development.profile(configuration, publisher)
+
+    staging_parent = configuration.directory("export_staging")
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    raw_argv = getattr(args, "_raw_argv", None)
+    if not raw_argv:
+        raise UsageError("unified export requires CLI argv tokens")
+    arities = getattr(args, "_option_arities", {})
+
+    work_dir = Path(tempfile.mkdtemp(prefix=".unified-export-", dir=staging_parent))
+    try:
+        child_dirs: list[Path] = []
+        for idx, (label, _child_params, strip_flags, extra_args) in enumerate(plan_specs):
+            child_dir = work_dir / f"{idx:02d}-{label}"
+            child_argv = _rewrite_export_argv(
+                raw_argv,
+                arities=arities,
+                strip_flags=strip_flags,
+                extra_args=extra_args,
+                destination=child_dir,
+            )
+            cmd = _child_command(child_argv)
+            with phase(progress, f"Export {label} deployment", live=False) as stage:
+                runner(cmd, label=label)
+                stage.update(label)
+            child_dirs.append(child_dir)
+
+        combined_dir = work_dir / "combined"
+        profiles = _public_profiles(args, configuration)
+        with phase(progress, "Combine unified deployments", live=False) as stage:
+            combined = payload_combine(
+                child_dirs,
+                combined_dir,
+                publisher=publisher,
+                profiles=profiles,
+                accepted=publisher.namespace,
+                target_accepted=publisher.namespace,
+                form="directory",
+            )
+            stage.update(f"{len(child_dirs)} deployments · {getattr(combined, 'payloads', 0)} payloads")
+
+        with phase(progress, "Install unified core in cache", live=False) as stage:
+            installed = payload_convert_cache(
+                combined_dir,
+                cache,
+                profiles=profiles,
+                form="directory",
+            )
+            stage.update(str(installed.entry_path))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    print(f"Exported cache entry: {installed.entry_path}")
+    if repository:
+        print(f"Hugging Face target: {repository}")
+    return 0
+
+
 def export(args) -> int:
+    from ignition.parameters import ParameterContext
     from ignition.preparation.core_snapshot import export_options
     from .publishing import validate_repository
     configuration = Configuration.load(args.config)
@@ -142,8 +330,26 @@ def export(args) -> int:
     if args.ranks > 1 and args.tuning_gpus is not None:
         raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
     cache = configuration.directory('core_cache')
+    destination = getattr(args, 'export_destination', None)
     if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
         raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
+    if destination is None:
+        parameters = resolve_parameters(model, args, configuration, multi_host=(args.ranks > 1))
+        context = ParameterContext(
+            recipe=model.recipe,
+            checkpoint=model.checkpoint,
+            root=parameters,
+            defaults=model.recipe.parameters,
+            explicit_flags=explicit_flags_from_args(args),
+            command="export",
+        )
+        unified_specs = parameters.unified_export_plan(
+            context, kernel_cache=configuration.directory('kernel_cache'),
+        )
+        if unified_specs is not None:
+            return _export_unified(
+                args, configuration, model, unified_specs, cache=cache, repository=repository,
+            )
     weight_source = reuse_weights = None
     if getattr(args, 'reuse_weights', False):
         import flare_heliopause
@@ -160,8 +366,13 @@ def export(args) -> int:
                         kernel_cache=configuration.directory('kernel_cache')):
         if args.ranks > 1:
             code, result = _export_hosts(args)
+        elif destination is not None:
+            code, result = _prepare(args, destination=destination)
         else:
             code, result = _prepare(args)
+    if destination is not None:
+        print(f'Exported core: {destination}')
+        return code
     print(f'Exported cache entry: {result.entry_path}')
     if repository:
         print(f'Hugging Face target: {repository}')
@@ -248,7 +459,7 @@ def _export_hosts(args):
         signals.__exit__(None, None, None)
 
 
-def _prepare(args):
+def _prepare(args, *, destination=None):
     from ignition.progress import StartupProgress, phase
 
     class Progress(StartupProgress):
@@ -337,14 +548,14 @@ def _prepare(args):
                     from ignition.preparation.rebuild_manifest import from_plan
 
                     options['preparation_manifest'] = from_plan(model, plan)
-                    result = export_core(prepared, recorder, storage, None, options=options, publisher=publisher,
+                    result = export_core(prepared, recorder, storage, destination, options=options, publisher=publisher,
                                          progress=progress, console=progress.console,
                                          staging=configuration.directory("export_staging"))
                 except Exception as error:
                     if args.verbose:
                         traceback.print_exc()
                     raise PreparationError(f"native core export failed: {error}") from error
-                stage.update(str(result.entry_path))
+                stage.update(str(destination if destination is not None else result.entry_path))
             return 0, result
     finally:
         signals.__exit__(None, None, None)

@@ -1490,8 +1490,8 @@ unsafe fn runtime_input(
         gpu: s.gpu,
         memory_limit: copy(s.memory_limit)?,
         // Desktop settings do not yet expose pool limits; retain existing values on save.
-        pool_vram_memory: preserved.pool_vram_memory.clone(),
-        pool_ram_memory: preserved.pool_ram_memory.clone(),
+        pool_vram: preserved.pool_vram.clone(),
+        pool_ram: preserved.pool_ram.clone(),
         kv_cache_limit: copy(s.kv_cache_limit)?,
         host: copy(s.host)?,
         port: u16::try_from(s.port).map_err(|_| "Listen port must be 1 through 65535")?,
@@ -1572,8 +1572,8 @@ mod runtime_settings_abi_tests {
     fn runtime_settings_abi_copies_options_and_borrows_only_snapshot_output() {
         let mut view = Snapshot::default();
         view.runtime_settings.gpu = 2;
-        view.runtime_settings.pool_vram_memory = "4G".into();
-        view.runtime_settings.pool_ram_memory = "16G".into();
+        view.runtime_settings.pool_vram = "4G".into();
+        view.runtime_settings.pool_ram = "16G".into();
         view.active_gpu = Some(1);
         view.runtime_settings.max_concurrency = Some(3);
         view.runtime_settings.mtp_draft_tokens = Some(0);
@@ -1623,8 +1623,8 @@ mod runtime_settings_abi_tests {
             assert!(runtime_input(&found, &expected).is_err());
             flare_snapshot_destroy(held);
             assert_eq!(copied.prefix_cache_disk, "C:/模型/prefix-cache");
-            assert_eq!(copied.pool_vram_memory, "4G");
-            assert_eq!(copied.pool_ram_memory, "16G");
+            assert_eq!(copied.pool_vram, "4G");
+            assert_eq!(copied.pool_ram, "16G");
             assert_eq!(
                 flare_snapshot_runtime_settings(ptr::null(), ptr::null_mut()),
                 0
@@ -1648,7 +1648,7 @@ mod runtime_settings_abi_tests {
         let state = config.with_file_name("desktop-state.json");
         std::fs::write(
             &state,
-            r#"{"runtime":{"pool_vram_memory":"4G","pool_ram_memory":"16G","port":8000}}"#,
+            r#"{"runtime":{"pool_vram":"4G","pool_ram":"16G","port":8000}}"#,
         )
         .unwrap();
         let config_units: Vec<u16> = config.to_str().unwrap().encode_utf16().collect();
@@ -1688,8 +1688,8 @@ mod runtime_settings_abi_tests {
                 saved.settings_error
             );
             assert_eq!(saved.runtime_settings.port, 9001);
-            assert_eq!(saved.runtime_settings.pool_vram_memory, "4G");
-            assert_eq!(saved.runtime_settings.pool_ram_memory, "16G");
+            assert_eq!(saved.runtime_settings.pool_vram, "4G");
+            assert_eq!(saved.runtime_settings.pool_ram, "16G");
             flare_app_close(app);
             let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while flare_app_is_closed(app) == 0 {
@@ -1702,8 +1702,8 @@ mod runtime_settings_abi_tests {
             flare_app_destroy(app);
         }
         let persisted = std::fs::read_to_string(&state).unwrap();
-        assert!(persisted.contains(r#""pool_vram_memory":"4G""#) || persisted.contains(r#""pool_vram_memory": "4G""#), "persisted state: {persisted}");
-        assert!(persisted.contains(r#""pool_ram_memory":"16G""#) || persisted.contains(r#""pool_ram_memory": "16G""#), "persisted state: {persisted}");
+        assert!(persisted.contains(r#""pool_vram":"4G""#) || persisted.contains(r#""pool_vram": "4G""#), "persisted state: {persisted}");
+        assert!(persisted.contains(r#""pool_ram":"16G""#) || persisted.contains(r#""pool_ram": "16G""#), "persisted state: {persisted}");
         assert!(persisted.contains(r#""port":9001"#) || persisted.contains(r#""port": 9001"#), "persisted state: {persisted}");
     }
     #[test]

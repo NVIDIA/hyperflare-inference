@@ -885,6 +885,21 @@ impl Archive {
                 }
             }
         }
+        for strided in &core.strided_initializers {
+            let payload = self.span(core, &strided.resource)?;
+            let total = (strided.record_stride as u64)
+                .checked_mul(strided.record_count as u64)
+                .ok_or_else(|| invalid("strided initializer source size overflow"))?;
+            if strided
+                .offset
+                .checked_add(total)
+                .is_none_or(|end| end > payload.nbytes)
+            {
+                return Err(invalid(
+                    "strided initializer source exceeds its payload resource",
+                ));
+            }
+        }
         for module in &core.modules {
             if self.span(core, &module.file)?.nbytes < 4 {
                 return Err(invalid("empty module image"));

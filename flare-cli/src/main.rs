@@ -230,7 +230,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
-        let (root, authorized, publisher, lease) = load_core(&args, &mut progress)?;
+        let (root, authorized, publisher, lease) =
+            load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
@@ -276,7 +277,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
     ) = {
-        let (_, authorized, _, lease) = load_core(&args, &mut progress)?;
+        let (_, authorized, _, lease) =
+            load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
@@ -413,14 +415,13 @@ fn local_core_lease(
         .map_err(|error| error.to_string())
 }
 
-fn load_core(
+fn resolve_core_path(
     args: &cli::Run,
     progress: &mut StartupProgress,
 ) -> Result<
     (
         std::path::PathBuf,
-        flare_helios::runtime_core::AuthorizedCore,
-        flare_helios::runtime_core::Publisher,
+        Option<String>,
         Option<flare_helios::core::cache::Entry>,
     ),
     Box<dyn std::error::Error>,
@@ -483,7 +484,64 @@ fn load_core(
         lease = local_core_lease(&root, args.hub.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
     }
-    let (authorized, publisher) = trust::load(&root, args, progress, origin.as_deref())?;
+    Ok((root, origin, lease))
+}
+
+fn load_core_with_config(
+    args: &mut cli::Run,
+    configuration: &config::Configuration,
+    progress: &mut StartupProgress,
+) -> Result<
+    (
+        std::path::PathBuf,
+        flare_helios::runtime_core::AuthorizedCore,
+        flare_helios::runtime_core::Publisher,
+        Option<flare_helios::core::cache::Entry>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let review_options = flare::trust::ReviewOptions {
+        publisher_keys: args.publisher_keys.clone(),
+        profiles: Vec::new(),
+        hub: (&args.hub).into(),
+        trust_store: args.trust_store.clone(),
+        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        tensor_parallel: None,
+        deployment_id: None,
+        capability_selection: None,
+    };
+    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let had_gpus = !args.gpus.is_empty();
+        configuration
+            .apply_model(&mut args.serving, &refs)
+            .map_err(|error| error.to_string())?;
+        if !had_gpus && !args.gpus.is_empty() {
+            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        }
+    }
+    let (authorized, publisher) =
+        trust::load_for_run(&root, args, progress, origin.as_deref())?;
+    Ok((root, authorized, publisher, lease))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn load_core(
+    args: &cli::Run,
+    progress: &mut StartupProgress,
+) -> Result<
+    (
+        std::path::PathBuf,
+        flare_helios::runtime_core::AuthorizedCore,
+        flare_helios::runtime_core::Publisher,
+        Option<flare_helios::core::cache::Entry>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let (authorized, publisher) =
+        trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
 }
 

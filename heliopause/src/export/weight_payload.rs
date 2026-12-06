@@ -161,6 +161,96 @@ pub(crate) struct WeightPayloadCatalog {
 /// Name of the payload that holds unclassified retained bytes.
 pub(crate) const INITIAL_STATE_PAYLOAD: &str = "initial-state";
 
+pub(crate) fn exclude_covered_views(
+    views: &mut Vec<WeightViewInput>,
+    ranges: &[(u64, u64)],
+) -> Result<()> {
+    if ranges.is_empty() || views.is_empty() {
+        return Ok(());
+    }
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, length) in ranges {
+        if length == 0 {
+            continue;
+        }
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| invalid("strided initializer address range overflow"))?;
+        merged.push((start, end));
+    }
+    if merged.is_empty() {
+        return Ok(());
+    }
+    merged.sort_unstable();
+    let mut compact: Vec<(u64, u64)> = Vec::with_capacity(merged.len());
+    for (start, end) in merged {
+        if let Some(last) = compact.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            compact.push((start, end));
+        }
+    }
+    let mut excluded_names = BTreeSet::new();
+    for view in views.iter() {
+        if view.alias_of.is_some() {
+            continue;
+        }
+        let runs = occupied_runs(view)?;
+        if runs.is_empty() {
+            continue;
+        }
+        let mut all_covered = true;
+        let mut any_overlap = false;
+        for (rel_start, rel_end) in runs {
+            let abs_start = view
+                .address
+                .checked_add(rel_start)
+                .ok_or_else(|| invalid("weight view address overflow"))?;
+            let abs_end = view
+                .address
+                .checked_add(rel_end)
+                .ok_or_else(|| invalid("weight view address overflow"))?;
+            let mut covered_this = false;
+            for &(lo, hi) in &compact {
+                if hi <= abs_start {
+                    continue;
+                }
+                if lo >= abs_end {
+                    break;
+                }
+                any_overlap = true;
+                if lo <= abs_start && abs_end <= hi {
+                    covered_this = true;
+                    break;
+                }
+            }
+            if !covered_this {
+                all_covered = false;
+            }
+        }
+        if all_covered {
+            excluded_names.insert(view.name.clone());
+        } else if any_overlap {
+            return Err(invalid(format!(
+                "weight view {:?} partially overlaps a strided initializer",
+                view.name
+            )));
+        }
+    }
+    if !excluded_names.is_empty() {
+        views.retain(|view| {
+            !excluded_names.contains(&view.name)
+                && !view
+                    .alias_of
+                    .as_ref()
+                    .is_some_and(|target| excluded_names.contains(target))
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn extract(request: &WeightPayloadRequest) -> Result<WeightPayloadCatalog> {
     let retained = request.allocations.iter().map(|a| a.name.as_str()).collect();
     extract_retained(request, &retained)
@@ -1227,5 +1317,22 @@ mod tests {
         assert_eq!(claimed.claim("device-0", 45, 60), vec![(45, 60)]);
         assert_eq!(claimed.ranges("device-0"), vec![(5, 60)]);
         assert!(claimed.claim("device-0", 10, 50).is_empty());
+    }
+
+    #[test]
+    fn exclude_covered_views_drops_strided_views_and_aliases_and_rejects_partial_overlap() {
+        let covered = view("experts.w1", 0x1000, vec![8], vec![1]);
+        let mut alias = view("experts.w1_alias", 0x1000, vec![8], vec![1]);
+        alias.alias_of = Some("experts.w1".into());
+        let kept = view("router.w", 0x2000, vec![8], vec![1]);
+        let mut views = vec![covered, alias, kept];
+        exclude_covered_views(&mut views, &[(0x1000, 16)]).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "router.w");
+
+        let partial = view("overlap.w", 0x1008, vec![8], vec![1]);
+        let mut partial_views = vec![partial];
+        let err = exclude_covered_views(&mut partial_views, &[(0x1000, 16)]).unwrap_err();
+        assert!(err.to_string().contains("partially overlaps"));
     }
 }

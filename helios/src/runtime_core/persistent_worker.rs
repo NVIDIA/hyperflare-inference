@@ -2161,6 +2161,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
         let build_core = || Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            strided_initializers: vec![],
             external_extents: vec![],
             allocations: vec![
                 Allocation {
@@ -2643,6 +2644,7 @@ extern "C" __global__ void step_emit_completion(
         let core = Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            strided_initializers: vec![],
             external_extents: vec![],
             allocations: vec![
                 Allocation {
@@ -2933,6 +2935,7 @@ extern "C" __global__ void worker_ignore_stop(
         let core = Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            strided_initializers: vec![],
             external_extents: vec![],
             allocations: vec![Allocation {
                 name: "worker_ctrl".into(),
@@ -3305,6 +3308,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         let core = Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            strided_initializers: vec![],
             allocations: vec![
                 Allocation {
                     name: "worker_ctrl".into(),
@@ -3882,6 +3886,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         let build_core = |min_compute_sms: u32, max_cluster_size: u32| Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            strided_initializers: vec![],
             allocations: vec![Allocation {
                 name: "compute_state".into(),
                 nbytes: 2 << 20,

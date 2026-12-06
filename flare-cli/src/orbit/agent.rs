@@ -451,6 +451,7 @@ pub type Verifier = Box<
             &Path,
             Option<usize>,
             Option<u32>,
+            Option<&str>,
             Option<[u8; 32]>,
             &Publisher,
         ) -> Result<Option<VerifiedCoreMeta>, Failure>
@@ -490,21 +491,25 @@ fn open_verified_core(
     publisher: &Publisher,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
 ) -> Result<VerifiedCore, Failure> {
     let publishers = std::slice::from_ref(publisher);
     match NativeResources::core_format(primary).map_err(|e| e.to_string())? {
-        CoreFormat::Payload => match tensor_parallel {
-            Some(tp) => {
-                let rank_id = rank
-                    .map(|r| {
-                        u32::try_from(r)
-                            .map_err(|_| Failure::from("rank id exceeds the core rank domain"))
-                    })
-                    .transpose()?;
+        CoreFormat::Payload => {
+            let rank_id = rank
+                .map(|r| {
+                    u32::try_from(r)
+                        .map_err(|_| Failure::from("rank id exceeds the core rank domain"))
+                })
+                .transpose()?;
+            if let Some(id) = deployment_id {
+                VerifiedCore::open_deployment_id(primary, publishers, id, rank_id)
+            } else if let Some(tp) = tensor_parallel {
                 VerifiedCore::open_tensor_parallel(primary, publishers, tp, rank_id)
+            } else {
+                VerifiedCore::open(primary, publishers, rank)
             }
-            None => VerifiedCore::open(primary, publishers, rank),
-        },
+        }
         CoreFormat::Legacy => VerifiedCore::open(primary, publishers, rank),
     }
     .map_err(|e| Failure::from(e.to_string()))
@@ -514,10 +519,11 @@ fn verify_core(
     primary: &Path,
     rank: Option<usize>,
     tensor_parallel: Option<u32>,
+    deployment_id: Option<&str>,
     expected_envelope: Option<[u8; 32]>,
     publisher: &Publisher,
 ) -> Result<Option<VerifiedCoreMeta>, Failure> {
-    let core = open_verified_core(primary, publisher, rank, tensor_parallel)?;
+    let core = open_verified_core(primary, publisher, rank, tensor_parallel, deployment_id)?;
     let envelope = core.envelope_digest();
     if let Some(expected) = expected_envelope
         && envelope != expected
@@ -1816,6 +1822,7 @@ fn transfer(
         &primary,
         (!complete).then_some(rank),
         grant.core.tensor_parallel,
+        grant.core.deployment_id.as_deref(),
         expected_envelope,
         &publisher,
     ) {
@@ -2185,6 +2192,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 &publisher,
                 (!complete).then_some(rank),
                 grant.core.tensor_parallel,
+                grant.core.deployment_id.as_deref(),
             )?;
             if verified.envelope_digest() != expected {
                 return Err(format!(
@@ -2918,7 +2926,7 @@ pub mod tests {
         let mut agent = Agent::with_fakes(
             dir,
             temp.path().join("cache"),
-            Box::new(move |primary, rank, _tp, _envelope, publisher| {
+            Box::new(move |primary, rank, _tp, _dep_id, _envelope, publisher| {
                 if !primary.is_file() {
                     return Err(format!("{} is not a file", primary.display()).into());
                 }
@@ -3049,6 +3057,7 @@ pub mod tests {
                     source,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank,
@@ -3635,6 +3644,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank: 0,
@@ -4078,6 +4088,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![Member {
                     rank: 0,
@@ -4186,6 +4197,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: nodes
                     .iter()
@@ -4382,6 +4394,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -4594,6 +4607,7 @@ pub mod tests {
                     }),
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -4695,6 +4709,7 @@ pub mod tests {
                     source: None,
                     envelope_digest: [0u8; 32],
                     tensor_parallel: None,
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {
@@ -5171,6 +5186,7 @@ pub mod tests {
                         source,
                         envelope_digest: envelope,
                         tensor_parallel: Some(1),
+                        deployment_id: None,
                     },
                     members: vec![Member {
                         rank: 0,
@@ -5323,6 +5339,7 @@ pub mod tests {
                     }),
                     envelope_digest: envelope,
                     tensor_parallel: Some(2),
+                    deployment_id: None,
                 },
                 members: vec![
                     Member {

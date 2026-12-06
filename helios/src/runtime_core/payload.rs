@@ -140,6 +140,7 @@ pub(super) trait Files: Sync {
 }
 
 const CHUNK: usize = 4 << 20;
+const MAX_STRIDED_WHOLE_RECORD: usize = 16 << 20;
 const MAX_RECORD: usize = 1 << 20;
 const SLOTS: usize = 4;
 pub(super) const READERS: usize = 4;
@@ -203,14 +204,36 @@ impl Drop for Staging<'_> {
     }
 }
 
-struct Chunk {
-    file: Arc<File>,
-    file_offset: u64,
-    destination: u64,
+#[derive(Clone)]
+struct StridedChunkField {
+    destination_base: u64,
+    destination_stride: usize,
+    source_offset: usize,
     nbytes: usize,
     memory: Memory,
     alloc_index: usize,
-    alloc_offset: usize,
+    alloc_offset_base: usize,
+}
+
+enum ChunkTarget {
+    Contiguous {
+        destination: u64,
+        memory: Memory,
+        alloc_index: usize,
+        alloc_offset: usize,
+    },
+    Strided {
+        record_stride: usize,
+        record_count: usize,
+        fields: Vec<StridedChunkField>,
+    },
+}
+
+struct Chunk {
+    file: Arc<File>,
+    file_offset: u64,
+    nbytes: usize,
+    target: ChunkTarget,
 }
 
 impl Chunk {
@@ -271,12 +294,14 @@ pub(super) unsafe fn load<F: Files>(
                     chunks.push(Chunk {
                         file: file.file.clone(),
                         file_offset,
-                        destination: owner.allocations[&allocation.name].address
-                            + (offset + start) as u64,
                         nbytes,
-                        memory: allocation.memory,
-                        alloc_index,
-                        alloc_offset: offset + start,
+                        target: ChunkTarget::Contiguous {
+                            destination: owner.allocations[&allocation.name].address
+                                + (offset + start) as u64,
+                            memory: allocation.memory,
+                            alloc_index,
+                            alloc_offset: offset + start,
+                        },
                     });
                     file_offset += nbytes as u64;
                 }
@@ -294,14 +319,102 @@ pub(super) unsafe fn load<F: Files>(
                 chunks.push(Chunk {
                     file: source.file.clone(),
                     file_offset,
-                    destination: owner.allocations[&allocation.name].address
-                        + (offset + start) as u64,
                     nbytes,
-                    memory: allocation.memory,
-                    alloc_index,
-                    alloc_offset: offset + start,
+                    target: ChunkTarget::Contiguous {
+                        destination: owner.allocations[&allocation.name].address
+                            + (offset + start) as u64,
+                        memory: allocation.memory,
+                        alloc_index,
+                        alloc_offset: offset + start,
+                    },
                 });
                 file_offset += nbytes as u64;
+            }
+        }
+    }
+    for strided in &core.strided_initializers {
+        let span = files.span(core, &strided.resource)?;
+        let (file, base) = files.source(span)?;
+        let base_offset = base
+            .checked_add(strided.offset)
+            .ok_or_else(|| invalid("strided initializer source offset overflow"))?;
+        let mut resolved_fields = Vec::with_capacity(strided.fields.len());
+        for field in &strided.fields {
+            let alloc_index = core
+                .allocations
+                .iter()
+                .position(|a| a.name == field.allocation)
+                .ok_or_else(|| invalid("strided initializer names an absent allocation"))?;
+            let allocation = &core.allocations[alloc_index];
+            let destination_base = owner.allocations[&field.allocation]
+                .address
+                .checked_add(field.destination_offset as u64)
+                .ok_or_else(|| invalid("strided initializer destination address overflow"))?;
+            resolved_fields.push(StridedChunkField {
+                destination_base,
+                destination_stride: field.destination_stride,
+                source_offset: field.source_offset,
+                nbytes: field.nbytes,
+                memory: allocation.memory,
+                alloc_index,
+                alloc_offset_base: field.destination_offset,
+            });
+        }
+        if strided.record_stride <= MAX_STRIDED_WHOLE_RECORD {
+            let records_per_chunk = (chunk_bytes / strided.record_stride).max(1);
+            for first_record in (0..strided.record_count).step_by(records_per_chunk) {
+                let count = records_per_chunk.min(strided.record_count - first_record);
+                let file_offset = base_offset
+                    .checked_add((first_record as u64) * (strided.record_stride as u64))
+                    .ok_or_else(|| invalid("strided initializer file offset overflow"))?;
+                let fields: Vec<StridedChunkField> = resolved_fields
+                    .iter()
+                    .map(|field| {
+                        let advance = first_record * field.destination_stride;
+                        StridedChunkField {
+                            destination_base: field.destination_base + advance as u64,
+                            alloc_offset_base: field.alloc_offset_base + advance,
+                            ..*field
+                        }
+                    })
+                    .collect();
+                chunks.push(Chunk {
+                    file: file.file.clone(),
+                    file_offset,
+                    nbytes: count * strided.record_stride,
+                    target: ChunkTarget::Strided {
+                        record_stride: strided.record_stride,
+                        record_count: count,
+                        fields,
+                    },
+                });
+            }
+        } else {
+            // Very large records fall back to field-level contiguous chunks to bound staging memory.
+            for record in 0..strided.record_count {
+                let record_file_offset = base_offset
+                    .checked_add((record as u64) * (strided.record_stride as u64))
+                    .ok_or_else(|| invalid("strided initializer file offset overflow"))?;
+                for field in &resolved_fields {
+                    let advance = record * field.destination_stride;
+                    for start in (0..field.nbytes).step_by(chunk_bytes) {
+                        let nbytes = chunk_bytes.min(field.nbytes - start);
+                        chunks.push(Chunk {
+                            file: file.file.clone(),
+                            file_offset: record_file_offset
+                                + field.source_offset as u64
+                                + start as u64,
+                            nbytes,
+                            target: ChunkTarget::Contiguous {
+                                destination: field.destination_base
+                                    + (advance + start) as u64,
+                                memory: field.memory,
+                                alloc_index: field.alloc_index,
+                                alloc_offset: field.alloc_offset_base + advance + start,
+                            },
+                        });
+                    }
+                }
             }
         }
     }
@@ -375,23 +488,71 @@ pub(super) unsafe fn load<F: Files>(
                                     chunk.file_offset
                                 ))
                             })?;
-                            if !peer_intervals.is_empty()
-                                && !peer_flagged[chunk.alloc_index].load(Ordering::Relaxed)
-                                && super::contains_interval_address(
-                                    bytes,
-                                    peer_intervals,
-                                    Some(chunk.alloc_offset),
-                                )
-                            {
-                                peer_flagged[chunk.alloc_index].store(true, Ordering::Relaxed);
-                            }
-                            if matches!(chunk.memory, Memory::MappedHost) {
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        chunk.destination as *mut u8,
-                                        chunk.nbytes,
-                                    );
+                            match &chunk.target {
+                                ChunkTarget::Contiguous {
+                                    destination,
+                                    memory,
+                                    alloc_index,
+                                    alloc_offset,
+                                } => {
+                                    if !peer_intervals.is_empty()
+                                        && !peer_flagged[*alloc_index].load(Ordering::Relaxed)
+                                        && super::contains_interval_address(
+                                            bytes,
+                                            peer_intervals,
+                                            Some(*alloc_offset),
+                                        )
+                                    {
+                                        peer_flagged[*alloc_index].store(true, Ordering::Relaxed);
+                                    }
+                                    if matches!(memory, Memory::MappedHost) {
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                bytes.as_ptr(),
+                                                *destination as *mut u8,
+                                                chunk.nbytes,
+                                            );
+                                        }
+                                    }
+                                }
+                                ChunkTarget::Strided {
+                                    record_stride,
+                                    record_count,
+                                    fields,
+                                } => {
+                                    for record in 0..*record_count {
+                                        let rec_base = record * *record_stride;
+                                        for field in fields {
+                                            let src = &bytes[rec_base + field.source_offset
+                                                ..rec_base + field.source_offset + field.nbytes];
+                                            if !peer_intervals.is_empty()
+                                                && !peer_flagged[field.alloc_index]
+                                                    .load(Ordering::Relaxed)
+                                                && super::contains_interval_address(
+                                                    src,
+                                                    peer_intervals,
+                                                    Some(
+                                                        field.alloc_offset_base
+                                                            + record * field.destination_stride,
+                                                    ),
+                                                )
+                                            {
+                                                peer_flagged[field.alloc_index]
+                                                    .store(true, Ordering::Relaxed);
+                                            }
+                                            if matches!(field.memory, Memory::MappedHost) {
+                                                let dst = field.destination_base
+                                                    + (record * field.destination_stride) as u64;
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(
+                                                        src.as_ptr(),
+                                                        dst as *mut u8,
+                                                        field.nbytes,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(())
@@ -423,26 +584,69 @@ pub(super) unsafe fn load<F: Files>(
             let (slot, index) = if let Some((slot, index, result)) = read {
                 result?;
                 let chunk = &chunks[index];
-                if matches!(chunk.memory, Memory::Device) {
-                    // SAFETY: This slot remains unavailable to readers until its
-                    // event has completed; the owner retains the destination.
-                    unsafe {
-                        owner.driver.check(
-                            "cuMemcpyHtoDAsync_v2",
-                            (owner.driver.upload_async)(
-                                chunk.destination,
-                                staging.buffers[slot].byte_add(chunk.read_range().1),
-                                chunk.nbytes,
-                                staging.stream,
-                            ),
-                        )?;
-                        owner.driver.check(
-                            "cuEventRecord",
-                            (owner.driver.event_record)(staging.events[slot], staging.stream),
-                        )?;
+                match &chunk.target {
+                    ChunkTarget::Contiguous {
+                        destination,
+                        memory: Memory::Device,
+                        ..
+                    } => {
+                        // SAFETY: This slot remains unavailable to readers until its
+                        // event has completed; the owner retains the destination.
+                        unsafe {
+                            owner.driver.check(
+                                "cuMemcpyHtoDAsync_v2",
+                                (owner.driver.upload_async)(
+                                    *destination,
+                                    staging.buffers[slot].byte_add(chunk.read_range().1),
+                                    chunk.nbytes,
+                                    staging.stream,
+                                ),
+                            )?;
+                            owner.driver.check(
+                                "cuEventRecord",
+                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                            )?;
+                        }
+                        inflight.push_back((slot, index));
+                        continue;
                     }
-                    inflight.push_back((slot, index));
-                    continue;
+                    ChunkTarget::Strided {
+                        record_stride,
+                        record_count,
+                        fields,
+                    } if fields.iter().any(|field| matches!(field.memory, Memory::Device)) => {
+                        let skip = chunk.read_range().1;
+                        // SAFETY: This slot remains unavailable to readers until its
+                        // event has completed; the owner retains every destination allocation.
+                        unsafe {
+                            for record in 0..*record_count {
+                                let rec_base = skip + record * *record_stride;
+                                for field in fields {
+                                    if matches!(field.memory, Memory::Device) {
+                                        let dst = field.destination_base
+                                            + (record * field.destination_stride) as u64;
+                                        owner.driver.check(
+                                            "cuMemcpyHtoDAsync_v2",
+                                            (owner.driver.upload_async)(
+                                                dst,
+                                                staging.buffers[slot]
+                                                    .byte_add(rec_base + field.source_offset),
+                                                field.nbytes,
+                                                staging.stream,
+                                            ),
+                                        )?;
+                                    }
+                                }
+                            }
+                            owner.driver.check(
+                                "cuEventRecord",
+                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                            )?;
+                        }
+                        inflight.push_back((slot, index));
+                        continue;
+                    }
+                    ChunkTarget::Contiguous { .. } | ChunkTarget::Strided { .. } => {}
                 }
                 (slot, index)
             } else {
@@ -503,11 +707,13 @@ mod tests {
             let chunk = Chunk {
                 file: Arc::new(reader.try_clone().unwrap()),
                 file_offset: offset,
-                destination: 0,
                 nbytes: payload.len(),
-                memory: Memory::Device,
-                alloc_index: 0,
-                alloc_offset: 0,
+                target: ChunkTarget::Contiguous {
+                    destination: 0,
+                    memory: Memory::Device,
+                    alloc_index: 0,
+                    alloc_offset: 0,
+                },
             };
             let mut buffer = Aligned([0xa5; 3 * BLOCK]);
             assert_eq!(chunk.read(&reader, &mut buffer.0).unwrap(), payload);
@@ -517,5 +723,311 @@ mod tests {
                 io::ErrorKind::UnexpectedEof
             );
         }
+    }
+
+    #[test]
+    fn strided_initializer_scatters_records_into_device_and_host_allocations() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        use super::super::format::{
+            Allocation, Context, StridedField, StridedInitializer,
+        };
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        struct SingleFile {
+            path: PathBuf,
+            payload: PayloadFile,
+        }
+        impl Files for SingleFile {
+            fn span<'a>(&self, core: &'a Core, key: &str) -> Result<&'a wire::Span> {
+                core.resources
+                    .get(key)
+                    .ok_or_else(|| invalid(format!("missing resource {key}")))
+            }
+            fn source(&self, span: &wire::Span) -> Result<(&PayloadFile, u64)> {
+                Ok((&self.payload, self.payload.start + span.offset))
+            }
+            fn read(&self, _core: &Core, _key: &str) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn records<'a>(&'a self, _core: &Core, _key: &str) -> Result<RecordReader<'a>> {
+                unreachable!()
+            }
+            fn path(&self) -> &std::path::Path {
+                &self.path
+            }
+            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
+                Ok(0)
+            }
+            fn asset_path(&self, _span: &wire::Span) -> Result<PathBuf> {
+                Ok(self.path.clone())
+            }
+            fn release_page_cache(&self) {}
+            fn retained_files(&self) -> Result<Vec<Arc<File>>> {
+                Ok(vec![])
+            }
+            fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn validate(&self, _core: &Core) -> Result<()> {
+                Ok(())
+            }
+            fn resource_reader<'a>(
+                &'a self,
+                _core: &Core,
+                _key: &str,
+            ) -> Result<Box<dyn std::io::Read + 'a>> {
+                unreachable!()
+            }
+        }
+
+        // Build a synthetic file containing:
+        // 1) 4 KiB leading header
+        // 2) 5 small slabs (each 44 KiB = 32 KiB f0 + 8 KiB f1 + 2 KiB f2 + 2 KiB 0xEE tail pad)
+        // 3) 1 oversized slab (> MAX_STRIDED_WHOLE_RECORD: 16 MiB + 4 KiB stride) with 8 KiB f3
+        //    to exercise the large-record field-chunk fallback.
+        let small_stride = 44 * 1024usize;
+        let small_count = 5usize;
+        let f0_len = 32 * 1024usize;
+        let f1_len = 8 * 1024usize;
+        let f2_len = 2 * 1024usize;
+        let small_offset = 4096usize;
+        let large_offset = small_offset + small_stride * small_count;
+        let large_stride = MAX_STRIDED_WHOLE_RECORD + 4096;
+        let f3_len = 8 * 1024usize;
+        let total_len = large_offset + large_stride;
+
+        let mut blob = vec![0xEEu8; total_len];
+        for r in 0..small_count {
+            let base = small_offset + r * small_stride;
+            for i in 0..f0_len {
+                blob[base + i] = ((r * 37 + i * 3 + 1) & 0xff) as u8;
+            }
+            for i in 0..f1_len {
+                blob[base + f0_len + i] = ((r * 53 + i * 5 + 2) & 0xff) as u8;
+            }
+            for i in 0..f2_len {
+                blob[base + f0_len + f1_len + i] = ((r * 71 + i * 7 + 3) & 0xff) as u8;
+            }
+        }
+        for i in 0..f3_len {
+            blob[large_offset + 4096 + i] = ((i * 11 + 9) & 0xff) as u8;
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "helios-strided-load-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &blob).unwrap();
+        let file = File::open(&path).unwrap();
+        let files = SingleFile {
+            path: path.clone(),
+            payload: PayloadFile::new(Arc::new(file), 0, total_len as u64),
+        };
+
+        let driver = Driver::load().unwrap();
+        let (major, minor) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut dev = 0;
+            driver.check("cuDeviceGet", (driver.device)(&mut dev, 0)).unwrap();
+            let mut maj = 0;
+            let mut min = 0;
+            driver
+                .check("cuDeviceGetAttribute", (driver.device_attribute)(&mut maj, 75, dev))
+                .unwrap();
+            driver
+                .check("cuDeviceGetAttribute", (driver.device_attribute)(&mut min, 76, dev))
+                .unwrap();
+            (maj, min)
+        };
+
+        // Allocate w0 (Device: 5 * f0_len + 256 leading gap), w1 (Device: 5 * f1_len + f3_len),
+        // and h2 (MappedHost: 4 KiB-aligned containing 5 * f2_len).
+        let w0_gap = 256usize;
+        let w0_bytes = w0_gap + small_count * f0_len;
+        let w1_bytes = small_count * f1_len + f3_len;
+        let h2_bytes = (small_count * f2_len).next_multiple_of(4096);
+
+        let mut resources = HashMap::new();
+        resources.insert(
+            "strided/0".to_string(),
+            wire::Span {
+                filename: String::new(),
+                offset: small_offset as u64,
+                nbytes: (small_stride * small_count) as u64,
+            },
+        );
+        resources.insert(
+            "strided/1".to_string(),
+            wire::Span {
+                filename: String::new(),
+                offset: large_offset as u64,
+                nbytes: large_stride as u64,
+            },
+        );
+        let core = Core {
+            resources,
+            events: vec![],
+            architecture: [major, minor],
+            allocations: vec![
+                Allocation {
+                    name: "w0".into(),
+                    nbytes: w0_bytes,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "w1".into(),
+                    nbytes: w1_bytes,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "h2".into(),
+                    nbytes: h2_bytes,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1000_0000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+            ],
+            strided_initializers: vec![
+                StridedInitializer {
+                    resource: "strided/0".into(),
+                    offset: 0,
+                    record_stride: small_stride,
+                    record_count: small_count,
+                    fields: vec![
+                        StridedField {
+                            allocation: "w0".into(),
+                            destination_offset: w0_gap,
+                            destination_stride: f0_len,
+                            source_offset: 0,
+                            nbytes: f0_len,
+                        },
+                        StridedField {
+                            allocation: "w1".into(),
+                            destination_offset: 0,
+                            destination_stride: f1_len,
+                            source_offset: f0_len,
+                            nbytes: f1_len,
+                        },
+                        StridedField {
+                            allocation: "h2".into(),
+                            destination_offset: 0,
+                            destination_stride: f2_len,
+                            source_offset: f0_len + f1_len,
+                            nbytes: f2_len,
+                        },
+                    ],
+                },
+                StridedInitializer {
+                    resource: "strided/1".into(),
+                    offset: 0,
+                    record_stride: large_stride,
+                    record_count: 1,
+                    fields: vec![StridedField {
+                        allocation: "w1".into(),
+                        destination_offset: small_count * f1_len,
+                        destination_stride: f3_len,
+                        source_offset: 4096,
+                        nbytes: f3_len,
+                    }],
+                },
+            ],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![super::super::format::Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        core.validate().unwrap();
+
+        let mut owner = unsafe { NativeResources::initialize(&core, 0).unwrap() };
+        let progress = crate::startup::StartupProgress::silent();
+        let phase = progress.phase("Load strided test", None);
+        unsafe {
+            owner.allocate(&core, &phase).unwrap();
+            load(&owner, &files, &core, &phase, 1, &[]).unwrap();
+            let mut got_w0 = vec![0x5Au8; w0_bytes];
+            owner
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (owner.driver.download)(
+                        got_w0.as_mut_ptr().cast(),
+                        owner.allocations["w0"].address,
+                        w0_bytes,
+                    ),
+                )
+                .unwrap();
+            // Leading gap was zero-filled because w0 was not 100% covered by initializers.
+            assert!(got_w0[..w0_gap].iter().all(|&b| b == 0));
+            for r in 0..small_count {
+                let expected = &blob[small_offset + r * small_stride..][..f0_len];
+                assert_eq!(&got_w0[w0_gap + r * f0_len..][..f0_len], expected);
+            }
+
+            let mut got_w1 = vec![0x5Au8; w1_bytes];
+            owner
+                .driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (owner.driver.download)(
+                        got_w1.as_mut_ptr().cast(),
+                        owner.allocations["w1"].address,
+                        w1_bytes,
+                    ),
+                )
+                .unwrap();
+            for r in 0..small_count {
+                let expected = &blob[small_offset + r * small_stride + f0_len..][..f1_len];
+                assert_eq!(&got_w1[r * f1_len..][..f1_len], expected);
+            }
+            assert_eq!(
+                &got_w1[small_count * f1_len..][..f3_len],
+                &blob[large_offset + 4096..][..f3_len]
+            );
+
+            let got_h2 = std::slice::from_raw_parts(
+                owner.allocations["h2"].address as *const u8,
+                h2_bytes,
+            );
+            for r in 0..small_count {
+                let expected = &blob[small_offset + r * small_stride + f0_len + f1_len..][..f2_len];
+                assert_eq!(&got_h2[r * f2_len..][..f2_len], expected);
+            }
+            assert!(got_h2[small_count * f2_len..].iter().all(|&b| b == 0));
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

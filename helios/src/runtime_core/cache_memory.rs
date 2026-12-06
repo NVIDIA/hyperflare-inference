@@ -1394,6 +1394,7 @@ mod tests {
                     execution: None,
                     context: Context::default(),
                     allocations: vec![],
+                    strided_initializers: vec![],
                     external_extents: vec![],
                 };
                 let mut owner = NativeResources::initialize(&core, 0).unwrap();
@@ -1667,6 +1668,7 @@ mod tests {
                 execution: None,
                 context: Context::default(),
                 allocations: vec![],
+                strided_initializers: vec![],
                 external_extents: vec![],
             };
             let mut owner = NativeResources::initialize(&core, 0).unwrap();

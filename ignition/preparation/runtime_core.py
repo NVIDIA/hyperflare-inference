@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import ctypes as C
 from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
@@ -386,7 +387,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         if not region.closed)
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
-        unit_bytes=region.unit_bytes, maximum=region.maximum)) for region in dynamic)
+        unit_bytes=region.unit_bytes, maximum=region.maximum,
+        minimum=getattr(region, "minimum", 0))) for region in dynamic)
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
@@ -442,6 +444,15 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             for ch in getattr(prepared, "async_transfers", ())
             if ch.extent_directory
         ],
+        strided_initializers=[
+            spec.to_native_dict()
+            for spec in getattr(prepared, "strided_initializers", ())
+        ],
+        deployment_id=(
+            options.get("deployment_id")
+            if isinstance(options, Mapping) and options.get("deployment_id")
+            else getattr(prepared, "deployment_id", None)
+        ),
         core_data=None if bundle_only or prepared.core_data is None else prepared.core_data.export_metadata(),
         rebuild_weights=None if getattr(prepared, "rebuild_weights", None) is None else
             rebuild_weights_metadata(prepared.rebuild_weights),

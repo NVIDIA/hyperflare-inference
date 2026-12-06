@@ -603,6 +603,7 @@ mod tests {
             modules,
             execution: Some(execution),
             context: Context::default(),
+            strided_initializers: vec![],
             external_extents: vec![],
             reservations: vec![],
             allocations: ["weights", "mtp-weights", "scratch"]

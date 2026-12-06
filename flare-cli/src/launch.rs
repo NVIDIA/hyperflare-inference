@@ -151,6 +151,7 @@ impl Peers {
                     .ok()
                     .map(|id| id.tensor_parallel)
                     .filter(|&tp| tp > 0),
+                deployment_id: core.deployment_id().map(str::to_owned),
             },
             members,
             rendezvous,
