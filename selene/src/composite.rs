@@ -5864,6 +5864,7 @@ mod tests {
         store.close().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_tried_once_more_and_then_the_record_is_dropped() {
         let Some(directory) = test_directory("composite", "pooled-failed-write") else {
@@ -6075,6 +6076,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_parent_that_cannot_be_written_takes_its_parked_children_with_it() {
         let Some(directory) = test_directory("composite", "ancestor-fails") else {

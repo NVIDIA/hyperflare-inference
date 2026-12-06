@@ -1840,6 +1840,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1975,6 +1976,7 @@ fn leader_private_failure_with_slow_follower_updates_inbound_rate_and_rejects() 
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
