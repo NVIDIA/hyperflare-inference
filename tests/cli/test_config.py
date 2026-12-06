@@ -172,6 +172,16 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
     ("[models.\"qwen3.8-flash\"]\ncontext = 4096\n", "unknown key context"),
     ("server = 3\n", "must be a table"),
     ("[server\n", "config.toml"),
+    ("[roce]\ntraffic_class = 256\n", "0 through 255"),
+    ("[roce]\ntraffic_class = -1\n", "0 through 255"),
+    ("[roce]\ntraffic_class = \"106\"\n", "traffic_class in .* must be int"),
+    ("[roce]\ndevices = \"rocep1s0f1\"\n", "devices in .* must be list"),
+    ("[roce]\ndevices = [\"\"]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [\"../rocep1s0f1\"]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [3]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [\"rocep1s0f1\", \"rocep1s0f1\"]\n", "names rocep1s0f1 twice"),
+    ("[roce]\ndevices = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n", "at most 4"),
+    ("[roce]\ndevice = [\"rocep1s0f1\"]\n", "unknown key device"),
 ])
 def test_invalid_files_are_usage_errors(tmp_path, text, message):
     with pytest.raises(UsageError, match=message):
@@ -331,6 +341,8 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
+        ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
+        ("roce", "traffic_class"): "106",
     }
     rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
     assert set(sample_values) == rust_pairs, (
@@ -354,3 +366,12 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             assert section == "paths" and alias == "package_cache"
             aliased = load(tmp_path, f'[{section}]\n{alias} = "/tmp/legacy-cores"\n')
             assert aliased.get("paths.core_cache") == Setting("/tmp/legacy-cores", "[paths]")
+
+
+def test_roce_selection_defaults_to_every_device_and_best_effort_traffic(tmp_path):
+    configuration = load(tmp_path, "")
+    assert configuration.get("roce.devices") == Setting((), "default")
+    assert configuration.get("roce.traffic_class") == Setting(0, "default")
+    configuration = load(tmp_path, '[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\ntraffic_class = 106\n')
+    assert configuration.get("roce.devices") == Setting(["rocep1s0f1", "roceP2p1s0f1"], "[roce]")
+    assert configuration.get("roce.traffic_class") == Setting(106, "[roce]")

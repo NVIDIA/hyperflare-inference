@@ -1379,7 +1379,11 @@ Native `flare run` applies `[server] host`, `port`, `api_key`, `advertise`, `thi
 and `scheduler_checkpoint_extra_work_fraction`,
 `[memory] reserve`, `pool_vram`, and `pool_ram`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
-use `[paths] core_cache`. Flags override these defaults, including explicit
+use `[paths] core_cache`. `[roce] devices` and `traffic_class` apply to multi-host
+serving ranks, core distribution, the agent's fabric transfers, `flare doctor`,
+and Ignition preparation on the host; they have no command-line flag and are
+never forwarded to other ranks, as [RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)
+describes. Flags override these defaults, including explicit
 zero limits and values equal to the built-in defaults. An empty `--api-key-file`
 disables configured authentication; API keys are never forwarded as arguments.
 
@@ -1441,18 +1445,24 @@ core_cache = "~/.cache/flare/cores"
 prefix_cache = ""                # Host checkpoint directory; empty: disk retention disabled.
 export_staging = ""               # Rank files an export assembles from; empty: beside the core.
 cuda = "/opt/cuda"                # Explicit CUDA toolkit directory for native builds.
+
+[roce]
+# devices = ["rocep1s0f1", "roceP2p1s0f1"]  # RDMA devices for multi-host traffic; absent: every eligible device.
+# traffic_class = 106             # IP traffic class (DSCP << 2 | ECN) of RoCE queue pairs; absent: 0, best effort.
 ```
 
 Ignition keeps the configuration file schema static and host-oriented, and
 rejects any section or key outside it. `[defaults]` accepts `model` and
 `max_concurrency`; `[models.<alias>]` accepts `max_concurrency`; `[preparation]`
-accepts `compile_workers`, `autotune_effort`, and `checkpoint_token_file`.
+accepts `compile_workers`, `autotune_effort`, and `checkpoint_token_file`; `[roce]`
+accepts `devices` and `traffic_class`.
 Recipe preparation options—including image concurrency, speculation method,
 token capacity, graph budget, quantization, and layout flags—are controlled by
 the recipe's `RecipeParameters` defaults and explicit command-line flags rather
 than configuration-file keys. Native Flare ignores keys it does not use, except
 in `[prefix_cache]`, where it accepts only `memory`, `disk_limit`,
-`drain_on_shutdown`, `max_age`, and `compression`.
+`drain_on_shutdown`, `max_age`, and `compression`, and in `[roce]`, where it
+accepts only `devices` and `traffic_class`.
 
 `[models.<alias>]` overrides `[defaults]`; flags override both.
 
@@ -1514,6 +1524,7 @@ Configuration assigns each decision to one owner:
 | Compiler workers | Automatic memory-bounded sizing; `[preparation] compile_workers` or `--compile-workers` overrides |
 | Kernel search effort | `--autotune-effort`, then `[preparation] autotune_effort`, otherwise `default` |
 | Local tuning replicas | `--tuning-gpus`; independent of serving TP size |
+| RoCE devices and queue-pair traffic class | Each host's `[roce] devices` and `traffic_class`; otherwise every eligible device and class 0. Ranks must agree on the class |
 | CUDA toolkit | `[paths] cuda`; otherwise on non-Windows hosts non-empty inherited `CUDA_HOME`, then `/usr/local/cuda` when present; otherwise native build libraries discover the system toolkit (on non-Windows hosts, a resolved toolkit also populates unset `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`) |
 | Served names | Recipe canonical model name as the serving alias, plus the checkpoint repository ID, or a local checkpoint directory's name, as the model ID, exposed through `/v1/models`; native `--served-model-name` replaces the alias |
 | API key | `[server] api_key`, overridden by native `--api-key-file`; excluded from cores |
@@ -1749,7 +1760,11 @@ on these hosts and are unverified when no GPU is selected or detected.
 - The report uses serving's per-device RoCEv2 GID indices and lists the selected
   ConnectX-7 devices, interface names, IPv4 prefixes, and observed MTUs.
   One active device with an assigned IPv4 address and RoCEv2 GID is
-  sufficient. The report identifies active devices skipped by discovery.
+  sufficient. The report identifies active devices skipped by discovery,
+  applies the host's `[roce] devices` as serving does, naming the active
+  devices it excludes, and states the queue-pair traffic class from
+  `[roce] traffic_class`. A listed device that serving cannot use produces a
+  warning naming it.
 - The check warns if there is no driver, active link, or usable IPv4 RoCEv2
   endpoint. It warns if the address and prefix for a selected device or its
   MTU cannot be read. It also flags /0 and /32 prefixes, network and broadcast
