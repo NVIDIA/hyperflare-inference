@@ -1017,7 +1017,7 @@ mod tests {
             json!({"messages":[{"role":"user","content":"x"}],"stop":value}),
             false,
         )?;
-        crate::server::stops::validate_strings(&decoded.request.options.stops, false, false)?;
+        crate::server::stops::validate_strings(&decoded.request.options.stops, false)?;
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {
@@ -2756,5 +2756,87 @@ mod native_prompt_tests {
         assert!(ds_max.contains("Reasoning Effort: 100"));
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
+    }
+
+    #[test]
+    fn string_stops_are_allowed_with_grammars_while_token_stops_remain_rejected() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false)?;
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"v": {"type": "string"}}, "required": ["v"]}
+            }
+        });
+        let prepared = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"]
+        }))
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_some());
+        assert_eq!(prepared.prompt.stop_strings, vec!["}"]);
+
+        let strict_tool = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "stop": ["DONE"]
+        }))
+        .unwrap();
+        assert!(strict_tool.prompt.grammar.is_some());
+        assert_eq!(strict_tool.prompt.stop_strings, vec!["DONE"]);
+
+        let token_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            token_stop_err
+                .to_string()
+                .contains("structured output cannot be combined with custom token stops"),
+            "{token_stop_err}"
+        );
+
+        let mixed_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"],
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            mixed_stop_err
+                .to_string()
+                .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
+            "{mixed_stop_err}"
+        );
     }
 }

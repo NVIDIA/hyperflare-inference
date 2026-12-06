@@ -1032,8 +1032,10 @@ Native extensions such as `top_k`, `min_p`, repetition penalties, token stops,
 `grammar`, and `chat_template_kwargs` are available. JSON output formats and
 Lark output grammars constrain the final answer while permitting the model's
 reasoning and tool-call envelopes. Tool arguments do not use the final-answer
-schema. Active tools and thinking stay available under an output constraint; assistant continuation and
-custom stops cannot be combined with output constraints.
+schema. Active tools, thinking, and string stops (`stop`) stay available under
+an output constraint; assistant continuation and custom token stops
+(`stop_token_ids` and `stop_token_sequences`) cannot be combined with output
+constraints.
 For conversational JSON output, the schema and a JSON-only formatting instruction
 are included in the system prompt as well as enforced by token masks.
 

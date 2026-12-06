@@ -1339,7 +1339,6 @@ impl ModelRuntime {
             super::stops::validate_strings(
                 &prompt.stop_strings,
                 !prompt.stop_sequences.is_empty(),
-                prompt.grammar.is_some(),
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;

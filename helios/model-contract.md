@@ -357,8 +357,8 @@ is independent of model identity.
 
 `stop` accepts null, one nonempty string or an array of up to four nonempty
 strings totaling at most 4096 UTF-8 bytes. An empty array disables string stops.
-String stops cannot be combined with token-stop IDs/sequences or structured
-output. Matching uses incremental decoded text, including reasoning and tool
+String stops cannot be combined with token-stop IDs/sequences. Matching uses
+incremental decoded text, including reasoning and tool
 envelopes, before presentation. The first completed match removes the matched
 string and its suffix, including text within the same sampled token. Partial
 UTF-8 and overlapping stop prefixes remain buffered until resolved. Normal
