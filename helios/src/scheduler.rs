@@ -230,6 +230,7 @@ pub struct LiveRequest {
     pub generated_tokens: u32,
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
+    pub grammar_speculative_width: usize,
     pub preserve_message_anchor: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -286,6 +287,13 @@ impl LiveRequest {
 
     pub fn paused_for_park(&self) -> bool {
         self.paused_for_park
+    }
+
+    pub fn can_update_grammar_speculative_width(&self) -> bool {
+        self.pending == 0
+            && self.grammar_constrained
+            && !matches!(self.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            && (self.phase != RequestPhase::Snapshot || self.boundary_capture.is_some())
     }
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
@@ -1903,6 +1911,7 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
+            grammar_speculative_width: 1,
             preserve_message_anchor: spec.preserve_message_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -2515,7 +2524,12 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained {
+            debug_assert!(request.grammar_speculative_width >= 1);
+            request.grammar_speculative_width
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
     }
 
@@ -3269,7 +3283,40 @@ impl RequestScheduler {
                 "grammar constraint mode requires a live request with no pending GPU work".into(),
             );
         }
-        self.request_mut(handle)?.grammar_constrained = constrained;
+        let request = self.request_mut(handle)?;
+        let changed = request.grammar_constrained != constrained;
+        request.grammar_constrained = constrained;
+        if !constrained {
+            request.grammar_speculative_width = 1;
+        }
+        if changed {
+            request.epoch += 1;
+        }
+        Ok(())
+    }
+
+    /// Sets the maximum speculative verification width (including the pending token)
+    /// for a grammar-constrained request with no pending GPU work.
+    pub fn set_grammar_speculative_width(
+        &mut self,
+        handle: RequestHandle,
+        width: usize,
+    ) -> Result<()> {
+        if width == 0 {
+            return Err("grammar speculative width must be positive".into());
+        }
+        let request = self.request(handle)?;
+        if !request.can_update_grammar_speculative_width() {
+            return Err(
+                "grammar speculative width requires an active constrained request with no pending GPU work"
+                    .into(),
+            );
+        }
+        let request = self.request_mut(handle)?;
+        if request.grammar_speculative_width != width {
+            request.grammar_speculative_width = width;
+            request.epoch += 1;
+        }
         Ok(())
     }
 

@@ -4157,6 +4157,8 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
         kind: ToolParserKind::Dsml,
         wrapping_newlines: 0,
         tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
     });
     let mut parser = OutputPipeline::new(OutputConfig {
         syntax,

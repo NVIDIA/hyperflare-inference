@@ -255,7 +255,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 GrammarMask => config.contract.vocabulary.div_ceil(32),
                 PageTable => config.prepared_sequence_tokens / config.contract.cache.page_tokens,
                 CopyTokenIds => config.speculative_widths.iter().copied().max().unwrap_or(8).saturating_sub(1).max(1),
-                CopyGrammarMask => config.speculative_widths.iter().copied().max().unwrap_or(8) * config.contract.vocabulary.div_ceil(32),
+                CopyGrammarMask | SpeculativeGrammarMask => config.speculative_widths.iter().copied().max().unwrap_or(8) * config.contract.vocabulary.div_ceil(32),
                 PromptPosition => 3,
                 _ => 1,
             };
@@ -281,7 +281,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
                     Dtype::Int32
                 }
-                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
+                CopyTokenCount | CopyGrammarMask | CopyGrammarCount | SpeculativeGrammarMask | SpeculativeGrammarCount | QueryLength
                 | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
                 | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,

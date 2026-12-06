@@ -663,6 +663,82 @@ impl TextGrammar {
     }
 }
 
+/// Per-position vocabulary bitmasks computed non-destructively for speculative verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeculativeGrammarMasks {
+    count: usize,
+    mask_words: usize,
+    words: Vec<i32>,
+}
+
+impl SpeculativeGrammarMasks {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn words(&self) -> &[i32] {
+        &self.words
+    }
+
+    pub fn into_words(self) -> Vec<i32> {
+        self.words
+    }
+
+    pub fn row(&self, position: usize) -> Option<&[i32]> {
+        if position >= self.count {
+            return None;
+        }
+        let start = position * self.mask_words;
+        Some(&self.words[start..start + self.mask_words])
+    }
+}
+
+fn mask_allows(mask: &[i32], tokenizer_vocab: usize, token: u32) -> bool {
+    (token as usize) < tokenizer_vocab
+        && (mask[token as usize / 32] as u32 & (1_u32 << (token % 32))) != 0
+}
+
+fn unique_allowed_token(mask: &[i32], tokenizer_vocab: usize) -> Option<u32> {
+    let mut found = None;
+    for (word_index, &word) in mask.iter().enumerate() {
+        let bits = word as u32;
+        if bits == 0 {
+            continue;
+        }
+        if bits.count_ones() > 1 || found.is_some() {
+            return None;
+        }
+        let token = word_index * 32 + bits.trailing_zeros() as usize;
+        if token >= tokenizer_vocab {
+            return None;
+        }
+        found = Some(token as u32);
+    }
+    found
+}
+
+fn next_lookahead_mask(
+    matcher: &mut Matcher,
+    token: u32,
+    tokenizer_vocab: usize,
+    mask_words: usize,
+) -> Option<Vec<i32>> {
+    matcher.consume_token(token).ok()?;
+    if !matcher.stop_reason().is_ok() {
+        return None;
+    }
+    let allowed = matcher.compute_mask_or_eos().ok()?;
+    let mut next = vec![0i32; mask_words];
+    for (destination, &word) in next.iter_mut().zip(allowed.as_slice()) {
+        *destination = word as i32;
+    }
+    let tail = tokenizer_vocab % 32;
+    if tail != 0 {
+        next[tokenizer_vocab / 32] &= ((1_u32 << tail) - 1) as i32;
+    }
+    next.iter().any(|&word| word != 0).then_some(next)
+}
+
 /// Per-generation parser. Advance once per sampled completion before uploading
 /// the following mask; prompt tokens and consumed pending tokens do not advance it.
 pub struct RequestGrammar {
@@ -693,8 +769,7 @@ impl RequestGrammar {
             !self.mask_dirty,
             "sync_mask must run before querying a deferred grammar mask"
         );
-        (token as usize) < self.tokenizer_vocab
-            && self.mask[token as usize / 32] as u32 & (1 << (token % 32)) != 0
+        mask_allows(&self.mask, self.tokenizer_vocab, token)
     }
 
     pub fn is_accepting(&self) -> bool {
@@ -704,6 +779,115 @@ impl RequestGrammar {
     /// True after a permitted EOS token was consumed, not merely at a valid prefix.
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Computes up to `max_positions` per-position vocabulary masks without mutating
+    /// parser state. Position 0 is always the current mask. When `drafts` is `Some`,
+    /// lookahead advances a cloned matcher along legal non-EOS candidate draft tokens
+    /// only (stopping before any forbidden or EOS draft so the caller can keep the
+    /// verification width unconditional without selection bias). When `drafts` is
+    /// `None`, lookahead advances only along uniquely forced non-EOS tokens, which is
+    /// unconditionally exact for any draft distribution.
+    pub fn speculative_masks(
+        &self,
+        drafts: Option<&[u32]>,
+        max_positions: usize,
+    ) -> Result<SpeculativeGrammarMasks> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.mask_dirty {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "sync_mask must run before computing speculative grammar masks",
+            ));
+        }
+        let mask_words = self.mask.len();
+        if self.stopped || max_positions == 0 {
+            return Ok(SpeculativeGrammarMasks {
+                count: 0,
+                mask_words,
+                words: Vec::new(),
+            });
+        }
+        if max_positions == 1 {
+            return Ok(SpeculativeGrammarMasks {
+                count: 1,
+                mask_words,
+                words: self.mask.clone(),
+            });
+        }
+        if let Some(drafts) = drafts {
+            if drafts.first().is_none_or(|&draft| {
+                !mask_allows(&self.mask, self.tokenizer_vocab, draft)
+                    || self.eos_ids.contains(&draft)
+            }) {
+                return Ok(SpeculativeGrammarMasks {
+                    count: 1,
+                    mask_words,
+                    words: self.mask.clone(),
+                });
+            }
+            let capacity = (drafts.len() + 1).min(max_positions);
+            let mut words = Vec::with_capacity(capacity * mask_words);
+            words.extend_from_slice(&self.mask);
+            let mut matcher = self.matcher.deep_clone();
+            let mut count = 1;
+            for &draft in drafts.iter().take(max_positions - 1) {
+                let current = &words[(count - 1) * mask_words..count * mask_words];
+                if !mask_allows(current, self.tokenizer_vocab, draft)
+                    || self.eos_ids.contains(&draft)
+                {
+                    break;
+                }
+                let Some(next) =
+                    next_lookahead_mask(&mut matcher, draft, self.tokenizer_vocab, mask_words)
+                else {
+                    break;
+                };
+                words.extend_from_slice(&next);
+                count += 1;
+            }
+            return Ok(SpeculativeGrammarMasks {
+                count,
+                mask_words,
+                words,
+            });
+        }
+        if unique_allowed_token(&self.mask, self.tokenizer_vocab)
+            .is_none_or(|token| self.eos_ids.contains(&token))
+        {
+            return Ok(SpeculativeGrammarMasks {
+                count: 1,
+                mask_words,
+                words: self.mask.clone(),
+            });
+        }
+        let mut words = Vec::with_capacity(max_positions * mask_words);
+        words.extend_from_slice(&self.mask);
+        let mut matcher = self.matcher.deep_clone();
+        let mut count = 1;
+        while count < max_positions {
+            let current = &words[(count - 1) * mask_words..count * mask_words];
+            let Some(forced) = unique_allowed_token(current, self.tokenizer_vocab) else {
+                break;
+            };
+            if self.eos_ids.contains(&forced) {
+                break;
+            }
+            let Some(next) =
+                next_lookahead_mask(&mut matcher, forced, self.tokenizer_vocab, mask_words)
+            else {
+                break;
+            };
+            words.extend_from_slice(&next);
+            count += 1;
+        }
+        Ok(SpeculativeGrammarMasks {
+            count,
+            mask_words,
+            words,
+        })
     }
 
     /// Recomputes the vocabulary mask when `try_advance_unmasked` deferred it.
@@ -1929,6 +2113,311 @@ pub(crate) mod tests {
         masked.advance(256).unwrap();
         assert!(unmasked.is_stopped());
         assert!(!unmasked.try_advance_unmasked(u32::from(b'a')).unwrap());
+    }
+
+    #[test]
+    fn speculative_forced_prefix_masks_advance_json_schema_without_mutating_state() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "summary": {"type": "string"}
+            },
+            "required": ["id", "summary"],
+            "additionalProperties": false
+        });
+        let grammar = compiler.compile_json_schema(&schema).unwrap();
+        let initial_mask = grammar.mask().to_vec();
+        let initial_accepting = grammar.is_accepting();
+        let initial_stopped = grammar.is_stopped();
+
+        // Forced-prefix lookahead follows deterministic JSON prefix syntax without drafts.
+        let spec = grammar.speculative_masks(None, 8).unwrap();
+        assert!(spec.count() >= 2, "expected forced JSON prefix lookahead, got {}", spec.count());
+        assert!(spec.count() <= 8);
+        assert_eq!(spec.words().len(), spec.count() * grammar.mask().len());
+        assert_eq!(spec.row(0).unwrap(), initial_mask.as_slice());
+        assert!(spec.row(spec.count()).is_none());
+
+        // Non-destructive guarantee: live parser state is completely untouched.
+        assert_eq!(grammar.mask(), initial_mask.as_slice());
+        assert_eq!(grammar.is_accepting(), initial_accepting);
+        assert_eq!(grammar.is_stopped(), initial_stopped);
+
+        // Every position matches step-by-step width-1 advancement on an independent parser.
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+        for pos in 0..spec.count() {
+            let row = spec.row(pos).unwrap();
+            assert_eq!(row, reference.mask(), "mismatch at forced position {pos}");
+            assert!(row.iter().any(|&word| word != 0), "empty mask at position {pos}");
+            if pos + 1 < spec.count() {
+                let forced = unique_allowed_token(row, 257).expect("forced prefix position must have unique token");
+                assert_ne!(forced, 256);
+                reference.advance(forced).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_lookahead_masks_follow_branching_json_drafts_and_stop_on_illegal_or_eos() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "kind": {"enum": ["fact", "note"]},
+                "text": {"type": "string"}
+            },
+            "required": ["kind", "text"],
+            "additionalProperties": false
+        });
+        let text = br#"{"kind":"fact","text":"ok"}"#;
+        let tokens: Vec<u32> = text.iter().map(|&b| u32::from(b)).collect();
+
+        // Advance to the branching enum value position after `{"kind":"`.
+        let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+        let prefix_len = br#"{"kind":""#.len();
+        for &tok in &tokens[..prefix_len] {
+            grammar.advance(tok).unwrap();
+        }
+        // Position 0 is branching (`f` or `n`), so forced-prefix stops at count == 1.
+        let forced_only = grammar.speculative_masks(None, 8).unwrap();
+        assert_eq!(forced_only.count(), 1);
+
+        // Lookahead along candidate draft tokens `fact","` crosses the branch and matches reference.
+        let drafts = &tokens[prefix_len..prefix_len + 6];
+        let before_mask = grammar.mask().to_vec();
+        let spec = grammar.speculative_masks(Some(drafts), 8).unwrap();
+        assert!(spec.count() > drafts.len());
+        assert!(spec.count() <= 8);
+        assert_eq!(grammar.mask(), before_mask.as_slice());
+
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+        for &tok in &tokens[..prefix_len] {
+            reference.advance(tok).unwrap();
+        }
+        for (pos, &tok) in drafts.iter().enumerate() {
+            assert_eq!(spec.row(pos).unwrap(), reference.mask());
+            reference.advance(tok).unwrap();
+        }
+        assert_eq!(spec.row(drafts.len()).unwrap(), reference.mask());
+
+        // Illegal draft token stops lookahead immediately before the illegal position.
+        let bad_drafts = [u32::from(b'f'), u32::from(b'Z'), u32::from(b'c')];
+        let partial = grammar.speculative_masks(Some(&bad_drafts), 8).unwrap();
+        assert_eq!(partial.count(), 2); // pos 0 (valid 'f') and pos 1 (where 'Z' is forbidden)
+        assert_eq!(partial.row(0).unwrap(), before_mask.as_slice());
+        assert_eq!(partial.row(1).unwrap(), spec.row(1).unwrap());
+
+        // Max positions 0 and 1 fast paths.
+        assert_eq!(grammar.speculative_masks(Some(drafts), 0).unwrap().count(), 0);
+        let single = grammar.speculative_masks(Some(drafts), 1).unwrap();
+        assert_eq!(single.count(), 1);
+        assert_eq!(single.row(0).unwrap(), before_mask.as_slice());
+
+        // Advance to end of JSON object where EOS (256) is allowed; EOS draft stops lookahead.
+        for &tok in &tokens[prefix_len..] {
+            grammar.advance(tok).unwrap();
+        }
+        assert!(grammar.is_accepting());
+        let eos_spec = grammar.speculative_masks(Some(&[256, u32::from(b'{')]), 8).unwrap();
+        assert_eq!(eos_spec.count(), 1);
+        assert_eq!(eos_spec.row(0).unwrap(), grammar.mask());
+
+        // Stopped parser produces count == 0.
+        grammar.advance(256).unwrap();
+        assert!(grammar.is_stopped());
+        assert_eq!(grammar.speculative_masks(None, 8).unwrap().count(), 0);
+        assert_eq!(grammar.speculative_masks(Some(&[u32::from(b'{')]), 8).unwrap().count(), 0);
+
+        // Deferred unmasked state rejects speculative_masks until sync_mask runs.
+        let mut dirty = compiler.compile_json_schema(&schema).unwrap();
+        assert!(dirty.try_advance_unmasked(u32::from(b'{')).unwrap());
+        assert!(dirty.speculative_masks(None, 4).is_err());
+        dirty.sync_mask().unwrap();
+        assert!(dirty.speculative_masks(None, 4).unwrap().count() >= 1);
+    }
+
+    #[test]
+    fn speculative_masks_match_width_one_constrained_decoding_across_rejections() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "tool": {"enum": ["search", "fetch"]},
+                "ok": {"type": "boolean"}
+            },
+            "required": ["id", "tool", "ok"],
+            "additionalProperties": false
+        });
+        let target: Vec<u32> = br#"{"id":42,"tool":"fetch","ok":true}"#
+            .iter()
+            .map(|&b| u32::from(b))
+            .chain(std::iter::once(256))
+            .collect();
+
+        // Width-1 reference trajectory (mask at every emitted token).
+        let mut width1 = compiler.compile_json_schema(&schema).unwrap();
+        let mut ref_masks = Vec::new();
+        for &tok in &target {
+            assert!(width1.allows(tok));
+            ref_masks.push(width1.mask().to_vec());
+            width1.advance(tok).unwrap();
+        }
+        assert!(width1.is_stopped());
+
+        // Multi-token speculative loop alternating draft lookahead (with deliberate
+        // mid-burst rejections) and forced-prefix fallback, checking exact mask equality.
+        let mut spec_grammar = compiler.compile_json_schema(&schema).unwrap();
+        let mut pos = 0;
+        let mut round = 0;
+        let mut multi_token_rounds = 0;
+        let mut step2_rejections = 0;
+        while pos < target.len() {
+            let max_width = 6;
+            let drafts: Option<Vec<u32>> = if round % 3 == 0 {
+                None
+            } else {
+                // Inject a wrong draft at position 2 (while positions 0 and 1 match target)
+                // so count == 3 and the verification loop exercises rejection + resampling at step 2.
+                let mut d: Vec<u32> = target[pos..target.len().min(pos + max_width - 1)].to_vec();
+                if round % 3 == 2 && d.len() >= 3 {
+                    d[2] = u32::from(b'\n');
+                }
+                Some(d)
+            };
+            let masks = spec_grammar
+                .speculative_masks(drafts.as_deref(), max_width)
+                .unwrap();
+            assert!(masks.count() >= 1);
+            if masks.count() > 1 {
+                multi_token_rounds += 1;
+            }
+            // Simulate GPU verifying with unconditional width while enforcing masks 0..masks.count().
+            let mut accepted = 0;
+            for step in 0..masks.count() {
+                if pos + step >= target.len() {
+                    break;
+                }
+                let tok = target[pos + step];
+                let row = masks.row(step).unwrap();
+                assert_eq!(row, ref_masks[pos + step].as_slice(), "round {round} step {step}");
+                assert!(mask_allows(row, 257, tok));
+                accepted += 1;
+                if tok == 256 {
+                    break;
+                }
+                // Draft mismatch forces residual resample at `step` and ends burst.
+                let draft_matches = drafts
+                    .as_ref()
+                    .and_then(|d| d.get(step))
+                    .copied()
+                    .map_or_else(
+                        || unique_allowed_token(row, 257) == Some(tok),
+                        |draft| draft == tok,
+                    );
+                if !draft_matches {
+                    if step == 2 {
+                        step2_rejections += 1;
+                    }
+                    break;
+                }
+            }
+            assert!(accepted >= 1);
+            for &tok in &target[pos..pos + accepted] {
+                spec_grammar.advance(tok).unwrap();
+            }
+            pos += accepted;
+            round += 1;
+        }
+        assert!(spec_grammar.is_stopped());
+        assert!(multi_token_rounds > 0, "expected multi-token speculative grammar rounds");
+        assert!(step2_rejections > 0, "expected position-2 rejection and resampling");
+    }
+
+    #[test]
+    fn draft_lookahead_unconditional_width_preserves_exact_masked_target_distribution() {
+        // Exact enumeration of speculative verification marginal P(x_0 = y) comparing
+        // unconditional verification width (always verify d_0 against M_0, even when
+        // speculative_masks stops at count == 1 on a forbidden or EOS draft) against
+        // the biased width-shrinking anti-pattern (lane.tokens = count = 1).
+        fn enumerate_first_token(
+            p: &[f64],
+            q: &[f64],
+            allowed: &[bool],
+            eos: &[bool],
+            shrink_width_on_stop: bool,
+        ) -> Vec<f64> {
+            let vocab = p.len();
+            let norm: f64 = p
+                .iter()
+                .zip(allowed)
+                .map(|(&prob, &ok)| if ok { prob } else { 0.0 })
+                .sum();
+            let p_masked: Vec<f64> = p
+                .iter()
+                .zip(allowed)
+                .map(|(&prob, &ok)| if ok { prob / norm } else { 0.0 })
+                .collect();
+            let mut residual = vec![0.0_f64; vocab];
+            let mut residual_sum = 0.0_f64;
+            for y in 0..vocab {
+                let diff = (p_masked[y] - q[y]).max(0.0);
+                residual[y] = diff;
+                residual_sum += diff;
+            }
+            if residual_sum > 0.0 {
+                for r in &mut residual {
+                    *r /= residual_sum;
+                }
+            }
+            let mut marginal = vec![0.0_f64; vocab];
+            for d0 in 0..vocab {
+                if q[d0] == 0.0 {
+                    continue;
+                }
+                let stop_at_count_1 = !allowed[d0] || eos[d0];
+                if shrink_width_on_stop && stop_at_count_1 {
+                    // Biased width-1 fallback skips speculative verification and draws directly from p_masked.
+                    for y in 0..vocab {
+                        marginal[y] += q[d0] * p_masked[y];
+                    }
+                } else {
+                    // Unconditional verification compares p_masked[d0] vs q[d0].
+                    let accept = (p_masked[d0] / q[d0]).min(1.0);
+                    marginal[d0] += q[d0] * accept;
+                    let reject = 1.0 - accept;
+                    for y in 0..vocab {
+                        marginal[y] += q[d0] * reject * residual[y];
+                    }
+                }
+            }
+            marginal
+        }
+
+        // Case 1: Forbidden draft d_0 = 2 not in M_0 = {0, 1}.
+        let p1 = [0.5, 0.5, 0.0];
+        let q1 = [0.5, 0.0, 0.5];
+        let allow1 = [true, true, false];
+        let eos1 = [false, false, false];
+        let exact1 = enumerate_first_token(&p1, &q1, &allow1, &eos1, false);
+        let biased1 = enumerate_first_token(&p1, &q1, &allow1, &eos1, true);
+        assert!((exact1[0] - 0.5).abs() < 1e-15 && (exact1[1] - 0.5).abs() < 1e-15);
+        assert!((biased1[0] - 0.75).abs() < 1e-15 && (biased1[1] - 0.25).abs() < 1e-15);
+
+        // Case 2: Legal EOS draft d_0 = 1 in M_0 = {0, EOS}.
+        let p2 = [0.5, 0.5];
+        let q2 = [0.8, 0.2];
+        let allow2 = [true, true];
+        let eos2 = [false, true];
+        let exact2 = enumerate_first_token(&p2, &q2, &allow2, &eos2, false);
+        let biased2 = enumerate_first_token(&p2, &q2, &allow2, &eos2, true);
+        assert!((exact2[0] - 0.5).abs() < 1e-15 && (exact2[1] - 0.5).abs() < 1e-15);
+        assert!((biased2[0] - 0.60).abs() < 1e-15 && (biased2[1] - 0.40).abs() < 1e-15);
     }
 }
 

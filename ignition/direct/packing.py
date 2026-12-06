@@ -89,6 +89,8 @@ def pack(layout, step):
             elif source == p.PROMPT_HISTOGRAM: values = np.bincount(np.asarray(request.prompt), minlength=width)[:width].tolist()
             elif source == p.GRAMMAR_MASK: values = [-1] * width
             elif source == p.GRAMMAR_ENABLED: values = [0]
+            elif source == p.SPECULATIVE_GRAMMAR_MASK: values = [-1] * width
+            elif source == p.SPECULATIVE_GRAMMAR_COUNT: values = [0]
             else: raise ValueError(f"direct text execution cannot produce source {source}")
             values = [v + binding["value_offset"] for v in values]
             if destination + len(values) > np.prod(shape):

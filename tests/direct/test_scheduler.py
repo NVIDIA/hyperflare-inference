@@ -1022,3 +1022,72 @@ def test_wire_fp32_binary32_boundaries_and_type_gate():
     ):
         with pytest.raises(ValueError):
             wire_fp32(invalid)
+
+
+def test_speculative_grammar_mask_and_count_contract_and_direct_packing():
+    from types import SimpleNamespace
+    from ignition.preparation import contract as c, runtime_core_pb2 as p
+    from ignition.direct.packing import pack
+
+    assert p.SPECULATIVE_GRAMMAR_MASK == 44
+    assert p.SPECULATIVE_GRAMMAR_COUNT == 45
+    for kind in ("speculative", "mixed"):
+        inputs = c.text_inputs(kind)
+        assert inputs["speculative_grammar_mask"]["source"] == p.SPECULATIVE_GRAMMAR_MASK
+        assert inputs["speculative_grammar_mask"]["indexing"] == p.REQUEST_ROW
+        assert inputs["speculative_grammar_count"]["source"] == p.SPECULATIVE_GRAMMAR_COUNT
+        assert inputs["speculative_grammar_count"]["indexing"] == p.REQUEST_ROW
+    assert "speculative_grammar_mask" not in c.text_inputs("decode")
+
+    # Default graph_contracts() omits speculative_grammar_* unless signature.inputs declares them.
+    from ignition.preparation.execution import GraphSignature
+
+    sigs = {
+        "spec_legacy": GraphSignature("speculative", 2, 4, inputs=("row_slot_ids", "sampling_grammar_mask")),
+        "spec_3d": GraphSignature(
+            "speculative",
+            2,
+            4,
+            inputs=("row_slot_ids", "sampling_grammar_mask", "speculative_grammar_mask", "speculative_grammar_count"),
+        ),
+    }
+    contracts = {
+        g["graph"]: [inp["source"] for inp in g["inputs"]]
+        for g in c.graph_contracts(
+            sigs,
+            {"speculative": c.text_inputs("speculative")},
+            continuation=c.state_view("state_pool", 32),
+            pending=c.state_view("pending", 8),
+        )
+    }
+    assert p.SPECULATIVE_GRAMMAR_MASK not in contracts["spec_legacy"]
+    assert p.SPECULATIVE_GRAMMAR_COUNT not in contracts["spec_legacy"]
+    assert p.SPECULATIVE_GRAMMAR_MASK in contracts["spec_3d"]
+    assert p.SPECULATIVE_GRAMMAR_COUNT in contracts["spec_3d"]
+
+    # Direct text packing handles SPECULATIVE_GRAMMAR_MASK and SPECULATIVE_GRAMMAR_COUNT.
+    layout = SimpleNamespace(
+        capacity=2,
+        execution_rows=1,
+        eos=(0,),
+        page_views={},
+        state_row=lambda slot: slot,
+        snapshot_row=lambda snap: snap,
+        bindings={
+            "spec": [
+                c.binding("speculative_grammar_mask", p.SPECULATIVE_GRAMMAR_MASK, p.REQUEST_ROW),
+                c.binding("speculative_grammar_count", p.SPECULATIVE_GRAMMAR_COUNT, p.REQUEST_ROW),
+            ]
+        },
+        buffer_specs={
+            "speculative_grammar_mask": (np.int32, (2, 4, 2)),
+            "speculative_grammar_count": (np.int32, (2,)),
+        },
+    )
+    req = SimpleNamespace(slot=1, generation=1, prompt=[1, 2], pending_token=2, pages=[], consumed=2,
+                          sampling=SimpleNamespace(seed=0, values=lambda: [1., 1., 0., 1., 0., 0.], top_k=-1),
+                          core_parameters={}, max_new_tokens=4, ignore_eos=False)
+    step = SimpleNamespace(graph="spec", kind="speculative", lanes=[SimpleNamespace(request=req, start=2, tokens=4)])
+    uploads = {name: (off, np.frombuffer(data, dtype=np.int32).tolist()) for name, off, data in pack(layout, step)}
+    assert uploads["speculative_grammar_mask"] == (1 * 8 * 4, [-1] * 8)
+    assert uploads["speculative_grammar_count"] == (1 * 4, [0])

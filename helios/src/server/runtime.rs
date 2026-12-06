@@ -750,6 +750,58 @@ fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
     saw_sampling
 }
 
+fn speculative_grammar_capacity(config: &ModelConfig) -> usize {
+    speculative_grammar_capacity_inner(config, None)
+}
+
+fn speculative_grammar_capacity_for_manifest(
+    config: &ModelConfig,
+    manifest: &crate::execution::ExecutionManifest,
+) -> usize {
+    speculative_grammar_capacity_inner(config, Some(manifest))
+}
+
+fn speculative_grammar_capacity_inner(
+    config: &ModelConfig,
+    manifest: Option<&crate::execution::ExecutionManifest>,
+) -> usize {
+    use crate::model::contract::{GraphOperation, ValueSource};
+
+    let max_width = config.speculative_widths.iter().copied().max().unwrap_or(1);
+    if max_width <= 1 {
+        return 1;
+    }
+    let mut saw_wide = false;
+    for graph in &config.contract.graphs {
+        if !matches!(graph.kind, GraphOperation::Speculative | GraphOperation::Mixed) {
+            continue;
+        }
+        if let Some(manifest) = manifest {
+            let Some(descriptor) = manifest.graphs.iter().find(|d| d.name == graph.graph) else {
+                return 1;
+            };
+            // Width-one speculative graphs consume position zero from `GRAMMAR_MASK`
+            // and do not require 3D speculative grammar bindings.
+            if descriptor.token_capacity <= 1 {
+                continue;
+            }
+        }
+        saw_wide = true;
+        let has_mask = graph
+            .inputs
+            .iter()
+            .any(|binding| binding.source == ValueSource::SpeculativeGrammarMask);
+        let has_count = graph
+            .inputs
+            .iter()
+            .any(|binding| binding.source == ValueSource::SpeculativeGrammarCount);
+        if !has_mask || !has_count {
+            return 1;
+        }
+    }
+    if saw_wide { max_width } else { 1 }
+}
+
 struct Active<'a> {
     request: RequestHandle,
     incoming: Incoming,
@@ -765,6 +817,10 @@ struct Active<'a> {
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_grammar_park: Option<GrammarPark>,
+    /// Draft prefix consumed to compute the current `AdmissionGrammar::Speculative` masks.
+    speculative_grammar_drafts: Vec<u32>,
+    /// Number of valid per-position grammar masks uploaded for the current constrained step.
+    speculative_grammar_mask_count: usize,
 }
 
 /// Output accounting retained across admissions.
@@ -1339,7 +1395,6 @@ impl ModelRuntime {
             super::stops::validate_strings(
                 &prompt.stop_strings,
                 !prompt.stop_sequences.is_empty(),
-                prompt.grammar.is_some(),
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
@@ -1551,6 +1606,8 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    speculative_grammar_capacity: usize,
+    has_completion_draft_tokens: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1611,12 +1668,21 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            speculative_grammar_capacity: speculative_grammar_capacity(config),
+            has_completion_draft_tokens: false,
         }
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
-        self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        let manifest = executor.manifest();
+        self.inputs = Some(crate::model::Inputs::new(self.config, manifest)?);
+        self.speculative_grammar_capacity =
+            speculative_grammar_capacity_for_manifest(self.config, manifest);
+        self.has_completion_draft_tokens = manifest
+            .buffers
+            .iter()
+            .any(|buffer| buffer.name == "completion_draft_tokens");
         while !self.stop.load(Ordering::Acquire) {
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
                 return Ok(());
@@ -2130,7 +2196,12 @@ impl<'a> Worker<'a> {
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_grammar_park: None,
+                speculative_grammar_drafts: Vec::new(),
+                speculative_grammar_mask_count: 1,
             });
+            if self.speculative_grammar_capacity > 1 && grammar_mask_active {
+                self.sync_speculative_grammar_slot(slot, handle, None)?;
+            }
             progress = true;
         }
         if self.preparing_image.is_none() {
@@ -2244,6 +2315,9 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
+        }
+        if let Some(rows) = completion.draft_tokens.as_ref() {
+            crate::execution::validate_draft_tokens(rows, &completion.records)?;
         }
         let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
             self.scheduler.complete_packed_round_with_survival(
@@ -2406,6 +2480,28 @@ impl<'a> Worker<'a> {
                             ));
                             stopped.push(token.request);
                         }
+                        continue;
+                    }
+                }
+                if !speculative_grammar && request.incoming.prompt.grammar.is_some() {
+                    if burst_counts[slot] as usize > request.speculative_grammar_mask_count {
+                        request.incoming.fail(Error::execution(
+                            ExecutionError::Completion,
+                            "speculative burst exceeded uploaded grammar mask count",
+                        ));
+                        stopped.push(token.request);
+                        continue;
+                    }
+                    if position + 1 < burst_counts[slot] as usize
+                        && let Some(&expected_draft) =
+                            request.speculative_grammar_drafts.get(position)
+                        && token.token != expected_draft
+                    {
+                        request.incoming.fail(Error::execution(
+                            ExecutionError::Completion,
+                            "accepted speculative token diverged from draft prefix used for grammar masks",
+                        ));
+                        stopped.push(token.request);
                         continue;
                     }
                 }
@@ -2722,6 +2818,211 @@ impl<'a> Worker<'a> {
         }
         for (slot, _, park) in transitions {
             self.park_grammar_transition(slot, &park)?;
+        }
+        for lane in &measured_step.lanes {
+            let slot = lane.request.slot as usize;
+            if let Some(active) = self.active[slot]
+                .as_mut()
+                .filter(|active| active.request == lane.request)
+            {
+                active.speculative_grammar_drafts.clear();
+                active.speculative_grammar_mask_count = 1;
+            }
+        }
+        if let Some(rows) = completion.draft_tokens.as_ref() {
+            for (row_index, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let Some(row) = rows.get(slot) else {
+                    continue;
+                };
+                let is_prefill = measured_step.lane_kind(row_index).is_prefill();
+                let violation = if is_prefill {
+                    row.iter()
+                        .any(|&id| id != -1)
+                        .then_some("mixed-graph prefill lane reported non-sentinel completion draft tokens")
+                } else {
+                    row.iter()
+                        .take_while(|&&id| id != -1)
+                        .any(|&id| id < 0 || id as usize >= self.config.contract.vocabulary)
+                        .then_some("completion draft token exceeds prepared vocabulary")
+                };
+                if let Some(message) = violation
+                    && self.active[slot]
+                        .as_ref()
+                        .is_some_and(|active| active.request == lane.request)
+                {
+                    self.active[slot]
+                        .as_mut()
+                        .unwrap()
+                        .incoming
+                        .fail(Error::execution(ExecutionError::Completion, message));
+                    self.retire(&[lane.request])?;
+                }
+            }
+        }
+        if self.speculative_grammar_capacity > 1 {
+            for lane in &measured_step.lanes {
+                let slot = lane.request.slot as usize;
+                if self.active[slot].as_ref().is_none_or(|active| {
+                    active.request != lane.request || active.incoming.prompt.grammar.is_none()
+                }) {
+                    continue;
+                }
+                let draft_row = completion
+                    .draft_tokens
+                    .as_ref()
+                    .and_then(|rows| rows.get(slot))
+                    .map(Vec::as_slice);
+                self.sync_speculative_grammar_slot(slot, lane.request, draft_row)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_speculative_grammar_width_one(
+        &mut self,
+        slot: usize,
+        handle: RequestHandle,
+        mask: Option<Vec<i32>>,
+    ) -> Result<()> {
+        if let Some(active) = self.active[slot].as_mut() {
+            active.speculative_grammar_drafts.clear();
+            active.speculative_grammar_mask_count = 1;
+        }
+        if let Some(mask) = mask {
+            self.admissions[slot]
+                .as_mut()
+                .unwrap()
+                .set_grammar(crate::model::AdmissionGrammar::Masked(mask));
+        }
+        self.scheduler.set_grammar_speculative_width(handle, 1)
+    }
+
+    fn sync_speculative_grammar_slot(
+        &mut self,
+        slot: usize,
+        handle: RequestHandle,
+        draft_row: Option<&[i64]>,
+    ) -> Result<()> {
+        if self.speculative_grammar_capacity <= 1 {
+            return Ok(());
+        }
+        let Some(active) = self.active[slot].as_ref() else {
+            return Ok(());
+        };
+        if active.request != handle {
+            return Ok(());
+        }
+        if !self
+            .scheduler
+            .request(handle)?
+            .can_update_grammar_speculative_width()
+        {
+            return Ok(());
+        }
+        let Some(grammar) = active.incoming.prompt.grammar.as_ref() else {
+            return self.reset_speculative_grammar_width_one(slot, handle, None);
+        };
+        if active.pending_grammar_park.is_some() || active.incoming.speculative_grammar_reasoning()
+        {
+            return self.reset_speculative_grammar_width_one(slot, handle, None);
+        }
+        if grammar.is_stopped() {
+            let mask = grammar.mask().to_vec();
+            return self.reset_speculative_grammar_width_one(slot, handle, Some(mask));
+        }
+        let drafts = draft_row.and_then(|row| {
+            let valid: Vec<u32> = row
+                .iter()
+                .take_while(|&&id| id >= 0 && (id as usize) < self.config.contract.vocabulary)
+                .map(|&id| id as u32)
+                .collect();
+            (!valid.is_empty()).then_some(valid)
+        });
+        let mask_words = grammar.mask().len();
+        if let Some(drafts) = drafts {
+            // Draft-lookahead mode: keep verification width unconditional (independent of
+            // whether drafts[k] is allowed or EOS) so speculative verification preserves
+            // the exact masked target distribution without selection bias.
+            let unconditional_width = (drafts.len() + 1).min(self.speculative_grammar_capacity);
+            match grammar.speculative_masks(Some(&drafts), unconditional_width) {
+                Ok(spec) if spec.count() >= 1 => {
+                    let count = spec.count();
+                    let active = self.active[slot].as_mut().unwrap();
+                    active.speculative_grammar_drafts = drafts[..count - 1].to_vec();
+                    active.speculative_grammar_mask_count = count;
+                    self.admissions[slot].as_mut().unwrap().set_grammar(
+                        crate::model::AdmissionGrammar::Speculative {
+                            masks: spec.into_words(),
+                            mask_words,
+                            count,
+                            unconditional_width: true,
+                        },
+                    );
+                    self.scheduler
+                        .set_grammar_speculative_width(handle, unconditional_width)?;
+                }
+                Ok(_) => {
+                    let mask = grammar.mask().to_vec();
+                    self.reset_speculative_grammar_width_one(slot, handle, Some(mask))?;
+                }
+                Err(error) => {
+                    self.active[slot].as_mut().unwrap().incoming.fail(
+                        ExecutionError::Completion(Failure::caused_by(
+                            format!("speculative grammar lookahead failed: {error}"),
+                            error,
+                        ))
+                        .into(),
+                    );
+                    self.retire(&[handle])?;
+                }
+            }
+            return Ok(());
+        }
+        // Without next-round drafts: compute deterministic forced-prefix masks.
+        // Cores declaring `completion_draft_tokens` (verify-then-draft) keep
+        // `grammar_speculative_width` at `speculative_grammar_capacity` with
+        // `unconditional_width: true` so the scheduler launches a width > 1 graph
+        // to bootstrap post-verify drafts instead of deadlocking at width one on
+        // branching states. Cores without draft readback cap width to the
+        // deterministic forced-prefix `count`.
+        match grammar.speculative_masks(None, self.speculative_grammar_capacity) {
+            Ok(spec) if spec.count() >= 1 && (self.has_completion_draft_tokens || spec.count() > 1) => {
+                let count = spec.count();
+                let unconditional_width = self.has_completion_draft_tokens;
+                let width = if unconditional_width {
+                    self.speculative_grammar_capacity
+                } else {
+                    count
+                };
+                let active = self.active[slot].as_mut().unwrap();
+                active.speculative_grammar_drafts.clear();
+                active.speculative_grammar_mask_count = count;
+                self.admissions[slot].as_mut().unwrap().set_grammar(
+                    crate::model::AdmissionGrammar::Speculative {
+                        masks: spec.into_words(),
+                        mask_words,
+                        count,
+                        unconditional_width,
+                    },
+                );
+                self.scheduler
+                    .set_grammar_speculative_width(handle, width)?;
+            }
+            Ok(_) => {
+                let mask = grammar.mask().to_vec();
+                self.reset_speculative_grammar_width_one(slot, handle, Some(mask))?;
+            }
+            Err(error) => {
+                self.active[slot].as_mut().unwrap().incoming.fail(
+                    ExecutionError::Completion(Failure::caused_by(
+                        format!("speculative grammar lookahead failed: {error}"),
+                        error,
+                    ))
+                    .into(),
+                );
+                self.retire(&[handle])?;
+            }
         }
         Ok(())
     }
@@ -4735,6 +5036,8 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            speculative_grammar_drafts: Vec::new(),
+            speculative_grammar_mask_count: 1,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -4931,6 +5234,8 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            speculative_grammar_drafts: Vec::new(),
+            speculative_grammar_mask_count: 1,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());

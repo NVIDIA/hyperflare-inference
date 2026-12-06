@@ -1748,7 +1748,10 @@ consume past the boundary) preserve KV and recurrent state by publishing a
 terminal checkpoint and restoring it. Speculative burst overshoot or grammar
 rejection falls back to cancelling the live slot and readmitting the truncated
 prefix. While device grammar masking is active (outside open reasoning,
-including prose and tool calls), the request uses MTP width one and the
+including prose and tool calls), cores whose multi-token (`token_capacity > 1`)
+`SPECULATIVE` and `MIXED` graphs bind `SPECULATIVE_GRAMMAR_MASK` and
+`SPECULATIVE_GRAMMAR_COUNT` verify with per-position speculative masks while
+cores omitting those bindings fall back to MTP width one, and the
 [native replay loop](#native-replay-loop) keeps one step in flight for any
 decode batch containing it.
 `tool_choice=required` requires a completed call to a declared tool;

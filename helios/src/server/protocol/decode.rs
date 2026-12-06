@@ -1017,7 +1017,7 @@ mod tests {
             json!({"messages":[{"role":"user","content":"x"}],"stop":value}),
             false,
         )?;
-        crate::server::stops::validate_strings(&decoded.request.options.stops, false, false)?;
+        crate::server::stops::validate_strings(&decoded.request.options.stops, false)?;
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {

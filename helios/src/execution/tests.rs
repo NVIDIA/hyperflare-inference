@@ -51,6 +51,92 @@ fn optional_speculative_survival_validates_frame_layout() {
 }
 
 #[test]
+fn optional_completion_draft_tokens_validates_frame_layout_and_values() {
+    let mut value = manifest();
+    value.abi_version = ABI_VERSION;
+    value.buffers[2].shape = vec![2, 4, VECTOR_RECORD_FIELDS];
+    value.buffers[2].strides = vec![4 * VECTOR_RECORD_FIELDS, VECTOR_RECORD_FIELDS, 1];
+    value.buffers[2].nbytes = 2 * 4 * VECTOR_RECORD_FIELDS * 8;
+    value.validate().unwrap();
+    value.buffers.push(BufferDescriptor {
+        name: "completion_draft_tokens".into(),
+        address: 0x20000,
+        nbytes: 2 * 4 * MAX_DRAFT_TOKENS * 8,
+        dtype: Dtype::Int64,
+        shape: vec![2, 4, MAX_DRAFT_TOKENS],
+        strides: vec![4 * MAX_DRAFT_TOKENS, MAX_DRAFT_TOKENS, 1],
+    });
+    value.validate().unwrap();
+    for (shape, dtype) in [
+        (vec![1, 8, MAX_DRAFT_TOKENS], Dtype::Int64),
+        (vec![2, 2, MAX_DRAFT_TOKENS], Dtype::Int64),
+        (vec![2, 4, MAX_DRAFT_TOKENS], Dtype::Int32),
+        (vec![2, 4, MAX_DRAFT_TOKENS], Dtype::Float32),
+    ] {
+        let mut invalid = value.clone();
+        let buffer = invalid.buffers.last_mut().unwrap();
+        buffer.shape = shape;
+        buffer.dtype = dtype;
+        assert!(invalid.validate().is_err());
+    }
+    value.graphs[0].input_bindings.push(InputBinding {
+        buffer_name: "completion_draft_tokens".into(),
+        host_offset: 0,
+        nbytes: 2 * 4 * MAX_DRAFT_TOKENS * 8,
+    });
+    assert!(value.validate().is_err());
+
+    // validate_draft_tokens accepts contiguous prefixes on active decode rows (status == 1)
+    // and all -1 elsewhere; rejects gaps, out-of-range values, and populated non-active rows.
+    let mut records = vec![CompletionRecord::default(); 4];
+    for (slot, record) in records.iter_mut().enumerate() {
+        record.status = if slot <= 1 { 1 } else { 0 };
+        record.vector = Some(TokenVector {
+            tokens: vec![-1; 16],
+            ..Default::default()
+        });
+    }
+    let mut rows = vec![vec![-1_i64; 15]; 4];
+    rows[0][0] = 10;
+    rows[0][1] = 20;
+    validate_draft_tokens(&rows, &records).unwrap();
+
+    // Inactive (status 0), finished (status 2), error (status 3), and mixed prefill (vector None)
+    // rows must contain only -1.
+    for (status, has_vector) in [(0, true), (2, true), (3, true), (1, false)] {
+        let mut non_active_records = records.clone();
+        non_active_records[2].status = status;
+        non_active_records[2].vector = has_vector.then(|| TokenVector {
+            tokens: vec![-1; 16],
+            ..Default::default()
+        });
+        let mut populated = rows.clone();
+        populated[2][0] = 5;
+        assert!(
+            validate_draft_tokens(&populated, &non_active_records).is_err(),
+            "status {status}, has_vector {has_vector} must reject populated draft tokens"
+        );
+    }
+
+    // Gap after -1 is rejected.
+    let mut gap = rows.clone();
+    gap[0][3] = 30;
+    assert!(validate_draft_tokens(&gap, &records).is_err());
+
+    // Negative sentinel other than -1 or > u32::MAX is rejected.
+    for bad in [-2_i64, i64::from(u32::MAX) + 1] {
+        let mut invalid = rows.clone();
+        invalid[1][0] = bad;
+        assert!(validate_draft_tokens(&invalid, &records).is_err());
+    }
+    // Wrong slot count or width is rejected.
+    assert!(validate_draft_tokens(&rows[..3], &records).is_err());
+    let mut short = rows.clone();
+    short[0].pop();
+    assert!(validate_draft_tokens(&short, &records).is_err());
+}
+
+#[test]
 fn fp8_cache_buffers_use_single_byte_elements() {
     let mut value = manifest();
     let dtype = Dtype::try_from("float8_e4m3fn").unwrap();
@@ -1024,7 +1110,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, draft_tokens: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1046,7 +1132,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, draft_tokens: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1060,7 +1146,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, draft_tokens: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;

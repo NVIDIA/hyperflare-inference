@@ -862,9 +862,12 @@ mask and toggle the synced mask in place when reasoning closes, while
 speculative models keep full speculative widths and two-frame pipelining active
 and transition via in-place toggle or terminal-checkpoint restore (falling back
 to rollback on burst overshoot or grammar rejection). Outside open
-reasoning—including prose when `tool_choice: "auto"` produces only prose—device
-grammar enforcement applies at MTP width one with one step in flight for any
-decode batch containing it. See the
+reasoning (including prose when `tool_choice: "auto"` produces only prose),
+device grammar enforcement uses per-position speculative masks on cores whose
+multi-token (`token_capacity > 1`) `SPECULATIVE` and `MIXED` graphs bind
+`SPECULATIVE_GRAMMAR_MASK` and `SPECULATIVE_GRAMMAR_COUNT`, and falls back to
+MTP width one on cores omitting those bindings, keeping one step in flight for
+any decode batch containing it. See the
 [native replay loop](core-design.md#native-replay-loop).
 Active strict tools on unsupported parsers, `strict: true` on custom or
 Messages tools, and invalid strict schemas return HTTP 400. Custom Lark
@@ -1032,8 +1035,10 @@ Native extensions such as `top_k`, `min_p`, repetition penalties, token stops,
 `grammar`, and `chat_template_kwargs` are available. JSON output formats and
 Lark output grammars constrain the final answer while permitting the model's
 reasoning and tool-call envelopes. Tool arguments do not use the final-answer
-schema. Active tools and thinking stay available under an output constraint; assistant continuation and
-custom stops cannot be combined with output constraints.
+schema. Active tools, thinking, and string stops (`stop`, or `stop_sequences` on Messages)
+stay available under an output constraint or strict tool grammar; assistant
+continuation and custom token stops (`stop_token_ids` and `stop_token_sequences`)
+cannot be combined with output constraints.
 For conversational JSON output, the schema and a JSON-only formatting instruction
 are included in the system prompt as well as enforced by token masks.
 

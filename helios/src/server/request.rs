@@ -336,7 +336,7 @@ pub(super) fn prepare_validated_inference(
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
-    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty(), grammar.is_some())?;
+    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }

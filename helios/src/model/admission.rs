@@ -67,6 +67,19 @@ pub enum AdmissionGrammar {
     UnmaskedEnabled,
     /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit mask.
     Masked(Vec<i32>),
+    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with per-position
+    /// speculative masks (`count >= 1`, `masks.len() == count * mask_words`).
+    /// Position 0 occupies `&masks[..mask_words]` and also drives single-mask inputs.
+    Speculative {
+        masks: Vec<i32>,
+        mask_words: usize,
+        count: usize,
+        /// When true (draft-lookahead mode), `lane.tokens` stays unconditional even
+        /// when `count < lane.tokens` because lookahead stopped at a forbidden draft,
+        /// an EOS draft, or grammar completion, and the device truncates verification
+        /// at `SPECULATIVE_GRAMMAR_COUNT` so positions `>= count` are never sampled.
+        unconditional_width: bool,
+    },
 }
 
 impl AdmissionGrammar {
@@ -77,14 +90,15 @@ impl AdmissionGrammar {
     pub fn mask(&self) -> Option<&[i32]> {
         match self {
             Self::Masked(mask) => Some(mask.as_slice()),
-            Self::Disabled | Self::UnmaskedEnabled => None,
-        }
-    }
-
-    pub fn mask_mut(&mut self) -> Option<&mut Vec<i32>> {
-        match self {
-            Self::Masked(mask) => Some(mask),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::Speculative {
+                masks,
+                mask_words,
+                count,
+                ..
+            } if *count > 0 && *mask_words > 0 && masks.len() >= *mask_words => {
+                Some(&masks[..*mask_words])
+            }
+            Self::Disabled | Self::UnmaskedEnabled | Self::Speculative { .. } => None,
         }
     }
 }
@@ -126,10 +140,25 @@ impl Admission {
                 .prompt
                 .iter()
                 .any(|token| *token as usize >= config.contract.input_vocabulary)
-            || self
-                .grammar
-                .mask()
-                .is_some_and(|mask| mask.len() != config.contract.vocabulary.div_ceil(32))
+            || {
+                let mask_words = config.contract.vocabulary.div_ceil(32);
+                match &self.grammar {
+                    AdmissionGrammar::Disabled | AdmissionGrammar::UnmaskedEnabled => false,
+                    AdmissionGrammar::Masked(mask) => mask.len() != mask_words,
+                    AdmissionGrammar::Speculative {
+                        masks,
+                        mask_words: row_words,
+                        count,
+                        ..
+                    } => {
+                        *count == 0
+                            || *row_words != mask_words
+                            || count
+                                .checked_mul(*row_words)
+                                .is_none_or(|expected| masks.len() != expected)
+                    }
+                }
+            }
         {
             return Err(
                 "invalid prompt, sampling parameters, grammar mask, or request generation".into(),
@@ -145,10 +174,15 @@ impl Admission {
 
     #[cfg(feature = "server")]
     pub(crate) fn grammar_updated(&mut self, mask: &[i32]) {
-        self.grammar
-            .mask_mut()
-            .expect("grammar admission has a mask")
-            .copy_from_slice(mask);
+        match &mut self.grammar {
+            AdmissionGrammar::Masked(existing) => existing.copy_from_slice(mask),
+            AdmissionGrammar::Speculative { .. } => {
+                self.grammar = AdmissionGrammar::Masked(mask.to_vec());
+            }
+            AdmissionGrammar::Disabled | AdmissionGrammar::UnmaskedEnabled => {
+                panic!("grammar admission has a mask");
+            }
+        }
     }
 
     #[cfg(feature = "server")]

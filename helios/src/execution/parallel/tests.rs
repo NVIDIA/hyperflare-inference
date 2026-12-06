@@ -348,7 +348,7 @@ fn completed(status: i64) -> FrameCompletion {
         logprobs: None,
         prompt_logprobs: None,
         proposal_confidence: None,
-        speculative_survival: None,
+        speculative_survival: None, draft_tokens: None,
         fence: Fence(3),
         graph_index: 2,
         timing: Default::default(),
@@ -393,6 +393,7 @@ fn completion_wire_preserves_the_execution_abi() {
     assert_eq!(timing(&mut reader).unwrap(), root.timing);
     assert_eq!(proposal_confidence(&mut reader, 4, 16).unwrap(), root.proposal_confidence);
     assert_eq!(speculative_survival(&mut reader, 4, 16).unwrap(), root.speculative_survival);
+    assert_eq!(draft_tokens(&mut reader, 4, 16).unwrap(), root.draft_tokens);
     let records = super::super::transport::decode_records(reader.0, Fence(3), 4, 32).unwrap();
     for (expected, actual) in root.records.iter().zip(records.iter()) {
         assert_eq!(expected.fields(), actual.fields());
@@ -435,6 +436,55 @@ fn speculative_survival_is_optional_and_validated_per_rank_without_numeric_conse
     assert_eq!(speculative_survival(&mut reader, 4, 16).unwrap(), Some(values.clone()));
     for length in [0, 1, 7, 8, 9, 8 + 4 * 15 * 4 - 1] {
         assert!(speculative_survival(&mut Reader(&bytes[offset..offset + length]), 4, 16).is_err());
+    }
+}
+
+#[test]
+fn completion_draft_tokens_requires_tensor_parallel_consensus_and_wire_roundtrip() {
+    let mut root = completed(1);
+    for (slot, record) in root.records.iter_mut().enumerate() {
+        record.status = if slot == 0 { 1 } else { 0 };
+        record.vector = Some(crate::execution::TokenVector {
+            emitted_count: 1,
+            offered_drafts: 3,
+            accepted_drafts: 0,
+            verification_width: 4,
+            tokens: vec![-1; 16],
+            ..Default::default()
+        });
+    }
+    let mut values = vec![vec![-1_i64; 15]; 4];
+    values[0][0] = 42;
+    values[0][1] = 99;
+    root.draft_tokens = Some(values.clone());
+    let mut peer = completed(1);
+    peer.records = root.records.clone();
+    // Presence mismatch rejected.
+    assert!(agree(&root, &peer).is_err());
+    // Exact consensus accepted.
+    peer.draft_tokens = Some(values.clone());
+    agree(&root, &peer).unwrap();
+    // Numeric disagreement across ranks rejected.
+    peer.draft_tokens.as_mut().unwrap()[0][1] = 100;
+    assert!(agree(&root, &peer).is_err());
+    // Invalid draft token rejected even if both ranks agree.
+    root.draft_tokens.as_mut().unwrap()[0][0] = -2;
+    peer.draft_tokens = root.draft_tokens.clone();
+    assert!(agree(&root, &peer).is_err());
+
+    root.draft_tokens = Some(values.clone());
+    let bytes = completion(&root);
+    let mut reader = Reader(&bytes);
+    reader.number().unwrap();
+    reader.number().unwrap();
+    timing(&mut reader).unwrap();
+    proposal_confidence(&mut reader, 4, 16).unwrap();
+    speculative_survival(&mut reader, 4, 16).unwrap();
+    let offset = bytes.len() - reader.0.len();
+    assert_eq!(draft_tokens(&mut reader, 4, 16).unwrap(), Some(values));
+    assert_eq!(reader.0.len(), 4 * (16 + 16) * 8);
+    for length in [0, 1, 7, 8, 9, 8 + 4 * 15 * 8 - 1] {
+        assert!(draft_tokens(&mut Reader(&bytes[offset..offset + length]), 4, 16).is_err());
     }
 }
 
@@ -482,6 +532,7 @@ fn proposal_confidence_survives_rank_transport_without_numeric_consensus() {
     timing(&mut reader).unwrap();
     assert_eq!(proposal_confidence(&mut reader, 4, 16).unwrap(), root.proposal_confidence);
     assert_eq!(speculative_survival(&mut reader, 4, 16).unwrap(), root.speculative_survival);
+    assert_eq!(draft_tokens(&mut reader, 4, 16).unwrap(), root.draft_tokens);
     assert_eq!(reader.0.len(), 4 * 32 * 8);
 }
 

@@ -94,6 +94,11 @@ def text_inputs(kind):
                    b("draft_page_tables", p.PAGE_TABLE, p.REQUEST_ROW)]
     if kind in ("prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed", "resume"):
         values += [b("sampling_grammar_mask", p.GRAMMAR_MASK, p.REQUEST_ROW)]
+        if kind in ("speculative", "mixed"):
+            values += [
+                b("speculative_grammar_mask", p.SPECULATIVE_GRAMMAR_MASK, p.REQUEST_ROW),
+                b("speculative_grammar_count", p.SPECULATIVE_GRAMMAR_COUNT, p.REQUEST_ROW),
+            ]
         if kind != "resume":
             values += [b("sample_enabled", p.SAMPLE_ENABLED)]
             values += [b("query_lengths", p.QUERY_LENGTH)]

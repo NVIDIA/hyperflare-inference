@@ -223,4 +223,19 @@ fn recipient_request_preparation_preserves_protocols_tools_and_continuation() {
         json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}),
     );
     assert!(image.is_err());
+    // String stops (`stop`) are accepted alongside structured output grammars;
+    // custom token stops remain rejected.
+    let schema = json!({"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}});
+    let with_string_stop = prepare(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Find it"}],"response_format":schema,"stop":["}"]}),
+    )
+    .unwrap();
+    assert!(with_string_stop.prompt.grammar.is_some());
+    assert_eq!(with_string_stop.prompt.stop_strings, vec!["}"]);
+    let with_token_stop = prepare(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Find it"}],"response_format":schema,"stop_token_ids":[1]}),
+    );
+    assert!(with_token_stop.is_err());
 }
