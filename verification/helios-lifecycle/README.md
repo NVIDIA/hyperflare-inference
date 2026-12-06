@@ -193,9 +193,9 @@ The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
 it does not execute the CUDA calls around that marker. Peer completion insertion
 requires the peer's oldest missing fence and matching graph. Rank-zero insertion
-finds a frame by fence, and duplicate insertion replaces the stored completion
-before returning an error. CUDA's local completion ordering and identity remain
-external to these helper checks.
+finds a frame by fence, and duplicate insertion returns an error without
+overwriting the stored completion. CUDA's local completion ordering and
+identity remain external to these helper checks.
 
 Queue removal happens before completion agreement and timing merging. The model's
 removed fence represents bookkeeping removal, not successful publication to the

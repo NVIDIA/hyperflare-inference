@@ -632,6 +632,27 @@ def main():
                  "                }",
                  "peer commit must be published before local CUDA submission"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", "execution::threaded::coordinator_tests::", [
+                ("closed poll poisons executor",
+                 "    fn poll(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(error) = &self.poison {\n"
+                 "            return Err(error.clone());\n"
+                 "        }\n"
+                 "        if self.shutdown.is_some() {\n"
+                 "            return Err(invalid(\"rank executor is closed\"));\n"
+                 "        }",
+                 "    fn poll(&mut self) -> Result<Option<FrameCompletion>> {\n"
+                 "        if let Some(error) = &self.poison {\n"
+                 "            return Err(error.clone());\n"
+                 "        }",
+                 "poll() on a cleanly closed coordinator must not set poison"),
+                ("drain_rank masks shutdown error",
+                 "        return Err(shutdown\n"
+                 "            .error\n"
+                 "            .unwrap_or_else(|| invalid(\"rank streams did not drain\")));",
+                 "        return Err(invalid(\"rank streams did not drain\"));",
+                 "expected preserved drain error"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
