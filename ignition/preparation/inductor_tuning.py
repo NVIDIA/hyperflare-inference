@@ -4,6 +4,7 @@
 
 """Agree and retain compiled Inductor kernel selections before graph capture."""
 
+import ast
 import copy
 import inspect
 import hashlib
@@ -14,7 +15,8 @@ from pathlib import Path
 
 import torch
 
-from .device_binding import _device_source, _freeze_tuning_winners, _iter_triton_assignments
+from .device_binding import (_device_source, _filter_static_autotuners, _freeze_tuning_winners,
+                             _triton_call_args, _validate_async_compile_ast)
 
 
 def _prune_static_compile_results(tuner, *, require_single=True):
@@ -198,7 +200,23 @@ class InductorSelections:
         module = _kernel_globals(graph) if entries else {}
         bindings = {}
         replaced = False
-        for name, source in _iter_triton_assignments(graph.source_code):
+        discovered = []
+        tree = ast.parse(graph.source_code)
+        _validate_async_compile_ast(tree, graph.source_code)
+        # _validate_async_compile_ast rejects any async_compile.triton outside top-level
+        # single-name assignments, so scanning tree.body avoids walking function bodies.
+        for node in tree.body:
+            if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and isinstance(node.value.func.value, ast.Name)
+                    and node.value.func.value.id == 'async_compile'
+                    and node.value.func.attr == 'triton'):
+                continue
+            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                raise ValueError("unsupported generated Inductor kernel assignment")
+            _, source_arg = _triton_call_args(node.value)
+            source = source_arg.value
+            name = node.targets[0].id
             cache_key = CompiledTritonKernels.key(source)
             tuner = module.get(name)
             if not isinstance(tuner, CachingAutotuner) or cache_key not in entries:
@@ -209,15 +227,32 @@ class InductorSelections:
                     f'bundled={cache_key in entries}, static_entries={len(entries)}')
             identity = CompiledTritonKernels.key(_device_source(source, original, 0))
             bindings[cache_key] = identity, entries[cache_key], tuner
-            instances = self.instances.setdefault(identity, {})
-            if id(tuner) not in instances:
-                instances[id(tuner)] = tuner
-                if identity in self.winners and not _tuner_matches_winner(tuner, self.winner_keys.get(identity)):
-                    _install(tuner, self.winners[identity])
-                    replaced = True
-        # Epilogue-fusion benchmarking bundles template candidates that final code never names.
-        if any(entries[key].kernel_name in graph.source_code for key in set(entries) - set(bindings)):
-            raise ValueError("compiled forward has unbound static Inductor kernels")
+            discovered.append((identity, tuner))
+        if graph._triton_bundle is not None:
+            _filter_static_autotuners(graph._triton_bundle, graph.source_code, bindings)
+        installed = []
+        saved_tuners = []
+        try:
+            for identity, tuner in discovered:
+                instances = self.instances.get(identity)
+                if instances is None or id(tuner) not in instances:
+                    if identity in self.winners and not _tuner_matches_winner(tuner, self.winner_keys.get(identity)):
+                        saved_tuners.append((tuner, dict(tuner.__dict__)))
+                        _install(tuner, self.winners[identity])
+                        replaced = True
+                    self.instances.setdefault(identity, {})[id(tuner)] = tuner
+                    installed.append((identity, id(tuner)))
+        except BaseException:
+            for tuner, state in reversed(saved_tuners):
+                tuner.__dict__.clear()
+                tuner.__dict__.update(state)
+            for identity, tuner_id in installed:
+                bucket = self.instances.get(identity)
+                if bucket is not None:
+                    bucket.pop(tuner_id, None)
+                    if not bucket:
+                        self.instances.pop(identity, None)
+            raise
         self.forwards[id(bound)] = backend, graph, bindings
         if replaced:
             self._installed_updates.add(id(bound))
