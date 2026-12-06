@@ -38,10 +38,6 @@
     when payload and logical-resource cores report the same per-rank counts
     for one rebuild manifest.
 
-[ ] Preflight file-descriptor capacity before TP core assembly opens every
-    payload file and cache lease. Report the required limit before partially
-    assembling ranks; see heliopause/src/export/core.rs and model-preparation.md.
-
 [ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
     timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
     Preserve compiler failure and dead-peer detection while waiting for work.

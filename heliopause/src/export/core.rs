@@ -629,6 +629,31 @@ pub(crate) fn publish_payload(
     no_weights: bool,
     form: &str,
 ) -> Result<serde_json::Value> {
+    publish_payload_with_fd_limits(
+        path,
+        ranks,
+        peer_memory,
+        cluster,
+        publisher,
+        cache,
+        no_weights,
+        form,
+        process_descriptor_limits(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_payload_with_fd_limits(
+    path: &Path,
+    ranks: &[RankOutput],
+    peer_memory: Vec<wire::PeerMemory>,
+    cluster: Option<wire::Cluster>,
+    publisher: &protection::Publisher,
+    cache: Option<PathBuf>,
+    no_weights: bool,
+    form: &str,
+    fd_limits: Option<DescriptorLimits>,
+) -> Result<serde_json::Value> {
     if !matches!(form, "directory" | "packed") {
         return Err(invalid(format!("unknown core form {form:?}")));
     }
@@ -655,6 +680,34 @@ pub(crate) fn publish_payload(
             return Err(invalid(RESERVED));
         }
     }
+    validate_ranks(ranks, cluster.as_ref())?;
+    let reused_engram = ranks[0]
+        .weight_payload
+        .as_ref()
+        .and_then(|sources| sources.engram.as_ref());
+    if reused_engram.is_some() && cache.is_none() {
+        return Err(invalid("Engram reuse requires the core cache"));
+    }
+    let needs_cache = ranks.iter().any(|rank| {
+        rank.weight_payload.as_ref().is_some_and(|sources| {
+            sources
+                .groups
+                .iter()
+                .chain(std::iter::once(&sources.initial_state))
+                .any(|group| !group.payload_id.is_empty())
+        })
+    });
+    if needs_cache && cache.is_none() {
+        return Err(invalid(
+            "declared capture payloads require the core cache; use --model-cache",
+        ));
+    }
+    preflight_export_fds_with_limits(
+        ranks,
+        ranks[0].index.assets.len(),
+        cache.is_some(),
+        fd_limits,
+    )?;
     let parent = if cache_only {
         cache.as_deref().unwrap_or(Path::new("."))
     } else {
@@ -670,7 +723,6 @@ pub(crate) fn publish_payload(
     let progress = helios_core::startup::StartupProgress::stderr_rows();
     let result = (|| -> Result<serde_json::Value> {
         let assembly = progress.phase("Assemble core payloads", Some(ranks.len() as u64));
-        validate_ranks(ranks, cluster.as_ref())?;
         let root_rank = &ranks[0].index;
         let root_payload = &ranks[0].payload;
         let rank_count = u32::try_from(ranks.len()).map_err(|_| invalid("too many ranks"))?;
@@ -769,42 +821,35 @@ pub(crate) fn publish_payload(
             Some(path) => Some(helios_core::core::cache::Root::open(path)?),
             None => None,
         };
-        preflight_export_fds(ranks, core_payloads.len(), cache_root.is_some())?;
         let mut leases: LeaseMap = BTreeMap::new();
         let mut engram_payloads = Vec::new();
-        let reused_engram = ranks[0].weight_payload.as_ref().and_then(|sources| sources.engram.as_ref());
         let engram = if let Some(engram) = reused_engram {
-            Some(cached_engram(engram, cache_root.as_ref().ok_or_else(|| invalid("Engram reuse requires the core cache"))?,
-                &deployment_id, &mut engram_payloads, &mut leases)?)
-        } else { root_rank
-            .engram
-            .as_ref()
-            .map(|engram| {
-                core_engram(
-                    engram,
-                    root_payload,
-                    &staging,
-                    &deployment_id,
-                    &mut engram_payloads,
-                    cache_root.as_ref(),
-                    &mut leases,
-                )
-            })
-            .transpose()? };
-        let needs_cache = ranks.iter().any(|rank| {
-            rank.weight_payload.as_ref().is_some_and(|sources| {
-                sources
-                    .groups
-                    .iter()
-                    .chain(std::iter::once(&sources.initial_state))
-                    .any(|group| !group.payload_id.is_empty())
-            })
-        });
-        if needs_cache && cache_root.is_none() {
-            return Err(invalid(
-                "declared capture payloads require the core cache; use --model-cache",
-            ));
-        }
+            Some(cached_engram(
+                engram,
+                cache_root
+                    .as_ref()
+                    .ok_or_else(|| invalid("Engram reuse requires the core cache"))?,
+                &deployment_id,
+                &mut engram_payloads,
+                &mut leases,
+            )?)
+        } else {
+            root_rank
+                .engram
+                .as_ref()
+                .map(|engram| {
+                    core_engram(
+                        engram,
+                        root_payload,
+                        &staging,
+                        &deployment_id,
+                        &mut engram_payloads,
+                        cache_root.as_ref(),
+                        &mut leases,
+                    )
+                })
+                .transpose()?
+        };
         // Cache object leases stay alive until publication completes, so GC cannot unlink a declared
         // payload between lookup and its slice reaching the publisher.
         let mut rank_plans = Vec::with_capacity(ranks.len());
@@ -1421,45 +1466,153 @@ fn estimated_export_fds(
     } else {
         0
     };
-    let cached_leases = distinct_cached.len() + engram_cached_leases + external_extent_cached_leases;
+    let cached_leases = distinct_cached
+        .len()
+        .saturating_add(engram_cached_leases)
+        .saturating_add(external_extent_cached_leases);
     // Each deduplicated cache lease holds 2 FDs (data + flock); each uncached payload and
     // rank staging file holds 1 FD, plus parallel Engram assembly I/O and runtime headroom.
-    let required = cached_leases * 2
-        + uncached_groups
-        + engram_worker_fds
-        + core_payloads
-        + ranks.len() * 4
-        + 64;
+    let required = cached_leases
+        .saturating_mul(2)
+        .saturating_add(uncached_groups)
+        .saturating_add(engram_worker_fds)
+        .saturating_add(core_payloads)
+        .saturating_add(ranks.len().saturating_mul(4))
+        .saturating_add(64);
     (required, cached_leases, uncached_groups)
 }
 
-fn preflight_export_fds(
-    ranks: &[RankOutput],
-    core_payloads: usize,
-    has_cache: bool,
-) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DescriptorLimits {
+    open: usize,
+    soft: Option<u64>,
+    hard: Option<u64>,
+}
+
+#[cfg(unix)]
+fn current_open_fds(soft: Option<u64>) -> usize {
+    #[cfg(target_os = "linux")]
+    const FD_DIR: &str = "/proc/self/fd";
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const FD_DIR: &str = "/dev/fd";
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        match fs::read_dir(FD_DIR) {
+            Ok(entries) => entries
+                .filter_map(std::result::Result::ok)
+                .count()
+                .saturating_sub(1),
+            // Process already exhausted its per-process descriptor table; fail closed at `soft`.
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => soft
+                .and_then(|limit| usize::try_from(limit).ok())
+                .unwrap_or(usize::MAX),
+            // If the FD directory is unavailable (for example, unmounted procfs in a sandbox),
+            // fall back to 0 so the incremental assembly estimate still runs.
+            Err(_) => 0,
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        let _ = soft;
+        0
+    }
+}
+
+fn process_descriptor_limits() -> Option<DescriptorLimits> {
     #[cfg(unix)]
     {
-        let (required, cached_leases, uncached_groups) =
-            estimated_export_fds(ranks, core_payloads, has_cache);
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
-            && limit.rlim_cur != libc::RLIM_INFINITY
-            && (required as u64) > limit.rlim_cur
-        {
-            return Err(invalid(format!(
-                "TP core export needs approximately {required} open file descriptors ({cached_leases} cached leases, \
-                 {uncached_groups} uncached weight payloads), exceeding the current soft limit of {}; \
-                 raise it with `ulimit -n {required}` before exporting",
-                limit.rlim_cur
-            )));
+        // SAFETY: `getrlimit` initializes the provided `libc::rlimit` struct.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return None;
         }
+        #[allow(clippy::unnecessary_cast)]
+        let soft = (limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as u64);
+        #[allow(clippy::unnecessary_cast)]
+        let hard = (limit.rlim_max != libc::RLIM_INFINITY).then_some(limit.rlim_max as u64);
+        let open = current_open_fds(soft);
+        Some(DescriptorLimits { open, soft, hard })
     }
     #[cfg(not(unix))]
-    let _ = (ranks, core_payloads, has_cache);
+    {
+        None
+    }
+}
+
+fn preflight_export_fds_with_limits(
+    ranks: &[RankOutput],
+    core_payloads: usize,
+    has_cache: bool,
+    limits: Option<DescriptorLimits>,
+) -> Result<()> {
+    let Some(limits) = limits else {
+        return Ok(());
+    };
+    let Some(soft) = limits.soft else {
+        return Ok(());
+    };
+    let (assembly, cached_leases, uncached_groups) =
+        estimated_export_fds(ranks, core_payloads, has_cache);
+    let open = u64::try_from(limits.open).unwrap_or(u64::MAX);
+    let required = open.saturating_add(u64::try_from(assembly).unwrap_or(u64::MAX));
+    if required > soft {
+        let advice = match limits.hard {
+            Some(hard) if required > hard => format!(
+                concat!(
+                    "exceeding the current soft limit of {soft} and hard limit of {hard}; ",
+                    "raise the process hard limit to at least {required} ",
+                    "and set `ulimit -Sn {required}` before exporting"
+                ),
+                soft = soft,
+                hard = hard,
+                required = required,
+            ),
+            _ => format!(
+                concat!(
+                    "exceeding the current soft limit of {soft}; ",
+                    "raise it with `ulimit -Sn {required}` before exporting"
+                ),
+                soft = soft,
+                required = required,
+            ),
+        };
+        return Err(invalid(format!(
+            concat!(
+                "TP core export needs approximately {required} open file descriptors ",
+                "({open} currently open, {cached_leases} cached leases, ",
+                "{uncached_groups} uncached weight payloads), {advice}"
+            ),
+            required = required,
+            open = open,
+            cached_leases = cached_leases,
+            uncached_groups = uncached_groups,
+            advice = advice,
+        )));
+    }
     Ok(())
 }
 
@@ -4424,6 +4577,241 @@ mod payload_export_tests {
         assert_eq!(leases_nocache, 0);
         assert_eq!(uncached_nocache, 16);
         assert_eq!(req_nocache, 16 + 8 * 2 + 2 + 4 * 4 + 64);
+    }
+
+    #[test]
+    fn preflight_export_fds_accepts_sufficient_or_unlimited_limits() {
+        let ranks = [empty_rank(Some("gb202")), empty_rank(Some("gb202"))];
+        let (assembly, _, _) = estimated_export_fds(&ranks, 2, true);
+        let open = 32usize;
+        let required = (open + assembly) as u64;
+
+        preflight_export_fds_with_limits(
+            &ranks,
+            2,
+            true,
+            Some(DescriptorLimits {
+                open,
+                soft: Some(required),
+                hard: Some(required),
+            }),
+        )
+        .expect("exact required soft limit should pass");
+
+        preflight_export_fds_with_limits(
+            &ranks,
+            2,
+            true,
+            Some(DescriptorLimits {
+                open,
+                soft: None,
+                hard: None,
+            }),
+        )
+        .expect("unlimited soft limit should pass");
+
+        preflight_export_fds_with_limits(&ranks, 2, true, None)
+            .expect("non-Unix or unavailable rlimit should pass");
+    }
+
+    #[test]
+    fn preflight_export_fds_accounts_for_open_fds_and_reports_soft_and_hard_limits() {
+        let mut rank0 = empty_rank(Some("gb202"));
+        rank0.weight_payload = Some(WeightPayloadSources {
+            groups: vec![
+                WeightPayloadGroup {
+                    name: "layer-000".into(),
+                    storage: "stable".into(),
+                    nbytes: 64,
+                    spans: vec![],
+                    payload_id: vec![7; 32],
+                },
+                WeightPayloadGroup {
+                    name: "layer-001".into(),
+                    storage: "stable".into(),
+                    nbytes: 64,
+                    spans: vec![crate::export::WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source_offset: 0,
+                        nbytes: 64,
+                    }],
+                    payload_id: vec![],
+                },
+            ],
+            initial_state: WeightPayloadGroup::default(),
+            views: vec![],
+            cached: vec![],
+            engram: None,
+        });
+        let ranks = [rank0, empty_rank(Some("gb202"))];
+        let (assembly, leases, uncached) = estimated_export_fds(&ranks, 1, true);
+        assert_eq!(leases, 1);
+        assert_eq!(uncached, 1);
+
+        // Soft limit exceeds assembly alone, but open + assembly exceeds soft limit.
+        let open = 50usize;
+        let soft = (assembly + 10) as u64;
+        let required = (open + assembly) as u64;
+        for hard_limit in [Some(required + 128), None] {
+            let soft_err = preflight_export_fds_with_limits(
+                &ranks,
+                1,
+                true,
+                Some(DescriptorLimits {
+                    open,
+                    soft: Some(soft),
+                    hard: hard_limit,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !soft_err.contains("  "),
+                "unexpected whitespace: {soft_err}"
+            );
+            assert!(
+                soft_err.contains(&format!("approximately {required} open file descriptors")),
+                "{soft_err}"
+            );
+            assert!(
+                soft_err.contains(&format!("{open} currently open")),
+                "{soft_err}"
+            );
+            assert!(soft_err.contains("1 cached leases"), "{soft_err}");
+            assert!(
+                soft_err.contains("1 uncached weight payloads"),
+                "{soft_err}"
+            );
+            assert!(
+                soft_err.contains(&format!("soft limit of {soft}")),
+                "{soft_err}"
+            );
+            assert!(
+                soft_err.contains(&format!("`ulimit -Sn {required}`")),
+                "{soft_err}"
+            );
+            assert!(!soft_err.contains("hard limit"), "{soft_err}");
+        }
+
+        // When hard limit is also below required, report both soft and hard limits.
+        let hard = required - 1;
+        let hard_err = preflight_export_fds_with_limits(
+            &ranks,
+            1,
+            true,
+            Some(DescriptorLimits {
+                open,
+                soft: Some(soft),
+                hard: Some(hard),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !hard_err.contains("  "),
+            "unexpected whitespace: {hard_err}"
+        );
+        assert!(
+            hard_err.contains(&format!("soft limit of {soft} and hard limit of {hard}")),
+            "{hard_err}"
+        );
+        assert!(
+            hard_err.contains(&format!("hard limit to at least {required}")),
+            "{hard_err}"
+        );
+        assert!(
+            hard_err.contains(&format!("`ulimit -Sn {required}`")),
+            "{hard_err}"
+        );
+    }
+
+    #[test]
+    fn publish_payload_preflight_rejects_before_creating_staging_or_opening_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rank0_dir = dir.path().join("r0");
+        let rank1_dir = dir.path().join("r1");
+        std::fs::create_dir_all(&rank0_dir).unwrap();
+        std::fs::create_dir_all(&rank1_dir).unwrap();
+        let mut rank0 = staged_rank_seeded(&rank0_dir, 0x11);
+        let rank1 = staged_rank_seeded(&rank1_dir, 0x22);
+
+        // Point a frontend asset at a nonexistent path: if preflight ran after frontend
+        // staging, payload_source() would fail with NotFound instead of the FD preflight error.
+        rank0.payload.push(FilePart {
+            offset: 16384,
+            source: FileSource {
+                path: dir.path().join("never-opened-tokenizer.json"),
+                offset: 0,
+                nbytes: 16,
+            },
+        });
+        rank0.index.assets.push(wire::Asset {
+            name: "tokenizer".into(),
+            payload: Some(wire::Span {
+                offset: 16384,
+                nbytes: 16,
+                filename: String::new(),
+            }),
+            sha256: "00".repeat(32),
+        });
+
+        let ranks = [rank0, rank1];
+        let (assembly, _, _) = estimated_export_fds(&ranks, ranks[0].index.assets.len(), true);
+        let open = 16usize;
+        let required = (open + assembly) as u64;
+        let soft = required - 1;
+        let out_parent = dir.path().join("uncreated-parent");
+        let out_path = out_parent.join("core");
+        let cache_dir = dir.path().join("uncreated-cache");
+        let signer = publisher();
+
+        let err = publish_payload_with_fd_limits(
+            &out_path,
+            &ranks,
+            vec![],
+            None,
+            &signer,
+            Some(cache_dir.clone()),
+            false,
+            "directory",
+            Some(DescriptorLimits {
+                open,
+                soft: Some(soft),
+                hard: Some(required + 64),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(!err.contains("  "), "unexpected whitespace: {err}");
+        assert!(
+            err.contains(&format!("approximately {required} open file descriptors")),
+            "{err}"
+        );
+        assert!(err.contains(&format!("`ulimit -Sn {required}`")), "{err}");
+        assert!(
+            !out_parent.exists(),
+            "preflight must reject before creating parent or staging directories"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "preflight must reject before opening or creating the cache root"
+        );
+        assert!(
+            !out_path.exists(),
+            "preflight must reject before creating destination core"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_descriptor_limits_reports_open_descriptors() {
+        let limits = process_descriptor_limits().expect("Linux getrlimit(RLIMIT_NOFILE) succeeds");
+        assert!(
+            limits.open >= 1,
+            "expected at least one open descriptor in test process"
+        );
     }
 
     #[test]
