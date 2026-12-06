@@ -62,22 +62,27 @@ persistent-worker cores without GPU compression, 2-way `(codec, compute)` for
 non-worker cores with GPU compression, or 3-way `(worker, codec, compute)` when
 both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
-explicit structured compute group. The compute partition preserves
-driver-reported co-scheduled SM alignment and satisfies the maximum
-`min_compute_sms` and `max_cluster_size` declared across non-worker graphs in
-the rank bundle (`0` denotes unspecified); both bounds and per-node cluster
-dimensions are also enforced against the physical device's SM count when no
-green context partition is active.
+explicit structured compute group. The compute partition preserves driver-reported co-scheduled SM alignment (for
+structured splits) and satisfies the resolved maximum `min_compute_sms` and
+`max_cluster_size` across non-worker graphs in the rank bundle (`0` denotes
+unspecified in the manifest, in which case Helios scans explicit
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` node attributes to resolve the bound);
+both bounds and per-node cluster dimensions are also enforced against the
+physical device's SM count when no green context partition is active.
 
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context, loads all modules, and
 instantiates and uploads every graph executable under its partition's green
 context and non-blocking stream—clamping cooperative launch grids with
-`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
-rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
-resident CTA capacity, and validating kernel cluster dimensions against the
-partition's SM count and co-scheduled alignment—before any persistent worker
-starts. Serving and copy streams open on the compute green context via
+`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's resident CTA
+capacity, rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels
+exceeding resident CTA capacity, and validating compute kernel cluster
+dimensions against the partition's SM count and co-scheduled alignment (for
+structured splits) or fail-closed driver occupancy queries
+(`cuOccupancyMaxPotentialClusterSize` and `cuOccupancyMaxActiveClusters`) for
+count-based compute graphs (validating cluster width above reported TPC
+granularity and cooperative active-cluster residency), before any persistent
+worker starts. Serving and copy streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
 the worker graph launches once on a dedicated non-blocking stream inside the
 worker green context after startup tuning finishes

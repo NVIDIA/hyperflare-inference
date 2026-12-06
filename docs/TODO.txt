@@ -319,3 +319,19 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
+
+[ ] Qualify count-split green-context cluster validation on live GB10 (SM 12.1,
+    CUDA 13.0 / R580) hardware with --lossless-kv-compression gpu against #807's
+    TP4 core and cuda_split_by_count_fallback_partitions_two_way_and_three_way
+    (extending it or a companion GB10 GPU test with a real cluster-4 occupancy
+    probe so the relaxed >= 1 alignment assertion is paired with hardware cluster
+    verification). Record each attempted cuDevSmResourceSplitByCount target, flag, status, and
+    returned SM geometry plus the resulting max_potential_cluster and
+    max_active_clusters values, and verify on a launch whose partition and
+    full-device occupancy differ whether primary-context CUfunction handles
+    with green-context streams measure the compute partition (both on direct
+    calls and on any 201/400 null-stream retry). Also instantiate and replay a
+    clustered cooperative graph (verifying cooperative-before-cluster attribute
+    setup) carrying preferred cluster attribute 11 and carveout attribute 14.
+    Close when live GB10 R580 loading, replay, and partition-scoped occupancy
+    measurements are confirmed.
