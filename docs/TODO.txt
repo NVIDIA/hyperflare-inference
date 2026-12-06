@@ -364,11 +364,10 @@
     Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
     or reduced.
 
-[ ] Run helios/tests/ordinary_tokens.rs against the tokenizers the test
-    environment lacks: MiniMax M3, Kimi K3 and K3.1, Muse Spark, Inkling 2 and
-    dense Qwen3.8, and read each one's pre-tokenizer for Metaspace (see the test
-    header). Close when each passes and none uses Metaspace, or loading rejects
-    one that does.
+[ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
+    and read its pre-tokenizer for prefix-prepending Metaspace (see the test
+    header). Close when Muse Spark passes and does not use prefix-prepending
+    Metaspace, or loading rejects it.
 
 [ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
     refusal in ignition/planning.py once tensor-parallel export and native

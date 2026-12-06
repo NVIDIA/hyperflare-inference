@@ -19,10 +19,14 @@
 //! V4.1 runs through its native encoder with no template, which tokenizes all request text as
 //! ordinary text, so no added token is lexical there. Each checkpoint lists the request slots its
 //! template rejects and the (slot, spelling) pairs it renders differently around the spelled
-//! word; a slot or pair outside those lists that is skipped fails the test. A tokenizer whose
-//! pre-tokenizer is Metaspace (it prepends a space) would tokenize a region re-encoded without the
-//! added vocabulary differently from the first pass; none of the seven tokenizers tested here uses
-//! one, and the tokenizers listed in docs/TODO.txt are unread.
+//! word; a slot or pair outside those lists that is skipped fails the test. Segmented templates
+//! (Kimi K3 and K3.1) and the Inkling 2 TMLv0 native encoder also tokenize request text without
+//! the added vocabulary directly, so no added token is lexical there. A tokenizer whose
+//! pre-tokenizer uses prefix-prepending Metaspace (`prepend_scheme != Never`, matching the
+//! `Metaspace` arm of `pre_tokenizer_is_chunk_safe` in `helios/src/frontend/mod.rs`) would
+//! tokenize a region re-encoded without the added vocabulary differently from the first pass; none
+//! of the twelve tokenizers tested here uses one (asserted on load; `Metaspace(Never)` is
+//! allowed), and only Muse Spark in docs/TODO.txt remains unread.
 
 #[path = "support/templates.rs"]
 mod template_fixtures;
@@ -54,12 +58,36 @@ fn asset(path: PathBuf) -> Asset {
     }
 }
 
+fn snapshot_root(variable: &str) -> PathBuf {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("{variable} is required"))
+}
+
+fn has_prepending_metaspace(pre: Option<&tokenizers::PreTokenizerWrapper>) -> bool {
+    use tokenizers::PreTokenizerWrapper as P;
+    use tokenizers::pre_tokenizers::metaspace::PrependScheme;
+    match pre {
+        Some(P::Metaspace(metaspace)) => metaspace.prepend_scheme != PrependScheme::Never,
+        Some(P::Sequence(sequence)) => {
+            sequence.as_ref().iter().any(|child| has_prepending_metaspace(Some(child)))
+        }
+        _ => false,
+    }
+}
+
+fn assert_no_prepending_metaspace(variable: &str, frontend: &Frontend) {
+    let pre = frontend.tokenizer().get_pre_tokenizer();
+    assert!(
+        !has_prepending_metaspace(pre),
+        "{variable}: tokenizer pre_tokenizer uses prefix-prepending Metaspace: {pre:?}"
+    );
+}
+
 /// Loads the checkpoint tokenizer that `variable` names with the prepared template of its recipe.
 fn load(variable: &str, recipe: &str, name: &str) -> Frontend {
-    let root = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("{variable} is required"));
-    Frontend::load(
+    let root = snapshot_root(variable);
+    let frontend = Frontend::load(
         FrontendAssets {
             tokenizer: asset(root.join("tokenizer.json")),
             tokens: support::tokens(&asset(root.join("tokenizer_config.json"))).unwrap(),
@@ -67,7 +95,9 @@ fn load(variable: &str, recipe: &str, name: &str) -> Frontend {
         },
         Default::default(),
     )
-    .unwrap()
+    .unwrap();
+    assert_no_prepending_metaspace(variable, &frontend);
+    frontend
 }
 
 /// Request shapes that carry `word` in each slot of the request that holds text: message content
@@ -158,15 +188,14 @@ fn added_vocabulary_does_not_change_text_without_controls(variable: &str, fronte
     }
 }
 
-/// Request text that spells an added token that is neither special nor named by the chat template
-/// is that token, in any amount and next to text. Every marker the contract declares must be
-/// special or named, so none of them is among those tokens.
-fn lexical_added_tokens_stay_tokens_in_request_text(
+/// Collects added tokens that are neither special nor named by the chat template and asserts that
+/// no marker declared by the contract is among them.
+fn lexical_added_tokens(
     variable: &str,
     source: &str,
     declared: &[u32],
     frontend: &Frontend,
-) {
+) -> Vec<(u32, String)> {
     let lexical: Vec<_> = frontend
         .tokenizer()
         .get_added_vocabulary()
@@ -180,6 +209,19 @@ fn lexical_added_tokens_stay_tokens_in_request_text(
         declared_lexical.is_empty(),
         "{variable}: declared markers that are neither special nor named by the template: {declared_lexical:?}"
     );
+    lexical
+}
+
+/// Request text that spells an added token that is neither special nor named by the chat template
+/// is that token, in any amount and next to text. Every marker the contract declares must be
+/// special or named, so none of them is among those tokens.
+fn lexical_added_tokens_stay_tokens_in_request_text(
+    variable: &str,
+    source: &str,
+    declared: &[u32],
+    frontend: &Frontend,
+) {
+    let lexical = lexical_added_tokens(variable, source, declared, frontend);
     // A template may reject a lone system or assistant message; the user message must render.
     let render = |role: &str, text: &str| {
         let result = frontend.render_chat(
@@ -370,6 +412,18 @@ fn slots_that_stop_comparing_fail(
     );
 }
 
+/// Verifies request-slot encoding parity and control invariance against the expected skip list.
+fn verify_requests(
+    variable: &str,
+    frontend: &Frontend,
+    source: Option<&str>,
+    expected: (&[&str], &[(&str, &str)]),
+) {
+    let rejected = requests_that_spell_no_control_encode_like_their_text(variable, frontend);
+    let slots = spelling_a_control_leaves_the_templates_controls_unchanged(variable, source, frontend);
+    slots_that_stop_comparing_fail(variable, expected, &rejected, &slots);
+}
+
 /// `contract` names the recipe's own frontend contract fixture. Its declared markers are controls
 /// too, as the server loads them, and each must be special or named by the template. `expected`
 /// lists what the checkpoint's template is expected to skip (see `slots_that_stop_comparing_fail`).
@@ -381,38 +435,79 @@ fn check(variable: &str, recipe: &str, name: &str, contract: &str, expected: (&[
     let source = std::fs::read_to_string(template_fixtures::path(recipe, name)).unwrap();
     added_vocabulary_does_not_change_text_without_controls(variable, &frontend);
     lexical_added_tokens_stay_tokens_in_request_text(variable, &source, &declared, &frontend);
-    let rejected = requests_that_spell_no_control_encode_like_their_text(variable, &frontend);
-    let slots = spelling_a_control_leaves_the_templates_controls_unchanged(variable, Some(&source), &frontend);
-    slots_that_stop_comparing_fail(variable, expected, &rejected, &slots);
+    verify_requests(variable, &frontend, Some(&source), expected);
 }
 
-/// DeepSeek V4.1 has no chat template: its native encoder writes the prompt's controls and
-/// tokenizes all request text as ordinary text, so no added token is lexical and no declared
-/// marker needs to be special or named.
-fn check_native(variable: &str, contract: &str, expected: (&[&str], &[(&str, &str)])) {
-    let root = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("{variable} is required"));
+/// Segmented templates (Kimi K3 and K3.1) are tracked in `tests/fixtures/templates` and emit
+/// `{text, allow_special}` segments; every request-text segment (`allow_special: false`) encodes
+/// directly with `ordinary_tokenizer`, so no added token is lexical in request text.
+fn check_segmented(
+    variable: &str,
+    recipe: &str,
+    name: &str,
+    contract: &str,
+    expected: (&[&str], &[(&str, &str)]),
+) {
+    let root = snapshot_root(variable);
+    let template_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/templates")
+        .join(recipe)
+        .join(format!("{name}.jinja"));
+    let frontend = Frontend::load(
+        FrontendAssets {
+            tokenizer: asset(root.join("tokenizer.json")),
+            tokens: support::tokens(&asset(root.join("tokenizer_config.json"))).unwrap(),
+            chat_template: Some(asset(template_path.clone())),
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .with_template_encoding(frontend::TemplateEncoding::TokenSegments);
+    assert_no_prepending_metaspace(variable, &frontend);
+    let declared =
+        model::declared_control_tokens(&frontend, &support::frontend_contract(contract)).unwrap();
+    assert!(!declared.is_empty(), "{variable}: the contract declares no markers");
+    let frontend = frontend.with_controls(declared.clone());
+    let source = std::fs::read_to_string(&template_path).unwrap();
+    added_vocabulary_does_not_change_text_without_controls(variable, &frontend);
+    lexical_added_tokens(variable, &source, &declared, &frontend);
+    verify_requests(variable, &frontend, Some(&source), expected);
+}
+
+/// Native prompt encoders (DeepSeek V4.1, Inkling 2 TMLv0) have no chat template: the encoder
+/// writes the prompt's controls and tokenizes all request text as ordinary text, so no added token
+/// is lexical and no declared marker needs to be special or named.
+fn check_native(
+    variable: &str,
+    prompt_encoder: frontend::PromptEncoder,
+    syntax: &model::contract::FrontendContract,
+    image_placeholder_token_id: Option<u32>,
+    expected: (&[&str], &[(&str, &str)]),
+) {
+    let root = snapshot_root(variable);
     let tokens = support::tokens(&asset(root.join("tokenizer_config.json"))).unwrap();
     let frontend = Frontend::load_with_settings(
-        FrontendAssets { tokenizer: asset(root.join("tokenizer.json")), tokens: tokens.clone(), chat_template: None },
+        FrontendAssets {
+            tokenizer: asset(root.join("tokenizer.json")),
+            tokens: tokens.clone(),
+            chat_template: None,
+        },
         Default::default(),
         &frontend::FrontendSettings {
             tokenizer: tokens,
             eos_token_ids: vec![],
-            prompt_encoder: frontend::PromptEncoder::DeepseekV41,
-            image_placeholder_token_id: None,
+            prompt_encoder,
+            image_placeholder_token_id,
             template_encoding: Default::default(),
             image: None,
         },
     )
     .unwrap();
-    let declared = model::declared_control_tokens(&frontend, &support::frontend_contract(contract)).unwrap();
+    assert_no_prepending_metaspace(variable, &frontend);
+    let declared = model::declared_control_tokens(&frontend, syntax).unwrap();
     let frontend = frontend.with_controls(declared);
     added_vocabulary_does_not_change_text_without_controls(variable, &frontend);
-    let rejected = requests_that_spell_no_control_encode_like_their_text(variable, &frontend);
-    let slots = spelling_a_control_leaves_the_templates_controls_unchanged(variable, None, &frontend);
-    slots_that_stop_comparing_fail(variable, expected, &rejected, &slots);
+    verify_requests(variable, &frontend, None, expected);
 }
 
 #[test]
@@ -458,5 +553,180 @@ fn gemma4_ordinary_tokens() {
 fn deepseek_ordinary_tokens() {
     // The native encoder rejects documents, images and continuation.
     let rejects = ["continue", "continue_reasoning", "documents", "image", "two_images"];
-    check_native("FLARE_DEEPSEEK_TEST_SNAPSHOT", "deepseek41", (&rejects, &[]));
+    check_native(
+        "FLARE_DEEPSEEK_TEST_SNAPSHOT",
+        frontend::PromptEncoder::DeepseekV41,
+        &support::frontend_contract("deepseek41"),
+        None,
+        (&rejects, &[]),
+    );
+}
+
+#[test]
+#[ignore = "requires FLARE_MINIMAX_TEST_SNAPSHOT with the MiniMax M3 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
+fn minimax_m3_ordinary_tokens() {
+    check("FLARE_MINIMAX_TEST_SNAPSHOT", "minimax_m3", "chat_template", "minimax_m3", (&[], &[]));
+}
+
+#[test]
+#[ignore = "requires FLARE_QWEN38_DENSE_SNAPSHOT with the dense Qwen3.8 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
+fn qwen38_dense_ordinary_tokens() {
+    // Dense Qwen3.8 reuses the qwen38 frontend contract and prepared chat template.
+    check("FLARE_QWEN38_DENSE_SNAPSHOT", "qwen38", "chat_template", "qwen38", (&[], &[]));
+}
+
+// XTML argument keys are rendered inside quoted attributes, so a key containing `"` branches.
+const KIMI_BRANCHES: &[(&str, &str)] = &[
+    ("tool_call_keys_object", "<|\"|>"),
+    ("tool_call_keys_string", "<|\"|>"),
+];
+
+#[test]
+#[ignore = "requires FLARE_KIMI3_TEST_SNAPSHOT with the converted Kimi K3 tokenizer.json"]
+fn kimi3_ordinary_tokens() {
+    check_segmented("FLARE_KIMI3_TEST_SNAPSHOT", "kimi3", "chat_template", "kimi3", (&[], KIMI_BRANCHES));
+}
+
+#[test]
+#[ignore = "requires FLARE_KIMI31_TEST_SNAPSHOT with the converted Kimi K3.1 tokenizer.json"]
+fn kimi31_ordinary_tokens() {
+    // Kimi K3.1 shares Kimi K3's XTML frontend contract and quoted-attribute key rendering.
+    check_segmented("FLARE_KIMI31_TEST_SNAPSHOT", "kimi31", "chat_template", "kimi3", (&[], KIMI_BRANCHES));
+}
+
+#[test]
+#[ignore = "requires FLARE_INKLING2_TEST_SNAPSHOT with the Inkling 2 tokenizer"]
+fn inkling2_ordinary_tokens() {
+    let contracts: Value = serde_json::from_slice(
+        &std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/support/contracts/inkling2_frontend.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let syntax: model::contract::FrontendContract =
+        serde_json::from_value(contracts["vision"].clone()).unwrap();
+    let placeholder = syntax.image_tokens.as_ref().map(|tokens| tokens.feature_token);
+    // The native TMLv0 encoder rejects documents and continuation.
+    let rejects = ["continue", "continue_reasoning", "documents"];
+    check_native(
+        "FLARE_INKLING2_TEST_SNAPSHOT",
+        frontend::PromptEncoder::TmlV0,
+        &syntax,
+        placeholder,
+        (&rejects, &[]),
+    );
+}
+
+#[test]
+fn contract_fixtures_and_metaspace_check_are_valid() {
+    let minimax = support::frontend_contract("minimax_m3");
+    assert_eq!(
+        minimax.tools.as_ref().unwrap().kind,
+        model::contract::ToolParserKind::MiniMaxXml
+    );
+    assert_eq!(
+        minimax.reasoning.as_ref().unwrap().kind,
+        model::contract::ReasoningParserKind::MmThink
+    );
+    assert_eq!(
+        minimax.image_preparation,
+        Some(model::contract::ImagePreparationKind::PatchMerge)
+    );
+    assert_eq!(
+        minimax.image_layout,
+        Some(model::contract::ImageLayoutKind::Bracketed)
+    );
+
+    let kimi = support::frontend_contract("kimi3");
+    assert_eq!(
+        kimi.tools.as_ref().unwrap().kind,
+        model::contract::ToolParserKind::Xtml
+    );
+    assert_eq!(
+        kimi.reasoning.as_ref().unwrap().kind,
+        model::contract::ReasoningParserKind::XtmlThink
+    );
+    assert_eq!(
+        kimi.image_preparation,
+        Some(model::contract::ImagePreparationKind::Moonvit)
+    );
+    assert_eq!(
+        kimi.image_layout,
+        Some(model::contract::ImageLayoutKind::Moonvit)
+    );
+
+    use tokenizers::PreTokenizerWrapper as P;
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+    use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
+    use tokenizers::pre_tokenizers::sequence::Sequence;
+    use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
+
+    let from_json = |value: Value| -> bool {
+        let parsed: Option<P> = serde_json::from_value(value).unwrap();
+        has_prepending_metaspace(parsed.as_ref())
+    };
+
+    assert!(!has_prepending_metaspace(None));
+    assert!(!from_json(Value::Null));
+    assert!(!has_prepending_metaspace(Some(&P::Sequence(Sequence::new(vec![
+        WhitespaceSplit {}.into(),
+        ByteLevel::new(false, false, true).into(),
+    ])))));
+    // Metaspace(Never) does not prepend a prefix space and is allowed by pre_tokenizer_is_chunk_safe.
+    assert!(!has_prepending_metaspace(Some(&P::Metaspace(Metaspace::new(
+        '▁',
+        PrependScheme::Never,
+        true,
+    )))));
+    assert!(!has_prepending_metaspace(Some(&P::Sequence(Sequence::new(vec![
+        WhitespaceSplit {}.into(),
+        Metaspace::new('▁', PrependScheme::Never, true).into(),
+    ])))));
+    assert!(!from_json(json!({
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "never",
+        "split": true
+    })));
+    assert!(!from_json(json!({
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "never",
+        "add_prefix_space": false,
+        "split": true
+    })));
+    // Prepending schemes (Always, First, or omitted prepend_scheme defaulting to Always) are rejected.
+    assert!(from_json(json!({"type": "Metaspace", "replacement": "▁"})));
+    assert!(from_json(json!({
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "always",
+        "split": true
+    })));
+    assert!(from_json(json!({
+        "type": "Metaspace",
+        "replacement": "▁",
+        "prepend_scheme": "first",
+        "split": true
+    })));
+    assert!(has_prepending_metaspace(Some(&P::Metaspace(Metaspace::new(
+        '▁',
+        PrependScheme::Always,
+        true,
+    )))));
+    assert!(has_prepending_metaspace(Some(&P::Metaspace(Metaspace::new(
+        '▁',
+        PrependScheme::First,
+        true,
+    )))));
+    assert!(has_prepending_metaspace(Some(&P::Sequence(Sequence::new(vec![
+        WhitespaceSplit {}.into(),
+        Metaspace::new('▁', PrependScheme::Always, true).into(),
+    ])))));
+    assert!(has_prepending_metaspace(Some(&P::Sequence(Sequence::new(vec![
+        WhitespaceSplit {}.into(),
+        Metaspace::new('▁', PrependScheme::First, true).into(),
+    ])))));
 }
