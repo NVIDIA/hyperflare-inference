@@ -18,6 +18,14 @@ import torch
 from .device_binding import _device_source, _freeze_tuning_winners
 
 
+def cuda_device_identity(device):
+    """Return `(product_name, compute_capability)` for a CUDA device, or `('', None)` otherwise."""
+    resolved = torch.device(device)
+    if resolved.type != "cuda" or not torch.cuda.is_available():
+        return "", None
+    return torch.cuda.get_device_name(resolved), tuple(torch.cuda.get_device_capability(resolved))
+
+
 def _prune_static_compile_results(tuner, *, require_single=True):
     """Prune to the selected static launcher and reject non-static TritonCompileResult entries."""
     from torch._inductor.runtime.triton_heuristics import StaticTritonCompileResult
@@ -154,6 +162,7 @@ class InductorSelections:
 
     def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None):
         self.device = torch.device(device)
+        self._gpu_name, _ = cuda_device_identity(self.device)
         self.coordinator = coordinator
         self.lock_gpu_clocks = lock_gpu_clocks
         self.source_identity = source_identity
@@ -207,8 +216,9 @@ class InductorSelections:
             instances = self.instances.setdefault(identity, {})
             if id(tuner) not in instances:
                 instances[id(tuner)] = tuner
-                if identity in self.winners:
-                    _install(tuner, self.winners[identity])
+                winner_key = (self._gpu_name, identity)
+                if winner_key in self.winners:
+                    _install(tuner, self.winners[winner_key])
         # Epilogue-fusion benchmarking bundles template candidates that final code never names.
         if any(entries[key].kernel_name in graph.source_code for key in set(entries) - set(bindings)):
             raise ValueError("compiled forward has unbound static Inductor kernels")
@@ -279,8 +289,10 @@ class InductorSelections:
     def warm(self, bound, warmup, *, before_run=None):
         bindings = self.forwards[id(bound)][2]
         inventory = sorted({identity for identity, _, _ in bindings.values()})
+        gpu_name = self._gpu_name
+        variant_key = (getattr(bound.owner, 'compilation_variant', 'shared'), gpu_name)
         variants = {}
-        for variant, identities in self._gather((getattr(bound.owner, 'compilation_variant', 'shared'), inventory)):
+        for variant, identities in self._gather((variant_key, inventory)):
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
@@ -313,30 +325,34 @@ class InductorSelections:
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        gathered = self._gather(actual)
+        gathered = self._gather((gpu_name, actual))
         agreed = {}
-        for rank in gathered:
+        for peer_gpu, rank in gathered:
             for identity, selection in rank.items():
-                if identity in agreed and agreed[identity] != selection:
+                key = (peer_gpu, identity)
+                if key in agreed and agreed[key] != selection:
                     raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
-                agreed[identity] = selection
+                agreed[key] = selection
 
     def _reconcile(self, bindings):
         import torch.distributed as dist
 
+        gpu_name = self._gpu_name
         local = {identity: tuner for identity, _, tuner in bindings.values()}
-        inventories = self._gather(sorted(local))
+        inventories = self._gather((gpu_name, sorted(local)))
         owners = {}
-        for rank, identities in enumerate(inventories):
+        for rank, (peer_gpu, identities) in enumerate(inventories):
             for identity in identities:
-                if identity not in self.winners:
-                    owners.setdefault(identity, rank)
+                key = (peer_gpu, identity)
+                if key not in self.winners:
+                    owners.setdefault(key, rank)
         me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
         payload, failure = {}, None
         try:
-            for identity, owner in owners.items():
+            for key, owner in owners.items():
                 if owner == me:
-                    payload[identity] = pickle.dumps(_selected(local[identity]))
+                    _, identity = key
+                    payload[key] = pickle.dumps(_selected(local[identity]))
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
@@ -348,9 +364,10 @@ class InductorSelections:
             self.winners.update(message[0])
         failure = None
         try:
-            for identity in set(local) | set(owners):
+            owned_local = {identity for peer_gpu, identity in owners if peer_gpu == gpu_name}
+            for identity in set(local) | owned_local:
                 for tuner in self.instances.get(identity, {}).values():
-                    _install(tuner, self.winners[identity])
+                    _install(tuner, self.winners[(gpu_name, identity)])
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)

@@ -237,18 +237,27 @@ overrides that setting. Omitting both retains automatic sizing, including
 shared-memory limits on DGX Spark.
 
 Forward compilation allocates workers across each host after checking cached
-forwards. Ranks without a worker lend missing forwards to other
-ranks on that host; every serving rank binds and captures its full catalog.
+forwards, grouped by GPU product name so every active GPU SKU group on a host
+is seeded with at least one compiler worker before surplus workers are
+distributed to subgroups that still have more missing forwards than admitted
+workers. Admission raises `ValueError` if a host's effective CPU worker limit
+(for example under a tight CPU affinity mask, cpuset cgroup, or
+`compile_threads` cap) is smaller than its active SKU group count. Ranks
+without a worker lend missing forwards only to peers on the same host with the
+same GPU product name; every serving rank binds and captures its full catalog.
 Concurrency uses a 32 GiB host-RAM estimate per worker, plus device storage on
-integrated GPUs. When that estimate admits no worker, one worker per host may
-start under the 2 GiB minimum host allowance plus integrated device storage. On
-Linux integrated SoCs with `<= 16 GiB` DRAM, forward worker admission uses a
-128 MiB OS floor, 2 GiB total per concurrent worker (including device storage),
-and a 256 MiB single-worker floor (relying on swap or page reclamation when free
-DRAM is below a worker's ~1 GiB footprint); kernel tuning uses a 128 MiB OS
-floor, 128 MiB growth reserve, and 1 GiB per worker. These allowances estimate
-compiler demand; actual peaks depend on the forward. Linux cgroup-v2 memory
-limits also constrain the available RAM used for admission.
+integrated GPUs. When a host has a single active SKU group and that estimate
+admits no worker, one worker may start under the 2 GiB minimum host allowance
+plus integrated device storage; hosts with multiple active SKU groups require
+the full per-worker estimate for each seeded worker (72 GiB available host RAM
+for two active SKU groups under the default 32 GiB per-worker estimate plus
+8 GiB headroom). On Linux integrated SoCs with `<= 16 GiB` DRAM, forward worker
+admission uses a 128 MiB OS floor, 2 GiB total per concurrent worker (including
+device storage), and a 256 MiB single-worker floor (relying on swap or page
+reclamation when free DRAM is below a worker's ~1 GiB footprint); kernel tuning
+uses a 128 MiB OS floor, 128 MiB growth reserve, and 1 GiB per worker. These
+allowances estimate compiler demand; actual peaks depend on the forward. Linux
+cgroup-v2 memory limits also constrain the available RAM used for admission.
 
 On integrated GPUs, kernel tuning is divided into memory-bounded jobs. The
 terminal dashboard shows the active job number and total job count, with a
