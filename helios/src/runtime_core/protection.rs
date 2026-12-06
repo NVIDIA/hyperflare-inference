@@ -1330,6 +1330,21 @@ impl Protection {
         self.data.iter().flat_map(|data| &data.parts)
     }
     fn verify_data(&self, archive: &Archive) -> Result<()> {
+        // Scope guard: releases page cache on function exit (success or error).
+        struct ReleaseOnDrop<'a>(&'a Archive);
+        impl<'a> Drop for ReleaseOnDrop<'a> {
+            fn drop(&mut self) {
+                // Verification reads the entire stored payload, which on an integrated GPU (GB10)
+                // fills the shared page cache. Orbit verifies a staged core in the agent process
+                // immediately before launching the serving rank, so the rank's KV planning would
+                // otherwise observe that polluted baseline and size the cache too small (issue
+                // #630). Drop the clean verification pages on exit so the rank plans against true
+                // free memory. Advisory and best-effort: failure only leaves pages cached.
+                self.0.release_page_cache();
+            }
+        }
+        let _release = ReleaseOnDrop(archive);
+
         let mut block = vec![0; CHUNK];
         for range in &self.data {
             let mut hash = digest::Context::new(&digest::SHA256);
@@ -1346,13 +1361,6 @@ impl Protection {
                 return Err(invalid("stored-data content verification failed"));
             }
         }
-        // Verification reads the entire stored payload, which on an integrated GPU (GB10) fills
-        // the shared page cache and depresses MemAvailable. Orbit verifies a staged core in the
-        // agent process immediately before launching the serving rank, so the rank's KV planning
-        // would otherwise observe that polluted baseline and size the cache too small (issue
-        // #630). Drop the clean verification pages here so the rank plans against true free
-        // memory. Advisory and best-effort: failure only leaves the pages cached.
-        archive.release_page_cache();
         Ok(())
     }
     pub fn reader(&self, file: Arc<File>, start: u64, span: &wire::Span) -> Result<ResourceReader> {
