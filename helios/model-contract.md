@@ -445,7 +445,12 @@ capacity. Metric labels contain no request identifiers, prompt contents, or toke
 `flare_mixed_grammar_decode_steps_total` counts successful decode and speculative
 submissions whose actual request lanes include both constrained and unconstrained
 requests. `flare_constrained_max_inflight` records the maximum number of
-submitted frames that reference one constrained request, measured after each
-successful submission that includes a constrained request. It is zero before
-any constrained submission and must remain one afterward. Both
+outstanding executor frames (`executor.outstanding()`) after a successful
+submission that includes a constrained request; it is zero before any
+constrained submission and may reach two when unconstrained peers keep the
+two-frame window occupied. `flare_constrained_request_max_inflight` records the
+maximum number of submitted frames referencing one constrained request, sampled
+from the scheduler's per-request `request.pending()` counter after `commit()`
+for every successful submission that includes a constrained request; it is zero
+before any constrained submission and must remain one afterward. All three
 measurements cover the lifetime of the native model worker.

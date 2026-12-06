@@ -674,10 +674,13 @@ completion feedback after every prefill chunk. Terminal prefill (`TERMINAL_PREFI
 mixed execution, resume, vision, and state operations drain the window. Unknown
 or stale costs, copy-only proposals, host-fed pending tokens or
 committed cursors, history inputs, and phase transitions also require completion
-feedback. A grammar-constrained request is not offered a step while its own
-step is queued, because its next device mask depends on that step's sampled
-token; this dependency does not drain the window for other requests. Dependency checks apply to the actual selected program. A finishing
+feedback. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
+
+A grammar-constrained request is not offered a step while its own step is
+queued, because its next device mask depends on that step's sampled token; this
+dependency belongs to the constrained request and does not drain the window for
+unconstrained peers in the same batch.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend under the anchor-budgeting and shared request-local allowance rules in

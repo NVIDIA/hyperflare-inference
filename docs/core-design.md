@@ -1236,7 +1236,7 @@ completion frame, submission row (sized to
 `request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
 `1..=completion_token_capacity - 1`.
 
-Host pending-token, grammar, history, cost-discovery, and phase-transition
+Host pending-token, history, cost-discovery, and phase-transition
 dependencies serialize the affected program. Prefill, terminal prefill, scored
 prefill, mixed, resume, vision, and state operations drain the queue. A copy stream transfers
 records behind production events; input staging and completion frames remain
@@ -1753,8 +1753,9 @@ terminal checkpoint and restoring it. Speculative burst overshoot or grammar
 rejection falls back to cancelling the live slot and readmitting the truncated
 prefix. While device grammar masking is active (outside open reasoning,
 including prose and tool calls), the request uses MTP width one and the
-[native replay loop](#native-replay-loop) keeps one step in flight for any
-decode batch containing it.
+[native replay loop](#native-replay-loop) keeps at most one step in flight for
+that request while unconstrained peers in the same batch keep up to two steps
+in flight.
 `tool_choice=required` requires a completed call to a declared tool;
 Jinja-template and TMLv0 prompt encoders also add a system prompt instruction,
 while native DeepSeek V4 and V4.1 encoders do not (see the
