@@ -757,6 +757,14 @@ impl NativeModel {
             roce,
         };
         unsafe {
+            let phase = progress.phase(
+                if devices.len() == 1 {
+                    "Initialize GPU"
+                } else {
+                    "Initialize GPUs"
+                },
+                None,
+            );
             let before_contexts = if matches!(
                 options.memory_limit,
                 Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
@@ -772,14 +780,6 @@ impl NativeModel {
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
-            let phase = progress.phase(
-                if devices.len() == 1 {
-                    "Initialize GPU"
-                } else {
-                    "Initialize GPUs"
-                },
-                None,
-            );
             for (core, device) in cores.iter().zip(devices) {
                 model.ranks.push(NativeResources::initialize_with_options(
                     core,

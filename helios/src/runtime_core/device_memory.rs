@@ -5,11 +5,11 @@
 
 //! Observe memory before creating CUDA contexts, so occupied limits include driver setup.
 
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
 
 use super::{NativeResources, driver::Driver, format::invalid, memory::MemorySnapshot};
 use crate::Result;
-use crate::nvml::Nvml;
+use crate::nvml::{Device as NvmlDevice, Nvml};
 
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
@@ -63,7 +63,15 @@ impl NativeResources {
 
     /// Query [`DeviceCapability`] for each requested CUDA device ordinal, or for every visible
     /// CUDA device when `ordinals` is empty.
+    ///
+    /// Probes discrete GPUs through NVML first so pre-context deployment selection avoids calling
+    /// `cuInit(0)` (which adds ~0.6-1.3 s and prematurely latches `CUDA_VISIBLE_DEVICES` before
+    /// core-driven device selection completes). Falls back to CUDA driver queries for integrated
+    /// GPUs, MIG slices, or environments without NVML.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
+        if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
+            return Ok(devices);
+        }
         let driver = Driver::load()?;
         unsafe {
             driver.check("cuInit", (driver.init)(0))?;
@@ -180,5 +188,175 @@ impl NativeResources {
                 multi_processor_count: sms.max(0) as u32,
             })
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VisibleEntry<'a> {
+    Index(u32),
+    Uuid(&'a str),
+}
+
+/// Parse `CUDA_VISIBLE_DEVICES` entries and slice by `ordinals` without touching CUDA.
+///
+/// Returns `Ok(entries)` for standard numeric indices or `GPU-...` UUIDs (including empty/hidden
+/// masks), or `Err(())` for entries requiring CUDA driver resolution (such as `MIG-...`).
+fn select_visible_entries<'a>(
+    visible_env: Option<&'a str>,
+    ordinals: &[i32],
+    nvml_count: u32,
+) -> std::result::Result<Vec<VisibleEntry<'a>>, ()> {
+    if ordinals.iter().any(|&o| o < 0) {
+        return Err(());
+    }
+    match visible_env {
+        None => {
+            if ordinals.is_empty() {
+                Ok((0..nvml_count).map(VisibleEntry::Index).collect())
+            } else {
+                ordinals
+                    .iter()
+                    .map(|&ordinal| {
+                        let index = u32::try_from(ordinal).map_err(|_| ())?;
+                        if index < nvml_count {
+                            Ok(VisibleEntry::Index(index))
+                        } else {
+                            Err(())
+                        }
+                    })
+                    .collect()
+            }
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "-1" {
+                return if ordinals.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Err(())
+                };
+            }
+            let mut parsed = Vec::new();
+            for token in trimmed.split(',') {
+                let entry = token.trim();
+                if entry.is_empty() {
+                    return Err(());
+                }
+                if let Ok(index) = entry.parse::<u32>() {
+                    parsed.push(VisibleEntry::Index(index));
+                } else if entry.starts_with("GPU-") {
+                    parsed.push(VisibleEntry::Uuid(entry));
+                } else {
+                    // Defer MIG identifiers, negative sentinels, or unknown syntax to CUDA.
+                    return Err(());
+                }
+            }
+            if ordinals.is_empty() {
+                Ok(parsed)
+            } else {
+                ordinals
+                    .iter()
+                    .map(|&ordinal| {
+                        let slot = usize::try_from(ordinal).map_err(|_| ())?;
+                        match parsed.get(slot) {
+                            Some(VisibleEntry::Index(i)) => Ok(VisibleEntry::Index(*i)),
+                            Some(VisibleEntry::Uuid(u)) => Ok(VisibleEntry::Uuid(u)),
+                            None => Err(()),
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+fn resolve_nvml_device(nvml: &Nvml, entry: VisibleEntry<'_>) -> Option<NvmlDevice> {
+    match entry {
+        VisibleEntry::Index(index) => nvml.device_by_index(index).ok(),
+        VisibleEntry::Uuid(uuid) => {
+            if uuid.len() == 40 {
+                let c_uuid = CString::new(uuid).ok()?;
+                return nvml.device_by_uuid(&c_uuid).ok();
+            }
+            let count = nvml.device_count().ok()?;
+            let mut matched = None;
+            for idx in 0..count {
+                let dev = nvml.device_by_index(idx).ok()?;
+                let full = nvml.device_uuid(dev).ok()?;
+                if full.starts_with(uuid) {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(dev);
+                }
+            }
+            matched
+        }
+    }
+}
+
+fn visible_device_capabilities_nvml(ordinals: &[i32]) -> Option<Vec<DeviceCapability>> {
+    let nvml = Nvml::load().ok()?;
+    let count = nvml.device_count().ok()?;
+    let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let entries = select_visible_entries(visible_env.as_deref(), ordinals, count).ok()?;
+    let mut capabilities = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let handle = resolve_nvml_device(nvml, entry)?;
+        // Discrete GPUs expose PCI info and non-zero device memory via NVML; integrated GPUs
+        // (such as Tegra/Grace) return NOT_SUPPORTED and fall back to the CUDA + meminfo path.
+        nvml.device_pci_info(handle).ok()?;
+        let (major, minor) = nvml.device_cuda_compute_capability(handle)?.ok()?;
+        if major <= 0 || minor < 0 {
+            return None;
+        }
+        let memory = nvml.device_memory_info(handle).ok()?;
+        if memory.total == 0 {
+            return None;
+        }
+        capabilities.push(DeviceCapability {
+            architecture: [major, minor],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: memory.free.min(memory.total),
+                total: memory.total,
+            },
+            multi_processor_count: 0,
+        });
+    }
+    Some(capabilities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_visible_entries_respects_env_and_ordinals() {
+        assert_eq!(
+            select_visible_entries(None, &[], 3),
+            Ok(vec![
+                VisibleEntry::Index(0),
+                VisibleEntry::Index(1),
+                VisibleEntry::Index(2),
+            ])
+        );
+        assert_eq!(
+            select_visible_entries(None, &[1], 3),
+            Ok(vec![VisibleEntry::Index(1)])
+        );
+        assert_eq!(
+            select_visible_entries(Some("4,7"), &[0], 16),
+            Ok(vec![VisibleEntry::Index(4)])
+        );
+        assert_eq!(
+            select_visible_entries(Some("GPU-1234, 2"), &[1, 0], 16),
+            Ok(vec![VisibleEntry::Index(2), VisibleEntry::Uuid("GPU-1234")])
+        );
+        assert_eq!(select_visible_entries(Some(""), &[], 4), Ok(vec![]));
+        assert_eq!(select_visible_entries(Some("-1"), &[], 4), Ok(vec![]));
+        assert!(select_visible_entries(Some("MIG-GPU-1234/0/0"), &[], 4).is_err());
+        assert!(select_visible_entries(Some("0"), &[1], 4).is_err());
+        assert!(select_visible_entries(None, &[-1], 4).is_err());
     }
 }
