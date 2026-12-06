@@ -308,9 +308,9 @@
     address collision; and format-4 and format-6 container loading. See
     windows.md#serve-a-prepared-core.
 
-[ ] Give process_nonce and secret in selene/src/shared/identity.rs a Windows
-    random source; they open /dev/urandom, so the selene test suite is not
-    qualified on Windows.
+[ ] Qualify the selene test suite on Windows (cargo test --locked --release
+    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
+    test stalls on ARM64. See windows.md.
 
 [ ] Run the Helios release tests on Windows once the RoCE sysfs fixture in
     helios/src/execution/roce_fabric.rs is limited to Linux. The fixture uses
