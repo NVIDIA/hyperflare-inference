@@ -921,6 +921,21 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
 }
 
+fn validate_rank_process_offload(
+    peers: Option<&crate::execution::RankPeers>,
+    offload: Option<&crate::offload::Binding>,
+) -> Result<()> {
+    if let Some(crate::execution::RankPeers::Processes(streams)) = peers
+        && offload.is_some_and(|binding| !binding.supports_rank_processes(streams.len()))
+    {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "the host prefix store requires every rank in one process",
+        ));
+    }
+    Ok(())
+}
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -997,13 +1012,9 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
-                if matches!(peers, Some(crate::execution::RankPeers::Processes(_)))
-                    && manifest.offload.as_ref().is_some_and(|binding| !binding.sharded())
+                if let Err(error) =
+                    validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())
                 {
-                    let error = Error::execution(
-                        ExecutionError::Manifest,
-                        "the host prefix store requires every rank in one process",
-                    );
                     let _ = ready_tx.send(Err(error.clone()));
                     return Shutdown {
                         drained: true,
@@ -5323,6 +5334,231 @@ mod tests {
         scheduler.cancel(active).unwrap();
         assert_eq!(scheduler.free_page_count(), 1);
         assert_eq!(scheduler.free_snapshot_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rank_process_offload_gate_accepts_joined_pool_only_and_rejects_single_process() {
+        use flare_selene::{
+            offload::{self, Binding as SeleneBinding, PrefixCacheOffload, PrepareInputs, Startup},
+            pool::{Budget, PoolBuilder, PoolOffer, PoolOptions, pool_peer, pool_rank_zero},
+            testing::{IdentityRegistrar, geometry},
+        };
+        use std::{
+            net::{TcpListener, TcpStream},
+            sync::Arc,
+        };
+
+        let make_stream = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (
+                crate::execution::RankStream::Tcp(server),
+                crate::execution::RankStream::Tcp(client),
+            )
+        };
+
+        // 1. None offload is always allowed with RankPeers::Processes.
+        let (s0, _c0) = make_stream();
+        let peers_one = crate::execution::RankPeers::Processes(vec![s0]);
+        assert!(validate_rank_process_offload(Some(&peers_one), None).is_ok());
+
+        // 2. Single-process memory store is rejected with RankPeers::Processes,
+        //    and allowed when peers is None.
+        let geo = geometry(64, &[("kv", 4096)], 4096);
+        let mem_layout = flare_selene::Layout::new(std::slice::from_ref(&geo)).unwrap();
+        let mem_prep = offload::prepare_with_inputs(
+            &PrefixCacheOffload {
+                memory_bytes: Some(mem_layout.page_record_bytes * 4),
+                compression: offload::KvCompression::Cpu,
+                ..Default::default()
+            },
+            [5; 32],
+            vec![geo.clone()],
+            vec![(0, 0)],
+            PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: None,
+                integrated: false,
+                max_sequence_pages: None,
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        let mem_shared = mem_prep.into_shared().unwrap();
+        let mem_binding =
+            crate::offload::Binding::new(SeleneBinding::new(mem_shared, 0), Vec::new(), None);
+        assert!(validate_rank_process_offload(None, Some(&mem_binding)).is_ok());
+        let err = validate_rank_process_offload(Some(&peers_one), Some(&mem_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the host prefix store requires every rank in one process"),
+            "{err}"
+        );
+
+        // 3. Multi-host pool-only binding: rejected before join_rank_zero,
+        //    accepted for exact peer count after join_rank_zero, rejected for mismatched count.
+        let mut manager = selene_manager::testing::Manager::new();
+        manager.run();
+        let pool_opts = PoolOptions {
+            address: manager.address(),
+            ca: None,
+        };
+        let fp = flare_selene::geometry::fingerprint(std::slice::from_ref(&geo));
+        let offer0 = PoolOffer {
+            enabled: true,
+            identity: [6; 32],
+            layout: fp,
+            codec_profile: None,
+            rank: 0,
+            world: 2,
+            gpu_uuid: [1; 16],
+        };
+        let offer1 = PoolOffer {
+            enabled: true,
+            identity: [6; 32],
+            layout: fp,
+            codec_profile: None,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [2; 16],
+        };
+        let records = vec![offer0.encode(), offer1.encode()];
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let peer_records = records.clone();
+        let peer_peers_handle = std::thread::spawn(move || {
+            pool_peer(offer1, &peer_records, || {
+                Ok(vec![rx.recv().unwrap(), Vec::new()])
+            })
+            .unwrap()
+            .unwrap()
+        });
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let zero_peers = pool_rank_zero(offer0, &records, &[(addr, addr)], |mut offers| {
+            tx.send(offers.remove(1)).unwrap();
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let peer_peers = peer_peers_handle.join().unwrap();
+
+        let peer_pool_opts = pool_opts.clone();
+        let peer_geo = geo.clone();
+        let peer_handle = std::thread::spawn(move || {
+            let (mut pool, _) = PoolBuilder {
+                options: &peer_pool_opts,
+                identity: [6; 32],
+                geometry: std::slice::from_ref(&peer_geo),
+                gpu_uuids: vec![[2; 16]],
+                registration_context: 1,
+                budget: Budget {
+                    host: Ok(u64::MAX),
+                    devices: vec![(u64::MAX, false)],
+                },
+                peers: Some(peer_peers),
+                disk: false,
+            }
+            .start(Arc::new(IdentityRegistrar))
+            .unwrap();
+            pool.close().unwrap();
+        });
+
+        struct NoCopies;
+        impl offload::CopierFactory for NoCopies {
+            fn mapped(
+                &self,
+                _: &[(usize, i32)],
+                _: Vec<flare_selene::CacheGeometry>,
+                _: &flare_selene::slab::SlabPool,
+            ) -> flare_selene::Result<flare_selene::SharedCopier> {
+                panic!("no mapped copier expected")
+            }
+            fn unmapped(
+                &self,
+                _: &[(usize, i32)],
+                _: Vec<flare_selene::CacheGeometry>,
+            ) -> flare_selene::Result<Box<dyn flare_selene::PageCopier>> {
+                panic!("no unmapped copier expected")
+            }
+        }
+
+        let mut startup = Startup::default();
+        startup
+            .start_pool(
+                PoolBuilder {
+                    options: &pool_opts,
+                    identity: [6; 32],
+                    geometry: std::slice::from_ref(&geo),
+                    gpu_uuids: vec![[1; 16]],
+                    registration_context: 0,
+                    budget: Budget {
+                        host: Ok(u64::MAX),
+                        devices: vec![(u64::MAX, false)],
+                    },
+                    peers: Some(zero_peers),
+                    disk: false,
+                },
+                Arc::new(IdentityRegistrar),
+                Ok,
+            )
+            .unwrap();
+        let prep = offload::prepare_with_inputs(
+            &PrefixCacheOffload {
+                memory_bytes: Some(0),
+                pool: Some(pool_opts),
+                ..Default::default()
+            },
+            [6; 32],
+            vec![geo],
+            vec![(0, 0)],
+            PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: Some((0, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        startup.attach(prep, &NoCopies).unwrap();
+        let pool_binding =
+            crate::offload::Binding::new(startup.binding(0).unwrap(), Vec::new(), None);
+
+        // Before join_rank_zero: rejected with the single-process error.
+        let pre_join_err = validate_rank_process_offload(Some(&peers_one), Some(&pool_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pre_join_err.contains("the host prefix store requires every rank in one process"),
+            "{pre_join_err}"
+        );
+
+        // Join rank zero with 1 peer agreeing no disk store.
+        let summary = offload::sharded::join_rank_zero(startup.shared(), &[(addr, addr)], |_| {
+            Ok(vec![Vec::new(), vec![0]])
+        })
+        .unwrap();
+        assert_eq!(summary.as_deref(), Some("pool only, restores only"));
+
+        // After join_rank_zero: accepted for 1 peer, rejected for 2 peers.
+        assert!(validate_rank_process_offload(Some(&peers_one), Some(&pool_binding)).is_ok());
+        let (s1, _c1) = make_stream();
+        let (s2, _c2) = make_stream();
+        let peers_two = crate::execution::RankPeers::Processes(vec![s1, s2]);
+        let mismatch_err = validate_rank_process_offload(Some(&peers_two), Some(&pool_binding))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch_err.contains("the host prefix store requires every rank in one process"),
+            "{mismatch_err}"
+        );
+
+        peer_handle.join().unwrap();
     }
 }
 

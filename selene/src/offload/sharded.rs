@@ -165,8 +165,9 @@ fn mirrored(prepared: &Prepared) -> Result<bool> {
 }
 
 /// Rank zero, after its peers joined and before serving: agree with every peer on whether a disk
-/// store exists, connect a record connection to each, and agree on the scanned records. Returns
-/// a summary for the startup report when the ranks share a store.
+/// store exists, connect a record connection to each when mirrored on disk, or mark a multi-host
+/// pool-only store joined once every peer agrees there is no disk store. Returns a summary for
+/// the startup report when the ranks share a store.
 pub fn join_rank_zero(
     store: Option<&Shared>,
     addresses: &[(SocketAddr, SocketAddr)],
@@ -272,7 +273,31 @@ pub fn join_rank_zero(
             if enabled { "has one" } else { "does not" },
         )));
     }
-    let (Some(listener), Some(prepared)) = (listener, prepared) else {
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let Some(listener) = listener else {
+        if prepared.rank_process
+            && prepared.memory_pool.is_none()
+            && prepared.directory_lock.is_none()
+        {
+            let pool = prepared
+                .pool
+                .as_ref()
+                .filter(|pool| pool.client.is_some())
+                .ok_or_else(|| {
+                    invalid("a multi-host pool-only rank zero requires an attached pool client")
+                })?;
+            if addresses.is_empty() || pool.peer_count() != addresses.len() {
+                return Err(invalid(format!(
+                    "pool peer count ({}) disagrees with rank peer count ({})",
+                    pool.peer_count(),
+                    addresses.len()
+                )));
+            }
+            prepared.pool_joined = true;
+            return Ok(Some("pool only, restores only".into()));
+        }
         return Ok(None);
     };
     // The limit applies to every host's directory, so the smallest one bounds

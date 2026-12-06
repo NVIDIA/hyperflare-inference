@@ -75,6 +75,7 @@ pub struct PreparedPool {
     pub records: Option<DeferredRecords>,
     pub identity: Identity,
     listener: Option<(std::net::TcpListener, [u8; 16])>,
+    peer_count: usize,
     layout: Layout,
     copier: Arc<Mutex<Copier>>,
 }
@@ -118,6 +119,9 @@ impl PoolBuilder<'_> {
             transfers: None,
         }));
         let listener = peers.as_mut().and_then(|peers| peers.listener.take());
+        let peer_count = peers
+            .as_ref()
+            .map_or(0, |peers| peers.gpu_uuids.len().saturating_sub(1));
         let registrar: Arc<dyn HostRegistrar + Send + Sync> = Arc::new(PoolRegistrar(registrar));
         let devices = budget.devices.clone();
         let all_ranks = if let Some(peers) = &peers {
@@ -181,6 +185,7 @@ impl PoolBuilder<'_> {
             agent,
             records,
             listener,
+            peer_count,
             layout: copier.lock().unwrap().layout().clone(),
             copier: copier.clone(),
             identity,
@@ -256,6 +261,9 @@ impl PreparedPool {
     }
     pub fn take_listener(&mut self) -> Option<(std::net::TcpListener, [u8; 16])> {
         self.listener.take()
+    }
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peer_count
     }
     pub fn approved(&self) -> bool {
         !self.registered_regions().is_empty()

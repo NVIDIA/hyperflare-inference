@@ -77,6 +77,13 @@ impl Binding {
         self.inner.sharded()
     }
 
+    /// Whether this prepared store can serve ranks running in separate processes:
+    /// either mirrored disk shards or a joined multi-host pool-only client with
+    /// the exact expected number of peer ranks.
+    pub fn supports_rank_processes(&self, peer_count: usize) -> bool {
+        self.inner.supports_rank_processes(peer_count)
+    }
+
     pub fn take(&self) -> Option<(Prepared, Vec<std::sync::Arc<Vec<u8>>>)> {
         self.inner
             .take()

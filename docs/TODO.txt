@@ -241,11 +241,10 @@
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
 
-[ ] Resolve pool-only host retention for ranks on separate hosts.
-    prefix-cache-offload.md section 1 allows it, while ModelRuntime::start in
-    helios/src/server/runtime.rs requires shard links that
-    selene/src/offload/sharded.rs creates only with a record directory. Close
-    when a multi-host pool-only launch serves or the documents exclude it.
+[ ] Qualify pool-only host retention for ranks on separate hosts on live
+    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
+    now accept joined pool-only rank processes (covered by CPU tests); close
+    when a live multi-host pool-only launch serves and restores checkpoints.
 
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
