@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use super::cache::{self, Pinned, Pins};
 use super::gpu::{self, Gpu};
-use super::grant::{Grant, Signed};
+use super::grant::{GRANT_EXPIRED, Grant, Signed};
 use super::identity::{Key, PublicKey};
 use super::session::{FRAME_LIMIT, Role, Session};
 use super::store::AgentDir;
@@ -1089,7 +1089,7 @@ impl Agent {
             return Err("grant names no members or files".into());
         }
         if !grant.current(now()) {
-            return Err("the grant has expired".into());
+            return Err(GRANT_EXPIRED.into());
         }
         Ok(grant)
     }

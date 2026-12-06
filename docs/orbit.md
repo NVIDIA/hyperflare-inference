@@ -749,10 +749,11 @@ The grant serializes its core record under the JSON key `package`, which keeps
 signed grants stable. `package.length` is the primary file's size, which names
 cache entries together with `package.export`. `source` names the node holding
 the core and is `null` when the controller holds it. `issued` and `expires` are
-Unix seconds; a grant authorizes RUN for ten minutes. The grant that authorizes
-transfers is signed first, and the controller signs the grant again with a new
-ten-minute window immediately before RUN, so transfer time does not consume
-the launch window.
+Unix seconds; each signed grant is valid for ten minutes. The controller signs
+a fresh grant immediately before each transfer phase (after controller-side
+uploads and before peer transfers), re-signs to resume a multi-file peer
+transfer if its grant expires after staging files, and signs again immediately
+before RUN, so transfer time does not consume the launch window.
 
 The signature covers the exact serialized JSON body in the signed record.
 A node accepts a RUN only when the grant names its own key at the requested rank,
