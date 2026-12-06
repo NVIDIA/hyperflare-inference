@@ -627,7 +627,7 @@ fn a_source_keepalive_timeout_releases_exports_and_resumes_waiting_restores() {
 
     let resumed = Instant::now();
     let failure = requester.event("the waiting restore to fail over", |event| match event {
-        PoolEvent::Fetched { id, result } => {
+        PoolEvent::Fetched { id, result, .. } => {
             assert_eq!(*id, waiting);
             Some(result.as_ref().unwrap_err().error.to_string())
         }

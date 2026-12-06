@@ -87,6 +87,27 @@ impl State {
     pub(crate) fn is_empty(&self) -> bool {
         self.restores.is_empty() && self.claims.is_empty() && self.waiting.is_empty()
     }
+
+    pub(crate) fn note_claim_job_submitted(&mut self, claim_id: u64) {
+        if let Some(restore_id) = self.claims.get(&claim_id).map(|c| c.restore)
+            && let Some(restore) = self.restores.get_mut(&restore_id)
+        {
+            restore.copier_wait.on_submit();
+        }
+    }
+
+    pub(crate) fn note_claim_job_replied(
+        &mut self,
+        claim_id: u64,
+        ok: bool,
+        active_elapsed: Option<Duration>,
+    ) {
+        if let Some(restore_id) = self.claims.get(&claim_id).map(|c| c.restore)
+            && let Some(restore) = self.restores.get_mut(&restore_id)
+        {
+            restore.copier_wait.on_reply(ok, active_elapsed);
+        }
+    }
 }
 
 /// Delay before retrying a claim refused for temporary capacity.
@@ -102,6 +123,7 @@ struct Restore {
     /// A claim refused for temporary capacity, and when to retry (set
     /// by the next tick, which knows the time).
     retry: Option<Option<Instant>>,
+    copier_wait: crate::copier::CopierWaitTracker,
 }
 
 struct Window {
@@ -169,6 +191,7 @@ impl Engine {
                     source: None,
                     no_headroom: false,
                 }),
+                excluded_wait: Duration::ZERO,
             }),
         }
     }
@@ -214,6 +237,7 @@ impl Engine {
                         source: None,
                         no_headroom: false,
                     }),
+                    excluded_wait: Duration::ZERO,
                 }),
             }
         }
@@ -248,6 +272,7 @@ impl Engine {
             failure: None,
             bytes,
             retry: None,
+            copier_wait: crate::copier::CopierWaitTracker::default(),
         })
     }
 
@@ -880,9 +905,8 @@ impl Engine {
         if let Some(w) = claim.windows.get_mut(&window) {
             w.jobs_left = w.jobs_left.saturating_sub(1);
         }
-        let failed = result.err();
         let restore = claim.restore;
-        if let Some(error) = failed {
+        if let Err(error) = result {
             let outcome = if error.carried().is_some_and(|cause| {
                 cause
                     .downcast_ref::<crate::shared::packed::Checksum>()
@@ -1070,8 +1094,17 @@ impl Engine {
         } else {
             return;
         };
+        let excluded_wait = if result.is_ok() {
+            restore.copier_wait.excluded_wait()
+        } else {
+            Duration::ZERO
+        };
         self.requester.restores.remove(&id);
-        self.event(PoolEvent::Fetched { id, result });
+        self.event(PoolEvent::Fetched {
+            id,
+            result,
+            excluded_wait,
+        });
         self.admit_waiting(Instant::now());
     }
 
@@ -1240,6 +1273,7 @@ impl Engine {
                     source: None,
                     no_headroom: false,
                 }),
+                excluded_wait: Duration::ZERO,
             });
         }
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();

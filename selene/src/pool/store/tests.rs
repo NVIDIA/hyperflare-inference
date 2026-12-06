@@ -322,6 +322,7 @@ fn rig_with(ranking: Ranking) -> Rig {
         pool,
         history: history(),
     };
+    rig.store.active_rates = ranking.clone();
     rig.store.rates = ranking;
     rig
 }
@@ -468,6 +469,7 @@ fn only_successful_pool_restores_refine_the_level_bandwidth() {
                     false,
                 ))
             },
+            excluded_wait: Duration::ZERO,
         });
         assert_eq!(fetched(&rig.poll()), [(rig.key(800), success)]);
         assert_eq!(rig.store.rates != before, success);
@@ -532,6 +534,7 @@ fn a_failed_pool_source_is_not_replanned_and_reports_once_after_drain() {
             ),
             false,
         )),
+        excluded_wait: Duration::ZERO,
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(1600), false)]);
     assert!(rig.poll().is_empty());
@@ -562,6 +565,7 @@ fn a_source_without_headroom_is_skipped_on_the_next_lookup() {
     rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
         id: 1,
         result: Err(failure(source, true)),
+        excluded_wait: Duration::ZERO,
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(1600), false)]);
     assert!(rig.lookup().is_none());
@@ -582,6 +586,7 @@ fn a_failed_pool_restore_falls_back_to_the_local_copy_of_the_same_endpoint() {
     rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
         id: 1,
         result: Err(failure(refused, false)),
+        excluded_wait: Duration::ZERO,
     });
     assert!(
         fetched(&rig.poll()).is_empty(),
@@ -1820,7 +1825,7 @@ fn poll_suppresses_small_rate_recovery_policy_updates_until_threshold() {
 
     // Observe a slow HostNvme restore well below seed -> triggers a material (>5%) policy update.
     rig.store
-        .rates
+        .active_rates
         .observe(Level::HostNvme, 100 * 1024 * 1024, Duration::from_secs(1));
     rig.poll();
     assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 2);
@@ -1833,10 +1838,70 @@ fn poll_suppresses_small_rate_recovery_policy_updates_until_threshold() {
 
     // A material recovery (>= 5% rate change) pushes an updated policy once.
     rig.store
-        .rates
+        .active_rates
         .observe(Level::HostNvme, 200 * 1024 * 1024, Duration::from_secs(1));
     rig.poll();
     assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 3);
+}
+
+#[test]
+fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() {
+    let mut rig = rig_with(Ranking::default());
+    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
+    let hit = rig.lookup().unwrap();
+    let bytes = hit.bytes;
+    let ticket = rig.ticket(&hit);
+    rig.store.fetch(hit, ticket).unwrap();
+
+    // Backdate fetch start so wall elapsed is ~200 ms while 199 ms is excluded copier wait.
+    rig.store
+        .restores
+        .get_mut(&rig.key(800))
+        .unwrap()
+        .started = Instant::now() - Duration::from_millis(200);
+    rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
+        id: 1,
+        result: Ok(bytes),
+        excluded_wait: Duration::from_millis(199),
+    });
+    assert_eq!(fetched(&rig.poll()), [(rig.key(800), true)]);
+
+    // Wall-clock `rates` and `stats().pool_inbound_rates` reflect the 200 ms contention.
+    let wall_nvme = rig.store.stats().pool_inbound_rates.unwrap()[2];
+    let expected_wall_ceiling = (bytes as f64 / 0.150) * 1.1;
+    assert!(
+        wall_nvme <= expected_wall_ceiling,
+        "wall pool_inbound_rates[HostNvme] ({wall_nvme}) lost wall-clock wait"
+    );
+    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
+    let contended_hit = rig.lookup().unwrap();
+    assert!(
+        contended_hit.estimated_seconds >= 0.150,
+        "PooledStore::lookup must keep wall-clock rate pricing: estimated={}s",
+        contended_hit.estimated_seconds
+    );
+
+    // Write-side `pool_spill_policy` uses `active_rates` (~1 ms active -> >> wall rate).
+    let active_nvme = rig.store.active_rates.rates()[2];
+    assert!(
+        active_nvme > wall_nvme * 20.0,
+        "active HostNvme rate ({active_nvme}) should stay well above contended wall rate ({wall_nvme})"
+    );
+    let policy = rig
+        .local
+        .0
+        .lock()
+        .unwrap()
+        .policy_updates
+        .last()
+        .cloned()
+        .flatten()
+        .expect("expected active pool spill policy");
+    assert!(
+        policy.level == Level::HostNvme
+            && (policy.rate_bytes_per_sec - active_nvme).abs() <= active_nvme * 0.01,
+        "pool_spill_policy ({policy:?}) should track active_rates ({active_nvme}), not wall ({wall_nvme})"
+    );
 }
 
 #[test]

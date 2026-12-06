@@ -391,14 +391,3 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
-
-[ ] Decouple write-side spill profitability from CopyEngineGate wait for
-    standalone DiskStore (--prefix-cache-memory 0), oversize CompositeStore
-    records bypassing DRAM (DiskStore::inbound_rate), and PooledStore
-    (tier="pool"). MemoryStore and DRAM-fitting CompositeStore records price
-    NVMe spill profitability from Reply::active_elapsed (Refs #741), while
-    DiskStore and PooledStore still price spills from end-to-end wall-clock
-    rates. Close when standalone DiskStore, oversize CompositeStore records,
-    and PooledStore track active transfer rates for write-side spill
-    profitability while keeping online restore admission on wall-clock latency,
-    with unit tests covering each tier.

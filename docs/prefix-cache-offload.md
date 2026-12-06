@@ -1314,7 +1314,8 @@ Rank event framing and aggregation preserve filesystem-space pressure so a
 failed copy can defer until progress after every rank drains. When ranks fail
 a restore for different reasons, a record-read failure on any rank wins, so the
 unreadable record stops being offered.
-Event result codes require every rank to run the same build.
+Event result codes and the optional trailing `excluded_wait` nanosecond field on
+successful `Fetched` event frames require every rank to run the same build.
 
 ### 2.15 Sharing through a pool
 
@@ -1845,21 +1846,40 @@ down and allow upward recovery when throughput improves. `CompositeStore`
 maintains an end-to-end `disk_inbound_rate` over `read_into` and
 `read_into_packed` completions.
 
-On `MemoryStore`, `StoreStats.inbound_rate` (and online restore admission pricing in
-`MemoryStore::lookup`, `CompositeStore::hit`, `worth_restore`, and `RestoreWait::defer`)
-retains wall-clock submission-to-completion time from `Reply::elapsed`, matching
-`DiskStore` and `PooledStore` so admission and wait budgeting reflect real contention.
-Separately, `Transfers` reports `Reply::active_elapsed` on successful transfers (the
-slowest participating rank's execution time from dequeue to reply, including per-rank
-codec work and stream synchronization, while excluding worker channel queue wait,
-`CopyEngineGate` wait behind peer-access GPU graphs, and host poll delay). `MemoryStore`
-tracks this as an internal active inbound rate that `CompositeStore` uses for write-side
-NVMe spill profitability on records that fit DRAM (`spill_eligible_nvme` and the
-DRAM-fitting branch of `store_excluding_reclaiming_dram_only`), keeping composite NVMe
-spill durability anchored to hardware transfer capability instead of collapsing under
-transient GPU contention. Standalone `DiskStore` (`--prefix-cache-memory 0`), oversize
-composite records that bypass DRAM, and `PooledStore` continue to price spills from
-their end-to-end wall-time rates.
+Across all host offload tiers (`MemoryStore`, `CompositeStore`, standalone
+`DiskStore`, and `PooledStore`), online restore admission pricing
+(`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`,
+`MemoryStore::lookup`, `CompositeStore::hit`, `DiskStore::hit`,
+`PooledStore::lookup_for`, `worth_restore`, and `RestoreWait::defer`) retains
+wall-clock submission-to-completion time so admission and wait budgeting reflect
+actual runtime contention. Write-side spill profitability decouples hardware
+transfer capability from transient execution-gate and copier queue delays:
+
+- `Transfers` reports `Reply::active_elapsed` on successful transfers as the
+  slowest participating rank's execution duration from worker dequeue to reply
+  (including per-rank codec work and stream synchronization, excluding worker
+  channel queue wait, `CopyEngineGate` wait behind peer-access GPU graphs, and
+  host poll delay).
+- `MemoryStore` maintains an internal active inbound rate from
+  `Reply::active_elapsed`, which `CompositeStore` uses alongside
+  `disk_inbound_rate` when pricing NVMe spill profitability for records that fit
+  DRAM (`spill_eligible_nvme` and the DRAM-fitting branch of
+  `store_excluding_reclaiming_dram_only`).
+- `DiskStore` (`Staged` and multi-host `Sharded`) and `PooledStore` track the
+  non-overlapping wall union of in-flight copier jobs minus their reported
+  `active_elapsed` sum (`excluded_wait`). In multi-host `Sharded`, rank zero
+  records each rank's active duration from job start
+  (`elapsed - rank_excluded_wait`) and reports collective wait as total elapsed
+  minus the slowest rank's active duration whenever any rank reported nonzero
+  wait, so an uncontended fast rank does not discard another rank's gate wait
+  while a genuinely slow peer disk is never masked. `DiskStore` uses the
+  resulting active inbound rate when pricing standalone NVMe spills and oversize
+  composite records that bypass DRAM; `PooledStore` uses per-level active rates
+  when computing `pool_spill_policy` for downstream tiers (in multi-process
+  pooled deployments, `RankAgent` does not forward peer-rank copier wait back to
+  rank zero, so only rank zero's copier wait is excluded). Genuine storage,
+  decode, or network slowdowns remain inside active time and continue to skip
+  unprofitable spills.
 
 The `Direct` transport design adds two measurements when it is implemented:
 inbound latency against the staged transport on the same prefixes, and fabric
