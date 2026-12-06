@@ -352,11 +352,11 @@
     Close when XTML retains the text with tests, or docs/api.md states that the
     difference is intended.
 
-[ ] Add parser-start tests in helios/tests/parser_start.rs for MiniMax M3, Muse
-    Spark and dense Qwen3.8, whose Jinja prompts skip a marker spelled by request
-    text, with each checkpoint tokenizer and prepared chat template; the test
-    environment has none of them. Close when each recipe has a generation-prompt
-    case and a continued-message case.
+[ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
+    whose Jinja prompt skips a marker spelled by request text, with the gated
+    checkpoint tokenizer and prepared chat template; Muse Spark remains
+    inaccessible in this test environment. Close when Muse Spark has a
+    generation-prompt case and a continued-message case.
 
 [ ] Measure the latency and peak host memory of the extra encoding pass over a
     prompt region that spells a control, on a GB10 (DGX Spark) host. Close when

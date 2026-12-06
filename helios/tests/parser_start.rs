@@ -32,10 +32,26 @@ fn asset(path: PathBuf) -> Asset {
     }
 }
 
+fn load_contract(name: &str) -> model::PreparedContract {
+    let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/support/contracts")
+        .join(format!("{name}.json"));
+    if full.is_file() {
+        support::contract(name)
+    } else {
+        // `prepare_output` inspects only `contract.frontend`; substitute the recipe's
+        // frontend-only fixture when no full prepared contract fixture exists.
+        let mut contract = support::contract("qwen38");
+        contract.frontend = support::frontend_contract(name);
+        contract
+    }
+}
+
 struct Family {
     recipe: &'static str,
-    /// Recipe whose contract fixture declares this family's prompt markers. Step-5 and Nemotron
-    /// declare the same ChatML markers and `<think>` delimiters as Qwen3.8.
+    /// Contract fixture name (`<name>.json` or `<name>_frontend.json`) declaring this family's
+    /// prompt markers. Step-5, Nemotron and dense Qwen3.8 share Qwen3.8's ChatML markers and
+    /// `<think>` delimiters.
     contract: &'static str,
     /// Environment variable naming the checkpoint directory that holds the tokenizer.
     variable: &'static str,
@@ -57,7 +73,7 @@ fn check(family: &Family) {
         Map::new(),
     )
     .unwrap();
-    let config = support::model_config(support::contract(family.contract));
+    let config = support::model_config(load_contract(family.contract));
     let syntax = &config.contract.frontend;
     let delimiters = model::reasoning_delimiter_tokens(&frontend, syntax).unwrap();
     let opener = &syntax.reasoning.as_ref().unwrap().open;
@@ -163,4 +179,65 @@ fn mimo_v2_parser_start() {
         generation: &[(Some(true), OutputStart::Content), (Some(false), OutputStart::Content)],
         continued_reasoning: OutputStart::Reasoning,
     });
+}
+
+#[test]
+#[ignore = "requires FLARE_MINIMAX_TEST_SNAPSHOT with the MiniMax M3 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
+fn minimax_m3_parser_start() {
+    check(&Family {
+        recipe: "minimax_m3",
+        contract: "minimax_m3",
+        variable: "FLARE_MINIMAX_TEST_SNAPSHOT",
+        generation: &[(None, OutputStart::Content)],
+        continued_reasoning: OutputStart::Reasoning,
+    });
+}
+
+#[test]
+#[ignore = "requires FLARE_QWEN38_DENSE_SNAPSHOT with the dense Qwen3.8 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
+fn qwen38_dense_parser_start() {
+    // Dense Qwen3.8 shares the Qwen3.8 frontend contract and prepared chat template while
+    // loading its own checkpoint tokenizer and tokenizer_config.json.
+    check(&Family {
+        recipe: "qwen38",
+        contract: "qwen38",
+        variable: "FLARE_QWEN38_DENSE_SNAPSHOT",
+        generation: &[(Some(true), OutputStart::Reasoning), (Some(false), OutputStart::Content)],
+        continued_reasoning: OutputStart::Reasoning,
+    });
+}
+
+#[test]
+fn family_contract_fixtures_load_with_reasoning_delimiters() {
+    for (name, assistant, open, close) in [
+        ("glm53", "<|assistant|>", "<think>", "</think>"),
+        ("qwen38", "<|im_start|>assistant\n", "<think>", "</think>"),
+        ("mimo_v2", "<|im_start|>assistant\n", "<think>", "</think>"),
+        ("minimax_m3", "]~b]ai\n", "<mm:think>", "</mm:think>"),
+    ] {
+        let contract = load_contract(name);
+        let syntax = &contract.frontend;
+        assert_eq!(syntax.assistant_marker, assistant, "{name}");
+        let reasoning = syntax.reasoning.as_ref().expect(name);
+        assert_eq!(reasoning.open, open, "{name}");
+        assert_eq!(reasoning.close, close, "{name}");
+        assert!(!syntax.message_end_markers.is_empty(), "{name}");
+    }
+    let minimax = load_contract("minimax_m3").frontend;
+    assert_eq!(
+        minimax.tools.as_ref().unwrap().kind,
+        model::contract::ToolParserKind::MiniMaxXml
+    );
+    assert_eq!(
+        minimax.reasoning.as_ref().unwrap().kind,
+        model::contract::ReasoningParserKind::MmThink
+    );
+    assert_eq!(
+        minimax.image_preparation,
+        Some(model::contract::ImagePreparationKind::PatchMerge)
+    );
+    assert_eq!(
+        minimax.image_layout,
+        Some(model::contract::ImageLayoutKind::Bracketed)
+    );
 }
