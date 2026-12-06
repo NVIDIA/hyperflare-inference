@@ -333,8 +333,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   all-ones mask and toggles in place; speculative keeps full widths and
   two-frame pipelining and transitions via toggle or terminal-checkpoint
   restore with rollback fallback); outside open reasoning (including `"auto"`
-  prose), device grammar enforcement runs at MTP width 1 with 1 step in flight
-  for any batch containing the request ([execution manifest](../helios/manifest.md)).
+  prose), device grammar enforcement uses per-position speculative masks on cores
+  whose `SPECULATIVE` and `MIXED` graphs bind `SPECULATIVE_GRAMMAR_MASK` and
+  `SPECULATIVE_GRAMMAR_COUNT` (falling back to MTP width 1 on legacy cores)
+  with 1 step in flight for any batch containing the request
+  ([execution manifest](../helios/manifest.md)).
 - **Multi-window vision & Anthropic specifics.** Accepts base64 PNG, JPEG,
   static WebP, and non-animated GIF (no remote fetch/animation). Images encode
   sequentially into bounded feature windows reused across chunked prefill via

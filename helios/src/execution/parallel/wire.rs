@@ -166,13 +166,15 @@ impl<'a> Reader<'a> {
 pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result<()> {
     let readiness = manifest.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps")
         .map_or(0, |buffer| buffer.shape[1] / 3);
-    let sidecars = usize::from(manifest.graphs.iter().any(|graph| graph.confidence_width > 0))
+    let f32_sidecars = usize::from(manifest.graphs.iter().any(|graph| graph.confidence_width > 0))
         + usize::from(manifest.buffers.iter().any(|buffer| buffer.name == "completion_speculative_survival"));
+    let i64_sidecars = usize::from(manifest.buffers.iter().any(|buffer| buffer.name == "completion_draft_tokens"));
+    let per_draft_bytes = 4 * f32_sidecars + 8 * i64_sidecars;
     let bytes = manifest.request_capacity().checked_mul(manifest.completion_fields())
         .and_then(|n| n.checked_mul(8))
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
-            .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
-        .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
+            .and_then(|sidecar| sidecar.checked_mul(per_draft_bytes)).and_then(|sidecar| n.checked_add(sidecar)))
+        .and_then(|n| n.checked_add((10 + 2 * readiness) * 8));
     if bytes.is_none_or(|bytes| bytes > MAX_PACKET) {
         return Err(invalid("prepared completion frame exceeds the tensor-parallel control packet capacity"));
     }
@@ -401,18 +403,15 @@ pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
             number(&mut bytes, pair[1] as usize);
         }
     }
-    number(&mut bytes, usize::from(value.proposal_confidence.is_some()));
-    if let Some(rows) = &value.proposal_confidence {
-        for value in rows.iter().flatten() {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    number(&mut bytes, usize::from(value.speculative_survival.is_some()));
-    if let Some(rows) = &value.speculative_survival {
-        for value in rows.iter().flatten() {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
+    write_sidecar(&mut bytes, value.proposal_confidence.as_deref(), |out, v| {
+        out.extend_from_slice(&v.to_le_bytes());
+    });
+    write_sidecar(&mut bytes, value.speculative_survival.as_deref(), |out, v| {
+        out.extend_from_slice(&v.to_le_bytes());
+    });
+    write_sidecar(&mut bytes, value.draft_tokens.as_deref(), |out, v| {
+        out.extend_from_slice(&v.to_le_bytes());
+    });
     for record in value.records.iter() {
         for field in record.fields() {
             bytes.extend_from_slice(&field.to_le_bytes());
@@ -421,32 +420,56 @@ pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
     bytes
 }
 
-pub(super) fn proposal_confidence(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {
-    match reader.number()? {
-        0 => Ok(None),
-        1 => {
-            let mut rows = vec![vec![0.0; token_capacity - 1]; slots];
-            for value in rows.iter_mut().flatten() {
-                *value = f32::from_le_bytes(reader.bytes(4)?.try_into().unwrap());
-            }
-            Ok(Some(rows))
+fn write_sidecar<T>(
+    bytes: &mut Vec<u8>,
+    rows: Option<&[Vec<T>]>,
+    mut write_elem: impl FnMut(&mut Vec<u8>, &T),
+) {
+    number(bytes, usize::from(rows.is_some()));
+    if let Some(rows) = rows {
+        for value in rows.iter().flatten() {
+            write_elem(bytes, value);
         }
-        _ => Err(invalid("invalid proposal confidence presence")),
     }
 }
 
-pub(super) fn speculative_survival(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {
+fn read_sidecar<T: Clone>(
+    reader: &mut Reader<'_>,
+    slots: usize,
+    token_capacity: usize,
+    fill: T,
+    invalid_msg: &'static str,
+    mut read_elem: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Option<Vec<Vec<T>>>> {
     match reader.number()? {
         0 => Ok(None),
         1 => {
-            let mut rows = vec![vec![-1.0; token_capacity - 1]; slots];
+            let mut rows = vec![vec![fill; token_capacity - 1]; slots];
             for value in rows.iter_mut().flatten() {
-                *value = f32::from_le_bytes(reader.bytes(4)?.try_into().unwrap());
+                *value = read_elem(reader)?;
             }
             Ok(Some(rows))
         }
-        _ => Err(invalid("invalid speculative survival presence")),
+        _ => Err(invalid(invalid_msg)),
     }
+}
+
+pub(super) fn proposal_confidence(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {
+    read_sidecar(reader, slots, token_capacity, 0.0, "invalid proposal confidence presence", |r| {
+        Ok(f32::from_le_bytes(r.bytes(4)?.try_into().unwrap()))
+    })
+}
+
+pub(super) fn speculative_survival(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {
+    read_sidecar(reader, slots, token_capacity, -1.0, "invalid speculative survival presence", |r| {
+        Ok(f32::from_le_bytes(r.bytes(4)?.try_into().unwrap()))
+    })
+}
+
+pub(super) fn draft_tokens(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<i64>>>> {
+    read_sidecar(reader, slots, token_capacity, -1_i64, "invalid completion draft tokens presence", |r| {
+        Ok(i64::from_le_bytes(r.bytes(8)?.try_into().unwrap()))
+    })
 }
 
 pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionTiming> {

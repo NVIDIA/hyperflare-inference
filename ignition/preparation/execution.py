@@ -120,7 +120,8 @@ class GraphSignature:
         if any(name in self.inputs for name in ("frame_index", "submission_sequence", "completion_records",
                                                "completion_logprobs", "logprob_requested", "logprob_token_ids",
                                                "logprob_token_id_counts", "readiness_timestamps",
-                                               "completion_speculative_survival")):
+                                               "completion_speculative_survival",
+                                               "completion_draft_tokens")):
             raise ValueError("reserved execution buffers are bound automatically")
 
 

@@ -530,11 +530,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let timing = wire::timing(&mut reader)?;
                         let proposal_confidence = wire::proposal_confidence(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
                         let speculative_survival = wire::speculative_survival(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
+                        let draft_tokens = wire::draft_tokens(&mut reader, self.local.manifest().request_capacity(), self.local.manifest().completion_token_capacity)?;
                         if reader.0.len() != self.local.manifest().completion_bytes() {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
                         let completion = FrameCompletion {
-                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival, draft_tokens,
                             fence, graph_index: graph, timing,
                             records: super::transport::decode_records(reader.0, fence,
                                 self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
@@ -687,6 +688,17 @@ pub(super) fn agree(root: &FrameCompletion, peer: &FrameCompletion) -> Result<()
             }
         }
         _ => return Err(invalid("tensor-parallel speculative survival presence differs")),
+    }
+    match (&root.draft_tokens, &peer.draft_tokens) {
+        (None, None) => {}
+        (Some(root_values), Some(peer_values)) => {
+            super::validate_draft_tokens(root_values, &root.records)?;
+            super::validate_draft_tokens(peer_values, &peer.records)?;
+            if root_values != peer_values {
+                return Err(invalid("tensor-parallel completion draft tokens differ"));
+            }
+        }
+        _ => return Err(invalid("tensor-parallel completion draft tokens presence differs")),
     }
     for (lane, (a, b)) in root.records.iter().zip(peer.records.iter()).enumerate() {
         if a.generation != b.generation

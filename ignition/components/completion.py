@@ -40,10 +40,11 @@ class CompletionOutputs:
     token_ids: torch.Tensor
     token_id_counts: torch.Tensor
     speculative_survival: torch.Tensor | None = None
+    draft_tokens: torch.Tensor | None = None
     _private: list = field(default_factory=list, compare=False, repr=False)
 
     @classmethod
-    def allocate(cls, shape, *, device):
+    def allocate(cls, shape, *, device, draft_tokens=False):
         if len(shape) != 3:
             raise ValueError("completion records require [2,slots,16+token_capacity]")
         frames, slots, fields = shape
@@ -56,7 +57,9 @@ class CompletionOutputs:
             torch.zeros(slots, dtype=torch.int32, device=device),
             torch.zeros((slots, MAX_LOGPROB_TOKEN_IDS), dtype=torch.int32, device=device),
             torch.zeros(slots, dtype=torch.int32, device=device),
-            torch.full((frames, slots, tokens - 1), -1., dtype=torch.float32, device=device) if tokens > 1 else None)
+            torch.full((frames, slots, tokens - 1), -1., dtype=torch.float32, device=device) if tokens > 1 else None,
+            torch.full((frames, slots, tokens - 1), -1, dtype=torch.int64, device=device)
+            if draft_tokens and tokens > 1 else None)
 
     @property
     def token_capacity(self):
@@ -68,12 +71,15 @@ class CompletionOutputs:
                       logprob_token_id_counts=self.token_id_counts)
         if self.speculative_survival is not None:
             result["completion_speculative_survival"] = self.speculative_survival
+        if self.draft_tokens is not None:
+            result["completion_draft_tokens"] = self.draft_tokens
         return result
 
     @property
     def nbytes(self):
         return sum(t.nbytes for t in self.buffers().values()) + sum(
-            t.nbytes for child in self._private for t in (child.records, child.logprobs, child.speculative_survival) if t is not None)
+            t.nbytes for child in self._private
+            for t in (child.records, child.logprobs, child.speculative_survival, child.draft_tokens) if t is not None)
 
     def zero_ranges(self):
         return storage_ranges([self.buffers(), *(child.buffers() for child in self._private)])
@@ -85,7 +91,9 @@ class CompletionOutputs:
             persistent_zeros(self.logprobs.shape, torch.int32, device), self.requested,
             self.token_ids, self.token_id_counts,
             persistent_zeros(self.speculative_survival.shape, torch.float32, device).fill_(-1.)
-            if self.speculative_survival is not None else None)
+            if self.speculative_survival is not None else None,
+            persistent_zeros(self.draft_tokens.shape, torch.int64, device).fill_(-1)
+            if self.draft_tokens is not None else None)
         self._private.append(child)
         return child
 
@@ -97,13 +105,18 @@ class CompletionOutputs:
         slots = torch.arange(self.records.shape[1], device=self.records.device)
         role = slots == prompt_slot
         index = frame.long()
-        for output, a, b in ((self.records, prompt.records, decode.records),
-                             (self.speculative_survival, prompt.speculative_survival, decode.speculative_survival)):
+        for output, a, b, prompt_fill in (
+            (self.records, prompt.records, decode.records, None),
+            (self.speculative_survival, prompt.speculative_survival, decode.speculative_survival, -1.),
+            (self.draft_tokens, prompt.draft_tokens, decode.draft_tokens, -1),
+        ):
             if output is None:
                 continue
+            if b is None or (prompt_fill is None and a is None):
+                raise ValueError("mismatched completion outputs in merge")
             mask = role.view(1, -1, *([1] * (output.ndim - 2)))
-            output.index_copy_(0, index, torch.where(mask,
-                -1. if output is self.speculative_survival else a.index_select(0, index), b.index_select(0, index)))
+            prompt_values = a.index_select(0, index) if prompt_fill is None else prompt_fill
+            output.index_copy_(0, index, torch.where(mask, prompt_values, b.index_select(0, index)))
         from .logprobs import _merge
         torch.library.wrap_triton(_merge)[(self.records.shape[1], tokens)](
             self.logprobs, prompt.logprobs, decode.logprobs, self.token_id_counts,
@@ -125,12 +138,16 @@ def validate_completion_buffers(buffers, capacity, token_capacity=None):
     tokens = completion_record_capacity(buffers["completion_records"], capacity)
     if token_capacity is not None and completion_token_capacity(token_capacity) != tokens:
         raise ValueError("completion token capacity disagrees with completion_records geometry")
-    if (survival := buffers.get("completion_speculative_survival")) is not None:
-        if tokens == 1:
-            raise ValueError("completion_speculative_survival must be omitted at token capacity one")
-        shape = (COMPLETION_FRAMES, capacity, tokens - 1)
-        if tuple(survival.shape) != shape or str(survival.dtype) != "torch.float32":
-            raise ValueError(f"completion_speculative_survival: expected shape {shape}, dtype torch.float32")
+    for name, dtype in (
+        ("completion_speculative_survival", "torch.float32"),
+        ("completion_draft_tokens", "torch.int64"),
+    ):
+        if (buf := buffers.get(name)) is not None:
+            if tokens == 1:
+                raise ValueError(f"{name} must be omitted at token capacity one")
+            shape = (COMPLETION_FRAMES, capacity, tokens - 1)
+            if tuple(buf.shape) != shape or str(buf.dtype) != dtype:
+                raise ValueError(f"{name}: expected shape {shape}, dtype {dtype}")
     names = ("completion_logprobs", "logprob_requested", "logprob_token_ids", "logprob_token_id_counts")
     present = [name in buffers for name in names]
     if not any(present):

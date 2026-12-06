@@ -526,12 +526,18 @@ def main():
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
                 ("grammar toggle with pending work",
-                 "        if request.pending != 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if !request.can_update_grammar() {",
                  "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none()) {",
                  "set_grammar_constrained accepted a request with pending GPU work"),
+                ("grammar speculative width with pending work",
+                 "    pub fn can_update_grammar_speculative_width(&self) -> bool {\n"
+                 "        self.grammar_constrained && self.can_update_grammar()",
+                 "    pub fn can_update_grammar_speculative_width(&self) -> bool {\n"
+                 "        self.grammar_constrained\n"
+                 "            && !matches!(self.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
+                 "            && (self.phase != RequestPhase::Snapshot || self.boundary_capture.is_some())",
+                 "set_grammar_speculative_width accepted a request with pending GPU work"),
                 ("pause_for_park without pending work",
                  "        if request.pending == 0\n"
                  "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",

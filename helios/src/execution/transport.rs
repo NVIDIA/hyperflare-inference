@@ -376,6 +376,8 @@ pub struct FrameCompletion {
     pub proposal_confidence: Option<Vec<Vec<f32>>>,
     /// Verification prefix survival by physical slot; -1 marks an unobserved prefix.
     pub speculative_survival: Option<Vec<Vec<f32>>>,
+    /// Next-round draft token IDs by physical slot; -1 marks an absent draft position.
+    pub draft_tokens: Option<Vec<Vec<i64>>>,
 }
 
 pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[CompletionRecord]) -> Result<()> {
@@ -405,8 +407,54 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     Ok(())
 }
 
-fn reads_speculative_survival(graph: &super::GraphDescriptor) -> bool {
+pub(crate) fn validate_draft_tokens(rows: &[Vec<i64>], records: &[CompletionRecord]) -> Result<()> {
+    if rows.len() != records.len() || rows.len() > REQUEST_LANES {
+        return Err("completion draft tokens do not cover completion slots".into());
+    }
+    for (slot, row) in rows.iter().enumerate() {
+        let record = &records[slot];
+        if record
+            .vector
+            .as_ref()
+            .is_some_and(|vector| row.len() + 1 != vector.tokens.len())
+        {
+            return Err("completion draft tokens width differs from completion capacity".into());
+        }
+        let active_decode = record.status == 1 && record.vector.is_some();
+        let mut ended = false;
+        for &token in row {
+            if token == -1 {
+                ended = true;
+            } else if !active_decode || ended || token < 0 || token > u32::MAX as i64 {
+                return Err("invalid completion draft token".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reads_speculative_sidecars(graph: &super::GraphDescriptor) -> bool {
     graph.token_capacity > 1 && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
+}
+
+fn decode_sidecar_rows<T: Copy, const N: usize>(
+    readback: &Readback,
+    slots: usize,
+    width: usize,
+    fill: T,
+    decode: impl Fn([u8; N]) -> T,
+) -> Vec<Vec<T>> {
+    let mut rows = vec![vec![fill; width]; slots];
+    // SAFETY: The completion transfer protects this frame's retained feedback bytes.
+    for (row, bytes) in rows
+        .iter_mut()
+        .zip(unsafe { readback.bytes() }.chunks_exact(width * N))
+    {
+        for (value, &chunk) in row.iter_mut().zip(bytes.as_chunks::<N>().0) {
+            *value = decode(chunk);
+        }
+    }
+    rows
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -450,6 +498,7 @@ struct Frame {
     output: PinnedHost,
     confidence: Option<Readback>,
     survival: Option<Readback>,
+    draft_tokens: Option<Readback>,
     readiness: Option<Readback>,
     logprobs: Option<Readback>,
     prompt_logprobs: Option<Readback>,
@@ -655,6 +704,9 @@ impl GraphExecutor {
                     })
                     .transpose()?,
                 survival: manifest.buffers.iter().find(|buffer| buffer.name == "completion_speculative_survival")
+                    .map(|buffer| Readback::new(&model, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
+                    .transpose()?,
+                draft_tokens: manifest.buffers.iter().find(|buffer| buffer.name == "completion_draft_tokens")
                     .map(|buffer| Readback::new(&model, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
                     .transpose()?,
                 readiness: manifest.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps")
@@ -1129,11 +1181,22 @@ impl GraphExecutor {
                         &resources.copy, confidence.address + index * confidence.nbytes / 2, confidence.nbytes / 2,
                     )?;
                 }
-                if reads_speculative_survival(graph) {
+                if reads_speculative_sidecars(graph) {
                     if let Some(readback) = &frame.survival {
                         let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
+                        readback.enqueue_copy(
+                            &resources.copy,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                        )?;
+                    }
+                    if let Some(readback) = &frame.draft_tokens {
+                        let buffer = self.manifest.buffer("completion_draft_tokens")?;
+                        readback.enqueue_copy(
+                            &resources.copy,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                        )?;
                     }
                 }
                 if crate::engram::consumes(graph.kind) {
@@ -1276,23 +1339,45 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
-            frame.survival.as_ref().map(|readback| {
-                let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
-                // SAFETY: The completion transfer protects this frame's retained feedback bytes.
-                for (row, bytes) in rows.iter_mut().zip(unsafe { readback.bytes() }.chunks_exact((self.manifest.completion_token_capacity - 1) * 4)) {
-                    for (value, bytes) in row.iter_mut().zip(bytes.chunks_exact(4)) {
-                        *value = f32::from_ne_bytes(bytes.try_into().unwrap());
-                    }
-                }
-                rows
+        let sidecar_width = self.manifest.completion_token_capacity.saturating_sub(1);
+        let sidecars = reads_speculative_sidecars(&self.manifest.graphs[pending.graph_index]);
+        let speculative_survival = sidecars
+            .then(|| {
+                frame.survival.as_ref().map(|readback| {
+                    decode_sidecar_rows(
+                        readback,
+                        self.manifest.request_capacity(),
+                        sidecar_width,
+                        -1.0_f32,
+                        f32::from_ne_bytes,
+                    )
+                })
             })
-        } else { None };
-        if let Some(rows) = &speculative_survival {
-            if let Err(error) = validate_speculative_survival(rows, &records) {
-                self.poison = Some(error.clone());
-                return Err(error);
-            }
+            .flatten();
+        if let Some(rows) = &speculative_survival
+            && let Err(error) = validate_speculative_survival(rows, &records)
+        {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let draft_tokens = sidecars
+            .then(|| {
+                frame.draft_tokens.as_ref().map(|readback| {
+                    decode_sidecar_rows(
+                        readback,
+                        self.manifest.request_capacity(),
+                        sidecar_width,
+                        -1_i64,
+                        i64::from_ne_bytes,
+                    )
+                })
+            })
+            .flatten();
+        if let Some(rows) = &draft_tokens
+            && let Err(error) = validate_draft_tokens(rows, &records)
+        {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
         Ok(Some(FrameCompletion {
             fence: pending.fence,
@@ -1328,6 +1413,7 @@ impl GraphExecutor {
             logprobs,
             prompt_logprobs,
             speculative_survival,
+            draft_tokens,
             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
                 let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];

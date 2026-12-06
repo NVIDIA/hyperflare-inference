@@ -304,6 +304,21 @@ rank validates values, rank zero feeds scheduling without additional
 collectives, and absent buffers fall back to binary feedback. These values
 influence future scheduling only, never sampling or acceptance.
 
+ABI6 also optionally declares `completion_draft_tokens`, a contiguous
+`int64[2,capacity,T-1]` output (`T > 1`) indexed by completion frame, physical
+request slot, and draft position. When declared, every `SPECULATIVE` and `MIXED`
+graph with `token_capacity > 1` MUST write every row of the selected completion
+frame on every launch: active decode rows (`status == 1` with a token vector)
+contain a contiguous prefix of next-round draft token IDs (`0 <= id < vocabulary`)
+followed by `-1` sentinels, while inactive, finished, error, and mixed-graph
+prefill rows MUST contain `-1`. Any non-`-1` prefix MUST be the exact draft
+sequence verified by the next launch (or `-1` from the first unverified position
+onward, with reported prefix length chosen independently of sampled draft values).
+The buffer cannot be an input binding. Transport validates per-rank layout and requires exact TP consensus; the serving
+runtime enforces all `-1` on mixed-graph prefill lanes, checks vocabulary bounds,
+and fails any constrained request whose accepted tokens diverge from the draft
+prefix used for its per-position grammar masks.
+
 Lane index equals physical request slot; captured finalizers scatter packed rows
 and mark unused lanes inactive. Active lanes carry the submitted sequence and
 request generation; finished requests suppress further mutation. Maintenance and

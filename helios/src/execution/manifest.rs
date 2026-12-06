@@ -575,7 +575,7 @@ impl ExecutionManifest {
             }
         }
         for name in producers.keys().chain(statuses.iter()) {
-            if host_inputs.contains(name) || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps") {
+            if host_inputs.contains(name) || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "completion_draft_tokens" | "readiness_timestamps") {
                 return Err("tuning storage cannot overlap request transport storage".into());
             }
         }
@@ -848,6 +848,16 @@ impl ExecutionManifest {
                 return Err("completion_speculative_survival requires two float32 frames of completion_token_capacity minus one prefixes per request slot".into());
             }
         }
+        if let Some(buffer) = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "completion_draft_tokens")
+            && (self.completion_token_capacity <= 1
+                || buffer.dtype != Dtype::Int64
+                || buffer.shape != [2, self.request_capacity(), self.completion_token_capacity - 1])
+        {
+            return Err("completion_draft_tokens requires two int64 frames of completion_token_capacity minus one draft tokens per request slot".into());
+        }
         if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "proposal_confidence") {
             if buffer.dtype != Dtype::Float32 || buffer.shape.len() != 3
                 || buffer.shape[0] != 2 || buffer.shape[1] != self.request_capacity()
@@ -969,7 +979,7 @@ impl ExecutionManifest {
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
-                        "completion_speculative_survival"].contains(&binding.buffer_name.as_str())
+                        "completion_speculative_survival", "completion_draft_tokens"].contains(&binding.buffer_name.as_str())
                 {
                     return Err(Error::execution(
                         ExecutionError::Manifest,

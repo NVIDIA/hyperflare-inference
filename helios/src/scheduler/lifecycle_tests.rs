@@ -290,6 +290,7 @@ impl Fixture {
                         request.pending,
                         request.paused_for_park,
                         request.grammar_constrained,
+                        request.grammar_speculative_width,
                         (
                             request.private_pages.clone(),
                             request.reserved_pages.clone(),
@@ -463,6 +464,14 @@ impl Fixture {
                         && (!request.grammar_constrained || s.completed.0 > self.fence_origin)
                     {
                         actions.push([9, 0, 0]);
+                    }
+                    if !request.paused_for_park
+                        && request.pending == 0
+                        && request.phase == RequestPhase::Decode
+                        && request.grammar_constrained
+                        && request.grammar_speculative_width == 1
+                    {
+                        actions.push([10, 0, 0]);
                     }
                 }
             }
@@ -678,6 +687,12 @@ impl Fixture {
                 s.set_grammar_constrained(handle, target).unwrap();
                 assert_eq!(s.request(handle).unwrap().grammar_constrained, target);
             }
+            10 => {
+                let slot = action[1] as usize;
+                let handle = s.slots[slot].request.as_ref().unwrap().handle;
+                s.set_grammar_speculative_width(handle, 2).unwrap();
+                assert_eq!(s.request(handle).unwrap().grammar_speculative_width, 2);
+            }
             _ => unreachable!(),
         }
         self.assert_ownership();
@@ -706,9 +721,13 @@ struct Coverage {
     toggled_grammar: bool,
     toggled_grammar_off: bool,
     grammar_feedback_barrier: bool,
+    set_grammar_speculative_width: bool,
     rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
+    rejected_grammar_width_pending: bool,
+    rejected_grammar_width_unconstrained: bool,
+    rejected_grammar_width_zero: bool,
 }
 
 fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
@@ -822,8 +841,27 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 s.finish_for_park(handle).is_err(),
                 "finish_for_park accepted a request with pending GPU work"
             );
+            if grammar_constrained {
+                assert!(
+                    s.set_grammar_speculative_width(handle, 2).is_err(),
+                    "set_grammar_speculative_width accepted a request with pending GPU work"
+                );
+                coverage.rejected_grammar_width_pending = true;
+            }
             coverage.rejected_toggle_pending = true;
             coverage.rejected_finish_pending = true;
+        }
+        assert!(
+            s.set_grammar_speculative_width(handle, 0).is_err(),
+            "set_grammar_speculative_width accepted zero width"
+        );
+        coverage.rejected_grammar_width_zero = true;
+        if !grammar_constrained {
+            assert!(
+                s.set_grammar_speculative_width(handle, 2).is_err(),
+                "set_grammar_speculative_width accepted an unconstrained request"
+            );
+            coverage.rejected_grammar_width_unconstrained = true;
         }
         if paused
             && let Some(plan) = s.plan()
@@ -838,6 +876,10 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 s.set_grammar_constrained(handle, !grammar_constrained)
                     .is_err(),
                 "set_grammar_constrained accepted a finishing request"
+            );
+            assert!(
+                s.set_grammar_speculative_width(handle, 2).is_err(),
+                "set_grammar_speculative_width accepted a finishing request"
             );
         }
     }
@@ -935,6 +977,7 @@ fn scheduler_matches_lifecycle_model() {
                 && action[2] == 1
                 && ((action[1] & 1 != 0 && before[14] == 1)
                     || (action[1] & 2 != 0 && before[15] == 1));
+            coverage.set_grammar_speculative_width |= action[0] == 10;
             edges.insert((before, action, after));
             let mut successor = path.clone();
             successor.push(action);
@@ -971,9 +1014,13 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.toggled_grammar
             && coverage.toggled_grammar_off
             && coverage.grammar_feedback_barrier
+            && coverage.set_grammar_speculative_width
             && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
-            && coverage.rejected_finish_pending,
+            && coverage.rejected_finish_pending
+            && coverage.rejected_grammar_width_pending
+            && coverage.rejected_grammar_width_unconstrained
+            && coverage.rejected_grammar_width_zero,
         "missing grammar-toggle or park lifecycle coverage: {coverage:?}"
     );
     for (before, action, after) in &edges {

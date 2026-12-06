@@ -129,7 +129,9 @@ three core tiers:
 
 Sampling graphs must bind `logprob_requested` and, when declared, both ID
 inputs; malformed layouts fail loading. `CompletionOutputs.allocate` always
-allocates the 5-buffer bundle.
+allocates the 5-buffer bundle (plus `completion_speculative_survival` when
+`tokens > 1`), while `completion_draft_tokens` is opt-in via
+`draft_tokens=True`.
 
 ## Prompt scoring
 

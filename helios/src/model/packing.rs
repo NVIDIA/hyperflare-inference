@@ -34,6 +34,7 @@ struct BoundGraph {
     tokens: usize,
     packed_tokens: usize,
     prefill: usize,
+    speculative_grammar_positions: usize,
 }
 
 pub struct BoundContract {
@@ -136,6 +137,10 @@ impl Inputs {
                                         SubmissionRow | RequestRow | ActiveRow
                                     )
                             }
+                            SpeculativeGrammarMask | SpeculativeGrammarCount => {
+                                matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
+                                    && matches!(binding.indexing, RequestRow | ActiveRow)
+                            }
                             _ => matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow),
                         };
                         if !valid_indexing {
@@ -154,7 +159,12 @@ impl Inputs {
                         }
                         if matches!(
                             binding.source,
-                            SamplingParameters | CoreParameter | ImageTensor | PageTable
+                            SamplingParameters
+                                | CoreParameter
+                                | ImageTensor
+                                | PageTable
+                                | SpeculativeGrammarMask
+                                | SpeculativeGrammarCount
                         ) && binding.value_offset != 0
                         {
                             return Err("value offset requires an integer value source".into());
@@ -212,6 +222,17 @@ impl Inputs {
                                 }
                                 width
                             }
+                            ValueSource::SpeculativeGrammarMask => {
+                                let words = config.contract.vocabulary.div_ceil(32);
+                                let positions = width / words;
+                                if !width.is_multiple_of(words) || positions < graph.token_capacity {
+                                    return Err(
+                                        "speculative grammar mask input does not cover the graph verification extent"
+                                            .into(),
+                                    );
+                                }
+                                width
+                            }
                             ValueSource::PromptPosition => {
                                 config.contract.frontend.position_dimensions
                             }
@@ -220,8 +241,10 @@ impl Inputs {
                         };
                         if width == 0
                             || width != expected_width
-                            || (binding.source == ValueSource::PageTable
-                                && buffer.dtype != Dtype::Int32)
+                            || (matches!(
+                                binding.source,
+                                ValueSource::PageTable | ValueSource::SpeculativeGrammarMask
+                            ) && buffer.dtype != Dtype::Int32)
                             || (matches!(
                                 binding.source,
                                 ValueSource::SamplingSeed
@@ -256,7 +279,7 @@ impl Inputs {
                             width,
                             elements,
                             page_view,
-                            cache_mask: binding.source == GrammarMask
+                            cache_mask: matches!(binding.source, GrammarMask | SpeculativeGrammarMask)
                                 && buffer.dtype == Dtype::Int32
                                 && binding.value_offset == 0
                                 && matches!(binding.indexing, RequestRow | ActiveRow)
@@ -266,6 +289,11 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let mask_words = config.contract.vocabulary.div_ceil(32);
+                let speculative_grammar_positions = inputs
+                    .iter()
+                    .find(|input| input.binding.source == ValueSource::SpeculativeGrammarMask)
+                    .map_or(0, |input| input.width / mask_words);
                 Ok(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
@@ -275,6 +303,7 @@ impl Inputs {
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
                     prefill: graph.prefill_capacity,
+                    speculative_grammar_positions,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -660,6 +689,107 @@ impl Inputs {
                     }
                     continue;
                 }
+                if binding.source == ValueSource::SpeculativeGrammarMask
+                    && input.dtype == Dtype::Int32
+                    && binding.value_offset == 0
+                    && matches!(
+                        binding.indexing,
+                        InputIndexing::RequestRow | InputIndexing::ActiveRow
+                    )
+                {
+                    let words = frame.config.contract.vocabulary.div_ceil(32);
+                    let positions = graph.speculative_grammar_positions;
+                    match &admission.grammar {
+                        crate::model::AdmissionGrammar::Disabled => {}
+                        crate::model::AdmissionGrammar::UnmaskedEnabled => {
+                            let count = input.width;
+                            if count > 0 {
+                                if destination
+                                    .checked_add(count)
+                                    .is_none_or(|end| end > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                if !input.cache_mask
+                                    || !self.unconstrained_masks.iter().any(|(name, offset, bytes)| {
+                                        *name == binding.buffer
+                                            && *offset == destination * 4
+                                            && *bytes == count * 4
+                                    })
+                                {
+                                    self.staging.put(
+                                        &binding.buffer,
+                                        destination * 4,
+                                        std::iter::repeat_n(0xff, count * 4),
+                                    );
+                                    if input.cache_mask {
+                                        self.unconstrained_masks.push((
+                                            binding.buffer.clone(),
+                                            destination * 4,
+                                            count * 4,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        crate::model::AdmissionGrammar::Masked(mask) => {
+                            let upload_words = mask.len().min(positions * words);
+                            if upload_words > 0 {
+                                if destination
+                                    .checked_add(upload_words)
+                                    .is_none_or(|end| end > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                evict_unconstrained_mask_range(
+                                    &mut self.unconstrained_masks,
+                                    &binding.buffer,
+                                    destination * 4,
+                                    upload_words * 4,
+                                );
+                                self.staging.i32(
+                                    &binding.buffer,
+                                    destination * 4,
+                                    mask[..upload_words].iter().copied(),
+                                );
+                            }
+                        }
+                        crate::model::AdmissionGrammar::Speculative {
+                            masks,
+                            count,
+                            unconditional_width,
+                            ..
+                        } => {
+                            let effective = if *unconditional_width && !lane_kind.is_prefill() {
+                                (*count).min(lane.tokens).min(positions)
+                            } else {
+                                (*count).min(positions)
+                            };
+                            let upload_words = effective * words;
+                            if upload_words > 0 {
+                                if upload_words > masks.len()
+                                    || destination
+                                        .checked_add(upload_words)
+                                        .is_none_or(|end| end > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                evict_unconstrained_mask_range(
+                                    &mut self.unconstrained_masks,
+                                    &binding.buffer,
+                                    destination * 4,
+                                    upload_words * 4,
+                                );
+                                self.staging.i32(
+                                    &binding.buffer,
+                                    destination * 4,
+                                    masks[..upload_words].iter().copied(),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 self.values.clear();
                 let values = &mut self.values;
                 use ValueSource::*;
@@ -825,6 +955,52 @@ impl Inputs {
                         }
                     }
                     GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
+                    SpeculativeGrammarMask => {
+                        unreachable!(
+                            "SpeculativeGrammarMask is validated as Int32 with zero offset"
+                        )
+                    }
+                    SpeculativeGrammarCount => {
+                        let positions = graph.speculative_grammar_positions;
+                        let mut count = match &admission.grammar {
+                            crate::model::AdmissionGrammar::Disabled => 0,
+                            crate::model::AdmissionGrammar::UnmaskedEnabled => positions,
+                            crate::model::AdmissionGrammar::Masked(_) => 1.min(positions),
+                            crate::model::AdmissionGrammar::Speculative { count, .. } => {
+                                (*count).min(positions)
+                            }
+                        };
+                        if !lane_kind.is_prefill() {
+                            match &admission.grammar {
+                                crate::model::AdmissionGrammar::Masked(_)
+                                | crate::model::AdmissionGrammar::Speculative {
+                                    unconditional_width: false,
+                                    ..
+                                } if lane.tokens > count => {
+                                    return Err(
+                                        "speculative grammar mask count does not cover scheduled lane tokens"
+                                            .into(),
+                                    );
+                                }
+                                crate::model::AdmissionGrammar::Speculative {
+                                    unconditional_width: true,
+                                    ..
+                                } => {
+                                    if count == 0 || lane.tokens == 0 || lane.tokens > positions {
+                                        return Err(
+                                            "speculative grammar mask count or scheduled lane tokens exceeds graph capacity"
+                                                .into(),
+                                        );
+                                    }
+                                    // Clip to scheduled lane tokens so 1 <= packed_count <= lane.tokens <= positions
+                                    // holds even when context or output budgets clip lane.tokens below count.
+                                    count = count.min(lane.tokens);
+                                }
+                                _ => {}
+                            }
+                        }
+                        values.push(count as i64);
+                    }
                     // Legacy copy-draft inputs in existing cores receive inactive sentinels.
                     CopyTokenIds => values.resize(input.width, -1),
                     CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
@@ -877,6 +1053,19 @@ impl Inputs {
         }
         Ok(())
     }
+}
+
+/// Evicts cached all-ones grammar masks whose byte range overlaps `[start, start + bytes)`.
+fn evict_unconstrained_mask_range(
+    unconstrained_masks: &mut Vec<(String, usize, usize)>,
+    buffer: &str,
+    start: usize,
+    bytes: usize,
+) {
+    let end = start.saturating_add(bytes);
+    unconstrained_masks.retain(|(name, offset, len)| {
+        name != buffer || offset.saturating_add(*len) <= start || end <= *offset
+    });
 }
 
 fn write_floats(

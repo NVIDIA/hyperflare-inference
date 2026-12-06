@@ -93,6 +93,28 @@ Admission applies defaults, clamps finite FP32 values to inclusive ranges
 `f32::MAX`, or nonzero underflow to FP32 zero). `SAMPLING_PARAMETERS` remains
 six columns.
 
+`SPECULATIVE` and `MIXED` graphs may optionally bind the paired inputs
+`SPECULATIVE_GRAMMAR_MASK` (`ValueSource` 44, `speculative_grammar_mask`,
+`Int32`, `REQUEST_ROW` or `ACTIVE_ROW`, zero value offset, row width
+`positions * ceil(vocabulary / 32)` with `positions >= token_capacity`) and
+`SPECULATIVE_GRAMMAR_COUNT` (`ValueSource` 45, `speculative_grammar_count`,
+`Int32` or `Int64`, identical row indexing, zero value offset, width one).
+The pair appears at most once per graph, is forbidden on non-speculative
+operations, and requires every `INIT` and `RESTORE` graph in the contract
+to bind `GRAMMAR_ENABLED`. Packing writes zero count (skipping mask upload)
+for unconstrained lanes, `positions` with cached all-ones for `UnmaskedEnabled`,
+`1` for single-mask lanes, and `min(count, positions)` rows for forced-prefix
+mode or `min(count, lane.tokens, positions)` in unconditional draft-lookahead
+mode (`lane.tokens > count` is rejected when `unconditional_width == false`,
+while draft-lookahead keeps `lane.tokens` unconditional and clamps packed count
+and uploaded rows, guaranteeing `1 <= packed_count <= lane.tokens <= positions`).
+Mixed-graph prefill rows sample under `GRAMMAR_MASK` only. When `GrammarEnabled`
+is nonzero, the device MUST apply mask row `k` at verification position `k`
+(`0 <= k < count`) and treat positions `k >= count` (or `count > positions`) as
+invalid so they cannot be sampled or committed (mask rows at indices `>= count`
+are undefined and MUST NOT be read); when `GrammarEnabled` is zero, the device
+ignores both inputs.
+
 Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`,
 `MIXED`) may bind paired advisory lookahead inputs (`PROMPT_LOOKAHEAD_TOKEN` 41
 on `lookahead_token_ids`, `PACKED_TOKEN`; `PROMPT_LOOKAHEAD_LENGTH` 42 on

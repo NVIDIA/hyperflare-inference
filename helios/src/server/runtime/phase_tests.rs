@@ -387,7 +387,7 @@ fn completion(
         logprobs: None,
         prompt_logprobs: None,
         proposal_confidence: None,
-        speculative_survival: None,
+        speculative_survival: None, draft_tokens: None,
         fence: Fence(sequence),
         graph_index: 0,
         timing: Default::default(),
@@ -1818,7 +1818,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
                     logprobs: None,
                     prompt_logprobs: None,
                     proposal_confidence: None,
-                    speculative_survival: None,
+                    speculative_survival: None, draft_tokens: None,
                     records: invalid,
                     ..frame
                 }
@@ -11788,7 +11788,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
                 logprobs: None,
                 prompt_logprobs: None,
                 proposal_confidence: None,
-                speculative_survival: None,
+                speculative_survival: None, draft_tokens: None,
                 fence: Fence(seq),
                 graph_index: 0,
                 timing: Default::default(),
@@ -12568,4 +12568,874 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
         finished2,
         Some((3, "stop", crate::output::Termination::Eos, None))
     );
+}
+
+fn enable_3d_speculative_grammar_bindings(config: &mut ModelConfig) {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueSource};
+    for graph in &mut config.contract.graphs {
+        if matches!(
+            graph.kind,
+            GraphOperation::Speculative | GraphOperation::Mixed
+        ) {
+            graph.inputs.push(crate::model::testing::binding(
+                "speculative_grammar_mask",
+                ValueSource::SpeculativeGrammarMask,
+                InputIndexing::RequestRow,
+                0,
+                0,
+            ));
+            graph.inputs.push(crate::model::testing::binding(
+                "speculative_grammar_count",
+                ValueSource::SpeculativeGrammarCount,
+                InputIndexing::RequestRow,
+                0,
+                0,
+            ));
+        }
+    }
+}
+
+#[test]
+fn speculative_grammar_masks_drive_forced_prefix_and_draft_lookahead_with_exact_equivalence() {
+    let (mut fixture, compiler, eos, _) = speculative_reasoning_fixture();
+    enable_3d_speculative_grammar_bindings(&mut fixture.config);
+    // Grammar has a 4-token forced prefix ("abcd"), a branching choice ("x" | "b"),
+    // and a 2-token forced suffix ("cd") before EOS.
+    let lark = r#"start: "abcd" ("x" | "b") "cd""#;
+    let grammar = compiler.compile_lark(lark).unwrap();
+    let mut reference = compiler.compile_lark(lark).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    // Tokens: 0="a", 1="b", 2="c", 3="d", 4="x".
+    let (mut constrained_in, mut constrained_gen) = fixture.incoming(vec![0, 1], 16);
+    constrained_in.prompt.grammar = Some(grammar);
+    sender.send(vec![constrained_in]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.speculative_grammar_capacity, 8);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    // On admission, forced-prefix lookahead already populates multi-position masks for "abcd" + choice.
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        5
+    );
+    let crate::model::AdmissionGrammar::Speculative {
+        masks: adm_masks,
+        count: adm_count,
+        unconditional_width: false,
+        ..
+    } = &worker.admissions[slot].as_ref().unwrap().grammar
+    else {
+        panic!("expected forced-prefix Speculative admission grammar");
+    };
+    let adm_count = *adm_count;
+    assert_eq!(adm_count, 5);
+    assert_eq!(adm_masks.len(), 5 * reference.mask().len());
+
+    // Init -> Prefill emits 'a' (0) -> Snapshot.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a"
+    reference.advance(0).unwrap();
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // After 'a', forced prefix covers "bcd" + branching position ("x"|"b") -> width 4.
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        4
+    );
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step1.lanes[0].tokens, 4);
+    assert!(step1.requires_feedback);
+
+    // Verify all 4 masks uploaded for step1 match width-1 reference step-by-step.
+    let crate::model::AdmissionGrammar::Speculative {
+        masks: step1_masks,
+        count: step1_count,
+        unconditional_width: false,
+        ..
+    } = &worker.admissions[slot].as_ref().unwrap().grammar
+    else {
+        panic!("expected forced-prefix Speculative admission grammar on step1");
+    };
+    let step1_count = *step1_count;
+    let mask_words = reference.mask().len();
+    assert_eq!(step1_count, 4);
+    let mut ref_check = compiler.compile_lark(lark).unwrap();
+    ref_check.advance(0).unwrap();
+    for (pos, &tok) in [1_u32, 2, 3].iter().enumerate() {
+        assert_eq!(
+            &step1_masks[pos * mask_words..(pos + 1) * mask_words],
+            ref_check.mask()
+        );
+        ref_check.advance(tok).unwrap();
+    }
+    assert_eq!(&step1_masks[3 * mask_words..4 * mask_words], ref_check.mask());
+
+    // Partial acceptance: speculative burst accepts "bc" (1, 2) and rejects at 'd',
+    // while reporting next-round drafts [3 ('d'), 4 ('x'), 2 ('c'), 3 ('d')] across the branch!
+    let live = worker.scheduler.request(handle).unwrap();
+    let mut frame1 = speculative_burst_frame(
+        &worker,
+        &step1,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, 2],
+        false,
+    );
+    let mut draft_rows = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    draft_rows[slot][0] = 3; // 'd'
+    draft_rows[slot][1] = 4; // 'x' (branching choice!)
+    draft_rows[slot][2] = 2; // 'c'
+    draft_rows[slot][3] = 3; // 'd'
+    frame1.draft_tokens = Some(draft_rows);
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    reference.advance(1).unwrap();
+    reference.advance(2).unwrap();
+
+    // Draft-token lookahead crosses the ("x"|"b") branch to produce 5 masks: d, x, c, d, EOS!
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        5
+    );
+    let crate::model::AdmissionGrammar::Speculative {
+        masks: step2_masks,
+        count: step2_count,
+        unconditional_width: true,
+        ..
+    } = &worker.admissions[slot].as_ref().unwrap().grammar
+    else {
+        panic!("expected draft-lookahead Speculative admission grammar on step2");
+    };
+    let step2_count = *step2_count;
+    assert_eq!(step2_count, 5);
+    let mut ref_step2 = compiler.compile_lark(lark).unwrap();
+    for &tok in &[0_u32, 1, 2] {
+        ref_step2.advance(tok).unwrap();
+    }
+    for (pos, &tok) in [3_u32, 4, 2, 3].iter().enumerate() {
+        assert_eq!(
+            &step2_masks[pos * mask_words..(pos + 1) * mask_words],
+            ref_step2.mask()
+        );
+        ref_step2.advance(tok).unwrap();
+    }
+    assert_eq!(&step2_masks[4 * mask_words..5 * mask_words], ref_step2.mask());
+
+    // Step 2 runs at width 5 and emits "dxcd" + EOS in one speculative burst!
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    assert_eq!(step2.lanes[0].tokens, 5);
+    assert!(step2.requires_feedback);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame2 = speculative_burst_frame(
+        &worker,
+        &step2,
+        5,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[3, 4, 2, 3, eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    for &tok in &[3_u32, 4, 2, 3, eos] {
+        reference.advance(tok).unwrap();
+    }
+    assert!(reference.is_stopped());
+
+    // Drain generated events and verify exact token sequence matches reference.
+    let mut emitted = Vec::new();
+    while let Ok(event) = constrained_gen.events.try_recv() {
+        if let GenerationEvent::Token(token) = event {
+            emitted.push(token);
+        }
+    }
+    assert_eq!(emitted, vec![0, 1, 2, 3, 4, 2, 3, eos]);
+
+    // Publish terminal snapshot / finish the completed constrained request first.
+    let _ = worker.publish().unwrap();
+    if let Some(snap) = worker.plan().unwrap().0 {
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        worker.scheduler.commit(&snap, Fence(6)).unwrap();
+        let frame = completion(&worker, &snap, 6, None);
+        worker.complete(GraphKind::Snapshot, frame).unwrap();
+        let _ = worker.publish().unwrap();
+    }
+
+    // Unconstrained request on the same 3D-grammar core keeps full width-8 2-frame pipelining.
+    let (unconstrained_in, _unconstrained_gen) = fixture.incoming(vec![0, 1], 16);
+    sender.send(vec![unconstrained_in]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let u_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|r| r.request != handle)
+        .unwrap()
+        .request;
+    assert!(!worker.scheduler.request(u_handle).unwrap().grammar_constrained);
+    advance(&mut worker, GraphKind::Restore, 7, None);
+    advance(&mut worker, GraphKind::Resume, 8, Some(0));
+    let u1 = planned(&mut worker, GraphKind::Speculative, 9);
+    let u2 = planned(&mut worker, GraphKind::Speculative, 10);
+    assert_eq!(u1.lanes[0].tokens, 8);
+    assert!(!u1.requires_feedback);
+    assert_eq!(u2.lanes[0].tokens, 7);
+    assert!(!u2.requires_feedback);
+}
+
+#[test]
+fn speculative_grammar_masks_fall_back_to_width_one_on_legacy_cores() {
+    let (fixture, compiler, _, _) = speculative_reasoning_fixture();
+    let grammar = compiler.compile_lark(r#"start: "abcd""#).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _gen) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    // Legacy core lacks SpeculativeGrammarMask / SpeculativeGrammarCount bindings.
+    assert_eq!(worker.speculative_grammar_capacity, 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        1
+    );
+    assert!(matches!(
+        worker.admissions[slot].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Masked(_)
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 1);
+    assert!(step.requires_feedback);
+}
+
+#[test]
+fn speculative_grammar_masks_upgrade_on_reasoning_close_and_reject_out_of_vocab_drafts() {
+    let (mut fixture, compiler, _, think_end) = speculative_reasoning_fixture();
+    enable_3d_speculative_grammar_bindings(&mut fixture.config);
+    // Bind GrammarEnabled on sampling graphs so reasoning close toggles in place.
+    for graph in &mut fixture.config.contract.graphs {
+        if matches!(
+            graph.kind,
+            crate::model::contract::GraphOperation::Prefill
+                | crate::model::contract::GraphOperation::TerminalPrefill
+                | crate::model::contract::GraphOperation::ScoredPrefill
+                | crate::model::contract::GraphOperation::Decode
+                | crate::model::contract::GraphOperation::Speculative
+                | crate::model::contract::GraphOperation::Mixed
+                | crate::model::contract::GraphOperation::Resume
+        ) {
+            graph.inputs.push(crate::model::testing::binding(
+                "sampling_grammar_enabled",
+                crate::model::contract::ValueSource::GrammarEnabled,
+                crate::model::contract::InputIndexing::RequestRow,
+                0,
+                0,
+            ));
+        }
+    }
+    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in(r#"start: "abcd""#, Some(&envelope))
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    incoming.prompt.grammar_reasoning = Some(output_cfg);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert!(worker.can_toggle_grammar_in_place);
+    assert_eq!(worker.speculative_grammar_capacity, 8);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // reasoning 'a'
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Close reasoning cleanly with zero overshoot on a speculative step -> ToggleInPlace
+    // immediately upgrades to AdmissionGrammar::Speculative for forced "abcd" (width 4 + EOS -> 5)!
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame1 = speculative_burst_frame(
+        &worker,
+        &step1,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[think_end],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        5
+    );
+    assert!(matches!(
+        worker.admissions[slot].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Speculative { count: 5, .. }
+    ));
+
+    // Out-of-vocab draft token on next step fails and retires the affected request cleanly.
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    assert_eq!(step2.lanes[0].tokens, 5);
+    let live = worker.scheduler.request(handle).unwrap();
+    let mut frame2 = speculative_burst_frame(
+        &worker,
+        &step2,
+        5,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[0],
+        false,
+    );
+    let mut bad_drafts = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    bad_drafts[slot][0] = fixture.config.contract.vocabulary as i64;
+    frame2.draft_tokens = Some(bad_drafts);
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    assert!(worker.active[slot].is_none());
+    let mut saw_error = false;
+    while let Ok(event) = generation.events.try_recv() {
+        if matches!(event, GenerationEvent::Error(_)) {
+            saw_error = true;
+        }
+    }
+    assert!(saw_error, "out-of-vocabulary completion draft token must fail the request");
+
+    // Out-of-vocab draft token on an unconstrained request is also rejected at runtime completion.
+    let (u_in, mut u_gen) = fixture.incoming(vec![1, 0], 16);
+    sender.send(vec![u_in]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let u_handle = worker.active.iter().flatten().next().unwrap().request;
+    let u_slot = u_handle.slot as usize;
+    advance(&mut worker, GraphKind::Init, 6, None);
+    advance(&mut worker, GraphKind::Prefill, 7, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 8, None);
+    let u_step = planned(&mut worker, GraphKind::Speculative, 9);
+    let u_live = worker.scheduler.request(u_handle).unwrap();
+    let mut u_frame = speculative_burst_frame(
+        &worker,
+        &u_step,
+        9,
+        u_slot,
+        u_live.consumed_tokens as i64,
+        u_live.generated_tokens as i64,
+        &[0],
+        false,
+    );
+    let mut u_bad = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    u_bad[u_slot][0] = fixture.config.contract.vocabulary as i64;
+    u_frame.draft_tokens = Some(u_bad);
+    worker.complete(GraphKind::Speculative, u_frame).unwrap();
+    assert!(worker.active[u_slot].is_none());
+    let mut u_saw_error = false;
+    while let Ok(event) = u_gen.events.try_recv() {
+        if matches!(event, GenerationEvent::Error(_)) {
+            u_saw_error = true;
+        }
+    }
+    assert!(u_saw_error, "out-of-vocabulary draft token must also fail unconstrained requests");
+}
+
+#[test]
+fn speculative_grammar_draft_divergence_fails_closed_while_last_token_rejection_succeeds() {
+    let (mut fixture, compiler, _, _) = speculative_reasoning_fixture();
+    enable_3d_speculative_grammar_bindings(&mut fixture.config);
+    // Tokens: 0="a", 1="b", 2="c", 3="d", 4="x".
+    // After "a", forced 'b' -> branching ("x" | "b") -> "cd".
+    let lark = r#"start: "ab" ("x" | "b") "cd""#;
+    let grammar = compiler.compile_lark(lark).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // 'a'
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Round 1 emits 'b' (1) and reports next-round drafts [4 ('x'), 2 ('c'), 3 ('d')] across the branch.
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    let mut frame1 = speculative_burst_frame(
+        &worker,
+        &step1,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1],
+        false,
+    );
+    let mut drafts = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    drafts[slot][0] = 4; // 'x'
+    drafts[slot][1] = 2; // 'c'
+    drafts[slot][2] = 3; // 'd'
+    frame1.draft_tokens = Some(drafts);
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+    assert_eq!(worker.active[slot].as_ref().unwrap().speculative_grammar_drafts, vec![4, 2, 3]);
+
+    // Round 2: non-conforming device accepts 'b' (1 != expected draft 4 'x') at position 0
+    // AND continues to emit 'c' (2) at position 1 -> must fail closed!
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    assert_eq!(step2.lanes[0].tokens, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame2 = speculative_burst_frame(
+        &worker,
+        &step2,
+        5,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1, 2],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    assert!(worker.active[slot].is_none());
+    let mut saw_divergence_error = false;
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Error(err) = event
+            && err.to_string().contains("diverged from draft prefix")
+        {
+            saw_divergence_error = true;
+        }
+    }
+    assert!(saw_divergence_error, "accepted draft divergence must fail closed");
+
+    // Contrast: rejecting draft 4 ('x') at position 0 and stopping after resampling 'b' (1)
+    // (1 emitted token -> row 1 never used) must succeed cleanly!
+    let (mut ok_in, _ok_gen) = fixture.incoming(vec![1, 0], 16);
+    ok_in.prompt.grammar = Some(compiler.compile_lark(lark).unwrap());
+    sender.send(vec![ok_in]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    advance(&mut worker, GraphKind::Init, 6, None);
+    advance(&mut worker, GraphKind::Prefill, 7, Some(0)); // 'a'
+    advance(&mut worker, GraphKind::Snapshot, 8, None);
+    let st1 = planned(&mut worker, GraphKind::Speculative, 9);
+    let l1 = worker.scheduler.request(h2).unwrap();
+    let mut fr1 = speculative_burst_frame(
+        &worker,
+        &st1,
+        9,
+        s2,
+        l1.consumed_tokens as i64,
+        l1.generated_tokens as i64,
+        &[1],
+        false,
+    );
+    let mut d2 = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    d2[s2][0] = 4; // 'x'
+    d2[s2][1] = 2; // 'c'
+    fr1.draft_tokens = Some(d2);
+    worker.complete(GraphKind::Speculative, fr1).unwrap();
+
+    let st2 = planned(&mut worker, GraphKind::Speculative, 10);
+    let l2 = worker.scheduler.request(h2).unwrap();
+    // Target rejects 'x' at pos 0, resamples legal 'b' (1), and stops at 1 emitted token.
+    let fr2 = speculative_burst_frame(
+        &worker,
+        &st2,
+        10,
+        s2,
+        l2.consumed_tokens as i64,
+        l2.generated_tokens as i64,
+        &[1],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, fr2).unwrap();
+    assert!(worker.active[s2].is_some(), "single-token rejection resampling must succeed");
+}
+
+#[test]
+fn mixed_prefill_lane_with_non_sentinel_draft_tokens_fails_closed() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding};
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueSource};
+
+    let (mut fixture, _, _, _) = speculative_reasoning_fixture();
+    enable_3d_speculative_grammar_bindings(&mut fixture.config);
+    fixture.config.limits.prefill_chunk_size = fixture.config.limits.prefill_chunk_size.max(128);
+    let prefill_cap = 64;
+
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: next_addr,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let mut mixed_bindings = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill)
+        .unwrap()
+        .input_bindings
+        .clone();
+    mixed_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: manifest.input_frame_bytes,
+        nbytes: 4,
+    });
+    manifest.input_frame_bytes += 8;
+
+    let prefill_contract = fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    let decode_contract = fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Decode)
+        .unwrap()
+        .clone();
+    let mut mixed_contract = prefill_contract;
+    mixed_contract.graph = "mixed_2_8_64".into();
+    mixed_contract.kind = GraphOperation::Mixed;
+    mixed_contract.pending_token = decode_contract.pending_token;
+    mixed_contract.inputs.push(crate::model::testing::binding(
+        "prefill_row",
+        ValueSource::PrefillRow,
+        InputIndexing::Scalar,
+        0,
+        -1,
+    ));
+    let mut mixed_config = fixture.config.clone();
+    mixed_config.contract.graphs.push(mixed_contract);
+
+    let sampling_mode = manifest.graphs[0].sampling_mode;
+    for graph in &mut manifest.graphs {
+        graph.estimated_duration_ns = 10_000_000_000;
+    }
+    manifest.graphs.push(GraphDescriptor {
+        name: "mixed_2_8_64".into(),
+        kind: GraphKind::Mixed,
+        sampling_mode,
+        batch_capacity: 2,
+        token_capacity: 8,
+        prefill_capacity: prefill_cap,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        handle: manifest.graphs.len() + 1,
+        estimated_duration_ns: 1_000_000,
+        confidence_width: 0,
+        input_bindings: mixed_bindings,
+        tuned_bindings: vec![],
+    });
+
+    let (sender, receiver) = mpsc::channel();
+    let (decode_in, _decode_gen) = fixture.incoming(vec![0, 1], 16);
+    sender.send(vec![decode_in]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(&mixed_config, &manifest).unwrap());
+    worker.scheduler.measured_graph_durations(&manifest.graphs).unwrap();
+    worker.scheduler.enable_speculation(&[1, 8]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
+    worker.scheduler.mixed_graphs(&[(2, 8, prefill_cap)]).unwrap();
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let decode_handle = worker.active[0].as_ref().unwrap().request;
+    let decode_slot = decode_handle.slot as usize;
+
+    // Advance slot 0 through prefill into Decode before admitting the second request.
+    let mut seq = 1u64;
+    while worker.scheduler.request(decode_handle).unwrap().phase != crate::scheduler::RequestPhase::Decode {
+        let kind = match worker.scheduler.request(decode_handle).unwrap().phase {
+            crate::scheduler::RequestPhase::Initialize => GraphKind::Init,
+            crate::scheduler::RequestPhase::Prefill => GraphKind::Prefill,
+            crate::scheduler::RequestPhase::Snapshot => GraphKind::Snapshot,
+            other => panic!("unexpected slot 0 phase before Decode: {other:?}"),
+        };
+        let step = worker.scheduler.phase_plan(kind, Some(decode_handle));
+        worker.scheduler.commit(&step, Fence(seq)).unwrap();
+        let token = (step.kind == GraphKind::Prefill).then_some(0);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        seq += 1;
+        assert!(seq < 10, "expected slot 0 to reach Decode");
+    }
+
+    // Admit slot 1 with a prompt and initialize it directly into Prefill while slot 0 is in Decode.
+    let (prefill_in, mut prefill_gen) = fixture.incoming(vec![0; 12], 16);
+    sender.send(vec![prefill_in]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let prefill_handle = worker.active[1].as_ref().unwrap().request;
+    let prefill_slot = prefill_handle.slot as usize;
+    let init_step = worker.scheduler.phase_plan(GraphKind::Init, Some(prefill_handle));
+    worker.scheduler.commit(&init_step, Fence(seq)).unwrap();
+    let init_frame = completion(&worker, &init_step, seq, None);
+    worker.complete(GraphKind::Init, init_frame).unwrap();
+    seq += 1;
+    assert_eq!(
+        worker.scheduler.request(prefill_handle).unwrap().phase,
+        crate::scheduler::RequestPhase::Prefill
+    );
+
+    let mixed = worker.scheduler.plan().unwrap();
+    assert_eq!(mixed.kind, GraphKind::Mixed);
+    worker.scheduler.commit(&mixed, Fence(seq)).unwrap();
+    assert_eq!(mixed.lanes.len(), 2);
+    let decode_lane = mixed
+        .lanes
+        .iter()
+        .enumerate()
+        .find(|(i, l)| l.request == decode_handle && !mixed.lane_kind(*i).is_prefill())
+        .map(|(_, l)| l.clone())
+        .expect("mixed step must include decode lane");
+    assert!(mixed
+        .lanes
+        .iter()
+        .enumerate()
+        .any(|(i, l)| l.request == prefill_handle && mixed.lane_kind(i).is_prefill()));
+
+    let (decode_consumed, decode_generated) = {
+        let live_decode = worker.scheduler.request(decode_handle).unwrap();
+        (live_decode.consumed_tokens as i64, live_decode.generated_tokens as i64)
+    };
+    let mut frame = completion(&worker, &mixed, seq, Some(0));
+    let mut burst = vec![-1_i64; fixture.config.completion_token_capacity];
+    burst[0] = 0;
+    let decode_rec = &mut frame.records[decode_slot];
+    decode_rec.consumed_tokens = decode_consumed + 1;
+    decode_rec.generated_tokens = decode_generated + 1;
+    decode_rec.token_id = 0;
+    decode_rec.status = 1;
+    decode_rec.vector = Some(crate::execution::TokenVector {
+        verification_width: mixed.token_capacity as i64,
+        offered_drafts: decode_lane.tokens as i64 - 1,
+        emitted_count: 1,
+        accepted_drafts: 0,
+        model_reserved: -1,
+        draft_cache_consumed: -1,
+        tokens: burst,
+        ..Default::default()
+    });
+    let mut drafts = vec![
+        vec![-1_i64; fixture.config.completion_token_capacity - 1];
+        fixture.config.limits.request_capacity()
+    ];
+    drafts[decode_slot][0] = 1; // legal on the decode lane
+    drafts[prefill_slot][0] = 0; // forbidden non-sentinel on the mixed prefill lane
+    frame.draft_tokens = Some(drafts.clone());
+    // Layer 1: without a token vector on the prefill lane, validate_draft_tokens rejects the frame before commit completion.
+    let err = worker
+        .complete(GraphKind::Mixed, frame)
+        .expect_err("non-sentinel draft token without active decode vector must fail transport validation");
+    assert!(
+        err.to_string().contains("invalid completion draft token"),
+        "unexpected error: {err}"
+    );
+
+    // Layer 2: even if a malformed mixed frame populates a token vector on the prefill lane,
+    // runtime completion must still fail closed on the prefill lane while keeping the decode lane alive.
+    let mut frame2 = completion(&worker, &mixed, seq, Some(0));
+    let mut burst2 = vec![-1_i64; fixture.config.completion_token_capacity];
+    burst2[0] = 0;
+    let decode_rec2 = &mut frame2.records[decode_slot];
+    decode_rec2.consumed_tokens = decode_consumed + 1;
+    decode_rec2.generated_tokens = decode_generated + 1;
+    decode_rec2.token_id = 0;
+    decode_rec2.status = 1;
+    decode_rec2.vector = Some(crate::execution::TokenVector {
+        verification_width: mixed.token_capacity as i64,
+        offered_drafts: decode_lane.tokens as i64 - 1,
+        emitted_count: 1,
+        accepted_drafts: 0,
+        model_reserved: -1,
+        draft_cache_consumed: -1,
+        tokens: burst2.clone(),
+        ..Default::default()
+    });
+    let prefill_rec2 = &mut frame2.records[prefill_slot];
+    prefill_rec2.vector = Some(crate::execution::TokenVector {
+        verification_width: 1,
+        offered_drafts: 0,
+        emitted_count: 1,
+        accepted_drafts: 0,
+        model_reserved: -1,
+        draft_cache_consumed: -1,
+        tokens: burst2,
+        ..Default::default()
+    });
+    frame2.draft_tokens = Some(drafts);
+    worker.complete(GraphKind::Mixed, frame2).unwrap();
+
+    // Decode lane survives; mixed prefill lane fails closed.
+    assert!(worker.active[decode_slot].is_some());
+    assert!(worker.active[prefill_slot].is_none());
+    let mut saw_prefill_error = false;
+    while let Ok(event) = prefill_gen.events.try_recv() {
+        if let GenerationEvent::Error(err) = event
+            && err.to_string().contains("prefill lane")
+        {
+            saw_prefill_error = true;
+        }
+    }
+    assert!(
+        saw_prefill_error,
+        "mixed prefill lane with populated draft tokens must fail closed"
+    );
+}
+
+#[test]
+fn draft_lookahead_keeps_unconditional_width_on_forbidden_and_eos_drafts_and_rejects_burst_overrun() {
+    let (mut fixture, compiler, eos, _) = speculative_reasoning_fixture();
+    enable_3d_speculative_grammar_bindings(&mut fixture.config);
+
+    // Grammar allows one or more "a" (0) or "b" (1) followed by EOS: after prefill emits 'a' (0),
+    // 'a' (0), 'b' (1), and `eos` are legal at every step while 'x' (4) is forbidden.
+    let grammar = compiler.compile_lark(r#"start: ("a" | "b")+"#).unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    incoming.prompt.grammar = Some(grammar);
+    sender.send(vec![incoming]).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let slot = handle.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Complete a step reporting 4 drafts starting with forbidden token 4 ('x'):
+    // speculative_masks stops at count == 1, yet grammar_speculative_width MUST stay unconditional (5)!
+    let step1 = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(handle).unwrap();
+    let mut frame1 = speculative_burst_frame(
+        &worker,
+        &step1,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[0],
+        false,
+    );
+    let mut forbidden_drafts = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    forbidden_drafts[slot][..4].copy_from_slice(&[4, 0, 1, 2]);
+    frame1.draft_tokens = Some(forbidden_drafts);
+    worker.complete(GraphKind::Speculative, frame1).unwrap();
+
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        5,
+        "forbidden draft must keep verification width unconditional to avoid selection bias"
+    );
+    assert!(matches!(
+        worker.admissions[slot].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Speculative {
+            count: 1,
+            unconditional_width: true,
+            ..
+        }
+    ));
+
+    // Same for a legal EOS draft at position 0: count == 1, yet width MUST stay unconditional (5)!
+    let step2 = planned(&mut worker, GraphKind::Speculative, 5);
+    assert_eq!(step2.lanes[0].tokens, 5);
+    let live = worker.scheduler.request(handle).unwrap();
+    let mut frame2 = speculative_burst_frame(
+        &worker,
+        &step2,
+        5,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[0],
+        false,
+    );
+    let mut eos_drafts = vec![vec![-1_i64; fixture.config.completion_token_capacity - 1]; fixture.config.limits.request_capacity()];
+    eos_drafts[slot][..4].copy_from_slice(&[i64::from(eos), 0, 1, 2]);
+    frame2.draft_tokens = Some(eos_drafts);
+    worker.complete(GraphKind::Speculative, frame2).unwrap();
+    assert_eq!(
+        worker.scheduler.request(handle).unwrap().grammar_speculative_width,
+        5,
+        "legal EOS draft must keep verification width unconditional to avoid selection bias"
+    );
+    assert!(matches!(
+        worker.admissions[slot].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Speculative {
+            count: 1,
+            unconditional_width: true,
+            ..
+        }
+    ));
+
+    // Fail-closed guard: if a buggy device emits 2 tokens when only count == 1 mask was uploaded,
+    // runtime fails the request immediately.
+    let step3 = planned(&mut worker, GraphKind::Speculative, 6);
+    let live = worker.scheduler.request(handle).unwrap();
+    let frame3 = speculative_burst_frame(
+        &worker,
+        &step3,
+        6,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[0, 1],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame3).unwrap();
+    assert!(worker.active[slot].is_none());
+    let mut saw_overrun_error = false;
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Error(err) = event
+            && err.to_string().contains("exceeded uploaded grammar mask count")
+        {
+            saw_overrun_error = true;
+        }
+    }
+    assert!(saw_overrun_error, "burst exceeding uploaded grammar mask count must fail closed");
 }

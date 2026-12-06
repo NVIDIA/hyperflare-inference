@@ -383,6 +383,10 @@ enum ValueSource {
   PROMPT_LOOKAHEAD_LENGTH = 42;
   // Named FP32 parameter declared by ModelContract.core_parameters.
   CORE_PARAMETER = 43;
+  // Per-position speculative grammar bitmasks ([capacity, positions, ceil(vocab/32)] or flattened 2D).
+  SPECULATIVE_GRAMMAR_MASK = 44;
+  // Number of valid per-position speculative grammar masks per request slot.
+  SPECULATIVE_GRAMMAR_COUNT = 45;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;

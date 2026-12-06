@@ -2949,3 +2949,587 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
         "unexpected error: {err}"
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn attach_speculative_grammar_buffers(
+    config: &mut ModelConfig,
+    manifest: &mut ExecutionManifest,
+    graph_kind: GraphOperation,
+    indexing: InputIndexing,
+    positions: usize,
+    shape_3d: bool,
+    bind_mask: bool,
+    bind_count: bool,
+    mask_offset: i64,
+) {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use ValueSource::*;
+    let slots = config.limits.request_capacity();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let mut next_address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap_or(0x10000);
+    let mut host_offset = manifest.input_frame_bytes;
+    let target_kind = match graph_kind {
+        GraphOperation::Speculative => GraphKind::Speculative,
+        GraphOperation::Mixed => GraphKind::Mixed,
+        GraphOperation::Decode => GraphKind::Decode,
+        _ => unreachable!(),
+    };
+    if bind_mask {
+        let mask_nbytes = slots * positions * words * 4;
+        let (shape, strides) = if shape_3d {
+            (vec![slots, positions, words], vec![positions * words, words, 1])
+        } else {
+            (vec![slots, positions * words], vec![positions * words, 1])
+        };
+        manifest.buffers.push(BufferDescriptor {
+            name: "speculative_grammar_mask".into(),
+            address: next_address,
+            nbytes: mask_nbytes,
+            dtype: Dtype::Int32,
+            shape,
+            strides,
+        });
+        next_address += mask_nbytes;
+        for graph in config
+            .contract
+            .graphs
+            .iter_mut()
+            .filter(|g| g.kind == graph_kind)
+        {
+            graph.inputs.push(testing::binding(
+                "speculative_grammar_mask",
+                SpeculativeGrammarMask,
+                indexing,
+                mask_offset,
+                0,
+            ));
+        }
+        for graph in manifest
+            .graphs
+            .iter_mut()
+            .filter(|g| g.kind == target_kind)
+        {
+            graph.input_bindings.push(InputBinding {
+                buffer_name: "speculative_grammar_mask".into(),
+                host_offset,
+                nbytes: mask_nbytes,
+            });
+        }
+        host_offset += mask_nbytes;
+    }
+    if bind_count {
+        let count_nbytes = slots * 4;
+        manifest.buffers.push(BufferDescriptor {
+            name: "speculative_grammar_count".into(),
+            address: next_address,
+            nbytes: count_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![slots],
+            strides: vec![1],
+        });
+        for graph in config
+            .contract
+            .graphs
+            .iter_mut()
+            .filter(|g| g.kind == graph_kind)
+        {
+            graph.inputs.push(testing::binding(
+                "speculative_grammar_count",
+                SpeculativeGrammarCount,
+                indexing,
+                0,
+                0,
+            ));
+        }
+        for graph in manifest
+            .graphs
+            .iter_mut()
+            .filter(|g| g.kind == target_kind)
+        {
+            graph.input_bindings.push(InputBinding {
+                buffer_name: "speculative_grammar_count".into(),
+                host_offset,
+                nbytes: count_nbytes,
+            });
+        }
+        host_offset += count_nbytes;
+    }
+    manifest.input_frame_bytes = host_offset;
+}
+
+#[test]
+fn speculative_grammar_mask_and_count_contract_validation() {
+    use InputIndexing::*;
+
+    let (base_config, base_manifest, _, _, _) = grammar_packing_fixture();
+
+    // Valid pair on Speculative graph with both 2D [slots, positions*words] and 3D [slots, positions, words].
+    for shape_3d in [false, true] {
+        for indexing in [RequestRow, ActiveRow] {
+            let mut cfg = base_config.clone();
+            let mut man = base_manifest.clone();
+            attach_speculative_grammar_buffers(
+                &mut cfg,
+                &mut man,
+                GraphOperation::Speculative,
+                indexing,
+                8,
+                shape_3d,
+                true,
+                true,
+                0,
+            );
+            Inputs::new(&cfg, &man).unwrap();
+        }
+    }
+
+    // Unpaired mask without count is rejected.
+    let mut cfg = base_config.clone();
+    let mut man = base_manifest.clone();
+    attach_speculative_grammar_buffers(
+        &mut cfg,
+        &mut man,
+        GraphOperation::Speculative,
+        RequestRow,
+        8,
+        true,
+        true,
+        false,
+        0,
+    );
+    assert!(
+        cfg.contract
+            .validate(&man)
+            .unwrap_err()
+            .to_string()
+            .contains("single pair")
+    );
+
+    // Unpaired count without mask is rejected.
+    let mut cfg = base_config.clone();
+    let mut man = base_manifest.clone();
+    attach_speculative_grammar_buffers(
+        &mut cfg,
+        &mut man,
+        GraphOperation::Speculative,
+        RequestRow,
+        8,
+        true,
+        false,
+        true,
+        0,
+    );
+    assert!(
+        cfg.contract
+            .validate(&man)
+            .unwrap_err()
+            .to_string()
+            .contains("single pair")
+    );
+
+    // Non-speculative graph (Decode) rejects speculative grammar bindings.
+    let mut cfg = base_config.clone();
+    let mut man = base_manifest.clone();
+    attach_speculative_grammar_buffers(
+        &mut cfg,
+        &mut man,
+        GraphOperation::Decode,
+        RequestRow,
+        8,
+        true,
+        true,
+        true,
+        0,
+    );
+    assert!(
+        cfg.contract
+            .validate(&man)
+            .unwrap_err()
+            .to_string()
+            .contains("speculative or mixed")
+    );
+
+    // Missing GrammarEnabled on Init or Restore is rejected when speculative grammar masks are bound.
+    for op in [GraphOperation::Init, GraphOperation::Restore] {
+        let mut cfg = base_config.clone();
+        let mut man = base_manifest.clone();
+        attach_speculative_grammar_buffers(
+            &mut cfg,
+            &mut man,
+            GraphOperation::Speculative,
+            RequestRow,
+            8,
+            true,
+            true,
+            true,
+            0,
+        );
+        for graph in cfg.contract.graphs.iter_mut().filter(|g| g.kind == op) {
+            graph
+                .inputs
+                .retain(|b| b.source != ValueSource::GrammarEnabled);
+        }
+        assert!(
+            cfg.contract
+                .validate(&man)
+                .unwrap_err()
+                .to_string()
+                .contains("GrammarEnabled"),
+            "missing GrammarEnabled on {op:?} must be rejected"
+        );
+    }
+
+    // Non-zero value_offset on SpeculativeGrammarMask is rejected by Inputs::new.
+    let mut cfg = base_config.clone();
+    let mut man = base_manifest.clone();
+    attach_speculative_grammar_buffers(
+        &mut cfg,
+        &mut man,
+        GraphOperation::Speculative,
+        RequestRow,
+        8,
+        true,
+        true,
+        true,
+        1,
+    );
+    assert!(Inputs::new(&cfg, &man).is_err());
+
+    // Insufficient positions (2 < graph token_capacity 6) is rejected by Inputs::new.
+    let mut cfg = base_config.clone();
+    let mut man = base_manifest.clone();
+    attach_speculative_grammar_buffers(
+        &mut cfg,
+        &mut man,
+        GraphOperation::Speculative,
+        RequestRow,
+        2,
+        true,
+        true,
+        true,
+        0,
+    );
+    assert!(Inputs::new(&cfg, &man).is_err());
+}
+
+#[test]
+fn speculative_grammar_mask_packing_covers_all_modes_and_skips_disabled_uploads() {
+    use InputIndexing::*;
+
+    let (mut config, mut manifest, scheduler, mut admissions, mut step) = grammar_packing_fixture();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let positions = 8;
+    attach_speculative_grammar_buffers(
+        &mut config,
+        &mut manifest,
+        GraphOperation::Speculative,
+        RequestRow,
+        positions,
+        true,
+        true,
+        true,
+        0,
+    );
+    step.kind = GraphKind::Speculative;
+    step.token_capacity = 6;
+    step.draft_tokens = 5;
+    step.packed_token_capacity = 48;
+    step.lanes = [0, 1, 2, 3].map(|slot| step.lanes[slot].clone()).into();
+
+    // Admission validation rejects malformed Speculative variants.
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: Vec::new(),
+        mask_words: words,
+        count: 0,
+        unconditional_width: false,
+    };
+    assert!(admissions[0].as_ref().unwrap().validate(&config).is_err());
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: vec![1; words],
+        mask_words: words,
+        count: 2,
+        unconditional_width: false,
+    };
+    assert!(admissions[0].as_ref().unwrap().validate(&config).is_err());
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: vec![1; words],
+        mask_words: words + 1,
+        count: 1,
+        unconditional_width: false,
+    };
+    assert!(admissions[0].as_ref().unwrap().validate(&config).is_err());
+
+    // Slot 0: Disabled (count=0, zero bytes uploaded to speculative_grammar_mask).
+    admissions[0].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    // Slot 1: UnmaskedEnabled (count=positions, all -1s uploaded and cached).
+    admissions[1].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    // Slot 2: Masked (count=1, single mask uploaded at row 0); lane.tokens must not exceed count.
+    step.lanes[2].tokens = 1;
+    let masked_row: Vec<i32> = (0..words).map(|i| (i as i32 + 1) * 3).collect();
+    admissions[2].as_mut().unwrap().grammar = AdmissionGrammar::Masked(masked_row.clone());
+    // Slot 3: Speculative with 4 positions.
+    let mut spec_rows = Vec::with_capacity(4 * words);
+    for pos in 0..4 {
+        spec_rows.extend((0..words).map(|i| ((pos + 1) * 100 + i) as i32));
+    }
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: spec_rows.clone(),
+        mask_words: words,
+        count: 4,
+        unconditional_width: false,
+    };
+    assert_eq!(
+        admissions[3].as_ref().unwrap().grammar.mask(),
+        Some(&spec_rows[..words])
+    );
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploads = inputs.uploads();
+
+    // Check counts for all 4 slots.
+    let mut counts = vec![-1_i32; config.limits.request_capacity()];
+    for u in uploads
+        .iter()
+        .filter(|u| u.buffer == "speculative_grammar_count")
+    {
+        let slot = u.offset / 4;
+        counts[slot] = i32::from_le_bytes(u.bytes.try_into().unwrap());
+    }
+    assert_eq!(&counts[..4], &[0, positions as i32, 1, 4]);
+
+    // Check speculative_grammar_mask uploads: slot 0 must NOT be uploaded at all.
+    let slot_stride = positions * words * 4;
+    let mut mask_buf = vec![0x5a_u8; config.limits.request_capacity() * slot_stride];
+    let mut uploaded_slots = Vec::new();
+    for u in uploads
+        .iter()
+        .filter(|u| u.buffer == "speculative_grammar_mask")
+    {
+        uploaded_slots.push(u.offset / slot_stride);
+        mask_buf[u.offset..u.offset + u.bytes.len()].copy_from_slice(u.bytes);
+    }
+    assert!(
+        !uploaded_slots.contains(&0),
+        "Disabled slot must not upload 3D grammar masks"
+    );
+    assert!(uploaded_slots.contains(&1));
+    assert!(uploaded_slots.contains(&2));
+    assert!(uploaded_slots.contains(&3));
+
+    // Slot 1: all 0xff across positions * words.
+    assert!(
+        mask_buf[slot_stride..2 * slot_stride]
+            .iter()
+            .all(|&b| b == 0xff)
+    );
+    // Slot 2: row 0 matches masked_row.
+    let slot2_row0: Vec<i32> = mask_buf[2 * slot_stride..2 * slot_stride + words * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(slot2_row0, masked_row);
+    // Slot 3: rows 0..4 match spec_rows.
+    let slot3_rows: Vec<i32> = mask_buf[3 * slot_stride..3 * slot_stride + 4 * words * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(slot3_rows, spec_rows);
+
+    // Single-mask sampling_grammar_mask also receives slot 3 position 0.
+    let slot3_single = uploads
+        .iter()
+        .find(|u| u.buffer == "sampling_grammar_mask" && u.offset == 3 * words * 4)
+        .unwrap();
+    let single_words: Vec<i32> = slot3_single
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(single_words, &spec_rows[..words]);
+
+    // Repeat with all slots UnmaskedEnabled twice: second submission hits cache (0 bytes uploaded).
+    for admission in admissions.iter_mut().take(4) {
+        admission.as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    }
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(
+        !inputs
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "speculative_grammar_mask"),
+        "repeated UnmaskedEnabled must reuse cached all-ones 3D masks"
+    );
+
+    // Mixed batch: Masked (slot 2) and Speculative (slot 3) uploads evict ONLY their own
+    // overlapping byte ranges, preserving cached 3D all-ones masks on UnmaskedEnabled slots 0 & 1.
+    admissions[2].as_mut().unwrap().grammar = AdmissionGrammar::Masked(masked_row.clone());
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: spec_rows.clone(),
+        mask_words: words,
+        count: 4,
+        unconditional_width: false,
+    };
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let mixed_offsets: Vec<usize> = inputs
+        .uploads()
+        .iter()
+        .filter(|u| u.buffer == "speculative_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert!(
+        !mixed_offsets.iter().any(|&off| off < 2 * slot_stride),
+        "constrained uploads on slots 2..4 must not evict cached UnmaskedEnabled slots 0..2: {mixed_offsets:?}"
+    );
+    assert!(mixed_offsets.contains(&(2 * slot_stride)));
+    assert!(mixed_offsets.contains(&(3 * slot_stride)));
+
+    // Returning slots 2 & 3 to UnmaskedEnabled re-uploads ONLY their evicted ranges (not slots 0 & 1).
+    admissions[2].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let restored_offsets: Vec<usize> = inputs
+        .uploads()
+        .iter()
+        .filter(|u| u.buffer == "speculative_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(restored_offsets, vec![2 * slot_stride, 3 * slot_stride]);
+
+    // Fail-closed: packing rejects a constrained speculative lane whose lane.tokens > count
+    // in single-mask (`Masked`) or unconditional forced-prefix (`unconditional_width: false`) mode.
+    assert!(
+        AdmissionGrammar::Speculative {
+            masks: spec_rows.clone(),
+            mask_words: words,
+            count: 4,
+            unconditional_width: false,
+        }
+        .is_enabled()
+    );
+    admissions[2].as_mut().unwrap().grammar = AdmissionGrammar::Masked(masked_row);
+    step.lanes[2].tokens = 2;
+    let err = pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("does not cover scheduled lane tokens"),
+        "unexpected error: {err}"
+    );
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: spec_rows.clone(),
+        mask_words: words,
+        count: 2,
+        unconditional_width: false,
+    };
+    step.lanes[2].tokens = 1;
+    step.lanes[3].tokens = 3;
+    let err = pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("does not cover scheduled lane tokens"),
+        "unexpected error: {err}"
+    );
+
+    // Draft-lookahead mode (`unconditional_width: true`): packing allows `1 <= count < lane.tokens <= positions`
+    // so `lane.tokens` stays unconditional when a draft stops early on a forbidden or EOS token.
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: spec_rows[..words].to_vec(),
+        mask_words: words,
+        count: 1,
+        unconditional_width: true,
+    };
+    step.lanes[3].tokens = 4;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let mut slot3_count = -1_i32;
+    for u in inputs
+        .uploads()
+        .iter()
+        .filter(|u| u.buffer == "speculative_grammar_count")
+    {
+        if u.offset / 4 == 3 {
+            slot3_count = i32::from_le_bytes(u.bytes.try_into().unwrap());
+        }
+    }
+    assert_eq!(slot3_count, 1);
+
+    // Draft-lookahead mode (`unconditional_width: true`): when context/output budget clips
+    // `lane.tokens` below `count` (e.g., count=4, lane.tokens=2), packing clamps both the
+    // packed count and the uploaded mask rows to `lane.tokens` so 1 <= packed_count <= lane.tokens.
+    let four_rows: Vec<i32> = (0..(4 * words) as i32).collect();
+    admissions[3].as_mut().unwrap().grammar = AdmissionGrammar::Speculative {
+        masks: four_rows.clone(),
+        mask_words: words,
+        count: 4,
+        unconditional_width: true,
+    };
+    step.lanes[3].tokens = 2;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let mut clipped_count = -1_i32;
+    let mut clipped_mask_bytes = 0usize;
+    for u in inputs.uploads() {
+        if u.buffer == "speculative_grammar_count" && u.offset / 4 == 3 {
+            clipped_count = i32::from_le_bytes(u.bytes.try_into().unwrap());
+        }
+        if u.buffer == "speculative_grammar_mask" && u.offset == 3 * positions * words * 4 {
+            clipped_mask_bytes = u.bytes.len();
+        }
+    }
+    assert_eq!(clipped_count, 2);
+    assert_eq!(clipped_mask_bytes, 2 * words * 4);
+
+    // Rejected bindings: mismatched pair indexing, nonzero count offset, Int64 mask.
+    // (a) Mismatched indexing between SpeculativeGrammarMask (RequestRow) and Count (ActiveRow).
+    let mut mismatched = config.clone();
+    for g in &mut mismatched.contract.graphs {
+        if let Some(b) = g
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::SpeculativeGrammarCount)
+        {
+            b.indexing = InputIndexing::ActiveRow;
+        }
+    }
+    let err = mismatched.contract.validate(&manifest).unwrap_err().to_string();
+    assert!(err.contains("identical row indexing"), "unexpected error: {err}");
+
+    // (b) Nonzero value_offset on SpeculativeGrammarCount is rejected.
+    let mut offset_cfg = config.clone();
+    for g in &mut offset_cfg.contract.graphs {
+        if let Some(b) = g
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::SpeculativeGrammarCount)
+        {
+            b.value_offset = 1;
+        }
+    }
+    let err = Inputs::new(&offset_cfg, &manifest).err().expect("nonzero value_offset must fail").to_string();
+    assert!(err.contains("value offset"), "unexpected error: {err}");
+
+    // (c) Int64 dtype on SpeculativeGrammarMask is rejected (prevents bit-31 sign extension).
+    let mut int64_manifest = manifest.clone();
+    if let Some(buf) = int64_manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "speculative_grammar_mask")
+    {
+        buf.dtype = crate::execution::Dtype::Int64;
+        buf.nbytes *= 2;
+    }
+    let err = Inputs::new(&config, &int64_manifest).err().expect("Int64 speculative mask must fail").to_string();
+    assert!(err.contains("invalid shape or dtype"), "unexpected error: {err}");
+}

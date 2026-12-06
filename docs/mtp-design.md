@@ -99,9 +99,20 @@ from non-speculative decode.
 ## Grammar barriers, open reasoning, and host stops
 
 Device-generated drafts cannot reuse a single grammar mask across conditional
-positions, so active device grammar masks restrict speculative requests to
-width one with a step-level feedback barrier until host grammar state and
-uploaded masks are ready.
+positions. Cores exported without per-position speculative grammar mask
+bindings restrict active device grammar masks to width one. When all
+`SPECULATIVE` and `MIXED` graphs bind the optional paired inputs
+`SPECULATIVE_GRAMMAR_MASK` (`ValueSource` 44) and `SPECULATIVE_GRAMMAR_COUNT`
+(`ValueSource` 45), Helios computes non-destructive per-position masks via
+`RequestGrammar::speculative_masks` and updates each constrained request's
+dynamic `grammar_speculative_width`: with optional `completion_draft_tokens`
+readback, lookahead follows legal non-EOS drafts up to `count` while keeping
+`grammar_speculative_width` unconditional (`min(len(d) + 1, max_width)` to
+avoid draft-conditioned selection bias); without draft readback, lookahead
+advances only along uniquely forced non-EOS tokens with
+`grammar_speculative_width = count`. Device-constrained rounds keep a
+step-level feedback barrier across the executor window until host grammar
+state and uploaded masks are ready.
 
 Inside an open reasoning region declared by the output envelope (including
 reasoning after a constrained recipient or content header), the host validates

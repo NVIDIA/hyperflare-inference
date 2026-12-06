@@ -97,3 +97,47 @@ def test_capacity_one_omits_zero_extent_survival_storage():
     buffers["completion_speculative_survival"] = torch.empty((2, 4, 0), dtype=torch.float32, device="meta")
     with pytest.raises(ValueError, match="must be omitted"):
         validate_completion_buffers(buffers, 4)
+
+
+def test_optional_completion_draft_tokens_allocation_merge_and_validation(monkeypatch):
+    outputs = CompletionOutputs.allocate((2, 4, 24), device="cpu", draft_tokens=True)
+    buffers = outputs.buffers()
+    assert "completion_draft_tokens" in buffers
+    assert tuple(buffers["completion_draft_tokens"].shape) == (2, 4, 7)
+    assert buffers["completion_draft_tokens"].dtype == torch.int64
+    assert torch.all(buffers["completion_draft_tokens"] == -1)
+    assert validate_completion_buffers(buffers, 4, 8) == 8
+
+    # Private mixed-role children allocate disjoint draft token buffers and merge()
+    # overwrites the prompt slot with -1 while preserving decode slots in the active frame.
+    prompt = outputs.private()
+    decode = outputs.private()
+    assert prompt.draft_tokens is not None and decode.draft_tokens is not None
+    prompt.draft_tokens[1, 0, 0] = 99
+    decode.draft_tokens[1, 0, 0] = 88
+    decode.draft_tokens[1, 1, 0] = 42
+    decode.draft_tokens[1, 1, 1] = 77
+    outputs.draft_tokens[0, 1, 0] = 123
+    monkeypatch.setattr(torch.library, "wrap_triton", lambda _fn: type("_Noop", (), {"__getitem__": lambda self, _grid: lambda *args, **kwargs: None})())
+    outputs.merge(prompt, decode, torch.tensor(0, dtype=torch.int64), torch.tensor([1], dtype=torch.int64))
+    assert torch.all(outputs.draft_tokens[1, 0] == -1)
+    assert outputs.draft_tokens[1, 1].tolist() == [42, 77, -1, -1, -1, -1, -1]
+    assert outputs.draft_tokens[0, 1, 0].item() == 123
+    assert outputs.nbytes > sum(t.nbytes for t in outputs.buffers().values())
+
+    # Default allocate(draft_tokens=False) omits completion_draft_tokens for backward compatibility.
+    legacy = CompletionOutputs.allocate((2, 4, 24), device="meta")
+    assert "completion_draft_tokens" not in legacy.buffers()
+
+    # Capacity-1 rejects completion_draft_tokens; wrong dtype/shape rejected at capacity > 1.
+    cap1 = CompletionOutputs.allocate((2, 4, 17), device="meta", draft_tokens=True)
+    assert "completion_draft_tokens" not in cap1.buffers()
+    cap1_bufs = cap1.buffers()
+    cap1_bufs["completion_draft_tokens"] = torch.empty((2, 4, 0), dtype=torch.int64, device="meta")
+    with pytest.raises(ValueError, match="completion_draft_tokens"):
+        validate_completion_buffers(cap1_bufs, 4)
+
+    bad_dtype = dict(buffers)
+    bad_dtype["completion_draft_tokens"] = torch.empty((2, 4, 7), dtype=torch.int32, device="meta")
+    with pytest.raises(ValueError, match="completion_draft_tokens"):
+        validate_completion_buffers(bad_dtype, 4, 8)

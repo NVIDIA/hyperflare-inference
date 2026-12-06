@@ -82,6 +82,11 @@ ToggleGrammar(before, after, slot) ==
     /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
     /\ after = [before EXCEPT !.grammar[slot] = 1 - @]
 
+SetGrammarSpeculativeWidth(before, after, slot) ==
+    /\ before.phase[slot] = Live
+    /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ after = before
+
 UnconfirmedDrain(before, after) == after = before
 ConfirmedDrain(before, after) ==
     after = [before EXCEPT !.completed = before.submitted, !.queue = <<>>,
@@ -96,6 +101,7 @@ Next == (\E s \in Slots : Admit(state, state', s))
      \/ (\E s \in Slots : PauseForPark(state, state', s))
      \/ (\E s \in Slots : FinishForPark(state, state', s))
      \/ (\E s \in Slots : ToggleGrammar(state, state', s))
+     \/ (\E s \in Slots : SetGrammarSpeculativeWidth(state, state', s))
      \/ UnconfirmedDrain(state, state')
      \/ ConfirmedDrain(state, state')
 
@@ -192,6 +198,7 @@ AllowedEdge(edge) ==
          [] action[1] = 7 -> PauseForPark(before, after, action[2])
          [] action[1] = 8 -> FinishForPark(before, after, action[2])
          [] action[1] = 9 -> ToggleGrammar(before, after, action[2])
+         [] action[1] = 10 -> SetGrammarSpeculativeWidth(before, after, action[2])
          [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

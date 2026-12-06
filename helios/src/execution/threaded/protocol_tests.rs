@@ -25,7 +25,7 @@ fn completion(fence: u64, graph: usize) -> FrameCompletion {
         logprobs: None,
         prompt_logprobs: None,
         proposal_confidence: None,
-        speculative_survival: None,
+        speculative_survival: None, draft_tokens: None,
     }
 }
 

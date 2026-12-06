@@ -48,6 +48,7 @@ execution. Completion consumes the oldest submission.
 | `PauseForPark` | `RequestScheduler::pause_for_park` |
 | `FinishForPark` | `RequestScheduler::finish_for_park` |
 | `ToggleGrammar` | `RequestScheduler::set_grammar_constrained` |
+| `SetGrammarSpeculativeWidth` | `RequestScheduler::set_grammar_speculative_width` |
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
