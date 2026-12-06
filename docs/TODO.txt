@@ -266,10 +266,6 @@
     so a restarted manager does not hold reused regions for an agent that
     outlives rank zero. See PROTOCOL.md section 8.6.
 
-[ ] Add a two-host data-channel procedure over TCP and TLS, with pass
-    conditions, to selene-manager/docs/qualification.md; the suites in
-    selene-manager/tests/ use loopback only.
-
 [ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
     Store::open in selene-manager/src/store.rs probes only io_uring.
 
