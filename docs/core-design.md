@@ -1237,7 +1237,7 @@ completion frame, submission row (sized to
 `request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
 `1..=completion_token_capacity - 1`.
 
-Host pending-token, grammar, history, cost-discovery, and phase-transition
+Host pending-token, history, cost-discovery, and phase-transition
 dependencies serialize the affected program. Prefill, terminal prefill, scored
 prefill, mixed, resume, vision, and state operations drain the queue. A copy stream transfers
 records behind production events; input staging and completion frames remain
@@ -1250,12 +1250,18 @@ the projected age. Validated completion updates observed service; actual output
 publication alone resets observed visible-output age.
 
 A grammar-constrained request needs a vocabulary mask for step k+1 derived from
-the token sampled at step k. While any constrained request is in the decode
-batch, the loop runs one step in flight: the Rust-owned host grammar engine
-advances on the transferred token, writes each constrained lane's mask into the
-staging buffer, and the sampling operation applies the mask before filtering.
-Dependency-free ordinary and speculative generation keep up to two steps in flight. Grammar compilation and
-advancement do not call Python.
+the token sampled at step k, so each constrained request has at most one step
+in flight: the Rust-owned host grammar engine advances on the transferred
+token, writes the lane's mask into the staging buffer, and the sampling
+operation applies the mask before filtering. The dependency belongs to the
+constrained request, not to the step. While a constrained request's frame is in
+flight, it remains visible to value-rate selection so lower-value partial
+cohorts cannot displace a higher-value full cohort; if the winning plan needs
+that in-flight constrained lane, the scheduler drains the window for it, while
+a higher-value plan whose constrained lanes are idle (unconstrained peers or a
+disjoint constrained cohort) queues immediately into the second frame.
+Dependency-free ordinary and speculative generation keep up to two steps in
+flight. Grammar compilation and advancement do not call Python.
 
 Device completion flags suppress further mutation for finished requests. Slot
 retirement waits for every submitted operation that can reference the slot.
@@ -1749,8 +1755,9 @@ terminal checkpoint and restoring it. Speculative burst overshoot or grammar
 rejection falls back to cancelling the live slot and readmitting the truncated
 prefix. While device grammar masking is active (outside open reasoning,
 including prose and tool calls), the request uses MTP width one and the
-[native replay loop](#native-replay-loop) keeps one step in flight for any
-decode batch containing it.
+[native replay loop](#native-replay-loop) keeps at most one step in flight for
+that request while unconstrained peers in the same batch keep up to two steps
+in flight.
 `tool_choice=required` requires a completed call to a declared tool;
 Jinja-template and TMLv0 prompt encoders also add a system prompt instruction,
 while native DeepSeek V4 and V4.1 encoders do not (see the
@@ -1791,8 +1798,8 @@ Required cases:
 - Penalty histograms after admission from a cold prompt and after a prefix hit.
 - Exact-once prompt and generated-token penalty counts across prefill, decode,
   and full-prompt resume sampling.
-- Grammar-constrained decode with one step in flight batched with unconstrained
-  requests.
+- Grammar-constrained decode with one step in flight per constrained request,
+  batched with unconstrained requests that keep two steps in flight.
 - Native template bytes and tokenizer IDs against the locked Transformers
   reference for tools, tool results, reasoning controls, assistant continuation,
   Unicode, and image-bearing messages.

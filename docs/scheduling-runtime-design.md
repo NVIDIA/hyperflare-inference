@@ -672,10 +672,21 @@ land on a checkpoint cut, and only when no active age-priced decoding, resume,
 or terminal-cleanup stream exists so active decoders re-compete with actual
 completion feedback after every prefill chunk. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
 mixed execution, resume, vision, and state operations drain the window. Unknown
-or stale costs, grammar, copy-only proposals, host-fed pending tokens or
+or stale costs, copy-only proposals, host-fed pending tokens or
 committed cursors, history inputs, and phase transitions also require completion
 feedback. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
+
+A grammar-constrained decoding request needs its own completion before another
+step can reference it, because its next device mask depends on that step's
+sampled token. Rather than hiding the request during selection or draining the
+window unconditionally for the whole batch, it remains visible while queued so
+full-cohort plans compete on projected value rate against partial cohorts: if
+the winning plan references any constrained decode or speculative lane with
+work in flight, the scheduler submits nothing until that frame completes; if a
+higher-value plan whose constrained lanes are all idle wins (such as an
+unconstrained cohort or a disjoint constrained cohort), it queues immediately
+into the second frame.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend under the anchor-budgeting and shared request-local allowance rules in

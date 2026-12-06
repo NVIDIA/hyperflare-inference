@@ -285,8 +285,9 @@ the copy stream behind that event. Omitted input ranges preserve device state.
 then permits frame reuse. Only ordinary decode, complete speculative generation, and non-terminal
 `PREFILL` without active age-priced streams (or checkpoint and completion
 barriers) can share the two-frame window; other operations drain it. A third
-submission receives backpressure; a grammar submission requires an empty window and blocks further submissions until its
-completion is consumed. The direct executor has no Python calls or per-step
+submission receives backpressure; a submission that requires completion feedback (the executor's `grammar` flag) requires an empty window and blocks further submissions until its
+completion is consumed. The scheduler sets that flag from the step's feedback
+dependencies; a grammar-constrained lane alone does not set it. The direct executor has no Python calls or per-step
 CUDA allocation.
 
 Tensor-parallel coordination counts preparing steps, enqueued steps, and

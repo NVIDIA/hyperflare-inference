@@ -55,7 +55,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0),
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -8244,7 +8244,6 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         work: 2048,
         duration_ns: 239 * MS,
         rate: ValueRate::new(239 * MS, 1.0, age_price),
-        feedback: true,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
@@ -8462,7 +8461,6 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         work: 128,
         duration_ns: 76 * MS,
         rate: ValueRate::new(76 * MS, 1.0, age_price),
-        feedback: true,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)

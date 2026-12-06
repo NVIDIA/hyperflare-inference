@@ -142,7 +142,6 @@ pub(super) struct Candidate {
     pub work: usize,
     pub duration_ns: u64,
     pub rate: ValueRate,
-    pub feedback: bool,
     pub host_lengths: Option<[usize; REQUEST_LANES]>,
 }
 
@@ -373,15 +372,20 @@ impl RequestScheduler {
         {
             return false;
         }
+        // A request with queued work may remain visible as a second-frame candidate while
+        // its first frame runs. Unconstrained decode and non-terminal prefill can queue a
+        // second frame immediately; a grammar-constrained decode request remains visible so
+        // full-cohort plans compete against lower-value partial work, and drains in
+        // `available_plan` if a plan referencing it wins.
         if request.pending > 0
             && !((request.phase == RequestPhase::Decode
                 || (request.phase == RequestPhase::Prefill
                     && !request.prompt_logprobs
                     && request.checkpoint_capture.is_none()
                     && request.scheduled_consumed < request.prefill_limit() as u64
-                    && request.scheduled_consumed < request.prompt_tokens as u64))
-                && request.pending < 2
-                && !request.grammar_constrained)
+                    && request.scheduled_consumed < request.prompt_tokens as u64
+                    && !request.grammar_constrained))
+                && request.pending < 2)
         {
             return false;
         }
@@ -1701,7 +1705,6 @@ impl RequestScheduler {
         output.push(Candidate {
             host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
             batch: 1, capacity, prefill_capacity: 0, prefill_slot: None, work, duration_ns, rate,
-            feedback: !kind.pipelines(),
         });
     }
 
@@ -1744,13 +1747,6 @@ impl RequestScheduler {
             .sum();
         let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
         let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
-        let feedback = !self.costs.is_fresh(cost::Key { drafts,
-            kind, batch, tokens: capacity, prefill: 0, packed,
-        })
-            || !kind.pipelines()
-            || bits(selected).any(|slot| {
-                self.slots[slot].request.as_ref().unwrap().grammar_constrained
-            });
         let (selected, rate) = self
             .continuation_candidate(
                 kind,
@@ -1772,7 +1768,6 @@ impl RequestScheduler {
             work: 0,
             duration_ns,
             rate,
-            feedback,
         });
     }
 
@@ -1962,7 +1957,6 @@ impl RequestScheduler {
                         work: 0,
                         duration_ns: decode_ns,
                         rate: ValueRate::new(decode_ns, decode_expected, age_price),
-                        feedback: true,
                     });
                 }
             }
@@ -2036,7 +2030,6 @@ impl RequestScheduler {
                     work: 0,
                     duration_ns,
                     rate,
-                    feedback: true,
                 });
             }
         }
@@ -2165,6 +2158,7 @@ impl RequestScheduler {
         // A winning feedback operation drains the queue instead of yielding to
         // lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
+            || self.plan_waits_for_grammar_feedback(&plan)
             || (self.plan_requires_feedback(&plan) && !self.submissions.is_empty()) {
             return None;
         }
@@ -2220,7 +2214,6 @@ impl RequestScheduler {
         candidate.prefill_capacity = prefill;
         candidate.work = work;
         candidate.duration_ns = duration_ns;
-        candidate.feedback = !kind.pipelines();
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
         let mut expected = self.prefill_lane_value(request, kind, work, values[slot]);
@@ -2306,7 +2299,7 @@ impl RequestScheduler {
                     speculative: !self.speculative_widths.is_empty(),
                 }),
                 lanes,
-                requires_feedback: candidate.feedback,
+                requires_feedback: false,
             },
         };
         plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
