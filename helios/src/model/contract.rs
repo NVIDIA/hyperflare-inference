@@ -61,6 +61,7 @@ contract_enum!(ValueSource {
     CopyConsumedTokens = 33, CopyGeneration = 34, CopyGrammarMask = 35,
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
+    SpeculativeGrammarMask = 44, SpeculativeGrammarCount = 45,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -541,6 +542,7 @@ impl PreparedContract {
         self.vision.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut saw_text_forward = false;
+        let mut saw_speculative_grammar = false;
         self.frontend.validate()?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -752,6 +754,40 @@ impl PreparedContract {
             }) {
                 return Err("copy proposals require a verification operation".into());
             }
+            let spec_grammar_masks: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::SpeculativeGrammarMask)
+                .collect();
+            let spec_grammar_counts: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::SpeculativeGrammarCount)
+                .collect();
+            if spec_grammar_masks.len() != spec_grammar_counts.len()
+                || spec_grammar_masks.len() > 1
+            {
+                return Err(
+                    "speculative grammar mask and count bindings must appear as a single pair"
+                        .into(),
+                );
+            }
+            if let (Some(mask_binding), Some(count_binding)) =
+                (spec_grammar_masks.first(), spec_grammar_counts.first())
+            {
+                if !matches!(descriptor.kind, GraphKind::Speculative | GraphKind::Mixed) {
+                    return Err(
+                        "speculative grammar masks require a speculative or mixed operation".into(),
+                    );
+                }
+                if mask_binding.indexing != count_binding.indexing {
+                    return Err(
+                        "speculative grammar mask and count bindings must use identical row indexing"
+                            .into(),
+                    );
+                }
+                saw_speculative_grammar = true;
+            }
             if let Some(cursor) = &graph.draft_cursor {
                 cursor.state.validate(manifest)?;
                 if !graph.state.iter().any(|access| {
@@ -820,6 +856,23 @@ impl PreparedContract {
             return Err(
                 "declared core parameters require at least one selected text forward graph".into(),
             );
+        }
+        if saw_speculative_grammar {
+            for operation in [GraphOperation::Init, GraphOperation::Restore] {
+                let mut graphs = self.graphs.iter().filter(|g| g.kind == operation).peekable();
+                if graphs.peek().is_none()
+                    || graphs.any(|g| {
+                        !g.inputs
+                            .iter()
+                            .any(|b| b.source == ValueSource::GrammarEnabled)
+                    })
+                {
+                    return Err(
+                        "speculative grammar masks require GrammarEnabled bindings on Init and Restore graphs"
+                            .into(),
+                    );
+                }
+            }
         }
         Ok(())
     }

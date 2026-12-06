@@ -409,14 +409,32 @@ readiness outputs use the same
 frame index. A frame remains owned until its transfer and host consumption
 finish. Ordinary decode uses the same two-frame completion contract.
 
-MTP proposals are generated
-on the device; grammar-constrained MTP requests use width one while device
-grammar masks are active because the
-runtime does not provide valid masks for those device-generated conditional
-prefixes. One grammar mask reused across draft positions is invalid.
-Device-constrained rounds require a step-level feedback barrier
-across the executor window until the native grammar state and uploaded masks
-are ready.
+MTP proposals are generated on the device; one grammar mask reused across
+draft positions is invalid. Cores exported without per-position speculative
+grammar mask bindings keep width one while device grammar masks are active.
+When all `SPECULATIVE` and `MIXED` graphs bind the optional paired inputs
+`SPECULATIVE_GRAMMAR_MASK` (`ValueSource` 44) and `SPECULATIVE_GRAMMAR_COUNT`
+(`ValueSource` 45), the runtime uses `RequestGrammar::speculative_masks` to
+compute non-destructive per-position masks and sets each constrained request's
+dynamic `grammar_speculative_width`:
+- When the core also declares the optional `completion_draft_tokens` readback
+  and reports next-round draft tokens `d` for a slot, lookahead follows legal
+  non-EOS drafts up to `count` (`1 <= count <= width`) and stops before any
+  forbidden or EOS draft `d_{count - 1}` while keeping `grammar_speculative_width`
+  (`lane.tokens`) unconditional at `min(len(d) + 1, max_width)`. Keeping the
+  verification width unconditional avoids draft-conditioned selection bias:
+  a forbidden draft at `count - 1` has zero masked target probability and is
+  rejected with probability one (resampling from the exact residual), while an
+  EOS draft either terminates on acceptance or resamples on rejection, so
+  positions `>= count` are never sampled.
+- Without draft readback (or when no draft tokens are reported for a slot),
+  lookahead advances only along uniquely forced non-EOS grammar tokens and sets
+  `grammar_speculative_width = count` (deterministic from grammar state alone,
+  independent of any draft realization), which preserves exact target
+  distributions for any draft model.
+
+Device-constrained rounds keep a step-level feedback barrier across the
+executor window until the native grammar state and uploaded masks are ready.
 
 While a grammar-constrained request is inside an open reasoning region declared
 by its output envelope (including reasoning opened after a constrained recipient

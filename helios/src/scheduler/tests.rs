@@ -4331,3 +4331,65 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
     assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
     assert!(s.finish(h).unwrap().is_some());
 }
+
+#[test]
+fn grammar_speculative_width_controls_proposal_and_guards_epochs_and_transitions() {
+    let mut s = scheduler(2, 64, 16);
+    s.enable_speculation(&[1, 4]).unwrap();
+    s.fixed_speculative_width(Some(4)).unwrap();
+
+    let mut req = spec(64, 16);
+    req.grammar_constrained = true;
+    let h = s.admit(req).unwrap();
+    assert_eq!(s.request(h).unwrap().grammar_speculative_width, 1);
+
+    // Width 0 rejected; valid width accepted in Inbound when pending == 0.
+    assert!(s.set_grammar_speculative_width(h, 0).is_err());
+    s.set_grammar_speculative_width(h, 4).unwrap();
+    assert_eq!(s.request(h).unwrap().grammar_speculative_width, 4);
+
+    // Init -> Prefill -> Snapshot -> Decode.
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    // Pending GPU work rejects width changes atomically.
+    assert!(s.set_grammar_speculative_width(h, 2).is_err());
+    assert_eq!(s.request(h).unwrap().grammar_speculative_width, 4);
+    s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(2)).unwrap();
+    s.complete(Fence(2), &records(h, 2, 64, 1, 7, 1), Default::default())
+        .unwrap();
+
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &records(h, 3, 64, 1, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+
+    // Plans multi-token speculative verification (width 4) while keeping requires_feedback = true.
+    let plan4 = s.plan().unwrap();
+    assert_eq!(plan4.kind, GraphKind::Speculative);
+    assert_eq!(plan4.lanes[0].tokens, 4);
+    assert!(plan4.requires_feedback);
+
+    // Changing grammar_speculative_width bumps epoch and invalidates stale plan.
+    s.set_grammar_speculative_width(h, 2).unwrap();
+    assert!(s.commit(&plan4, Fence(4)).is_err());
+
+    let plan2 = s.plan().unwrap();
+    assert_eq!(plan2.kind, GraphKind::Speculative);
+    assert_eq!(plan2.lanes[0].tokens, 2);
+    assert!(plan2.requires_feedback);
+
+    // Disabling grammar constraint resets grammar_speculative_width back to 1 and rejects stale plan.
+    s.set_grammar_constrained(h, false).unwrap();
+    assert_eq!(s.request(h).unwrap().grammar_speculative_width, 1);
+    assert!(s.commit(&plan2, Fence(4)).is_err());
+    // Unconstrained request rejects set_grammar_speculative_width.
+    assert!(s.set_grammar_speculative_width(h, 3).is_err());
+}

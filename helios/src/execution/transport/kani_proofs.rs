@@ -161,3 +161,109 @@ fn completion_copy_mask_boundary_matches_signed_mask_domain() {
         "64 offered drafts with all provenance bits set"
     );
 }
+
+const DRAFT_BOUND: usize = 4;
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn draft_tokens_validation_is_safe_and_sound() {
+    let row_len = usize::from(kani::any::<u8>());
+    kani::assume(row_len <= DRAFT_BOUND);
+    let vec_len = usize::from(kani::any::<u8>());
+    kani::assume(vec_len <= DRAFT_BOUND + 1);
+    let raw_row: [i64; DRAFT_BOUND] = kani::any();
+    let mut row = Vec::from(raw_row);
+    row.truncate(row_len);
+
+    let has_vector: bool = kani::any();
+    let vector = if has_vector {
+        let mut tokens = Vec::from([-1_i64; DRAFT_BOUND + 1]);
+        tokens.truncate(vec_len);
+        Some(TokenVector {
+            tokens,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    let record = CompletionRecord {
+        status: kani::any(),
+        vector,
+        ..Default::default()
+    };
+
+    let mismatched_slots: bool = kani::any();
+    let rows_one = [row];
+    let rows_two = [Vec::new(), Vec::new()];
+    let rows: &[Vec<i64>] = if mismatched_slots { &rows_two } else { &rows_one };
+    let records = [record];
+
+    let accepted = validate_draft_tokens(rows, &records).is_ok();
+    let active_decode_rec = records[0].status == 1 && records[0].vector.is_some();
+    kani::cover!(accepted && active_decode_rec, "active decode row accepted");
+    kani::cover!(!accepted && mismatched_slots, "mismatched slot count rejected");
+    kani::cover!(!accepted && !mismatched_slots, "malformed draft row rejected");
+    if accepted {
+        assert!(!mismatched_slots);
+        assert_eq!(rows.len(), records.len());
+        let rec = &records[0];
+        let row = &rows[0];
+        if let Some(vector) = &rec.vector {
+            assert_eq!(row.len() + 1, vector.tokens.len());
+        }
+        let active_decode = rec.status == 1 && rec.vector.is_some();
+        let i = usize::from(kani::any::<u8>());
+        let j = usize::from(kani::any::<u8>());
+        if i < row.len() {
+            if !active_decode {
+                assert_eq!(row[i], -1);
+            } else {
+                assert!(row[i] == -1 || (0..=u32::MAX as i64).contains(&row[i]));
+                if j > i && j < row.len() && row[i] == -1 {
+                    assert_eq!(row[j], -1);
+                }
+            }
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn well_formed_draft_tokens_are_accepted() {
+    let width = usize::from(kani::any::<u8>());
+    let prefix = usize::from(kani::any::<u8>());
+    kani::assume((1..=DRAFT_BOUND).contains(&width));
+    kani::assume(prefix <= width);
+    let raw_tokens: [u32; DRAFT_BOUND] = kani::any();
+    let mut storage = [-1_i64; DRAFT_BOUND];
+    for idx in 0..DRAFT_BOUND {
+        if idx < prefix {
+            storage[idx] = i64::from(raw_tokens[idx]);
+        }
+    }
+    let mut row = Vec::from(storage);
+    row.truncate(width);
+    let mut inactive_row = Vec::from([-1_i64; DRAFT_BOUND]);
+    inactive_row.truncate(width);
+    let mut vec_tokens = Vec::from([-1_i64; DRAFT_BOUND + 1]);
+    vec_tokens.truncate(width + 1);
+    let active_record = CompletionRecord {
+        status: 1,
+        vector: Some(TokenVector {
+            tokens: vec_tokens,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let inactive_record = CompletionRecord {
+        status: 0,
+        vector: None,
+        ..Default::default()
+    };
+    let rows = [row, inactive_row];
+    let records = [active_record, inactive_record];
+    assert!(validate_draft_tokens(&rows, &records).is_ok());
+    kani::cover!(width == 4 && prefix == 4, "full four-draft active decode row");
+    kani::cover!(width == 4 && prefix == 2, "partial two-draft active decode row");
+    kani::cover!(width == 4 && prefix == 0, "empty all-sentinel active decode row");
+}

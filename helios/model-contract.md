@@ -133,6 +133,37 @@ outside the finite FP32 range (non-finite numbers, magnitude above `f32::MAX`,
 or nonzero values underflowing to FP32 zero). The six-column
 `SAMPLING_PARAMETERS` layout remains unchanged.
 
+`SPECULATIVE` and `MIXED` graphs may optionally bind the paired inputs
+`SPECULATIVE_GRAMMAR_MASK` (`ValueSource` 44, `speculative_grammar_mask`,
+`Int32`, `REQUEST_ROW` or `ACTIVE_ROW`, zero value offset, row width
+`positions * ceil(vocabulary / 32)` with `positions >= token_capacity`) and
+`SPECULATIVE_GRAMMAR_COUNT` (`ValueSource` 45, `speculative_grammar_count`,
+`Int32` or `Int64`, identical row indexing to `SPECULATIVE_GRAMMAR_MASK`,
+zero value offset, width one). The pair must appear at most once per graph, is
+forbidden on non-speculative operations, and requires every `INIT` and
+`RESTORE` graph in the contract to bind `GRAMMAR_ENABLED` so device grammar
+state is always initialized before unconstrained lanes skip mask uploads.
+Packing writes zero count (with no mask upload) for unconstrained requests,
+`positions` with an all-ones mask for `UnmaskedEnabled`, `1` with row 0 for
+single-mask requests, and `min(count, positions)` rows for forced-prefix
+per-position speculative masks (or `min(count, lane.tokens, positions)` in
+draft-lookahead mode). For non-prefill lanes in single-mask (`Masked`) or
+unconditional forced-prefix mode (`unconditional_width == false`), packing
+rejects `lane.tokens > count`. In draft-lookahead mode
+(`unconditional_width == true`), packing rejects `count == 0` or
+`lane.tokens > positions` and clamps both the packed count and uploaded mask
+rows to `min(count, lane.tokens, positions)`, guaranteeing
+`1 <= packed_count <= lane.tokens <= positions` so `lane.tokens`
+(`SPECULATIVE_PREFIX_LIMIT`) stays unconditional even when lookahead stops
+early at a forbidden draft, an EOS draft, or grammar completion (preventing
+draft-conditioned selection bias). Mixed-graph prefill rows sample under
+`GRAMMAR_MASK` only. When `GrammarEnabled` is nonzero on a core declaring this
+pair, the device graph MUST apply mask row `k` at verification position `k`
+(`0 <= k < count`) and MUST treat positions `k >= count` (or
+`count > positions`) as invalid so they cannot be sampled or committed (mask
+rows at indices `>= count` are undefined and MUST NOT be read); when
+`GrammarEnabled` is zero, the device ignores both inputs.
+
 The execution transport owns frame index and submission sequence.
 
 Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, `MIXED`)
