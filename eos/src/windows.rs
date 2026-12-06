@@ -185,6 +185,14 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Advise Linux `MADV_HUGEPAGE` when THP policy is non-blocking; no-op on Windows.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
+/// page-aligned mapping accessible to the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(_address: usize, _bytes: usize, _shared: bool) {}
+
 /// # Safety
 ///
 /// `address` and `bytes` must describe a mapping made by `map_host` that nothing else

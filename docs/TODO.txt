@@ -2,14 +2,14 @@
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
     `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
-    for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
-    unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
+    for `eos::map_host` (#616).
 
-[ ] Qualify a second distinct published CheckpointOverlay checkpoint and recipe
-    (in addition to brandonmusic/glm-5.3-flash-exl3-tr3-2.375bpw-flare, which is
-    qualified across its gb202 TP4 and gb202-tp2 TP2 package revisions) end to
-    end through resolution, export, and `flare run` serving; remove when two
-    distinct overlay checkpoints are qualified across recipes.
+[ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
+    glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
+    brandonmusic/glm-5.3-flash-tr3-fp8 and
+    brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
+    resolution, export, and `flare run` serving; remove when two distinct
+    recipes have qualified overlay checkpoints.
 
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
@@ -48,6 +48,12 @@
 [ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
     timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
     Preserve compiler failure and dead-peer detection while waiting for work.
+    
+[ ] Report rebuild_weights for payload cores in flare inspect --json.
+    Payload inspection reports the selected deployment's rebuild manifest but
+    leaves each rank's rebuild_weights unset, so the JSON reports null. Remove
+    when payload and logical-resource cores report the same per-rank counts
+    for one rebuild manifest.
 
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
