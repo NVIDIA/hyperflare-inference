@@ -35,7 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cache;
-use super::grant::{Core, Grant, Member, Signed, Source};
+use super::grant::{Core, GRANT_EXPIRED, Grant, Member, Signed, Source};
 #[cfg(test)]
 use super::identity::Key;
 use super::plan;
@@ -1254,6 +1254,21 @@ impl Controller {
         executable: Option<&[u8]>,
         options: &LaunchOptions,
     ) -> Result<Launch, Failure> {
+        self.launch_with_grant_window(cluster, nodes, core, executable, options, &|| {
+            let issued = now();
+            (issued, issued.saturating_add(GRANT_SECONDS))
+        })
+    }
+
+    fn launch_with_grant_window(
+        &self,
+        cluster: &str,
+        nodes: &[Node],
+        core: &ResolvedCore,
+        executable: Option<&[u8]>,
+        options: &LaunchOptions,
+        grant_window: &(dyn Fn() -> (u64, u64) + Sync),
+    ) -> Result<Launch, Failure> {
         let world = core.ranks.len();
         if nodes.len() != world {
             return Err(format!(
@@ -1339,7 +1354,7 @@ impl Controller {
             String::new()
         };
 
-        let issued = now();
+        let (issued, expires) = grant_window();
         let transfer_fabric = if world > 1
             && (options.stage_only
                 || matches!(&core.holder,
@@ -1401,9 +1416,8 @@ impl Controller {
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
             issued,
-            expires: issued + GRANT_SECONDS,
+            expires,
         };
-        let transfer_grant = Signed::sign(&self.key, &grant)?;
         eprintln!(
             "group {}: {world} ranks, rendezvous {}",
             grant.group, grant.rendezvous
@@ -1471,7 +1485,10 @@ impl Controller {
 
         // Controller-uploaded files on rank zero still need agent-side verification and
         // publication into the managed model cache before peers fetch or ranks launch.
+        // Sign a fresh grant after controller uploads finish so slow cold-cache PUTs do not
+        // consume the transfer grant window (#758).
         let expected_envelope = grant.core.expected_envelope();
+        let binary_ref = binary.as_ref().map(|(name, bytes)| (name.as_str(), *bytes));
         if matches!(&core.holder, Holder::Controller { .. }) {
             let files: Vec<RankFile> = core
                 .files
@@ -1482,17 +1499,20 @@ impl Controller {
                     ranges: vec![(0, f.size)],
                 })
                 .collect();
-            transfer(
+            self.transfer_with_fresh_grant(
                 &mut sessions[0],
                 &nodes[0],
                 &statuses[0],
-                &transfer_grant,
+                &grant,
+                grant_window,
                 &core.publisher,
                 &nodes[0],
                 &complete,
                 &files,
                 1,
                 expected_envelope,
+                binary_ref,
+                options.stage_only,
             )
             .map_err(|e| at(&nodes[0].name, e))?;
         }
@@ -1517,18 +1537,22 @@ impl Controller {
                     ranges: vec![(0, f.size)],
                 })
                 .collect::<Vec<_>>();
-            transfer(
+            self.transfer_with_fresh_grant(
                 &mut sessions[0],
                 &nodes[0],
                 &statuses[0],
-                &transfer_grant,
+                &grant,
+                grant_window,
                 &core.publisher,
                 &source,
                 &complete,
                 &files,
                 1,
                 expected_envelope,
-            )?;
+                binary_ref,
+                options.stage_only,
+            )
+            .map_err(|e| at(&nodes[0].name, e))?;
             source = nodes[0].clone();
         }
         all(parallel_mut(&mut sessions, |rank, session| {
@@ -1549,17 +1573,20 @@ impl Controller {
             } else {
                 (grant.cache_directory(rank), core.ranks[rank].clone())
             };
-            transfer(
+            self.transfer_with_fresh_grant(
                 session,
                 &nodes[rank],
                 &statuses[rank],
-                &transfer_grant,
+                &grant,
+                grant_window,
                 &core.publisher,
                 &source,
                 &directory,
                 &files,
                 streams,
                 expected_envelope,
+                binary_ref,
+                options.stage_only,
             )
             .map_err(|e| at(&nodes[rank].name, e))
         }))?;
@@ -1574,8 +1601,9 @@ impl Controller {
             .serving
             .extend(["--transfer-streams".into(), streams.to_string()]);
         // Transfers can outlast a grant's launch window, so RUN carries a grant issued now.
-        grant.issued = now();
-        grant.expires = grant.issued + GRANT_SECONDS;
+        let (run_issued, run_expires) = grant_window();
+        grant.issued = run_issued;
+        grant.expires = run_expires;
         let signed = Signed::sign(&self.key, &grant)?;
         let publisher = serde_json::to_value(&core.publisher)?;
         for rank in 0..world {
@@ -1602,6 +1630,107 @@ impl Controller {
             grant,
             ranks: nodes.iter().cloned().zip(sessions).collect(),
         })
+    }
+
+    fn sign_grant_window(
+        &self,
+        template: &Grant,
+        issued: u64,
+        expires: u64,
+    ) -> Result<Signed, Failure> {
+        let mut grant = template.clone();
+        grant.issued = issued;
+        grant.expires = expires;
+        Signed::sign(&self.key, &grant)
+    }
+
+    /// Run one node's `TRANSFER` with a freshly signed grant.
+    ///
+    /// For peer transfers (`source != node`), if `TRANSFER` fails with [`GRANT_EXPIRED`]
+    /// (propagated verbatim by `agent::transfer` and `core_cache::store_parallel`), reconnect,
+    /// re-pin any uploaded executable override and staged files, and resume with a freshly
+    /// signed grant only while the observed held-file count strictly increases (`held > prev_held`,
+    /// bounded by `files.len()`). Starting `prev_held` at 0 avoids pre-transfer `HAVE` RPCs on
+    /// the common path; with pre-existing stale staging under persistent clock skew, at most one
+    /// extra attempt confirms no new progress before aborting.
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_with_fresh_grant(
+        &self,
+        session: &mut Session,
+        node: &Node,
+        status: &NodeStatus,
+        grant_template: &Grant,
+        grant_window: &(dyn Fn() -> (u64, u64) + Sync),
+        publisher: &Publisher,
+        source: &Node,
+        directory: &str,
+        files: &[RankFile],
+        streams: u8,
+        expected_envelope: Option<[u8; 32]>,
+        binary: Option<(&str, &[u8])>,
+        stage_only: bool,
+    ) -> Result<(), Failure> {
+        let peer_transfer = source.public_key != node.public_key;
+        let mut prev_held = 0usize;
+        let mut check_preconditions = true;
+        loop {
+            let (issued, expires) = grant_window();
+            let signed = self.sign_grant_window(grant_template, issued, expires)?;
+            match transfer(
+                session,
+                node,
+                status,
+                &signed,
+                publisher,
+                source,
+                directory,
+                files,
+                streams,
+                expected_envelope,
+                check_preconditions,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) if peer_transfer && error.to_string() == GRANT_EXPIRED => {
+                    let (reconnected, _) = self.node_session(node)?;
+                    *session = reconnected;
+                    if let Some((bin_name, bin_bytes)) = binary
+                        && !stage_only
+                        && !have(session, "binary", bin_name, bin_bytes.len() as u64, None)?
+                    {
+                        put(
+                            session,
+                            "binary",
+                            bin_name,
+                            bin_bytes.len() as u64,
+                            &mut &bin_bytes[..],
+                        )?;
+                    }
+                    let mut held = 0usize;
+                    for file in files {
+                        if have(
+                            session,
+                            "core",
+                            &format!("{directory}/{}", file.name),
+                            file.size,
+                            None,
+                        )? {
+                            held += 1;
+                        }
+                    }
+                    if held <= prev_held {
+                        return Err(error);
+                    }
+                    eprintln!(
+                        "{}: transfer grant expired after staging {held}/{} files; refreshing grant and resuming",
+                        node.name,
+                        files.len()
+                    );
+                    prev_held = held;
+                    check_preconditions = false;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Print a launched group's output until every rank exits. The first Ctrl-C stops rank zero,
@@ -2048,8 +2177,9 @@ fn transfer(
     files: &[RankFile],
     streams: u8,
     expected_envelope: Option<[u8; 32]>,
+    check_preconditions: bool,
 ) -> Result<(), Failure> {
-    if source.public_key != node.public_key {
+    if check_preconditions && source.public_key != node.public_key {
         let mut needed = 0;
         for file in files {
             if !have(
@@ -3944,5 +4074,723 @@ mod tests {
                 format!("--memory-limit={}", MemoryLimit::Reserve(4 << 30)),
             ]
         );
+    }
+
+    #[test]
+    fn controller_put_outlasting_initial_grant_resigns_before_verification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let zero = harness(41);
+        let record = {
+            let mut session = pair_accept_first(&zero);
+            session.request(frame::STATUS, &json!({})).unwrap();
+            crate::orbit::agent::tests::record(&zero.controller)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let node_zero = Node {
+            name: "zero".into(),
+            fingerprint: zero.agent.key.public().fingerprint(),
+            public_key: zero.agent.key.public().to_hex(),
+            address: zero.address.clone(),
+        };
+        let mut orbit = Orbit {
+            controllers: Some(record),
+            node: vec![node_zero.clone()],
+            cluster: Default::default(),
+            group: Vec::new(),
+        };
+        orbit.cluster.insert(
+            "single".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["zero".into()],
+            },
+        );
+        let controller = Controller::new(
+            Key::from_seed(&[41; 32]).unwrap(),
+            orbit,
+            temp.path().join("orbit.toml"),
+        );
+
+        let primary = temp.path().join("model.safetensors");
+        let shard = temp.path().join("shard-0.safetensors");
+        let primary_bytes = vec![0x5Au8; 4096];
+        let shard_bytes = vec![0xA5u8; 8192];
+        fs::write(&primary, &primary_bytes).unwrap();
+        fs::write(&shard, &shard_bytes).unwrap();
+        let core = ResolvedCore {
+            export: "export-758".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: None,
+            files: vec![
+                CoreEntry {
+                    name: "model.safetensors".into(),
+                    size: primary_bytes.len() as u64,
+                },
+                CoreEntry {
+                    name: "shard-0.safetensors".into(),
+                    size: shard_bytes.len() as u64,
+                },
+            ],
+            ranks: vec![vec![
+                RankFile {
+                    name: "model.safetensors".into(),
+                    size: primary_bytes.len() as u64,
+                    ranges: vec![(0, primary_bytes.len() as u64)],
+                },
+                RankFile {
+                    name: "shard-0.safetensors".into(),
+                    size: shard_bytes.len() as u64,
+                    ranges: vec![(0, shard_bytes.len() as u64)],
+                },
+            ]],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test-publisher".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller {
+                primary: primary.clone(),
+            },
+            needs: CoreNeeds {
+                revision: "gb10".into(),
+                multi_host: false,
+                rank_bytes: vec![1 << 30],
+                reserve_bytes: 0,
+            },
+        };
+
+        // Call 0 (initial launch grant before PUT) returns an already-expired window
+        // simulating a >600 s cold-cache upload; calls 1 (post-PUT verification) and
+        // 2 (RUN) issue fresh windows.
+        let calls = AtomicUsize::new(0);
+        let launch = controller
+            .launch_with_grant_window(
+                "single",
+                std::slice::from_ref(&node_zero),
+                &core,
+                None,
+                &LaunchOptions {
+                    name: "single-758".into(),
+                    placements: vec![vec![]],
+                    ..Default::default()
+                },
+                &|| {
+                    let current = now();
+                    match calls.fetch_add(1, Ordering::AcqRel) {
+                        0 => (
+                            current.saturating_sub(GRANT_SECONDS + 105),
+                            current.saturating_sub(105),
+                        ),
+                        _ => (current, current + GRANT_SECONDS),
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 3);
+        assert!(launch.grant.expires >= now());
+        let events = follow(
+            launch
+                .ranks
+                .into_iter()
+                .map(|(node, session)| (0, node.name, session))
+                .collect(),
+        );
+        assert_eq!(
+            events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .result
+                .unwrap(),
+            0
+        );
+    }
+
+    struct FetchSourceGuard {
+        address: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        accept_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for FetchSourceGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(&self.address);
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Spawn a local Orbit-protocol source listener serving `files` over `frame::FETCH`,
+    /// invoking `on_fetch(name, &grant)` to inject deterministic grant expiry or I/O errors.
+    /// Uses blocking accept with a RAII drop guard that wakes and joins all threads cleanly.
+    fn spawn_fetch_source(
+        source_seed: [u8; 32],
+        controller_pub: super::super::identity::PublicKey,
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        on_fetch: impl Fn(&str, &Grant) -> Result<(), String> + Send + Sync + 'static,
+    ) -> (Node, FetchSourceGuard) {
+        use super::super::PROTOCOL_VERSION;
+        use super::super::agent::{Hello, exchange_hello};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let source_key = Key::from_seed(&source_seed).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let node = Node {
+            name: "source".into(),
+            fingerprint: source_key.public().fingerprint(),
+            public_key: source_key.public().to_hex(),
+            address: address.clone(),
+        };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let on_fetch = std::sync::Arc::new(on_fetch);
+        let accept_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                if stop_thread.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
+                let key = Key::from_seed(&source_seed).unwrap();
+                let files = files.clone();
+                let on_fetch = std::sync::Arc::clone(&on_fetch);
+                workers.push(thread::spawn(move || {
+                    let Ok(mut session) = Session::accept(stream, &key) else {
+                        return;
+                    };
+                    let hello = Hello {
+                        version: PROTOCOL_VERSION,
+                        kind: "node".into(),
+                        name: "source".into(),
+                        public_key: key.public().to_hex(),
+                        controllers_revision: 1,
+                        free_bytes: 1 << 40,
+                        executable: None,
+                        download_progress: true,
+                    };
+                    if exchange_hello(&mut session, &hello).is_err() {
+                        return;
+                    }
+                    let Ok((tag, length)) = session.read_header() else {
+                        return;
+                    };
+                    if tag != frame::FETCH {
+                        let _ = session.error("unexpected frame");
+                        return;
+                    }
+                    let Ok(body) = session.read_body(length, FRAME_LIMIT) else {
+                        return;
+                    };
+                    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+                        let _ = session.error("invalid fetch json");
+                        return;
+                    };
+                    let Ok(signed) = serde_json::from_value::<Signed>(request["grant"].clone())
+                    else {
+                        let _ = session.error("missing grant");
+                        return;
+                    };
+                    let Ok(grant) = signed.verify::<Grant>(|k| k == &controller_pub) else {
+                        let _ = session.error("invalid grant signature");
+                        return;
+                    };
+                    let name = request["name"].as_str().unwrap_or("");
+                    if let Err(msg) = on_fetch(name, &grant) {
+                        let _ = session.error(&msg);
+                        return;
+                    }
+                    let Some(data) = files.get(name) else {
+                        let _ = session.error("missing file");
+                        return;
+                    };
+                    let _ = session.ok(data);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        (
+            node,
+            FetchSourceGuard {
+                address,
+                stop,
+                accept_thread: Some(accept_thread),
+            },
+        )
+    }
+
+    #[test]
+    fn peer_transfer_refreshes_expired_grant_after_staging_progress() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let peer = harness(42);
+        let record = {
+            let mut session = pair_accept_first(&peer);
+            session.request(frame::STATUS, &json!({})).unwrap();
+            crate::orbit::agent::tests::record(&peer.controller)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let peer_node = Node {
+            name: "peer".into(),
+            fingerprint: peer.agent.key.public().fingerprint(),
+            public_key: peer.agent.key.public().to_hex(),
+            address: peer.address.clone(),
+        };
+        let source_seed = [43u8; 32];
+        let primary_bytes = vec![0x11u8; 2048];
+        let part_bytes = vec![0x22u8; 4096];
+        let mut source_files = std::collections::BTreeMap::new();
+        source_files.insert("model.safetensors".to_owned(), primary_bytes.clone());
+        source_files.insert("part-1.safetensors".to_owned(), part_bytes.clone());
+
+        let base_now = now();
+        let first_expires = base_now + GRANT_SECONDS - 60;
+        let second_expires = base_now + GRANT_SECONDS;
+        let fetch_log: std::sync::Arc<Mutex<Vec<(String, u64)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let fetch_log_src = std::sync::Arc::clone(&fetch_log);
+        let (source_node, stop_source) = spawn_fetch_source(
+            source_seed,
+            peer.controller.public(),
+            source_files,
+            move |name, grant| {
+                fetch_log_src
+                    .lock()
+                    .unwrap()
+                    .push((name.to_owned(), grant.expires));
+                if name == "part-1.safetensors" && grant.expires == first_expires {
+                    return Err(GRANT_EXPIRED.to_owned());
+                }
+                Ok(())
+            },
+        );
+
+        let orbit = Orbit {
+            controllers: Some(record),
+            node: vec![source_node.clone(), peer_node.clone()],
+            cluster: Default::default(),
+            group: Vec::new(),
+        };
+        let controller = Controller::new(
+            Key::from_seed(&[42; 32]).unwrap(),
+            orbit,
+            temp.path().join("orbit.toml"),
+        );
+
+        let (mut session, _) = controller.node_session(&peer_node).unwrap();
+        let status = status_on(&mut session, None).unwrap();
+        let binary_bytes = b"#!/bin/sh\nexit 0\n";
+        let binary_name = cache::binary_name(binary_bytes);
+        put(
+            &mut session,
+            "binary",
+            &binary_name,
+            binary_bytes.len() as u64,
+            &mut &binary_bytes[..],
+        )
+        .unwrap();
+
+        let grant_template = Grant {
+            group: "peer-refresh-group".into(),
+            name: "peer-refresh".into(),
+            core: Core {
+                export: "export-peer-refresh".into(),
+                length: primary_bytes.len() as u64,
+                files: vec!["model.safetensors".into(), "part-1.safetensors".into()],
+                source: Some(Source {
+                    public_key: source_node.public_key.clone(),
+                    path: "/unused/model.safetensors".into(),
+                }),
+                envelope_digest: [0u8; 32],
+                tensor_parallel: None,
+            },
+            members: vec![
+                Member {
+                    rank: 0,
+                    name: source_node.name.clone(),
+                    public_key: source_node.public_key.clone(),
+                    address: source_node.address.clone(),
+                    gpus: vec![],
+                },
+                Member {
+                    rank: 1,
+                    name: peer_node.name.clone(),
+                    public_key: peer_node.public_key.clone(),
+                    address: peer_node.address.clone(),
+                    gpus: vec![],
+                },
+            ],
+            rendezvous: "127.0.0.1:29800".into(),
+            serving: vec![],
+            rank_zero: vec![],
+            roce_ring: false,
+            transfer_fabric: None,
+            single_host: false,
+            roce_chain: false,
+            issued: base_now,
+            expires: first_expires,
+        };
+        let files = vec![
+            RankFile {
+                name: "model.safetensors".into(),
+                size: primary_bytes.len() as u64,
+                ranges: vec![(0, primary_bytes.len() as u64)],
+            },
+            RankFile {
+                name: "part-1.safetensors".into(),
+                size: part_bytes.len() as u64,
+                ranges: vec![(0, part_bytes.len() as u64)],
+            },
+        ];
+        let publisher = Publisher {
+            name: "Test".into(),
+            namespace: "test-publisher".into(),
+            public_key: [1; 32],
+            development: false,
+        };
+        let window_calls = AtomicUsize::new(0);
+        controller
+            .transfer_with_fresh_grant(
+                &mut session,
+                &peer_node,
+                &status,
+                &grant_template,
+                &|| match window_calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => (base_now.saturating_sub(60), first_expires),
+                    _ => (base_now, second_expires),
+                },
+                &publisher,
+                &source_node,
+                &grant_template.cache_directory(1),
+                &files,
+                1,
+                None,
+                Some((&binary_name, binary_bytes)),
+                false,
+            )
+            .unwrap();
+        drop(stop_source);
+
+        assert_eq!(window_calls.load(Ordering::Acquire), 2);
+        let log = fetch_log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                ("model.safetensors".to_owned(), first_expires),
+                ("part-1.safetensors".to_owned(), first_expires),
+                ("part-1.safetensors".to_owned(), second_expires),
+            ],
+            "model.safetensors must not be re-fetched after staging, and part-1 must resume with refreshed grant"
+        );
+        // Reconnected session stays live and still holds the binary override.
+        assert!(
+            have(
+                &mut session,
+                "binary",
+                &binary_name,
+                binary_bytes.len() as u64,
+                None
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn peer_transfer_does_not_loop_when_grant_expires_without_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let peer = harness(44);
+        let record = {
+            let mut session = pair_accept_first(&peer);
+            session.request(frame::STATUS, &json!({})).unwrap();
+            crate::orbit::agent::tests::record(&peer.controller)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let peer_node = Node {
+            name: "peer".into(),
+            fingerprint: peer.agent.key.public().fingerprint(),
+            public_key: peer.agent.key.public().to_hex(),
+            address: peer.address.clone(),
+        };
+        let source_key = Key::from_seed(&[45; 32]).unwrap();
+        let source_node = Node {
+            name: "source".into(),
+            fingerprint: source_key.public().fingerprint(),
+            public_key: source_key.public().to_hex(),
+            address: "127.0.0.1:1".into(),
+        };
+        let orbit = Orbit {
+            controllers: Some(record),
+            node: vec![source_node.clone(), peer_node.clone()],
+            cluster: Default::default(),
+            group: Vec::new(),
+        };
+        let controller = Controller::new(
+            Key::from_seed(&[44; 32]).unwrap(),
+            orbit,
+            temp.path().join("orbit.toml"),
+        );
+
+        let files = vec![
+            RankFile {
+                name: "model.safetensors".into(),
+                size: 1024,
+                ranges: vec![(0, 1024)],
+            },
+            RankFile {
+                name: "part-1.safetensors".into(),
+                size: 2048,
+                ranges: vec![(0, 2048)],
+            },
+        ];
+        let grant_template = Grant {
+            group: "clock-skew-group".into(),
+            name: "clock-skew".into(),
+            core: Core {
+                export: "export-skew".into(),
+                length: 1024,
+                files: vec!["model.safetensors".into(), "part-1.safetensors".into()],
+                source: Some(Source {
+                    public_key: source_node.public_key.clone(),
+                    path: "/unused/model.safetensors".into(),
+                }),
+                envelope_digest: [0u8; 32],
+                tensor_parallel: None,
+            },
+            members: vec![
+                Member {
+                    rank: 0,
+                    name: source_node.name.clone(),
+                    public_key: source_node.public_key.clone(),
+                    address: source_node.address.clone(),
+                    gpus: vec![],
+                },
+                Member {
+                    rank: 1,
+                    name: peer_node.name.clone(),
+                    public_key: peer_node.public_key.clone(),
+                    address: peer_node.address.clone(),
+                    gpus: vec![],
+                },
+            ],
+            rendezvous: "127.0.0.1:29800".into(),
+            serving: vec![],
+            rank_zero: vec![],
+            roce_ring: false,
+            transfer_fabric: None,
+            single_host: false,
+            roce_chain: false,
+            issued: 0,
+            expires: 0,
+        };
+        let publisher = Publisher {
+            name: "Test".into(),
+            namespace: "test-publisher".into(),
+            public_key: [1; 32],
+            development: false,
+        };
+        let directory = grant_template.cache_directory(1);
+
+        // Case A: 0 staged files + persistent clock skew -> fails after 1 attempt (0 retries).
+        let (mut session, _) = controller.node_session(&peer_node).unwrap();
+        let status = status_on(&mut session, None).unwrap();
+        let calls = AtomicUsize::new(0);
+        let err = controller
+            .transfer_with_fresh_grant(
+                &mut session,
+                &peer_node,
+                &status,
+                &grant_template,
+                &|| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let t = now();
+                    (t.saturating_sub(120), t.saturating_sub(1))
+                },
+                &publisher,
+                &source_node,
+                &directory,
+                &files,
+                1,
+                None,
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), GRANT_EXPIRED);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Case B: pre-existing stale staged file + persistent clock skew -> bounded at 2 attempts.
+        let (mut put_session, _) = controller.node_session(&peer_node).unwrap();
+        let stale = vec![0x33u8; 1024];
+        put(
+            &mut put_session,
+            "core",
+            &format!("{directory}/model.safetensors"),
+            stale.len() as u64,
+            &mut &stale[..],
+        )
+        .unwrap();
+        drop(put_session);
+
+        let (mut session, _) = controller.node_session(&peer_node).unwrap();
+        let calls = AtomicUsize::new(0);
+        let err = controller
+            .transfer_with_fresh_grant(
+                &mut session,
+                &peer_node,
+                &status,
+                &grant_template,
+                &|| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let t = now();
+                    (t.saturating_sub(120), t.saturating_sub(1))
+                },
+                &publisher,
+                &source_node,
+                &directory,
+                &files,
+                1,
+                None,
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), GRANT_EXPIRED);
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn peer_transfer_does_not_retry_non_expiry_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let peer = harness(46);
+        let record = {
+            let mut session = pair_accept_first(&peer);
+            session.request(frame::STATUS, &json!({})).unwrap();
+            crate::orbit::agent::tests::record(&peer.controller)
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let peer_node = Node {
+            name: "peer".into(),
+            fingerprint: peer.agent.key.public().fingerprint(),
+            public_key: peer.agent.key.public().to_hex(),
+            address: peer.address.clone(),
+        };
+        let source_seed = [47u8; 32];
+        let mut source_files = std::collections::BTreeMap::new();
+        source_files.insert("model.safetensors".to_owned(), vec![0x44u8; 1024]);
+        source_files.insert("part-1.safetensors".to_owned(), vec![0x55u8; 2048]);
+        let (source_node, stop_source) = spawn_fetch_source(
+            source_seed,
+            peer.controller.public(),
+            source_files,
+            |name, _| {
+                if name == "part-1.safetensors" {
+                    return Err("simulated source io error".to_owned());
+                }
+                Ok(())
+            },
+        );
+        let orbit = Orbit {
+            controllers: Some(record),
+            node: vec![source_node.clone(), peer_node.clone()],
+            cluster: Default::default(),
+            group: Vec::new(),
+        };
+        let controller = Controller::new(
+            Key::from_seed(&[46; 32]).unwrap(),
+            orbit,
+            temp.path().join("orbit.toml"),
+        );
+        let (mut session, _) = controller.node_session(&peer_node).unwrap();
+        let status = status_on(&mut session, None).unwrap();
+        let files = vec![
+            RankFile {
+                name: "model.safetensors".into(),
+                size: 1024,
+                ranges: vec![(0, 1024)],
+            },
+            RankFile {
+                name: "part-1.safetensors".into(),
+                size: 2048,
+                ranges: vec![(0, 2048)],
+            },
+        ];
+        let grant_template = Grant {
+            group: "io-err-group".into(),
+            name: "io-err".into(),
+            core: Core {
+                export: "export-io-err".into(),
+                length: 1024,
+                files: vec!["model.safetensors".into(), "part-1.safetensors".into()],
+                source: Some(Source {
+                    public_key: source_node.public_key.clone(),
+                    path: "/unused/model.safetensors".into(),
+                }),
+                envelope_digest: [0u8; 32],
+                tensor_parallel: None,
+            },
+            members: vec![
+                Member {
+                    rank: 0,
+                    name: source_node.name.clone(),
+                    public_key: source_node.public_key.clone(),
+                    address: source_node.address.clone(),
+                    gpus: vec![],
+                },
+                Member {
+                    rank: 1,
+                    name: peer_node.name.clone(),
+                    public_key: peer_node.public_key.clone(),
+                    address: peer_node.address.clone(),
+                    gpus: vec![],
+                },
+            ],
+            rendezvous: "127.0.0.1:29800".into(),
+            serving: vec![],
+            rank_zero: vec![],
+            roce_ring: false,
+            transfer_fabric: None,
+            single_host: false,
+            roce_chain: false,
+            issued: 0,
+            expires: 0,
+        };
+        let publisher = Publisher {
+            name: "Test".into(),
+            namespace: "test-publisher".into(),
+            public_key: [1; 32],
+            development: false,
+        };
+        let calls = AtomicUsize::new(0);
+        let err = controller
+            .transfer_with_fresh_grant(
+                &mut session,
+                &peer_node,
+                &status,
+                &grant_template,
+                &|| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    let t = now();
+                    (t, t + GRANT_SECONDS)
+                },
+                &publisher,
+                &source_node,
+                &grant_template.cache_directory(1),
+                &files,
+                1,
+                None,
+                None,
+                true,
+            )
+            .unwrap_err();
+        drop(stop_source);
+        assert_eq!(err.to_string(), "simulated source io error");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 }

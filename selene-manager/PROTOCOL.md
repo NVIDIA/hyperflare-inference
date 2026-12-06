@@ -507,9 +507,17 @@ pidfd through `SO_PEERPIDFD`. Socket closure alone is never exit proof; the pidf
 becomes readable after the process has fully exited.
 
 - The manager counts quarantined bytes in `selene_pool_quarantined_bytes` and
-  logs each quarantine event once (designed, not implemented: it logs only a
-  failed RDMA queue-pair teardown). Claims that cannot get windows fail
-  `NO_WINDOWS` immediately. Nothing waits for quarantined memory.
+  logs each quarantine event once per quarantined participant (explicit
+  `QUARANTINED` attestations, disconnected processes whose exit has not been
+  observed and that did not fence, and failed RDMA queue-pair teardowns).
+  Inferred disconnects are evaluated on the manager clock tick after exit
+  polling, so a process whose exit is observed on a later tick or that
+  reconnects and fences after a tick may emit a single transient warning while
+  its windows are held. Pending non-RDMA data-channel handlers finishing async
+  teardown before the handler reports that it closed are held conservatively
+  without emitting a quarantine warning unless teardown fails. Claims that
+  cannot get windows fail `NO_WINDOWS` immediately. Nothing waits for
+  quarantined memory.
 - On the client, a registration handle whose drain failed keeps its region alive
   and mapped (`HostRegistrar` contract); a GPU pin whose copy cannot be drained
   is never unpinned (no `ExportEnded` event is produced for it); the worker stops

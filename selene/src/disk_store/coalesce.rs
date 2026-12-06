@@ -202,6 +202,7 @@ struct DeviceInbound {
     active: Vec<DeviceActiveWindow>,
     done: usize,
     bytes: u64,
+    copier_wait: copier::CopierWaitTracker,
     error: Option<Error>,
 }
 
@@ -222,6 +223,7 @@ impl DeviceInbound {
             active: Vec::with_capacity(WINDOWS_IN_FLIGHT),
             done: 0,
             bytes: 0,
+            copier_wait: copier::CopierWaitTracker::default(),
             error: None,
         }
     }
@@ -548,6 +550,9 @@ impl DeviceCoalescer {
             return;
         };
         active.upload_done = true;
+        record
+            .copier_wait
+            .on_reply(reply.result.is_ok(), reply.active_elapsed);
         let shared_id = active.shared;
         let mut packed_has_buf = false;
         if let Some(win) = self.shared_windows.get_mut(&shared_id) {
@@ -1232,8 +1237,9 @@ impl DeviceCoalescer {
                     .and_then(|job| resources.submit_transfer(job))
                 {
                     Ok(()) => {
-                        self.device_inbound.get_mut(&id).unwrap().active[index].upload_submitted =
-                            true;
+                        let record = self.device_inbound.get_mut(&id).unwrap();
+                        record.active[index].upload_submitted = true;
+                        record.copier_wait.on_submit();
                         self.shared_windows
                             .get_mut(&active.shared)
                             .unwrap()
@@ -1368,9 +1374,15 @@ impl DeviceCoalescer {
                     self.remove_shared_segment(seg_id, owners);
                 }
             }
+            let excluded_wait = if outcome.is_ok() {
+                record.copier_wait.excluded_wait()
+            } else {
+                std::time::Duration::ZERO
+            };
             events.push(TransportEvent::Fetched {
                 id,
                 result: outcome,
+                excluded_wait,
             });
         }
 

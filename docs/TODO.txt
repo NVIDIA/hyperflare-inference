@@ -38,10 +38,6 @@
     when payload and logical-resource cores report the same per-rank counts
     for one rebuild manifest.
 
-[ ] Preflight file-descriptor capacity before TP core assembly opens every
-    payload file and cache lease. Report the required limit before partially
-    assembling ranks; see heliopause/src/export/core.rs and model-preparation.md.
-
 [ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
     timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
     Preserve compiler failure and dead-peer detection while waiting for work.
@@ -155,13 +151,9 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Repair the Debian package build. packaging/debian/Dockerfile builds
-    flare-cli/Cargo.toml without copying flare-cli/ into the build stage,
-    scripts/build_deb.sh omits flare-cli from its uncommitted-change check, and
-    packaging/debian/Dockerfile.dockerignore admits only
-    helios/licenses/PyTorch.txt although packaging/debian/package.sh installs
-    helios/licenses/*.txt. Close when scripts/build_deb.sh produces a package
-    that contains every license file.
+[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
+    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
+    emitted package contains every helios/licenses/*.txt file.
 
 [ ] Confirm and repair `flare orbit run ORG/NAME`. The agent's DOWNLOAD reply
     names the cache entry directory (download in flare-cli/src/orbit/agent.rs),
@@ -227,10 +219,6 @@
     failure: when one rank fails a store, rank zero unlinks the other ranks'
     files. Only the bookkeeping has unit coverage.
 
-[ ] Test record sharing between a pooled instance whose ranks span hosts and a
-    single-process instance of the same TP width: restore a record written by
-    one into the other.
-
 [ ] Qualify two Flare instances sharing a compressed pool namespace across
     heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
     instance and restore it through the other after arena release, comparing
@@ -257,10 +245,6 @@
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
 
-[ ] Log each Selene manager quarantine event once, as PROTOCOL.md section 7.4
-    specifies; the manager logs only a failed RDMA queue-pair teardown
-    (selene-manager/src/data/channel.rs).
-
 [ ] Cover shared-memory rank agents in the Selene manager restart hold. A rank
     agent is not written to the holders file (selene-manager/src/pool/ranks.rs),
     so a restarted manager does not hold reused regions for an agent that
@@ -269,6 +253,9 @@
 [ ] Add a two-host data-channel procedure over TCP and TLS, with pass
     conditions, to selene-manager/docs/qualification.md; the suites in
     selene-manager/tests/ use loopback only.
+    
+[ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
+    Store::open in selene-manager/src/store.rs probes only io_uring.
 
 [ ] Correct comments in selene/proto/selene.proto that contradict the
     implementation: the location of instance_id and scope_id (they are in
@@ -388,14 +375,3 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
-
-[ ] Decouple write-side spill profitability from CopyEngineGate wait for
-    standalone DiskStore (--prefix-cache-memory 0), oversize CompositeStore
-    records bypassing DRAM (DiskStore::inbound_rate), and PooledStore
-    (tier="pool"). MemoryStore and DRAM-fitting CompositeStore records price
-    NVMe spill profitability from Reply::active_elapsed (Refs #741), while
-    DiskStore and PooledStore still price spills from end-to-end wall-clock
-    rates. Close when standalone DiskStore, oversize CompositeStore records,
-    and PooledStore track active transfer rates for write-side spill
-    profitability while keeping online restore admission on wall-clock latency,
-    with unit tests covering each tier.

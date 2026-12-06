@@ -54,6 +54,7 @@ pub(super) struct FakeCopier {
     pub fail_next: bool,
     pub reject: bool,
     pub stall: bool,
+    pub active_elapsed: Option<Duration>,
 }
 
 impl FakeCopier {
@@ -110,7 +111,7 @@ impl FakeCopier {
                 result,
                 bytes: 0,
                 elapsed: Duration::ZERO,
-                active_elapsed: None,
+                active_elapsed: self.active_elapsed,
             });
         }
     }
@@ -485,7 +486,7 @@ pub(super) fn fetched(events: &[PoolEvent]) -> Vec<(u64, std::result::Result<u64
     events
         .iter()
         .filter_map(|e| match e {
-            PoolEvent::Fetched { id, result } => Some((
+            PoolEvent::Fetched { id, result, .. } => Some((
                 *id,
                 result.as_ref().map(|b| *b).map_err(|f| f.error.to_string()),
             )),
@@ -1278,6 +1279,7 @@ fn a_refusal_for_missing_headroom_reaches_the_store_as_no_headroom() {
     let PoolEvent::Fetched {
         id,
         result: Err(failure),
+        ..
     } = &events[0] else {
         panic!("expected a failed restore");
     };
@@ -2244,4 +2246,55 @@ fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
     let released = pick!(out, WindowReleased);
     assert_eq!(released.len(), 1);
     assert_eq!((released[0].claim_id, released[0].index), (1, 1));
+}
+
+#[test]
+fn pool_restore_reports_excluded_copier_wait_across_claim_windows() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(2));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Submit both windows concurrently so they overlap in flight on the copier.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    std::thread::sleep(Duration::from_millis(25));
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    std::thread::sleep(Duration::from_millis(35));
+
+    let _ = rig.drain_copies();
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+
+    let events = rig.events();
+    let excluded = events
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected successful PoolEvent::Fetched");
+    assert!(
+        excluded >= Duration::from_millis(45),
+        "expected excluded_wait to capture copier wait (~60 ms wall - 4 ms active), got {excluded:?}"
+    );
 }

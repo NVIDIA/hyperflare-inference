@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::sync::Notify;
@@ -78,6 +78,9 @@ pub enum PoolEvent {
     Fetched {
         id: u64,
         result: std::result::Result<u64, FetchFailure>,
+        /// Non-overlapping copier wait excluded from active transfer pricing
+        /// (worker queue wait, execution-gate wait, and host poll delay).
+        excluded_wait: Duration,
     },
     /// No copy still reads this export's pages: release its pin, once. Never
     /// produced for an export that is quarantined.

@@ -100,6 +100,9 @@ pub enum TransportEvent {
     Fetched {
         id: super::JobId,
         result: Result<u64>,
+        /// Non-overlapping copier wait excluded from active transfer pricing
+        /// (worker queue wait, execution-gate wait, and host poll delay).
+        excluded_wait: Duration,
     },
     Truncated {
         id: super::JobId,
@@ -1779,7 +1782,11 @@ impl Staged {
             {
                 self.completed_packed_reads.insert(id, packed);
             }
-            self.events.push(TransportEvent::Fetched { id, result });
+            self.events.push(TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait: Duration::ZERO,
+            });
         }
     }
 
@@ -2156,6 +2163,7 @@ pub struct DiskStore {
     evicted: Vec<PrefixKey>,
     outbound_rate: Rate,
     inbound_rate: Rate,
+    active_inbound_rate: Rate,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
@@ -2343,6 +2351,7 @@ impl DiskStore {
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             announce: None,
             spill: false,
             preserve_committed: false,
@@ -3600,7 +3609,7 @@ impl DiskStore {
             Some((disk_rate, memory_rate)) => {
                 raw_bytes as f64 / disk_rate.max(1.0) + raw_bytes as f64 / memory_rate.max(1.0)
             }
-            None => raw_bytes as f64 / self.inbound_rate.get().max(1.0),
+            None => raw_bytes as f64 / self.active_inbound_rate.get().max(1.0),
         };
         (
             crate::store::standalone_spill_profitable(transfer_seconds, checkpoint.prefill_saved_ns),
@@ -3842,7 +3851,11 @@ impl DiskStore {
             TransportEvent::StoreInvalidated { id, error } => {
                 self.finish_outbound(id, Err(error), None, false, events);
             }
-            TransportEvent::Fetched { id, result } => {
+            TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            } => {
                 let Some(job) = self.inbound.remove(&id) else {
                     return;
                 };
@@ -3863,13 +3876,18 @@ impl DiskStore {
                         self.stats.reused_tokens += job.tokens;
                         if *bytes > 0 && job.has_pages {
                             let elapsed = job.started.elapsed();
-                            let should_observe = !job.rode_preexisting
-                                || (!elapsed.is_zero()
-                                    && (job.logical_bytes as f64 / elapsed.as_secs_f64())
-                                        < self.inbound_rate.get());
-                            if should_observe {
-                                self.inbound_rate.observe(job.logical_bytes, elapsed);
-                            }
+                            observe_inbound_rate(
+                                &mut self.inbound_rate,
+                                job.logical_bytes,
+                                elapsed,
+                                job.rode_preexisting,
+                            );
+                            observe_inbound_rate(
+                                &mut self.active_inbound_rate,
+                                job.logical_bytes,
+                                elapsed.saturating_sub(excluded_wait),
+                                job.rode_preexisting,
+                            );
                         }
                     }
                     Err(error) => {
@@ -4023,6 +4041,19 @@ impl DiskStore {
     }
 }
 
+fn observe_inbound_rate(
+    rate: &mut Rate,
+    logical_bytes: u64,
+    elapsed: Duration,
+    rode_preexisting: bool,
+) {
+    let should_observe = !rode_preexisting
+        || (!elapsed.is_zero() && (logical_bytes as f64 / elapsed.as_secs_f64()) < rate.get());
+    if should_observe {
+        rate.observe(logical_bytes, elapsed);
+    }
+}
+
 impl HostStore for DiskStore {
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
@@ -4092,6 +4123,7 @@ impl HostStore for DiskStore {
         let has_pages = pages > 0;
         if has_pages && !rode_preexisting {
             self.inbound_rate.started();
+            self.active_inbound_rate.started();
         }
         self.inbound.insert(
             id,
@@ -4912,6 +4944,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Ok(hit.bytes),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -5870,6 +5903,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Err(invalid("copy cancelled")),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -5907,6 +5941,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Err(invalid("page checksum mismatch").with_record_read()),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -6044,6 +6079,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Ok(bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -6068,6 +6104,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(2),
                 result: Err("checksum".into()),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -7095,7 +7132,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(2));
                 assert_eq!(
                     *result.as_ref().unwrap(),
@@ -7122,7 +7159,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert_eq!(*result.as_ref().unwrap(), 2 * layout.page_record_bytes);
             }
@@ -7145,7 +7182,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(result.as_ref().unwrap_err().is_record_read());
             }
@@ -7167,7 +7204,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(5));
                 assert!(result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -7206,7 +7243,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(7));
                 assert!(result.is_err());
             }
@@ -7372,7 +7409,7 @@ mod tests {
             .unwrap();
         assert_eq!(free(&staged), count - 4);
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert!(!result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -7394,7 +7431,7 @@ mod tests {
         other.header = device.clone();
         staged.fetch(JobId(4), vec![other], &ticket).unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(
                     result
@@ -8903,7 +8940,8 @@ mod tests {
             e,
             TransportEvent::Fetched {
                 id: JobId(12),
-                result: Ok(_)
+                result: Ok(_),
+                ..
             }
         )));
         assert!(events.iter().any(|e| matches!(
@@ -9701,6 +9739,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: row_fetch_id,
                 result: Ok(store.layout().row_record_bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -9731,6 +9770,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: page_fetch_id,
                 result: Ok(logical_bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -10527,5 +10567,107 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+        let full = history(500);
+        let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), rec_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let dir = store.directory().to_path_buf();
+
+        // Restore completes after 200 ms wall time, of which 199 ms was excluded copier
+        // gate/queue wait and ~1 ms was active NVMe+copy transfer.
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: rec_header.key,
+                    pages: pages(0..2),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        store.inbound.get_mut(&fetch_id).unwrap().started =
+            Instant::now() - Duration::from_millis(200);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(bytes),
+                excluded_wait: Duration::from_millis(199),
+            },
+            &mut store,
+        );
+
+        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            contended_hit.estimated_seconds,
+            store.stats().inbound_rate
+        );
+
+        // Standalone write-side NVMe spill profitability uses active_inbound_rate.
+        let mut ids = Ids::new();
+        let mut candidate = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            None,
+            pages(20..22),
+            2,
+            StateSlotId(9),
+        );
+        candidate.prefill_saved_ns = 100_000_000;
+        assert!(
+            store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "standalone DiskStore spill must use active_inbound_rate ({}) rather than contended wall rate ({})",
+            store.active_inbound_rate.get(),
+            store.stats().inbound_rate
+        );
+
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        for seq in 0..3u32 {
+            let h = store.lookup(&full, 0, u64::MAX).unwrap();
+            let b = h.bytes;
+            store
+                .fetch(
+                    h,
+                    InboundTicket {
+                        key: rec_header.key,
+                        pages: pages(10 + seq * 2..12 + seq * 2),
+                        slot: StateSlotId(2 + seq),
+                    },
+                )
+                .unwrap();
+            let id = last_job_id(&log);
+            store.inbound.get_mut(&id).unwrap().started =
+                Instant::now() - Duration::from_millis(200);
+            complete(
+                &log,
+                TransportEvent::Fetched {
+                    id,
+                    result: Ok(b),
+                    excluded_wait: Duration::ZERO,
+                },
+                &mut store,
+            );
+        }
+        assert!(
+            !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
+            store.active_inbound_rate.get()
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 }
