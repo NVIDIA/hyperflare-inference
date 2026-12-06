@@ -1334,12 +1334,12 @@ impl Protection {
         struct ReleaseOnDrop<'a>(&'a Archive);
         impl<'a> Drop for ReleaseOnDrop<'a> {
             fn drop(&mut self) {
-                // Verification reads the entire stored payload, which on an integrated GPU (GB10)
-                // fills the shared page cache. Orbit verifies a staged core in the agent process
-                // immediately before launching the serving rank, so the rank's KV planning would
-                // otherwise observe that polluted baseline and size the cache too small (issue
-                // #630). Drop the clean verification pages on exit so the rank plans against true
-                // free memory. Advisory and best-effort: failure only leaves pages cached.
+                // Verification reads the entire stored payload, filling the shared page cache
+                // (most visible on integrated-memory systems such as GB10). Release those clean
+                // pages on exit so the agent process leaves no cache-polluted baseline behind
+                // for the steps that follow -- the serving rank launches next, in a separate
+                // process. Advisory and best-effort: failure only leaves pages cached.
+                // Context: #630.
                 self.0.release_page_cache();
             }
         }
