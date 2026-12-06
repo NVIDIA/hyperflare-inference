@@ -342,6 +342,17 @@ pub struct Reply {
     pub payload: Option<Arc<Vec<u8>>>,
 }
 
+/// Outcome of [`DiskThread::wait_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// One or more replies were collected from the worker.
+    Replied,
+    /// Blocked for the requested timeout without receiving a reply.
+    TimedOut,
+    /// Did not block because the worker was idle, disconnected, or timeout was zero.
+    Unavailable,
+}
+
 pub struct DiskThread {
     sender: Option<SyncSender<Job>>,
     receiver: Receiver<Reply>,
@@ -452,6 +463,34 @@ impl DiskThread {
             self.outstanding
                 .set(self.outstanding.get().saturating_sub(1));
             replies.push(reply);
+        }
+    }
+
+    /// Block up to `timeout` for at least one reply from the worker, then drain
+    /// every ready reply without blocking again.
+    pub fn wait_reply(
+        &self,
+        timeout: std::time::Duration,
+        replies: &mut Vec<Reply>,
+    ) -> WaitStatus {
+        let before = replies.len();
+        self.poll(replies);
+        if replies.len() > before {
+            return WaitStatus::Replied;
+        }
+        if self.is_idle() || timeout.is_zero() {
+            return WaitStatus::Unavailable;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(reply) => {
+                self.outstanding
+                    .set(self.outstanding.get().saturating_sub(1));
+                replies.push(reply);
+                self.poll(replies);
+                WaitStatus::Replied
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => WaitStatus::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => WaitStatus::Unavailable,
         }
     }
 
@@ -4837,5 +4876,91 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         disk.close().unwrap();
+    }
+
+    #[test]
+    fn wait_reply_wakes_promptly_and_handles_idle_or_timeout() {
+        let (gate, ready, release) = IoGate::new();
+        let mut disk = DiskThread::start_with_faults(
+            "disk-wait-reply",
+            Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        // Idle worker returns Unavailable immediately without sleeping for the timeout.
+        let idle_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Unavailable
+        );
+        assert!(idle_start.elapsed() < Duration::from_millis(200));
+        assert!(replies.is_empty());
+
+        let missing = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-missing-{}",
+            std::process::id()
+        ));
+        disk.submit(Job::Unlink {
+            id: JobId(1),
+            path: missing.clone(),
+        })
+        .unwrap();
+        // Unlink does not trigger io_gate; wait_reply wakes far before the 5s timeout.
+        let wake_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(wake_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        succeeded(&replies[0]);
+        assert!(disk.is_idle());
+
+        // Zero timeout on an idle worker returns Unavailable immediately.
+        replies.clear();
+        assert_eq!(
+            disk.wait_reply(Duration::ZERO, &mut replies),
+            WaitStatus::Unavailable
+        );
+
+        // Blocked on IoGate: wait_reply returns TimedOut on short timeout, then Replied once released.
+        let dir = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("record.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        disk.submit(Job::Truncate {
+            id: JobId(2),
+            path: target.clone(),
+            length: 4,
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let timeout_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_millis(15), &mut replies),
+            WaitStatus::TimedOut
+        );
+        assert!(timeout_start.elapsed() >= Duration::from_millis(10));
+        assert!(timeout_start.elapsed() < Duration::from_millis(500));
+        release.send(()).unwrap();
+        let resume_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(resume_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, JobId(2));
+        succeeded(&replies[0]);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        disk.close().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
