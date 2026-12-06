@@ -111,10 +111,11 @@ first be prepared through Ignition. A discovery tag does not establish core
 compatibility or publisher trust; the Rust application validates the core
 before serving and supplies the exact publisher identity for consent.
 
-During acquisition of a payload-format core with an unknown signing key, the
-desktop client reads `publisher.json` from the resolved repository commit.
-It checks the profile's fingerprint and namespace against the core and verifies
-the signed catalog before showing **Review publisher key**. The dialog shows
+During acquisition of a payload-format or legacy core with an unknown signing
+key, the desktop client reads `publisher.json` from the resolved repository
+commit. It checks the profile's fingerprint and namespace against the core and
+verifies the signed metadata (payload-core catalog or legacy signed envelope)
+before downloading companion files and showing **Review publisher key**. The dialog shows
 the key fingerprint, profile source, publisher identity status, and model license.
 Type the displayed namespace to import the public profile and continue downloading,
 or cancel the download. Imported profiles persist separately from execution

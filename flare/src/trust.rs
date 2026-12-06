@@ -462,10 +462,9 @@ pub struct Acceptance {
 
 /// Authenticate signed metadata and disclose identity without accepting terms or reading stdin.
 pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result<Disclosure> {
-    use flare_helios::core::{container, protection, reader};
-    if reader::declared_format(root)?.as_deref() != Some(container::PAYLOAD_FORMAT) {
-        return Ok(review(root, options)?.disclosure);
-    }
+    use flare_helios::core::{protection, reader};
+    use flare_helios::runtime_core::{CoreFormat, NativeResources, verify_legacy_metadata};
+    let format = NativeResources::core_format(root)?;
     let resolved = resolve_identity_with(
         root,
         &options.publisher_keys,
@@ -473,27 +472,52 @@ pub(crate) fn review_key_profile(root: &Path, options: &ReviewOptions) -> Result
         &options.hub,
         options.trust_store.as_deref(),
     )?;
-    let metadata = reader::Metadata::open(root)?;
-    let verified = protection::verify_metadata(
-        &metadata,
-        &resolved.profiles,
-        protection::Selection::Catalog,
-    )?;
-    let publisher = verified
-        .core()
-        .publisher
-        .as_ref()
-        .ok_or("core has no publisher metadata")?;
-    Ok(Disclosure {
-        fingerprint: verified.publisher().fingerprint(),
-        namespace: publisher.namespace.clone(),
-        publisher: verified.publisher().name.clone(),
-        official_source: publisher.official_source.clone(),
-        license_name: (!publisher.license_name.is_empty()).then(|| publisher.license_name.clone()),
-        license_url: (!publisher.license_link.is_empty()).then(|| publisher.license_link.clone()),
-        identity: resolved.identity,
-        remembered: resolved.remembered.is_some(),
-    })
+    match format {
+        CoreFormat::Payload => {
+            let metadata = reader::Metadata::open(root)?;
+            let verified = protection::verify_metadata(
+                &metadata,
+                &resolved.profiles,
+                protection::Selection::Catalog,
+            )?;
+            let publisher = verified
+                .core()
+                .publisher
+                .as_ref()
+                .ok_or("core has no publisher metadata")?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher().fingerprint(),
+                namespace: publisher.namespace.clone(),
+                publisher: verified.publisher().name.clone(),
+                official_source: publisher.official_source.clone(),
+                license_name: (!publisher.license_name.is_empty())
+                    .then(|| publisher.license_name.clone()),
+                license_url: (!publisher.license_link.is_empty())
+                    .then(|| publisher.license_link.clone()),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+        CoreFormat::Legacy => {
+            let verified = verify_legacy_metadata(root, &resolved.profiles, options.rank)?;
+            Ok(Disclosure {
+                fingerprint: verified.publisher.fingerprint(),
+                namespace: verified.publisher.namespace.clone(),
+                publisher: verified.publisher.name,
+                official_source: verified.official_source,
+                license_name: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.name.is_empty()).then(|| license.name.clone())),
+                license_url: verified
+                    .license
+                    .as_ref()
+                    .and_then(|license| (!license.link.is_empty()).then(|| license.link.clone())),
+                identity: resolved.identity,
+                remembered: resolved.remembered.is_some(),
+            })
+        }
+    }
 }
 
 /// Authenticate the selected core, retaining its resource owners until consent.
@@ -799,6 +823,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("conflicting identities"), "{error}");
+    }
+
+    #[test]
+    fn review_key_profile_rejects_unknown_container_format() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("model.safetensors");
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "unknown-format"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = std::fs::File::create(&file_path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        let options = ReviewOptions {
+            trust_store: Some(dir.path().join("trust.toml")),
+            ..Default::default()
+        };
+        for root in [file_path.as_path(), dir.path()] {
+            let err = review_key_profile(root, &options).unwrap_err();
+            assert!(
+                err.to_string().contains("not a Flare safetensors core"),
+                "{err}"
+            );
+        }
     }
 }
 

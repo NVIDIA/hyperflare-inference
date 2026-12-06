@@ -631,6 +631,32 @@ pub fn verify_core_metadata(
     Ok((index, protection.publisher))
 }
 
+/// Signed publisher and license metadata authenticated from a legacy core primary file
+/// without opening companion files or snapshot blobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedLegacyMetadata {
+    pub publisher: Publisher,
+    pub official_source: String,
+    pub license: Option<CoreLicense>,
+}
+
+/// Authenticate a legacy core signed envelope from its primary file without opening
+/// companion files or snapshot blobs.
+pub fn verify_legacy_metadata(
+    path: &Path,
+    publishers: &[Publisher],
+    rank: Option<usize>,
+) -> Result<VerifiedLegacyMetadata> {
+    let profiles = publisher_profiles(publishers)?;
+    let (_, _, payload, bytes, _) = Archive::envelope(path)?;
+    let (protection, _) = Protection::verify(&bytes, &profiles, payload, rank)?;
+    Ok(VerifiedLegacyMetadata {
+        publisher: protection.publisher,
+        official_source: protection.official_source,
+        license: protection.license,
+    })
+}
+
 impl LegacyVerified {
     pub(super) fn verified_rank(&self) -> Option<usize> {
         self.archive.protection.rank

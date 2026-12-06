@@ -996,9 +996,10 @@ deployments in the Flare model cache. Repository snapshots are hardlinks into th
 shared blob store, so resolved core files are directly readable and identical
 bytes are stored once. The returned core is a leased Flare cache entry.
 
-For payload-format cores with an unknown signing key, `flare run` and
+For payload-format or legacy cores with an unknown signing key, `flare run` and
 `flare download` fetch `publisher.json` from the resolved repository commit and
-verify the signed catalog before requesting import. The terminal disclosure shows
+verify the signed metadata (payload-core catalog or legacy signed envelope)
+before downloading companion files and requesting import. The terminal disclosure shows
 the fingerprint, namespace, profile URL, publisher identity status, and license.
 Type the exact namespace to import the public profile and resume acquisition. Empty or mismatched
 input cancels import. Unattended acquisition requires an explicit public profile

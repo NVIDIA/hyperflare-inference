@@ -12,9 +12,11 @@ repository. Execution requires first-use acceptance. Private keys never belong
 in source control, cores, or publisher profiles.
 
 The CLI and Windows desktop client can review and import a public profile
-published with a payload-format core at its acquisition commit. This permits
-downloading cores signed with a development key from another preparation host. Both clients verify
-the signed catalog and require the exact namespace for explicit key import.
+published with a payload-format or legacy core at its acquisition commit. This
+permits downloading cores signed with a development key from another preparation
+host. Both clients verify the signed metadata (payload-core catalog or legacy
+signed envelope) before downloading companion files and require the exact
+namespace for explicit key import.
 Imported profiles persist in the shared trust file without accepting execution.
 See [CLI acquisition](cli-design.md#downloading-published-cores) and
 [desktop acquisition](../flare-winui/README.md#use).

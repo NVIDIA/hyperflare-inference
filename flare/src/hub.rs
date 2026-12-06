@@ -7103,6 +7103,351 @@ pub(crate) mod tests {
         worker.join().unwrap();
     }
 
+    fn signed_legacy_companion_fixture(
+        parent: &Path,
+    ) -> (PathBuf, flare_helios::runtime_core::Publisher, String) {
+        use flare_helios::runtime_core::{Publisher, wire};
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest as _, Sha256};
+
+        let sha = |bytes: &[u8]| Sha256::digest(bytes).to_vec();
+        let fields = |values: &[&[u8]]| {
+            let mut out = Vec::new();
+            for value in values {
+                out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+                out.extend_from_slice(value);
+            }
+            out
+        };
+
+        let core = parent.join("legacy-core");
+        std::fs::create_dir_all(&core).unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[31; 32]).unwrap();
+        let publisher = Publisher {
+            name: "Local legacy publisher".into(),
+            namespace: "local-development".into(),
+            public_key: key.public_key().as_ref().try_into().unwrap(),
+            development: true,
+        };
+        let companion_name = "model-data-01-of-01.safetensors".to_owned();
+        let companion_payload = vec![0x3c_u8; 128];
+        let mut companion_header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "flare-data"},
+            "flare.payload": {
+                "dtype": "U8",
+                "shape": [companion_payload.len()],
+                "data_offsets": [0, companion_payload.len()]
+            },
+        }))
+        .unwrap();
+        companion_header.resize(4088, b' ');
+        let mut companion_file = std::fs::File::create(core.join(&companion_name)).unwrap();
+        companion_file
+            .write_all(&(companion_header.len() as u64).to_le_bytes())
+            .unwrap();
+        companion_file.write_all(&companion_header).unwrap();
+        companion_file.write_all(&companion_payload).unwrap();
+
+        let shared_support = wire::ResourceCatalog::default().encode_to_vec();
+        let shared_data = wire::StoredData {
+            sha256: sha(&[]),
+            parts: Vec::new(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let metadata = wire::PublisherMetadata {
+            index: Some(wire::ModelIndex {
+                version: 5,
+                contract: Some(wire::ServingContract {
+                    model_id: "owner/legacy-fixture".into(),
+                    model_contract: Some(wire::ModelContract::default()),
+                    ..Default::default()
+                }),
+                frontend: Some(wire::FrontendSettings::default()),
+                sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+                ..Default::default()
+            }),
+            namespace: publisher.namespace.clone(),
+            official_source: "local-development".into(),
+            development: true,
+            ranks: 1,
+            group_hashes: vec![sha(&shared_support), sha(&shared_data)],
+            license: Some(wire::License {
+                name: "Apache-2.0".into(),
+                link: "https://www.apache.org/licenses/LICENSE-2.0".into(),
+            }),
+        };
+        let rank = wire::RankProtection {
+            rank: 0,
+            bundle: Some(wire::BundleIndex::default()),
+            data: Some(wire::StoredData {
+                offset: 0,
+                nbytes: companion_payload.len() as u64,
+                sha256: sha(&companion_payload),
+                parts: vec![wire::Span {
+                    offset: 0,
+                    nbytes: companion_payload.len() as u64,
+                    filename: companion_name.clone(),
+                }],
+            }),
+            ..Default::default()
+        };
+        let core_id = vec![9_u8; 32];
+        let signer = sha(&publisher.public_key);
+        let sign = |kind: u32, body: Vec<u8>| {
+            let message = fields(&[
+                b"flare-package-signature-v4",
+                &4u32.to_le_bytes(),
+                &core_id,
+                &signer,
+                &kind.to_le_bytes(),
+                &body,
+            ]);
+            wire::SignedGroup {
+                kind,
+                body,
+                signature: key.sign(&message).as_ref().to_vec(),
+            }
+        };
+        let groups = vec![
+            sign(1, metadata.encode_to_vec()),
+            sign(2, shared_support),
+            sign(3, shared_data),
+        ];
+        let ranks = vec![sign(4, rank.encode_to_vec())];
+        let envelope = wire::ProtectedIndex {
+            version: 4,
+            core_id,
+            signer,
+            groups,
+            ranks,
+        }
+        .encode_to_vec();
+        let mut primary_header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "flare"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+            "flare.metadata": {
+                "dtype": "U8",
+                "shape": [envelope.len()],
+                "data_offsets": [0, envelope.len()]
+            },
+        }))
+        .unwrap();
+        primary_header.resize(4088, b' ');
+        let mut primary_file = std::fs::File::create(core.join("model.safetensors")).unwrap();
+        primary_file
+            .write_all(&(primary_header.len() as u64).to_le_bytes())
+            .unwrap();
+        primary_file.write_all(&primary_header).unwrap();
+        primary_file.write_all(&envelope).unwrap();
+
+        (core, publisher, companion_name)
+    }
+
+    #[test]
+    fn legacy_publisher_key_review_verifies_metadata_before_downloading_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, publisher, companion_name) = signed_legacy_companion_fixture(temp.path());
+        let empty_profiles = temp.path().join("empty-profiles.json");
+        std::fs::write(&empty_profiles, b"[]").unwrap();
+        let trust = temp.path().join("trust.toml");
+        let repository = "publisher/legacy-prepared";
+        let profile_path = format!("/{repository}/resolve/{COMMIT}/publisher.json");
+        let routes = core_routes(&core, repository, "gb10-tp1").document(
+            &profile_path,
+            publisher_response(&serde_json::to_vec(&[&publisher]).unwrap()),
+        );
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let options = HubOptions {
+            revision: Some("gb10-tp1".into()),
+            core_cache: Some(temp.path().join("models")),
+            ..Default::default()
+        };
+        let keys = std::slice::from_ref(&empty_profiles);
+        let failure = download_with_token_at(
+            &endpoint,
+            repository,
+            &options,
+            1,
+            None,
+            keys,
+            Some(&trust),
+            &[],
+            None,
+        )
+        .err()
+        .expect("a legacy core with an unknown key must request publisher-key review");
+        let required = failure.downcast_ref::<PublisherKeyRequired>().unwrap();
+        assert_eq!(log.lock().unwrap().files.len(), 1);
+        assert!(!required.primary.with_file_name(&companion_name).exists());
+        assert!(
+            flare_helios::runtime_core::VerifiedCore::open(
+                &required.primary,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .is_err(),
+            "full VerifiedCore::open must still require the missing companion"
+        );
+
+        let review = required
+            .review(&crate::trust::ReviewOptions {
+                publisher_keys: vec![empty_profiles.clone()],
+                hub: options.clone(),
+                trust_store: Some(trust.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(review.profile, publisher);
+        assert_eq!(review.disclosure.fingerprint, publisher.fingerprint());
+        assert_eq!(review.disclosure.namespace, publisher.namespace);
+        assert_eq!(review.disclosure.publisher, publisher.name);
+        assert_eq!(review.disclosure.official_source, "local-development");
+        assert_eq!(
+            review.disclosure.license_name.as_deref(),
+            Some("Apache-2.0")
+        );
+        assert_eq!(
+            review.disclosure.license_url.as_deref(),
+            Some("https://www.apache.org/licenses/LICENSE-2.0")
+        );
+        assert!(matches!(
+            review.disclosure.identity,
+            crate::trust::Identity::Development
+        ));
+        assert!(!review.disclosure.remembered);
+        assert!(!trust.exists());
+        assert_eq!(log.lock().unwrap().files.len(), 1);
+
+        for (fingerprint, namespace) in [
+            ("wrong", review.disclosure.namespace.as_str()),
+            (review.disclosure.fingerprint.as_str(), "wrong"),
+        ] {
+            assert!(
+                review
+                    .import(
+                        &crate::trust::Acceptance {
+                            fingerprint: fingerprint.into(),
+                            namespace: namespace.into(),
+                        },
+                        Some(&trust)
+                    )
+                    .is_err()
+            );
+            assert!(!trust.exists());
+        }
+        review
+            .import(
+                &crate::trust::Acceptance {
+                    fingerprint: review.disclosure.fingerprint.clone(),
+                    namespace: review.disclosure.namespace.clone(),
+                },
+                Some(&trust),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::trust::trusted_profiles(Some(&trust)).unwrap(),
+            vec![publisher]
+        );
+
+        let entry = download_with_token_at(
+            &endpoint,
+            repository,
+            &options,
+            1,
+            None,
+            keys,
+            Some(&trust),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(entry.directory().exists());
+        assert_eq!(log.lock().unwrap().files.len(), 2);
+
+        let exec_options = crate::trust::ReviewOptions {
+            publisher_keys: vec![empty_profiles],
+            hub: options,
+            trust_store: Some(trust),
+            ..Default::default()
+        };
+        let execution = crate::trust::review(entry.directory(), &exec_options).unwrap();
+        assert!(!execution.disclosure.remembered);
+        execution
+            .accept(
+                &crate::trust::Acceptance {
+                    fingerprint: review.disclosure.fingerprint,
+                    namespace: review.disclosure.namespace,
+                },
+                true,
+                true,
+                None,
+            )
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_publisher_key_review_rejects_tampered_signature_without_companions() {
+        use prost::Message as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, publisher, companion_name) = signed_legacy_companion_fixture(temp.path());
+        std::fs::remove_file(core.join(&companion_name)).unwrap();
+        let primary = core.join("model.safetensors");
+        let mut bytes = std::fs::read(&primary).unwrap();
+        let header_length = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(&bytes[8..8 + header_length]).unwrap();
+        let offsets = &header["flare.metadata"]["data_offsets"];
+        let start = 8 + header_length + offsets[0].as_u64().unwrap() as usize;
+        let end = 8 + header_length + offsets[1].as_u64().unwrap() as usize;
+        let mut envelope =
+            flare_helios::runtime_core::wire::ProtectedIndex::decode(&bytes[start..end]).unwrap();
+        envelope.groups[0].signature[0] ^= 1;
+        let encoded = envelope.encode_to_vec();
+        assert_eq!(encoded.len(), end - start);
+        bytes[start..end].copy_from_slice(&encoded);
+        std::fs::write(&primary, bytes).unwrap();
+        let (endpoint, worker) = mock_hub(HubRoutes::default().document(
+            "/publisher.json",
+            publisher_response(&serde_json::to_vec(&[publisher]).unwrap()),
+        ));
+        // Verify directory-root review_key_profile succeeds on a valid legacy directory with missing companion.
+        let valid_dir = temp.path().join("valid-dir");
+        let (valid_core, valid_pub, valid_comp) = signed_legacy_companion_fixture(&valid_dir);
+        std::fs::remove_file(valid_core.join(&valid_comp)).unwrap();
+        let dir_disclosure = crate::trust::review_key_profile(
+            &valid_core,
+            &crate::trust::ReviewOptions {
+                profiles: vec![valid_pub.clone()],
+                trust_store: Some(temp.path().join("dir-trust.toml")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dir_disclosure.fingerprint, valid_pub.fingerprint());
+        assert_eq!(dir_disclosure.namespace, valid_pub.namespace);
+
+        let required = PublisherKeyRequired {
+            primary,
+            profile_url: format!("{endpoint}/publisher.json"),
+        };
+        let error = required
+            .review(&crate::trust::ReviewOptions {
+                trust_store: Some(temp.path().join("tamper-trust.toml")),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("publisher signature failed for group 1"),
+            "{error}"
+        );
+        worker.join().unwrap();
+    }
+
     fn core_routes(root: &Path, repository: &str, revision: &str) -> HubRoutes {
         use sha2::{Digest, Sha256};
         let files = core_files(root);

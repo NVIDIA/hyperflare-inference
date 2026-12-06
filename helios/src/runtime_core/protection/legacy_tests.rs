@@ -426,6 +426,207 @@ fn signed_format_four_validates_encrypted_catalog_lengths() {
     );
 }
 
+#[test]
+fn verify_legacy_metadata_authenticates_without_opening_missing_companions() {
+    let write_companion = |path: &Path, payload: &[u8]| {
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "flare-data"},
+            "flare.payload": {
+                "dtype": "U8",
+                "shape": [payload.len()],
+                "data_offsets": [0, payload.len()]
+            },
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(payload).unwrap();
+    };
+
+    for version in [4, 6] {
+        let mut fixture = Fixture::new(version, 256);
+        let directory = fixture.path.with_extension("");
+        std::fs::create_dir(&directory).unwrap();
+        let primary = directory.join("model.safetensors");
+        std::fs::rename(&fixture.path, &primary).unwrap();
+        fixture.path = primary;
+        fixture.directory = Some(directory.clone());
+
+        let blob_name = format!("{}.safetensors", "b".repeat(64));
+        let blob_path = directory.join(&blob_name);
+        let envelope = fixture.envelope.encode_to_vec();
+        let layout = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "files": {"": [[fixture.payload.len(), blob_name]]},
+        }))
+        .unwrap();
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "flare-snapshot"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+            "flare.metadata": {"dtype": "U8", "shape": [envelope.len()], "data_offsets": [0, envelope.len()]},
+            "flare.layout": {"dtype": "U8", "shape": [layout.len()], "data_offsets": [envelope.len(), envelope.len() + layout.len()]},
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = File::create(&fixture.path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&envelope).unwrap();
+        file.write_all(&layout).unwrap();
+
+        // Positive control: full open succeeds when the snapshot blob is present.
+        write_companion(&blob_path, &fixture.payload);
+        assert!(
+            VerifiedCore::open(
+                &fixture.path,
+                std::slice::from_ref(&fixture.publisher),
+                None
+            )
+            .is_ok()
+        );
+        // Remove the blob: full open must fail on the missing blob while metadata review passes.
+        std::fs::remove_file(&blob_path).unwrap();
+
+        for path in [&fixture.path, &directory] {
+            assert!(
+                VerifiedCore::open(path, std::slice::from_ref(&fixture.publisher), None).is_err(),
+                "full VerifiedCore::open must still reject missing snapshot blobs"
+            );
+            let verified =
+                verify_legacy_metadata(path, std::slice::from_ref(&fixture.publisher), None)
+                    .unwrap();
+            assert_eq!(verified.publisher, fixture.publisher);
+            assert_eq!(
+                verified.official_source,
+                "https://huggingface.co/flare-tests/model"
+            );
+            assert_eq!(verified.license, None);
+        }
+
+        // Flip a signature bit and confirm metadata-only verification still rejects tampering.
+        fixture.envelope.groups[0].signature[0] ^= 1;
+        let tampered = fixture.envelope.encode_to_vec();
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "__metadata__": {"format": "flare-snapshot"},
+            "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+            "flare.metadata": {"dtype": "U8", "shape": [tampered.len()], "data_offsets": [0, tampered.len()]},
+            "flare.layout": {"dtype": "U8", "shape": [layout.len()], "data_offsets": [tampered.len(), tampered.len() + layout.len()]},
+        }))
+        .unwrap();
+        header.resize(4088, b' ');
+        let mut file = File::create(&fixture.path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&tampered).unwrap();
+        file.write_all(&layout).unwrap();
+
+        for path in [&fixture.path, &directory] {
+            let err = verify_legacy_metadata(path, std::slice::from_ref(&fixture.publisher), None)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("publisher signature failed for group 1"),
+                "{err}"
+            );
+        }
+    }
+
+    // Legacy envelope v4 with ModelIndex v5 referencing a named companion and a signed license.
+    let mut fixture = Fixture::new(4, 256);
+    let directory = fixture.path.with_extension("");
+    std::fs::create_dir(&directory).unwrap();
+    let primary = directory.join("model.safetensors");
+    std::fs::rename(&fixture.path, &primary).unwrap();
+    fixture.path = primary;
+    fixture.directory = Some(directory.clone());
+
+    let companion_name = "model-data-01-of-01.safetensors".to_owned();
+    let companion_path = directory.join(&companion_name);
+    let companion_bytes = vec![0x5a_u8; 128];
+    let mut metadata =
+        wire::PublisherMetadata::decode(fixture.envelope.groups[0].body.as_slice()).unwrap();
+    metadata.index.as_mut().unwrap().version = 5;
+    metadata.license = Some(wire::License {
+        name: "Apache-2.0".into(),
+        link: "https://www.apache.org/licenses/LICENSE-2.0".into(),
+    });
+    let mut rank = wire::RankProtection::decode(fixture.envelope.ranks[0].body.as_slice()).unwrap();
+    rank.data = Some(wire::StoredData {
+        offset: 0,
+        nbytes: companion_bytes.len() as u64,
+        sha256: sha256(&companion_bytes),
+        parts: vec![wire::Span {
+            offset: 0,
+            nbytes: companion_bytes.len() as u64,
+            filename: companion_name.clone(),
+        }],
+    });
+    fixture.envelope.groups[0].body = metadata.encode_to_vec();
+    fixture.envelope.ranks[0].body = rank.encode_to_vec();
+    fixture.sign();
+    fixture.write();
+
+    // Positive control: full open succeeds when the named companion is present.
+    write_companion(&companion_path, &companion_bytes);
+    assert!(
+        VerifiedCore::open(
+            &fixture.path,
+            std::slice::from_ref(&fixture.publisher),
+            None
+        )
+        .is_ok()
+    );
+    std::fs::remove_file(&companion_path).unwrap();
+
+    assert_eq!(
+        super::super::core_companions(&fixture.path).unwrap(),
+        vec![companion_name]
+    );
+    assert!(
+        VerifiedCore::open(
+            &fixture.path,
+            std::slice::from_ref(&fixture.publisher),
+            None
+        )
+        .is_err(),
+        "full VerifiedCore::open must still reject missing named companions"
+    );
+    let verified = verify_legacy_metadata(
+        &fixture.path,
+        std::slice::from_ref(&fixture.publisher),
+        None,
+    )
+    .unwrap();
+    assert_eq!(verified.publisher, fixture.publisher);
+    assert_eq!(
+        verified.license,
+        Some(CoreLicense {
+            name: "Apache-2.0".into(),
+            link: "https://www.apache.org/licenses/LICENSE-2.0".into(),
+        })
+    );
+
+    // Tampering with a rank signature must still fail without opening the missing companion.
+    fixture.envelope.ranks[0].signature[0] ^= 1;
+    fixture.write();
+    let err = verify_legacy_metadata(
+        &fixture.path,
+        std::slice::from_ref(&fixture.publisher),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("publisher signature failed for rank 0"),
+        "{err}"
+    );
+}
+
 fn fixture_key(
     public_key: &[u8],
     core: &[u8],
