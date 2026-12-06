@@ -5140,4 +5140,467 @@ mod payload_core_tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn payload_inspection_reports_per_rank_rebuild_weights_verified_and_unverified() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "flare-payload-rebuild-weights-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [11u8; 32];
+
+        let weight = vec![0x5Au8; 4096];
+        let cubin = b"fake cubin".to_vec();
+        let graph = b"fake graph".to_vec();
+        let weight_id = PayloadId::of(&weight);
+        let weight_path = write(&root, "w.prepared", &weight);
+        let cubin_path = write(&root, "k.plain", &cubin);
+        let graph_path = write(&root, "g.plain", &graph);
+
+        let make_view = |index: usize, offset: u64| pw::PreparedWeightView {
+            name: format!("model.layers.{index}.attn.proj.repeated_weight_name"),
+            group: "attn.weights.shared_group".into(),
+            dtype: "float32".into(),
+            element_bytes: 4,
+            shape: vec![4],
+            stride: vec![1],
+            layout_type: "torch.Tensor".into(),
+            allocation: 0,
+            offset,
+            nbytes: 16,
+            packing: None,
+            sources: vec![],
+            padding: vec![],
+            statistics_domain: String::new(),
+        };
+        let make_rank_body =
+            |dep: &str, rank: u32, prepared_weights: Option<pw::PreparedWeightCatalog>| {
+                let mut body = rank_body(dep, rank, weight_id.as_bytes(), weight.len() as u64);
+                body.allocations[0].nbytes = weight.len() as u64;
+                body.prepared_weights = prepared_weights;
+                body
+            };
+        let make_payload = |name: &str| PublishPayload {
+            role: pw::PayloadRole::Weights,
+            relative: name.into(),
+            source: crate::core::export::pin_file(&weight_path, weight.len() as u64).unwrap(),
+            id: weight_id,
+            tensor: None,
+        };
+        let resources = || {
+            vec![
+                PublishResource {
+                    kind: pw::ExecutableKind::Cubin,
+                    path: cubin_path.clone(),
+                    nbytes: cubin.len() as u64,
+                },
+                PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: graph_path.clone(),
+                    nbytes: graph.len() as u64,
+                },
+            ]
+        };
+
+        let tp1_rank0 = make_rank_body("sm120-tp1", 0, None);
+        let tp2_rank0 = make_rank_body(
+            "sm120-tp2",
+            0,
+            Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: vec![make_view(0, 0), make_view(1, 16)],
+                unavailable: vec!["scratch.0".into()],
+            }),
+        );
+        let mut tp2_rank1 = make_rank_body(
+            "sm120-tp2",
+            1,
+            Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: (0..12).map(|i| make_view(i, (i as u64) * 16)).collect(),
+                unavailable: vec!["scratch.1".into(), "scratch.2".into()],
+            }),
+        );
+        crate::core::prepared_weights::compact(&mut tp2_rank1).unwrap();
+        assert!(tp2_rank1.prepared_weights.is_none());
+        assert!(tp2_rank1.compressed_prepared_weights.is_some());
+
+        let deployment = |id: &str, tp: u32, ranks: Vec<PublishRank>| PublishDeployment {
+            body: pw::DeploymentBody {
+                deployment_id: id.into(),
+                architecture: vec![12, 0],
+                tensor_parallel: tp,
+                contract: Some(crate::runtime_core::wire::ServingContract {
+                    model_contract: Some(crate::runtime_core::wire::ModelContract::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            ranks,
+        };
+
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                format_version: 1,
+                core_id: core_id.to_vec(),
+                model_identity: "model".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: "Example".into(),
+                    license_link: String::new(),
+                    ranks: 0,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+            },
+            payloads: vec![],
+            deployments: vec![
+                deployment(
+                    "sm120-tp1",
+                    1,
+                    vec![PublishRank {
+                        body: tp1_rank0,
+                        payloads: vec![make_payload("weights/tp1-r0.safetensors")],
+                        resources: resources(),
+                    }],
+                ),
+                deployment(
+                    "sm120-tp2",
+                    2,
+                    vec![
+                        PublishRank {
+                            body: tp2_rank0,
+                            payloads: vec![make_payload("weights/tp2-r0.safetensors")],
+                            resources: resources(),
+                        },
+                        PublishRank {
+                            body: tp2_rank1,
+                            payloads: vec![make_payload("weights/tp2-r1.safetensors")],
+                            resources: resources(),
+                        },
+                    ],
+                ),
+            ],
+            core_id,
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        export::publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+        let packed = root.join("core.safetensors");
+        crate::core::conversion::pack(&core_dir, &packed).unwrap();
+        let publishers = vec![Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        }];
+
+        let summary_opts = crate::runtime_core::InspectionOptions::default();
+        let all_opts = crate::runtime_core::InspectionOptions {
+            all: true,
+            ..Default::default()
+        };
+
+        for path in [&core_dir, &packed] {
+            // TP1: absent catalog -> null in verified and unverified (summary and --all).
+            let tp1 = VerifiedCore::open_tensor_parallel(path, &publishers, 1, None).unwrap();
+            assert!(tp1.describe(summary_opts).unwrap()["ranks"][0]["rebuild_weights"].is_null());
+            assert!(tp1.describe(all_opts).unwrap()["ranks"][0]["rebuild_weights"].is_null());
+            let tp1_unv = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                None,
+                Some(1),
+            )
+            .unwrap();
+            assert!(tp1_unv["ranks"][0]["rebuild_weights"].is_null());
+            let tp1_unv_all =
+                crate::runtime_core::unverified_metadata_selected(path, all_opts, None, Some(1))
+                    .unwrap();
+            assert!(tp1_unv_all["ranks"][0]["rebuild_weights"].is_null());
+
+            // Multi-deployment catalog inspection (no --tensor-parallel) reports every rank.
+            let catalog_unv =
+                crate::runtime_core::unverified_metadata_selected(path, summary_opts, None, None)
+                    .unwrap();
+            assert_eq!(catalog_unv["ranks"].as_array().unwrap().len(), 3);
+            assert!(catalog_unv["ranks"][0]["rebuild_weights"].is_null());
+            assert_eq!(
+                catalog_unv["ranks"][1]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 2, "unavailable": 1})
+            );
+            assert_eq!(
+                catalog_unv["ranks"][2]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+
+            // TP2: rank 0 inline, rank 1 zstd-compressed.
+            let tp2 = VerifiedCore::open_tensor_parallel(path, &publishers, 2, None).unwrap();
+            let v_sum = tp2.describe(summary_opts).unwrap();
+            let u_sum = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                None,
+                Some(2),
+            )
+            .unwrap();
+            for doc in [&v_sum, &u_sum] {
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"],
+                    serde_json::json!({"version": 2, "tensors": 2, "unavailable": 1})
+                );
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"],
+                    serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+                );
+            }
+
+            // --all emits full PreparedWeightCatalog for both inline and compressed ranks.
+            let v_all = tp2.describe(all_opts).unwrap();
+            let u_all =
+                crate::runtime_core::unverified_metadata_selected(path, all_opts, None, Some(2))
+                    .unwrap();
+            for doc in [&v_all, &u_all] {
+                assert_eq!(doc["ranks"][0]["rebuild_weights"]["version"], 2);
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"]["views"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                assert_eq!(
+                    doc["ranks"][0]["rebuild_weights"]["unavailable"],
+                    serde_json::json!(["scratch.0"])
+                );
+                assert_eq!(doc["ranks"][1]["rebuild_weights"]["version"], 2);
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"]["views"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    12
+                );
+                assert_eq!(
+                    doc["ranks"][1]["rebuild_weights"]["unavailable"],
+                    serde_json::json!(["scratch.1", "scratch.2"])
+                );
+            }
+
+            // Rank-selected TP2 rank 1 (compressed catalog only).
+            let tp2_r1 = VerifiedCore::open_tensor_parallel(path, &publishers, 2, Some(1)).unwrap();
+            let r1_sum = tp2_r1.describe(summary_opts).unwrap();
+            assert_eq!(
+                r1_sum["ranks"][0]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+            let r1_unv = crate::runtime_core::unverified_metadata_selected(
+                path,
+                summary_opts,
+                Some(1),
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(
+                r1_unv["ranks"][0]["rebuild_weights"],
+                serde_json::json!({"version": 2, "tensors": 12, "unavailable": 2})
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_payload_rejects_reconstructed_prepared_weights_over_budget() {
+        use prost::Message;
+
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "flare-unverified-pw-budget-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        // Each rank declares MAX_BODY - 4096 decoded bytes (individually valid under MAX_BODY),
+        // while `over_count` ranks together exceed MAX_SELECTED_RANK_METADATA (1 GiB).
+        let per_rank_decoded = crate::core::schema::MAX_BODY as u64 - 4096;
+        let over_count =
+            (crate::core::schema::MAX_SELECTED_RANK_METADATA / per_rank_decoded) as usize + 1;
+        let valid_rank0 = pw::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp".into(),
+            prepared_weights: Some(pw::PreparedWeightCatalog {
+                version: 2,
+                views: vec![pw::PreparedWeightView {
+                    name: "model.embed.weight".into(),
+                    group: "embed".into(),
+                    dtype: "float32".into(),
+                    element_bytes: 4,
+                    shape: vec![4],
+                    stride: vec![1],
+                    layout_type: "torch.Tensor".into(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 16,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        };
+        let mut ranks = Vec::with_capacity(over_count + 1);
+        ranks.push(pw::SignedRank {
+            deployment: 0,
+            rank: 0,
+            body: valid_rank0.encode_to_vec(),
+            external_body: None,
+            signature: vec![],
+        });
+        for i in 1..=over_count {
+            let body = pw::RankBody {
+                rank: i as u32,
+                deployment_id: "sm120-tp".into(),
+                compressed_prepared_weights: Some(pw::CompressedPreparedWeightCatalog {
+                    zstd: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                    decoded_nbytes: per_rank_decoded,
+                }),
+                ..Default::default()
+            };
+            ranks.push(pw::SignedRank {
+                deployment: 0,
+                rank: i as u32,
+                body: body.encode_to_vec(),
+                external_body: None,
+                signature: vec![],
+            });
+        }
+        let dep = pw::DeploymentBody {
+            deployment_id: "sm120-tp".into(),
+            tensor_parallel: (over_count + 1) as u32,
+            ..Default::default()
+        };
+        let core = pw::CoreBody {
+            format_version: 1,
+            model_identity: "budget-test".into(),
+            ..Default::default()
+        };
+        let envelope = pw::ProtectedCore {
+            version: 2,
+            core_id: vec![1u8; 32],
+            signer: vec![2u8; 32],
+            core_body: core.encode_to_vec(),
+            core_signature: vec![],
+            deployments: vec![pw::SignedDeployment {
+                index: 0,
+                body: dep.encode_to_vec(),
+                external_body: None,
+                signature: vec![],
+            }],
+            ranks,
+        }
+        .encode_to_vec();
+        let primary = root.join("model.safetensors");
+        let file = std::fs::File::create(&primary).unwrap();
+        let mut writer =
+            crate::core::container::Writer::new(file, crate::core::container::PAYLOAD_FORMAT)
+                .unwrap();
+        let locations = pw::LocationSet {
+            version: crate::core::schema::FORMAT_VERSION,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        writer
+            .add(
+                "flare.manifest",
+                envelope.len() as u64,
+                crate::core::container::Source::Bytes(envelope),
+            )
+            .unwrap();
+        writer
+            .add(
+                "flare.locations",
+                locations.len() as u64,
+                crate::core::container::Source::Bytes(locations),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let error = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unverified reconstructed rank metadata exceeds its limit"),
+            "expected budget rejection before zstd decompression, got: {error}"
+        );
+
+        // Narrowing to rank 0 (which has a valid inline catalog) succeeds even though
+        // ranks 1..=over_count carry invalid zstd and exceed 1 GiB combined, proving
+        // non-selected ranks are neither budgeted nor decompressed.
+        let narrowed = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(narrowed["ranks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            narrowed["ranks"][0]["rebuild_weights"],
+            serde_json::json!({"version": 2, "tensors": 1, "unavailable": 0})
+        );
+
+        // Selecting one corrupt compressed rank (rank 1) stays within the aggregate
+        // budget and fails loudly at zstd decompression for that rank.
+        let corrupt_selected = crate::runtime_core::unverified_metadata_selected(
+            &primary,
+            crate::runtime_core::InspectionOptions::default(),
+            Some(1),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            corrupt_selected.contains("decode prepared weight catalog"),
+            "expected single corrupt rank selection to fail on invalid zstd, got: {corrupt_selected}"
+        );
+    }
 }

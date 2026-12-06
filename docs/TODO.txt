@@ -45,12 +45,6 @@
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
 
-[ ] Report rebuild_weights for payload cores in flare inspect --json.
-    Payload inspection reports the selected deployment's rebuild manifest but
-    leaves each rank's rebuild_weights unset, so the JSON reports null. Remove
-    when payload and logical-resource cores report the same per-rank counts
-    for one rebuild manifest.
-
 [ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
     timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
     Preserve compiler failure and dead-peer detection while waiting for work.
