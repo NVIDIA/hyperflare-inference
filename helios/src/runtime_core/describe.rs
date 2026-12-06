@@ -1450,6 +1450,7 @@ mod tests {
                             capacity: wire::Capacity::DevicePool as i32,
                             unit_bytes: 2_752_512,
                             maximum: 24_576,
+                            minimum: 0,
                         }),
                     },
                     wire::Allocation {
@@ -1465,6 +1466,7 @@ mod tests {
                             capacity: wire::Capacity::DevicePool as i32,
                             unit_bytes: 1_048_576,
                             maximum: 1_024,
+                            minimum: 0,
                         }),
                     },
                 ],

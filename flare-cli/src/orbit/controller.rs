@@ -4346,6 +4346,7 @@ mod tests {
             export: "export-758".into(),
             envelope_digest: [0u8; 32],
             tensor_parallel: None,
+            deployment_id: None,
             files: vec![
                 CoreEntry {
                     name: "model.safetensors".into(),
@@ -4633,6 +4634,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {
@@ -4786,6 +4788,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {
@@ -4959,6 +4962,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {

@@ -347,7 +347,6 @@ def test_capture_forwards_preserves_empty_forward_namespace(monkeypatch, tmp_pat
     ))
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *args, **kwargs: None)
     monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *args, **kwargs: None)
-    monkeypatch.setattr(capture, "_seed_library_device_caches", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
