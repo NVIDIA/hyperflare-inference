@@ -1561,6 +1561,21 @@ impl Protection {
         self.data.iter().flat_map(|data| &data.parts)
     }
     fn verify_data(&self, archive: &Archive) -> Result<()> {
+        // Scope guard: releases page cache on function exit (success or error).
+        struct ReleaseOnDrop<'a>(&'a Archive);
+        impl<'a> Drop for ReleaseOnDrop<'a> {
+            fn drop(&mut self) {
+                // Verification reads the entire stored payload, filling the shared page cache
+                // (most visible on integrated-memory systems such as GB10). Release those clean
+                // pages on exit so the agent process leaves no cache-polluted baseline behind
+                // for the steps that follow -- the serving rank launches next, in a separate
+                // process. Advisory and best-effort: failure only leaves pages cached.
+                // Context: #630.
+                self.0.release_page_cache();
+            }
+        }
+        let _release = ReleaseOnDrop(archive);
+
         let mut block = vec![0; CHUNK];
         for range in &self.data {
             let mut hash = digest::Context::new(&digest::SHA256);
