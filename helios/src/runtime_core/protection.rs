@@ -265,6 +265,27 @@ impl AuthorizedCore {
         }
     }
 
+    /// Structural capability and memory profile of the authorized deployment for payload-format
+    /// cores, or `None` for legacy cores.
+    pub fn deployment_capabilities(&self) -> Result<Option<super::DeploymentCapabilities>> {
+        match &self.kind {
+            AuthorizedKind::Legacy { .. } => Ok(None),
+            AuthorizedKind::Payload(core) => {
+                let verified = core.source.authorized.verified();
+                let Some(deployment) = verified.deployment() else {
+                    return Ok(None);
+                };
+                super::DeploymentCapabilities::from_bodies(
+                    0,
+                    &verified.core().hardware_identity,
+                    deployment,
+                    verified.ranks(),
+                )
+                .map(Some)
+            }
+        }
+    }
+
     /// SHA-256 of the exact signed envelope bytes this copy verified.
     pub fn envelope_digest(&self) -> [u8; 32] {
         match &self.kind {

@@ -733,14 +733,22 @@ process exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
+`flare run` executes pre-context device capability and host-RAM probing inside
+a short-lived `flare device-capabilities` subprocess so neither NVML background
+threads nor early `cuInit(0)` driver state enter the launcher process before
+`CUDA_VISIBLE_DEVICES` is finalized.
 
 When a payload core contains multiple deployments for the selected tensor-parallel
 size (for example, a fixed-residency deployment and a runtime-sized `DEVICE_POOL` /
 `ExternalExtentTable` deployment sharing weight payloads), `deployment_select::select_deployment`
 selects one deployment purely from structural capabilities, pre-context GPU memory
-probes (`NativeResources::visible_device_capabilities`), and configured options
+probes (`NativeResources::visible_device_capabilities`), host RAM, and configured options
 (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--prefix-cache-memory`),
-without interpreting `deployment_id` names. Candidates are ranked by
+without interpreting `deployment_id` names. Multi-host serving distribution negotiates
+across every participating rank's probed GPU capability and host RAM through
+`deployment_select::select_cluster_deployment` before starting core transfer or sending
+rank plans, reopening rank zero's authorized deployment when cluster-wide feasibility
+differs from rank zero's local-only selection. Candidates are ranked by
 `(has_external_extents, has_async_transfers, has_device_pool, has_mapped_host_weights, deployment_id)`
 ascending so pure-VRAM fixed-residency deployments are preferred first, followed
 by fixed-residency deployments whose weights also reside in `Memory::MappedHost`

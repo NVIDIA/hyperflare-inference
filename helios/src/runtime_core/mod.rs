@@ -15,8 +15,8 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod deployment_select;
 pub use deployment_select::{
-    CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, RankMemoryProfile,
-    SelectedDeployment,
+    CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, Feasibility, InfeasibilityScope,
+    RankCapability, RankMemoryProfile, SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
 pub use device_memory::DeviceCapability;
@@ -37,7 +37,7 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
-pub use memory::MemorySnapshot;
+pub use memory::{MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
 mod payload;
 mod peer_access;

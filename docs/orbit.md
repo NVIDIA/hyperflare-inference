@@ -337,11 +337,12 @@ is unsupported use host `MemTotal` and `MemAvailable`. Unsupported metrics appea
 as missing values rather than zero. The dashboard's weight bandwidth is a model
 estimate, not a hardware memory-traffic counter.
 
-STATUS carries three lists beside the node's identity and free cache space.
+STATUS carries three lists beside the node's identity, free cache space, and
+cgroup-clamped host RAM totals (`host_memory_total` and `host_memory_free`).
 
 | List | Entry |
 | --- | --- |
-| `gpus` | Index, UUID, name, revision, memory total and free, and the running group holding the GPU, if any; METRICS adds utilization, temperature, and SM clock where present |
+| `gpus` | Index, UUID, name, revision, memory total and free, whether the GPU is integrated (`integrated`), and the running group holding the GPU, if any; METRICS adds utilization, temperature, and SM clock where present |
 | `groups` | Every group the agent runs or retains, oldest first: identifier, name, core, rank, GPUs, pid, state, exit status, uptime |
 | `cores` | Every cache directory: name, files with sizes, whether its stored data verified, bytes on disk |
 
@@ -691,7 +692,7 @@ with a message; an ERROR closes the session.
 | ATTACH | Controller to node | Group identifier, required when several groups are on the node | Streams the rank's retained output, then live output |
 | STOP | Controller to node | Group identifier, required when several groups are on the node | Sends SIGTERM to the rank |
 | REMOVE | Controller to node | Exact group identifier | Removes completed run history; refuses a running rank and preserves cached cores |
-| STATUS | Controller to node | Optional `toward` address | Name, keys, controller-set revision, free cache space, every GPU with its UUID, revision, memory and holding group, every group the agent runs or retains with its name, rank, GPUs, state and uptime, every core cache directory with its files and verification state, and the local address routing selects toward `toward` |
+| STATUS | Controller to node | Optional `toward` address | Name, keys, controller-set revision, free cache space, host RAM total and available bytes, every GPU with its UUID, revision, memory, integrated-memory flag and holding group, every group the agent runs or retains with its name, rank, GPUs, state and uptime, every core cache directory with its files and verification state, and the local address routing selects toward `toward` |
 | METRICS | Controller to node | None | The GPUs as the agent's sampler last read them, with utilization, temperature, clock and holding group, and every group with the metrics document its rank-zero process last served |
 | LOG, EXIT | Node to controller | Line; exit status | Output and completion of a serving rank |
 

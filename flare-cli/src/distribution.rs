@@ -45,6 +45,10 @@ struct Join {
     version: u32,
     rank: usize,
     endpoint: Endpoint,
+    /// Pre-context GPU and host-RAM capabilities probed on this rank's host; absent on older
+    /// version-4 peers.
+    #[serde(flatten)]
+    capability: runtime_core::RankCapability,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct FileSpec {
@@ -133,81 +137,153 @@ pub struct Received {
     pub lease: Option<Entry>,
 }
 
-/// Join serving ranks using a complete source or independently staged local cores.
-pub fn root(
-    core: &AuthorizedCore,
+fn probe_local_rank_capability() -> runtime_core::RankCapability {
+    match crate::hardware::probe_capabilities_isolated(&[0]) {
+        Ok(probed) => {
+            if let Some(err) = probed.probe_error.as_deref() {
+                eprintln!("warning: pre-context device capability probe failed: {err}");
+            }
+            runtime_core::RankCapability {
+                device: probed.devices.into_iter().next(),
+                host_ram: probed.host_ram.or_else(runtime_core::host_ram_bytes),
+            }
+        }
+        Err(err) => {
+            eprintln!("warning: pre-context device capability probe failed: {err}");
+            runtime_core::RankCapability {
+                device: None,
+                host_ram: runtime_core::host_ram_bytes(),
+            }
+        }
+    }
+}
+
+/// Negotiate one deployment across all participating ranks' reported capabilities for
+/// multi-deployment payload cores, reopening rank zero's authorized core when cluster-wide
+/// constraints select a different deployment than rank zero's local-only initial choice.
+fn negotiate_cluster_deployment(
+    core: AuthorizedCore,
     publisher: &Publisher,
     primary: &Path,
     args: &Run,
     progress: &StartupProgress,
-) -> Result<Membership, Failure> {
+    world: usize,
+    rank_capabilities: &[runtime_core::RankCapability],
+) -> Result<(AuthorizedCore, Option<runtime_core::SelectedDeployment>), Failure> {
+    if !matches!(
+        NativeResources::core_format(primary),
+        Ok(CoreFormat::Payload)
+    ) {
+        return Ok((core, None));
+    }
+    let candidates = runtime_core::VerifiedCore::deployment_capabilities(
+        primary,
+        std::slice::from_ref(publisher),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let signed_tp = core
+        .identity()
+        .ok()
+        .map(|id| id.tensor_parallel)
+        .filter(|&tp| tp > 0)
+        .or_else(|| args.hub.tensor_parallel.first().copied())
+        .unwrap_or(world as u32);
+    let matching_count = candidates
+        .iter()
+        .filter(|c| c.cluster_world == Some(world as u32))
+        .filter(|c| c.tensor_parallel == signed_tp)
+        .count();
+    if matching_count <= 1 {
+        return Ok((core, None));
+    }
+    let chosen = runtime_core::select_cluster_deployment(
+        &candidates,
+        Some(signed_tp),
+        rank_capabilities,
+        &args.load_options(),
+    )
+    .map_err(|e| e.to_string())?;
+    if core.deployment_id() == Some(chosen.deployment_id.as_str()) {
+        return Ok((core, Some(chosen)));
+    }
+    let expected_envelope = core.envelope_digest();
+    let verified = runtime_core::VerifiedCore::open_deployment_id(
+        primary,
+        std::slice::from_ref(publisher),
+        &chosen.deployment_id,
+        args.prestaged.then_some(0),
+    )
+    .map_err(|e| e.to_string())?;
+    if verified.envelope_digest() != expected_envelope {
+        return Err("core signed envelope changed during cluster deployment negotiation".into());
+    }
+    let reopened = verified
+        .authorize_with_progress(
+            &publisher.namespace,
+            args.verify_weights,
+            true,
+            Some(progress),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((reopened, Some(chosen)))
+}
+
+/// Join serving ranks using a complete source or independently staged local cores.
+pub fn root(
+    core: AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership), Failure> {
     let address = args
         .rendezvous
         .as_deref()
         .ok_or("multi-host serving requires --rendezvous HOST:PORT")?;
     let listener = TcpListener::bind(address)?;
-    root_on(core, publisher, primary, args, progress, listener, endpoint()?)
+    root_on(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        listener,
+        endpoint()?,
+        local_capability,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn root_on(
-    core: &AuthorizedCore,
+    core: AuthorizedCore,
     publisher: &Publisher,
     primary: &Path,
     args: &Run,
     progress: &StartupProgress,
     listener: TcpListener,
     network: (TcpListener, Endpoint),
-) -> Result<Membership, Failure> {
-    let (world, export) =
-        runtime_core::core_cluster(core).ok_or("distribution requires a multi-host core")?;
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (world, _) =
+        runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
         return Err("distribution requires 2..16 ranks".into());
     }
     listener.set_nonblocking(true)?;
     let (network, local) = network;
-    let primary = primary
+    let primary_name = primary
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("core filename must be UTF-8")?
         .to_owned();
     let streams = args.transfer_streams.unwrap_or(8) as usize;
-    let signed = core.identity().map_err(|e| e.to_string())?;
-    let expected_envelope = core.envelope_digest();
-    let platform = if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
-        signed.hardware.clone()
-    } else {
-        String::new()
-    };
-    let (source, specifications) = if args.prestaged {
-        (None, Vec::new())
-    } else {
-        let mut files = Vec::new();
-        let mut specifications = Vec::new();
-        for rank in 0..world {
-            let ranges = runtime_core::rank_ranges(core, rank).map_err(|e| e.to_string())?;
-            let mut specs = Vec::new();
-            let mut handles = Vec::new();
-            for file in ranges {
-                specs.push(FileSpec {
-                    name: if file.filename.is_empty() {
-                        primary.clone()
-                    } else {
-                        file.filename
-                    },
-                    size: file.file.metadata()?.len(),
-                    ranges: file.ranges,
-                });
-                handles.push(file.file);
-            }
-            specifications.push(specs);
-            files.push(handles);
-        }
-        let source = Source::start(files, specifications.clone(), streams)?;
-        (Some(source), specifications)
-    };
     let phase = progress.phase("Wait for tensor-parallel hosts", None);
     let mut peers: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
     let mut endpoints = vec![local; world];
+    let mut rank_capabilities = vec![runtime_core::RankCapability::default(); world];
+    rank_capabilities[0] = local_capability;
     let deadline = Instant::now() + TIMEOUT;
     let mut joined = 1;
     while joined < world {
@@ -241,6 +317,7 @@ fn root_on(
                     );
                 }
                 endpoints[join.rank] = join.endpoint;
+                rank_capabilities[join.rank] = join.capability;
                 configure(&socket, TIMEOUT)?;
                 peers[join.rank] = Some(socket);
                 joined += 1;
@@ -251,7 +328,59 @@ fn root_on(
             Err(e) => return Err(e.into()),
         }
     }
-    phase.finish(format!("{} peer ranks", world - 1));
+    let (core, negotiated) = negotiate_cluster_deployment(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        world,
+        &rank_capabilities,
+    )?;
+    let (negotiated_world, export) =
+        runtime_core::core_cluster(&core).ok_or("negotiated deployment is not multi-host")?;
+    if negotiated_world != world {
+        return Err("negotiated deployment cluster size differs from connected ranks".into());
+    }
+    let mut wait_summary = format!("{} peer ranks", world - 1);
+    if let Some(selected) = negotiated {
+        wait_summary.push_str(&format!(" · {}", selected.summary));
+    }
+    phase.finish(wait_summary);
+    let signed = core.identity().map_err(|e| e.to_string())?;
+    let expected_envelope = core.envelope_digest();
+    let platform = if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
+        signed.hardware.clone()
+    } else {
+        String::new()
+    };
+    let (source, specifications) = if args.prestaged {
+        (None, Vec::new())
+    } else {
+        let mut files = Vec::new();
+        let mut specifications = Vec::new();
+        for rank in 0..world {
+            let ranges = runtime_core::rank_ranges(&core, rank).map_err(|e| e.to_string())?;
+            let mut specs = Vec::new();
+            let mut handles = Vec::new();
+            for file in ranges {
+                specs.push(FileSpec {
+                    name: if file.filename.is_empty() {
+                        primary_name.clone()
+                    } else {
+                        file.filename
+                    },
+                    size: file.file.metadata()?.len(),
+                    ranges: file.ranges,
+                });
+                handles.push(file.file);
+            }
+            specifications.push(specs);
+            files.push(handles);
+        }
+        let source = Source::start(files, specifications.clone(), streams)?;
+        (Some(source), specifications)
+    };
     let topology = Topology::plan_shape(
         &endpoints
             .iter()
@@ -286,7 +415,7 @@ fn root_on(
                 tensor_parallel: signed.tensor_parallel,
                 deployment_id: core.deployment_id().unwrap_or_default().to_owned(),
                 expected_envelope,
-                primary: primary.clone(),
+                primary: primary_name.clone(),
                 directory,
                 files,
                 publisher: publisher.clone(),
@@ -349,13 +478,16 @@ fn root_on(
     }
     phase.finish("all rank cores verified");
     cancellation.state.lock().unwrap().1.clear();
-    Ok(Membership::Zero(
-        peers
-            .into_iter()
-            .skip(1)
-            .flatten()
-            .map(membership)
-            .collect::<Result<_, _>>()?,
+    Ok((
+        core,
+        Membership::Zero(
+            peers
+                .into_iter()
+                .skip(1)
+                .flatten()
+                .map(membership)
+                .collect::<Result<_, _>>()?,
+        ),
     ))
 }
 fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {
@@ -392,13 +524,15 @@ fn select_plan_tensor_parallel(args: &mut Run, tensor_parallel: u32) -> Result<(
 }
 
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
-    peer_on(args, progress, endpoint()?)
+    let local_capability = probe_local_rank_capability();
+    peer_on(args, progress, endpoint()?, local_capability)
 }
 
 fn peer_on(
     args: &mut Run,
     progress: &mut StartupProgress,
     network: (TcpListener, Endpoint),
+    local_capability: runtime_core::RankCapability,
 ) -> Result<Received, Failure> {
     let rank = args.rank.ok_or("a peer requires --rank")?;
     if rank == 0 {
@@ -430,6 +564,7 @@ fn peer_on(
             version: VERSION,
             rank,
             endpoint,
+            capability: local_capability,
         },
     )?;
     let plan: Plan = read(&mut control)?;

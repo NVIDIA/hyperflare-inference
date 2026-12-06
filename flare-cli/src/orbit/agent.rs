@@ -2573,6 +2573,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                         "revision": gpu.revision,
                         "memory_total": gpu.memory_total,
                         "memory_free": gpu.memory_free,
+                        "integrated": gpu.integrated,
                         "group": holder,
                     })
                 })
@@ -2594,6 +2595,10 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
         "gpus_error": gpus_error,
         "cores": agent.cores(),
     });
+    if let Ok(host) = gpu::host_memory() {
+        reply["host_memory_total"] = host.total.into();
+        reply["host_memory_free"] = host.free.into();
+    }
     if let Some(toward) = request["toward"].as_str() {
         reply["address_toward"] = super::address_toward(toward)?.to_string().into();
     }
@@ -3015,6 +3020,7 @@ pub mod tests {
             revision: "gb10".into(),
             memory_total: 128 << 30,
             memory_free: 100 << 30,
+            integrated: true,
             utilization: Some(7),
             memory_utilization: Some(63),
             temperature: Some(41),
@@ -3602,6 +3608,14 @@ pub mod tests {
             serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
         assert_eq!(status["group"]["running"], false);
         assert_eq!(status["group"]["exit"], 3);
+        assert_eq!(status["gpus"][0]["integrated"], true);
+        let host_total = status["host_memory_total"]
+            .as_u64()
+            .expect("STATUS must report host_memory_total");
+        let host_free = status["host_memory_free"]
+            .as_u64()
+            .expect("STATUS must report host_memory_free");
+        assert!(host_total > 0 && host_free <= host_total);
         let stopped: Value = serde_json::from_slice(
             &session
                 .request(frame::STOP, &json!({"group": "test-group"}))

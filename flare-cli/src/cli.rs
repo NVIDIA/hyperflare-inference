@@ -54,6 +54,11 @@ pub enum Command {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
         gpu_count: i32,
     },
+    #[command(hide = true)]
+    DeviceCapabilities {
+        #[arg(value_parser = clap::value_parser!(i32).range(0..))]
+        ordinals: Vec<i32>,
+    },
     /// Run this host's agent, which pairs with controllers and supervises serving ranks.
     Agent(AgentArgs),
     /// Control an orbit of agents from this machine.

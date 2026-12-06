@@ -45,6 +45,20 @@ pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> 
         .unwrap_or((0, 0))
 }
 
+/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v2 memory limits when present and
+/// excluding Selene's implicit service/system reserves.
+pub fn host_ram_bytes() -> Option<MemorySnapshot> {
+    flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
+        .ok()
+        .map(|(free, total)| MemorySnapshot { free, total })
+}
+
+/// Implicit host service and system reserve subtracted from an integrated GPU's unified DRAM when
+/// no explicit `--memory-limit` is configured.
+pub fn integrated_host_reserve_bytes(total: u64) -> u64 {
+    host_reserve_bytes(total)
+}
+
 /// Per-rank memory reservations planned for declared `Execution.async_transfers` channels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct AsyncTransferBudget {
@@ -542,7 +556,7 @@ fn integrated_offload_host_budget(
 
 /// Account for loaded storage and observed module/graph growth. The device observation is
 /// taken before loading model resources; on integrated GPUs it includes host allocations too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemorySnapshot {
     pub free: u64,
     pub total: u64,
