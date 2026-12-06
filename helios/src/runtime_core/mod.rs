@@ -13,6 +13,7 @@ mod cooperative_tests;
 mod describe;
 pub use describe::InspectionOptions;
 pub mod address_space;
+mod va_guard;
 mod deployment_select;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
@@ -612,10 +613,12 @@ impl NativeResources {
             ));
         }
         let phase = StartupProgress::silent().phase("Load model", None);
+        let va_guard = va_guard::acquire(std::slice::from_ref(&core));
         let mut owner = unsafe { Self::initialize(&core, ordinal)? };
         unsafe {
             owner.reserve(&core)?;
             owner.allocate(&core, &phase)?;
+            drop(va_guard);
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;

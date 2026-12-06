@@ -751,6 +751,7 @@ impl NativeModel {
         cores[0].reservations = merged;
         validate_peer_memory(&cores, &descriptor.peer_memory)?;
         let peer_readers = actual_peer_readers(&cores, &descriptor.peer_memory);
+        let mut va_guard = Some(super::va_guard::acquire(&cores));
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
         Files::release_page_cache(&files);
         phase.finish(format!(
@@ -978,6 +979,7 @@ impl NativeModel {
                 model.parallel(&cores, &files, |rank, core, _| {
                     rank.allocate(core, &phase)
                 })?;
+                drop(va_guard.take());
                 phase.finish(format!(
                     "{:.1} GiB GPU · {:.1} GiB host",
                     gpu_bytes as f64 / (1u64 << 30) as f64,
@@ -1029,6 +1031,7 @@ impl NativeModel {
                     .into_iter()
                     .map(|p| p.unwrap_or_default())
                     .collect();
+                drop(va_guard.take());
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
                 model.parallel(&cores, &files, |rank, core, path| {

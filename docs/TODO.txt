@@ -99,10 +99,14 @@
 [ ] Validate native runtime-core export on Windows, including unbuffered
     bulk I/O, positioned tails, and cache reuse.
 
-[ ] Resolve fixed external-address core loading collisions: cuInit's
-    randomized 8.0625 GiB host VA reservation can cover a recorded high 1 GiB
-    window. test_core_replays_without_python with fixed_core_fixture.py
-    and exec_handover reproduces with both Python and native exporters.
+[ ] Confirm fixed external-address core loading with the native exporter under
+    repeated `test_core_replays_without_python` + `exec_handover` runs
+    (`helios/src/runtime_core/va_guard.rs` now places best-effort exterior
+    one-page `PROT_NONE` bookends before `cuInit(0)` on Linux to block
+    contiguous `mmap(NULL, L)` placements larger than each `< 8.0625 GiB`
+    merged interval without mapping the recorded interiors; qualified live on
+    SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
+    `exec_handover` + 25x fresh-process replays).
 
 [ ] Qualify retained graph costs and funded remeasurement in live Helios:
     idle/resume, concurrent decode latency, cost-change recovery, and queued
