@@ -66,6 +66,16 @@ pub struct PciInfo {
 }
 
 impl PciInfo {
+    /// PCI `(domain, bus, device)` tuple for ordering devices in PCI bus order.
+    pub fn pci_location(&self) -> (u32, u32, u32) {
+        (self._domain, self._bus, self._device)
+    }
+
+    /// PCI subsystem vendor and device identifier.
+    pub fn subsystem_id(&self) -> u32 {
+        self._subsystem_id
+    }
+
     /// NUL-terminated PCI bus ID string reported in `bus_id`.
     pub fn bus_id_lossy(&self) -> String {
         // SAFETY: NVML guarantees NUL termination within `bus_id`; fall back to full slice length.

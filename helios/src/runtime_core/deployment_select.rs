@@ -14,9 +14,10 @@
 //! or selection logic.
 //!
 //! When the caller specifies no pool overrides, selection prefers deployments in strict residency
-//! order: fixed VRAM residency first whenever it fits, then pooled deployments without external
-//! disk extents (if present), and finally pooled asynchronous-transfer deployments (which then
-//! fill pinned host RAM before spilling cold extents to disk as a last resort).
+//! order: pure-VRAM fixed residency first whenever it fits, then fixed residency backed by
+//! mapped-host weights, then pooled deployments without external disk extents (if present), and
+//! finally pooled asynchronous-transfer deployments (which then fill pinned host RAM before
+//! spilling cold extents to disk as a last resort).
 
 use crate::{
     Result,
@@ -74,6 +75,7 @@ pub struct DeploymentCapabilities {
     pub has_device_pool: bool,
     pub has_async_transfers: bool,
     pub has_external_extents: bool,
+    pub has_mapped_host_weights: bool,
     pub max_active: u64,
     pub speculative_widths: Vec<u64>,
     pub max_draft_tokens: u64,
@@ -177,11 +179,13 @@ impl DeploymentCapabilities {
         let mut has_device_pool = false;
         let mut has_async_transfers = false;
         let mut has_external_extents = false;
+        let mut has_mapped_host_weights = false;
         let mut rank_profiles = Vec::with_capacity(ranks.len());
 
         for rank in ranks {
             let mut fixed_device_bytes = 0u64;
             let mut fixed_mapped_host_bytes = 0u64;
+            let mut mapped_host_allocations = std::collections::HashSet::new();
             let mut device_pools = Vec::new();
             let mut kv_page_unit_bytes = 0u64;
             let mut kv_page_alignment = 1u64;
@@ -235,10 +239,25 @@ impl DeploymentCapabilities {
                             fixed_mapped_host_bytes = fixed_mapped_host_bytes
                                 .checked_add(alloc.nbytes)
                                 .ok_or_else(|| invalid("fixed mapped host memory overflow"))?;
+                            mapped_host_allocations.insert(alloc.name.as_str());
                         }
                         Ok(rwire::Memory::Peer) | Err(_) => {}
                     }
                 }
+            }
+            if !mapped_host_allocations.is_empty()
+                && (rank.initializers.iter().any(|init| {
+                    mapped_host_allocations.contains(init.allocation.as_str())
+                        && is_weight_payload(init.source.as_ref())
+                }) || rank.strided_initializers.iter().any(|strided| {
+                    is_weight_payload(strided.source.as_ref())
+                        && strided
+                            .fields
+                            .iter()
+                            .any(|field| mapped_host_allocations.contains(field.allocation.as_str()))
+                }))
+            {
+                has_mapped_host_weights = true;
             }
             if kv_page_maximum == u64::MAX {
                 kv_page_maximum = 0;
@@ -299,6 +318,7 @@ impl DeploymentCapabilities {
             has_device_pool,
             has_async_transfers,
             has_external_extents,
+            has_mapped_host_weights,
             max_active,
             speculative_widths,
             max_draft_tokens,
@@ -312,13 +332,15 @@ impl DeploymentCapabilities {
         })
     }
 
-    /// Structural preference rank: fixed residency first, then non-disk pooled, then disk-capable
-    /// pooled offload, broken deterministically by `deployment_id`.
-    pub fn structural_rank(&self) -> (bool, bool, bool, &str) {
+    /// Structural preference rank: pure-VRAM residency first, then resident deployments backed by
+    /// mapped-host weights, then non-disk pooled, then disk-capable pooled offload, broken
+    /// deterministically by `deployment_id`.
+    pub fn structural_rank(&self) -> (bool, bool, bool, bool, &str) {
         (
             self.has_external_extents,
             self.has_async_transfers,
             self.has_device_pool,
+            self.has_mapped_host_weights,
             self.deployment_id.as_str(),
         )
     }
@@ -329,14 +351,65 @@ impl DeploymentCapabilities {
             self.has_device_pool,
             self.has_async_transfers,
             self.has_external_extents,
+            self.has_mapped_host_weights,
         ) {
-            (false, false, false) => "resident",
-            (true, true, true) => "pooled + async offload",
-            (true, true, false) => "pooled + async",
-            (true, false, _) => "pooled",
-            (false, true, _) => "async",
-            (false, false, true) => "external extents",
+            (false, false, false, false) => "resident",
+            (false, false, false, true) => "resident + mapped host",
+            (true, true, true, _) => "pooled + async offload",
+            (true, true, false, _) => "pooled + async",
+            (true, false, _, _) => "pooled",
+            (false, true, _, _) => "async",
+            (false, false, true, _) => "external extents",
         }
+    }
+
+    /// Return `Ok(())` when this deployment satisfies the requested serving capabilities in
+    /// `options`, or a diagnostic explanation naming this deployment when it does not.
+    pub fn check_requested_capabilities(
+        &self,
+        options: &LoadOptions,
+    ) -> std::result::Result<(), String> {
+        if let Some(req_active) = options.max_concurrency
+            && self.max_active < req_active as u64
+        {
+            return Err(format!(
+                "{}: max_active {} < requested {}",
+                self.deployment_id, self.max_active, req_active
+            ));
+        }
+        if let Some(req_draft) = options.mtp_draft_tokens {
+            if req_draft == 0 && !self.has_decode_graph {
+                return Err(format!(
+                    "{}: does not include non-speculative decode graphs (re-export with --include-no-mtp)",
+                    self.deployment_id
+                ));
+            }
+            if req_draft > 0 && req_draft as u64 > self.max_draft_tokens {
+                return Err(format!(
+                    "{}: supports at most {} speculative draft tokens, requested {}",
+                    self.deployment_id, self.max_draft_tokens, req_draft
+                ));
+            }
+        }
+        if options.pool_vram_limit.is_some() && !self.has_device_pool {
+            return Err(format!(
+                "{}: no runtime-sized DEVICE_POOL for --pool-vram",
+                self.deployment_id
+            ));
+        }
+        if options.pool_ram_limit.is_some() && !self.has_async_transfers {
+            return Err(format!(
+                "{}: no async transfer channel for --pool-ram",
+                self.deployment_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Default serving headroom reserved beyond fixed allocations, minimum pools, and minimum
+    /// caches when no explicit `--memory-limit` overrides it.
+    pub fn serving_headroom_bytes(&self) -> u64 {
+        self.reserve_bytes.max(1 << 30).saturating_add(HEADROOM_BYTES)
     }
 
     /// Minimum aligned `Capacity::DEVICE_POOL` bytes required on `rank`.
@@ -345,6 +418,39 @@ impl DeploymentCapabilities {
             acc.checked_add(pool.min_bytes)
                 .ok_or_else(|| invalid("minimum device pool footprint overflow"))
         })
+    }
+
+    /// Minimum device bytes required on one discrete rank before serving starts: fixed device
+    /// allocations, pre-context driver overhead, GPU page tables for local fixed mapped-host
+    /// allocations, minimum `DEVICE_POOL` allocations, minimum KV/state caches, and the
+    /// `AsyncTransfer` device reserve for `async_host_ram`.
+    pub fn min_discrete_rank_device_bytes(
+        &self,
+        rank: &RankMemoryProfile,
+        options: &LoadOptions,
+        local_discrete_ranks: usize,
+        total_fixed_mapped_host_bytes: u64,
+        async_host_ram: (u64, u64),
+    ) -> Result<u64> {
+        let mapped_host_page_tables = total_fixed_mapped_host_bytes.div_ceil(512);
+        let fixed = rank
+            .fixed_device_bytes
+            .saturating_add(PRE_CONTEXT_OVERHEAD_BYTES)
+            .saturating_add(mapped_host_page_tables);
+        let min_pools = Self::min_device_pool_bytes(rank)?;
+        let min_cache = self.min_cache_bytes(rank, options)?;
+        let async_budget = async_transfer_device_reserve_from_specs(
+            &rank.async_channels,
+            async_host_ram.0,
+            async_host_ram.1,
+            local_discrete_ranks.max(1),
+            options.pool_ram_limit,
+            false,
+        );
+        Ok(fixed
+            .saturating_add(min_pools)
+            .saturating_add(min_cache)
+            .saturating_add(async_budget.device_reserve))
     }
 
     /// Minimum physical cache bytes (execution state rows + minimum KV pages) required on `rank`
@@ -399,6 +505,15 @@ impl DeploymentCapabilities {
     }
 }
 
+fn is_weight_payload(source: Option<&pwire::PayloadUse>) -> bool {
+    source.is_some_and(|use_| {
+        matches!(
+            pwire::PayloadRole::try_from(use_.role),
+            Ok(pwire::PayloadRole::Weights | pwire::PayloadRole::TunedWeights)
+        )
+    })
+}
+
 enum Feasibility {
     Feasible,
     Infeasible(String),
@@ -436,7 +551,7 @@ fn check_deployment_feasibility(
             devices.len()
         )));
     }
-    let headroom = cap.reserve_bytes.max(1 << 30).saturating_add(HEADROOM_BYTES);
+    let headroom = cap.serving_headroom_bytes();
     let discrete_ranks = devices
         .iter()
         .take(selected_ranks.len())
@@ -544,6 +659,30 @@ fn check_deployment_feasibility(
         }
     }
 
+    // Aggregate fixed `MappedHost` feasibility across all local discrete ranks before per-rank
+    // VRAM checks, and subtract those fixed host bytes from the RAM available to async transfers.
+    let total_fixed_mapped_host = selected_ranks
+        .iter()
+        .zip(devices.iter())
+        .filter(|(_, dev)| !dev.integrated)
+        .fold(0u64, |acc, (rank, _)| {
+            acc.saturating_add(rank.fixed_mapped_host_bytes)
+        });
+    if discrete_ranks > 0 && host_ram.1 > 0 && total_fixed_mapped_host > host_ram.0 {
+        return Ok(Feasibility::Infeasible(format!(
+            "needs {} fixed mapped host memory > {} available host RAM",
+            format_gib(total_fixed_mapped_host),
+            format_gib(host_ram.0),
+        )));
+    }
+    let async_host_avail = flare_selene::offload::host_pool_budget_from(
+        host_ram.0.saturating_sub(total_fixed_mapped_host),
+        host_ram.1,
+        0,
+        options.pool_ram_limit.is_none(),
+    );
+    let mapped_host_page_tables = total_fixed_mapped_host.div_ceil(512);
+
     // Per-rank feasibility for discrete GPUs (and explicit `--pool-vram` floor checks).
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
         if dev.architecture != cap.architecture {
@@ -560,12 +699,13 @@ fn check_deployment_feasibility(
         }
         let fixed = rank
             .fixed_device_bytes
-            .saturating_add(PRE_CONTEXT_OVERHEAD_BYTES);
+            .saturating_add(PRE_CONTEXT_OVERHEAD_BYTES)
+            .saturating_add(mapped_host_page_tables);
         let min_pools = DeploymentCapabilities::min_device_pool_bytes(rank)?;
         let min_cache = cap.min_cache_bytes(rank, options)?;
         let async_budget = async_transfer_device_reserve_from_specs(
             &rank.async_channels,
-            host_ram.0,
+            async_host_avail,
             host_ram.1,
             discrete_ranks.max(1),
             options.pool_ram_limit,
@@ -726,9 +866,17 @@ pub fn select_deployment(
     }
 
     // Preserve single-deployment error semantics: when only one deployment matches topology,
-    // return it directly so downstream loader diagnostics remain unchanged.
+    // return it directly so downstream loader diagnostics remain unchanged, except when the
+    // caller explicitly disables speculation on an MTP-only core (where `--include-no-mtp` is
+    // more actionable than the downstream init-graph error).
     if matching.len() == 1 {
         let only = matching[0];
+        if selection.options.mtp_draft_tokens == Some(0) && !only.has_decode_graph {
+            return Err(invalid(format!(
+                "{}: does not include non-speculative decode graphs (re-export with --include-no-mtp)",
+                only.deployment_id
+            )));
+        }
         return Ok(SelectedDeployment {
             index: only.index,
             deployment_id: only.deployment_id.clone(),
@@ -741,46 +889,10 @@ pub fn select_deployment(
     let mut cap_rejections: Vec<String> = Vec::new();
     let mut capable: Vec<&DeploymentCapabilities> = Vec::new();
     for &cand in &matching {
-        if let Some(req_active) = options.max_concurrency
-            && cand.max_active < req_active as u64
-        {
-            cap_rejections.push(format!(
-                "{}: max_active {} < requested {}",
-                cand.deployment_id, cand.max_active, req_active
-            ));
-            continue;
+        match cand.check_requested_capabilities(options) {
+            Ok(()) => capable.push(cand),
+            Err(reason) => cap_rejections.push(reason),
         }
-        if let Some(req_draft) = options.mtp_draft_tokens {
-            if req_draft == 0 && !cand.has_decode_graph {
-                cap_rejections.push(format!(
-                    "{}: does not include non-speculative decode graphs (re-export with --include-no-mtp)",
-                    cand.deployment_id
-                ));
-                continue;
-            }
-            if req_draft > 0 && req_draft as u64 > cand.max_draft_tokens {
-                cap_rejections.push(format!(
-                    "{}: supports at most {} speculative draft tokens, requested {}",
-                    cand.deployment_id, cand.max_draft_tokens, req_draft
-                ));
-                continue;
-            }
-        }
-        if options.pool_vram_limit.is_some() && !cand.has_device_pool {
-            cap_rejections.push(format!(
-                "{}: no runtime-sized DEVICE_POOL for --pool-vram",
-                cand.deployment_id
-            ));
-            continue;
-        }
-        if options.pool_ram_limit.is_some() && !cand.has_async_transfers {
-            cap_rejections.push(format!(
-                "{}: no async transfer channel for --pool-ram",
-                cand.deployment_id
-            ));
-            continue;
-        }
-        capable.push(cand);
     }
     if capable.is_empty() {
         return Err(invalid(format!(
@@ -790,9 +902,9 @@ pub fn select_deployment(
     }
 
     // Stage 3: Pre-context memory feasibility check.
-    let host_ram = selection.host_ram.unwrap_or_else(|| {
-        super::memory::async_transfer_host_ram(0, options.pool_ram_limit.is_none())
-    });
+    let host_ram = selection
+        .host_ram
+        .unwrap_or_else(|| super::memory::async_transfer_host_ram(0, false));
     let mut feasible: Vec<&DeploymentCapabilities> = Vec::new();
     let mut mem_rejections: Vec<String> = Vec::new();
     for &cand in &capable {
@@ -858,6 +970,7 @@ mod tests {
             has_device_pool: false,
             has_async_transfers: false,
             has_external_extents: false,
+            has_mapped_host_weights: false,
             max_active: 16,
             speculative_widths: vec![1, 6],
             max_draft_tokens: 5,
@@ -895,6 +1008,7 @@ mod tests {
             has_device_pool: true,
             has_async_transfers: true,
             has_external_extents: true,
+            has_mapped_host_weights: false,
             max_active: 16,
             speculative_widths: vec![1, 6],
             max_draft_tokens: 5,
@@ -933,7 +1047,7 @@ mod tests {
                 free: free_gib * GIB,
                 total: total_gib * GIB,
             },
-            multi_processor_count: 188,
+            multi_processor_count: Some(188),
         }
     }
 
@@ -978,7 +1092,7 @@ mod tests {
             None,
             &CapabilitySelection {
                 devices: vec![discrete_gpu(31, 32)],
-                host_ram: Some((0, 16 * GIB)),
+                host_ram: Some((512 * MIB, 16 * GIB)),
                 options: LoadOptions::default(),
             },
         )
@@ -1131,7 +1245,7 @@ mod tests {
                 free: 112 * GIB,
                 total: 128 * GIB,
             },
-            multi_processor_count: 48,
+            multi_processor_count: Some(48),
         };
         // 110 GiB fixed + reserve + min KV > 112 GiB free unified DRAM -> falls back to pooled.
         let chosen = select_deployment(
@@ -1195,7 +1309,7 @@ mod tests {
 
         // Requesting --mtp-draft-tokens 0 on MTP-only deployments rejects cleanly.
         let err = select_deployment(
-            &[res, pooled],
+            &[res.clone(), pooled],
             Some(1),
             None,
             &CapabilitySelection {
@@ -1210,5 +1324,163 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("non-speculative decode graphs"), "{err}");
+
+        // Single-deployment MTP-only core also emits the --include-no-mtp hint.
+        let single_err = select_deployment(
+            &[res],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some((200 * GIB, 256 * GIB)),
+                options: LoadOptions {
+                    mtp_draft_tokens: Some(0),
+                    ..LoadOptions::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(single_err.contains("--include-no-mtp"), "{single_err}");
+    }
+
+    #[test]
+    fn mapped_host_weight_deployment_ranks_after_pure_vram_and_checks_host_ram() {
+        let pure_vram = qwen38_resident(0);
+        let mut mapped_host = qwen38_resident(1);
+        mapped_host.deployment_id = "gb202-tp1-mapped-host".into();
+        mapped_host.has_mapped_host_weights = true;
+        mapped_host.ranks[0].fixed_device_bytes = 20 * GIB;
+        mapped_host.ranks[0].fixed_mapped_host_bytes = 250 * GIB;
+        let pooled = qwen38_pooled(2);
+
+        assert_eq!(pure_vram.mode_label(), "resident");
+        assert_eq!(mapped_host.mode_label(), "resident + mapped host");
+        assert_eq!(pooled.mode_label(), "pooled + async offload");
+
+        // On 96 GiB VRAM + 512 GiB RAM, all three fit -> pure VRAM wins.
+        let candidates = vec![pooled.clone(), mapped_host.clone(), pure_vram.clone()];
+        let sel_vram = select_deployment(
+            &candidates,
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some((450 * GIB, 512 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_vram.deployment_id, "gb202-tp1-fixed");
+
+        // On 32 GiB VRAM + 512 GiB RAM, pure VRAM fails -> mapped-host resident beats pooled.
+        let sel_mapped = select_deployment(
+            &candidates,
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(31, 32)],
+                host_ram: Some((450 * GIB, 512 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_mapped.deployment_id, "gb202-tp1-mapped-host");
+
+        // On 32 GiB VRAM + 128 GiB RAM, 250 GiB mapped host cannot fit -> falls back to pooled.
+        let sel_pooled = select_deployment(
+            &candidates,
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(31, 32)],
+                host_ram: Some((110 * GIB, 128 * GIB)),
+                options: LoadOptions::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(sel_pooled.deployment_id, "gb202-tp1-pooled");
+        assert!(
+            sel_pooled.summary.contains("fixed mapped host memory"),
+            "{}",
+            sel_pooled.summary
+        );
+    }
+
+    #[test]
+    fn from_bodies_detects_mapped_host_weights_only_for_weight_initializers() {
+        let base_deployment = pwire::DeploymentBody {
+            deployment_id: "dep-0".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            ..Default::default()
+        };
+        let weight_use = |role: pwire::PayloadRole| pwire::PayloadUse {
+            slice: Some(pwire::PayloadSlice {
+                payload_id: vec![1; 32],
+                offset: 0,
+                nbytes: 4096,
+            }),
+            role: role as i32,
+        };
+        let mapped_alloc = pwire::Allocation {
+            name: "host_buf".into(),
+            nbytes: 4096,
+            alignment: 4096,
+            address: Some(0x1000_0000),
+            memory: rwire::Memory::MappedHost as i32,
+            sizing: None,
+            relocations: vec![],
+        };
+
+        // Uninitialized MappedHost mailbox does not set `has_mapped_host_weights`.
+        let mailbox_rank = pwire::RankBody {
+            rank: 0,
+            allocations: vec![mapped_alloc.clone()],
+            ..Default::default()
+        };
+        let mailbox_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &base_deployment, &[mailbox_rank])
+                .unwrap();
+        assert!(!mailbox_cap.has_mapped_host_weights);
+
+        // InitialState in MappedHost does not set `has_mapped_host_weights`.
+        let state_rank = pwire::RankBody {
+            rank: 0,
+            allocations: vec![mapped_alloc.clone()],
+            initializers: vec![pwire::Initializer {
+                allocation: "host_buf".into(),
+                destination_offset: 0,
+                source: Some(weight_use(pwire::PayloadRole::InitialState)),
+            }],
+            ..Default::default()
+        };
+        let state_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &base_deployment, &[state_rank])
+                .unwrap();
+        assert!(!state_cap.has_mapped_host_weights);
+
+        // StridedInitializer with Weights targeting MappedHost sets `has_mapped_host_weights`.
+        let strided_rank = pwire::RankBody {
+            rank: 0,
+            allocations: vec![mapped_alloc],
+            strided_initializers: vec![pwire::StridedInitializer {
+                source: Some(weight_use(pwire::PayloadRole::Weights)),
+                record_stride: 4096,
+                record_count: 1,
+                fields: vec![pwire::StridedField {
+                    allocation: "host_buf".into(),
+                    destination_offset: 0,
+                    destination_stride: 4096,
+                    source_offset: 0,
+                    nbytes: 4096,
+                }],
+            }],
+            ..Default::default()
+        };
+        let strided_cap =
+            DeploymentCapabilities::from_bodies(0, "gb202", &base_deployment, &[strided_rank])
+                .unwrap();
+        assert!(strided_cap.has_mapped_host_weights);
     }
 }

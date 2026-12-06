@@ -732,10 +732,13 @@ selects one deployment purely from structural capabilities, pre-context GPU memo
 probes (`NativeResources::visible_device_capabilities`), and configured options
 (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--prefix-cache-memory`),
 without interpreting `deployment_id` names. Candidates are ranked by
-`(has_external_extents, has_async_transfers, has_device_pool, deployment_id)`
-ascending so fixed-residency deployments are preferred whenever their fixed VRAM
-requirement, minimum KV cache, and reserve fit within the available memory budget
-and no explicit pool-memory flag restricts execution to a pooled deployment. When
+`(has_external_extents, has_async_transfers, has_device_pool, has_mapped_host_weights, deployment_id)`
+ascending so pure-VRAM fixed-residency deployments are preferred first, followed
+by fixed-residency deployments whose weights also reside in `Memory::MappedHost`
+(checked against available host RAM on discrete GPUs), then non-disk pooled
+deployments, and finally disk-capable pooled/async deployments whenever their
+fixed allocations, minimum KV cache, and reserve fit within the available memory
+budget and no explicit pool-memory flag restricts execution to a pooled deployment. When
 fixed residency does not fit or an explicit pool flag is set, selection falls back
 to a pooled/async deployment whose `Sizing.minimum` fits within the GPU budget.
 Under automatic host-pool sizing (`--pool-ram` omitted), Linux `host_memory_bytes`

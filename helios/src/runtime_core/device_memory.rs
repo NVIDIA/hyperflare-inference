@@ -22,7 +22,9 @@ pub struct DeviceCapability {
     pub architecture: [i32; 2],
     pub integrated: bool,
     pub memory: MemorySnapshot,
-    pub multi_processor_count: u32,
+    /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
+    /// fast path where NVML does not expose SM count without initializing CUDA.
+    pub multi_processor_count: Option<u32>,
 }
 
 fn nvml_error(operation: &str, status: c_int) -> crate::Error {
@@ -67,7 +69,8 @@ impl NativeResources {
     /// Probes discrete GPUs through NVML first so pre-context deployment selection avoids calling
     /// `cuInit(0)` (which adds ~0.6-1.3 s and prematurely latches `CUDA_VISIBLE_DEVICES` before
     /// core-driven device selection completes). Falls back to CUDA driver queries for integrated
-    /// GPUs, MIG slices, or environments without NVML.
+    /// GPUs, MIG slices, heterogeneous multi-GPU hosts under default `FASTEST_FIRST` ordering,
+    /// or environments without NVML.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
         if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
             return Ok(devices);
@@ -185,7 +188,7 @@ impl NativeResources {
                     free,
                     total: total as u64,
                 },
-                multi_processor_count: sms.max(0) as u32,
+                multi_processor_count: Some(sms.max(0) as u32),
             })
         }
     }
@@ -295,34 +298,130 @@ fn resolve_nvml_device(nvml: &Nvml, entry: VisibleEntry<'_>) -> Option<NvmlDevic
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NvmlDeviceIdentity {
+    pci_location: (u32, u32, u32),
+    pci_device_id: u32,
+    pci_subsystem_id: u32,
+    architecture: [i32; 2],
+    total_memory: u64,
+}
+
+/// Return true when NVML device indices `0..devices.len()` are guaranteed to match CUDA device
+/// ordinals under `device_order` (`CUDA_DEVICE_ORDER`).
+///
+/// Under `PCI_BUS_ID`, indices match whenever every device has a modern CUDA compute capability
+/// (`>= 7.5`, so current drivers do not omit an older display GPU) and PCI locations are strictly
+/// ascending. Under CUDA's default `FASTEST_FIRST` order, indices match only when every GPU on
+/// the host also has identical PCI identity, compute capability, and total memory so CUDA breaks
+/// ties by PCI bus order.
+fn nvml_indices_match_cuda_order(
+    devices: &[NvmlDeviceIdentity],
+    device_order: Option<&str>,
+) -> bool {
+    if devices.len() <= 1 {
+        return true;
+    }
+    if !devices
+        .iter()
+        .all(|dev| (dev.architecture[0], dev.architecture[1]) >= (7, 5))
+    {
+        return false;
+    }
+    if !devices
+        .windows(2)
+        .all(|pair| pair[0].pci_location < pair[1].pci_location)
+    {
+        return false;
+    }
+    if device_order.is_some_and(|v| v.trim() == "PCI_BUS_ID") {
+        return true;
+    }
+    let first = devices[0];
+    devices[1..].iter().all(|dev| {
+        dev.pci_device_id == first.pci_device_id
+            && dev.pci_subsystem_id == first.pci_subsystem_id
+            && dev.architecture == first.architecture
+            && dev.total_memory == first.total_memory
+    })
+}
+
+fn nvml_device_capability(
+    nvml: &Nvml,
+    handle: NvmlDevice,
+) -> Option<(NvmlDeviceIdentity, DeviceCapability)> {
+    // Discrete GPUs expose PCI info and non-zero device memory via NVML; integrated GPUs
+    // (such as Tegra/Grace) return NOT_SUPPORTED and fall back to the CUDA + meminfo path.
+    let pci = nvml.device_pci_info(handle).ok()?;
+    let (major, minor) = nvml.device_cuda_compute_capability(handle)?.ok()?;
+    if major <= 0 || minor < 0 {
+        return None;
+    }
+    let memory = nvml.device_memory_info(handle).ok()?;
+    if memory.total == 0 {
+        return None;
+    }
+    let identity = NvmlDeviceIdentity {
+        pci_location: pci.pci_location(),
+        pci_device_id: pci.device_id,
+        pci_subsystem_id: pci.subsystem_id(),
+        architecture: [major, minor],
+        total_memory: memory.total,
+    };
+    let capability = DeviceCapability {
+        architecture: [major, minor],
+        integrated: false,
+        memory: MemorySnapshot {
+            free: memory.free.min(memory.total),
+            total: memory.total,
+        },
+        multi_processor_count: None,
+    };
+    Some((identity, capability))
+}
+
 fn visible_device_capabilities_nvml(ordinals: &[i32]) -> Option<Vec<DeviceCapability>> {
     let nvml = Nvml::load().ok()?;
     let count = nvml.device_count().ok()?;
     let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let entries = select_visible_entries(visible_env.as_deref(), ordinals, count).ok()?;
+    if entries.is_empty() {
+        return Some(Vec::new());
+    }
+    let uses_numeric_indices = entries
+        .iter()
+        .any(|entry| matches!(entry, VisibleEntry::Index(_)));
+    if uses_numeric_indices && count > 1 {
+        let mut identities = Vec::with_capacity(count as usize);
+        let mut all_caps = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let handle = nvml.device_by_index(idx).ok()?;
+            let (identity, cap) = nvml_device_capability(nvml, handle)?;
+            identities.push(identity);
+            all_caps.push(cap);
+        }
+        let device_order = std::env::var("CUDA_DEVICE_ORDER").ok();
+        if !nvml_indices_match_cuda_order(&identities, device_order.as_deref()) {
+            return None;
+        }
+        let mut capabilities = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                VisibleEntry::Index(idx) => {
+                    capabilities.push(*all_caps.get(idx as usize)?);
+                }
+                VisibleEntry::Uuid(_) => {
+                    let handle = resolve_nvml_device(nvml, entry)?;
+                    capabilities.push(nvml_device_capability(nvml, handle)?.1);
+                }
+            }
+        }
+        return Some(capabilities);
+    }
     let mut capabilities = Vec::with_capacity(entries.len());
     for entry in entries {
         let handle = resolve_nvml_device(nvml, entry)?;
-        // Discrete GPUs expose PCI info and non-zero device memory via NVML; integrated GPUs
-        // (such as Tegra/Grace) return NOT_SUPPORTED and fall back to the CUDA + meminfo path.
-        nvml.device_pci_info(handle).ok()?;
-        let (major, minor) = nvml.device_cuda_compute_capability(handle)?.ok()?;
-        if major <= 0 || minor < 0 {
-            return None;
-        }
-        let memory = nvml.device_memory_info(handle).ok()?;
-        if memory.total == 0 {
-            return None;
-        }
-        capabilities.push(DeviceCapability {
-            architecture: [major, minor],
-            integrated: false,
-            memory: MemorySnapshot {
-                free: memory.free.min(memory.total),
-                total: memory.total,
-            },
-            multi_processor_count: 0,
-        });
+        capabilities.push(nvml_device_capability(nvml, handle)?.1);
     }
     Some(capabilities)
 }
@@ -358,5 +457,56 @@ mod tests {
         assert!(select_visible_entries(Some("MIG-GPU-1234/0/0"), &[], 4).is_err());
         assert!(select_visible_entries(Some("0"), &[1], 4).is_err());
         assert!(select_visible_entries(None, &[-1], 4).is_err());
+    }
+
+    #[test]
+    fn nvml_order_gate_rejects_heterogeneous_hosts_under_fastest_first() {
+        let sm120_a = NvmlDeviceIdentity {
+            pci_location: (0, 5, 0),
+            pci_device_id: 0x2bb4_10de,
+            pci_subsystem_id: 0x204b_10de,
+            architecture: [12, 0],
+            total_memory: 96 << 30,
+        };
+        let sm120_b = NvmlDeviceIdentity {
+            pci_location: (0, 6, 0),
+            ..sm120_a
+        };
+        let sm103 = NvmlDeviceIdentity {
+            pci_location: (0, 9, 0),
+            pci_device_id: 0x2901_10de,
+            pci_subsystem_id: 0x2000_10de,
+            architecture: [10, 3],
+            total_memory: 180 << 30,
+        };
+        let pascal_display = NvmlDeviceIdentity {
+            pci_location: (0, 1, 0),
+            pci_device_id: 0x1b80_10de,
+            pci_subsystem_id: 0x119e_10de,
+            architecture: [6, 1],
+            total_memory: 8 << 30,
+        };
+
+        // Single GPU always matches regardless of device order.
+        assert!(nvml_indices_match_cuda_order(&[sm120_a], None));
+        // Homogeneous modern GPUs in ascending PCI order match under default FASTEST_FIRST.
+        assert!(nvml_indices_match_cuda_order(&[sm120_a, sm120_b], None));
+        assert!(nvml_indices_match_cuda_order(
+            &[sm120_a, sm120_b],
+            Some("FASTEST_FIRST")
+        ));
+        // Out-of-order PCI locations fall back to CUDA.
+        assert!(!nvml_indices_match_cuda_order(&[sm120_b, sm120_a], None));
+        // Heterogeneous SM120 + SM103 falls back under FASTEST_FIRST, succeeds under PCI_BUS_ID.
+        assert!(!nvml_indices_match_cuda_order(&[sm120_a, sm103], None));
+        assert!(nvml_indices_match_cuda_order(
+            &[sm120_a, sm103],
+            Some("PCI_BUS_ID")
+        ));
+        // Older pre-Turing display GPU falls back even under PCI_BUS_ID.
+        assert!(!nvml_indices_match_cuda_order(
+            &[pascal_display, sm120_a],
+            Some("PCI_BUS_ID")
+        ));
     }
 }
