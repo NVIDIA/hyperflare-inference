@@ -448,6 +448,29 @@ buffers select binary completion feedback.
 The probabilities affect future scheduling only, never token sampling or the
 acceptance decision producing the completion.
 
+ABI6 also optionally declares `completion_draft_tokens`, a contiguous
+`int64[2,capacity,T-1]` output (`T > 1`) indexed by completion frame, physical
+request slot, and draft position. When declared, every `SPECULATIVE` and `MIXED`
+graph with `token_capacity > 1` MUST write every row of the selected completion
+frame on every launch. Valid active decode rows (`status == 1` with a token
+vector) contain a contiguous prefix of next-round draft token IDs
+(`0 <= id < vocabulary`) followed by `-1` sentinels; inactive, finished, error,
+and mixed-graph prefill rows MUST contain `-1`. Any non-`-1` prefix reported for
+an active slot MUST be the exact draft sequence that slot's next `SPECULATIVE`
+or `MIXED` launch verifies (including after partial rejection), or the device
+MUST emit `-1` from the first unverified position onward (a partial prefix
+drives draft-lookahead mode capped at `prefix + 1`, while an all-`-1` row falls
+back to unconditional forced-prefix lookahead). The buffer cannot be an input binding.
+Transport reads this output for speculative and mixed graphs with width greater
+than one, validates each rank's structural layout (contiguous non-negative
+`u32`-range prefixes on running `status == 1` rows with a token vector and `-1`
+on inactive, finished, and error rows), and requires exact tensor-parallel
+consensus across ranks; the serving runtime additionally enforces all `-1` on
+mixed-graph prefill lanes, validates every active decode lane's reported draft
+tokens against the prepared model vocabulary, and fails any constrained request
+whose accepted speculative tokens diverge from the draft prefix used to build
+its per-position grammar masks.
+
 The lane index is the physical request slot within the configured capacity. A captured finalizer scatters
 packed model rows through the request-slot mapping. Every launch writes the
 selected frame's records, marking unused lanes inactive. Records for
