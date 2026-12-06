@@ -107,13 +107,12 @@ def _publisher(configuration, args, model=None, hub_cache=None):
     from ignition.preparation.model_card import model_license
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     try:
-        root = model.snapshot(hub_cache).expanduser()
         assets = model.assets(hub_cache)
         try:
             metadata = inspect_indexed_checkpoint(assets).metadata_path
         except FileNotFoundError:
             metadata = assets
-        subpath = "" if assets == root else model.checkpoint.overlay.assets_subdir
+        subpath = "" if model.checkpoint.overlay is None else model.checkpoint.overlay.assets_subdir
         license = model_license(metadata,
                                 None if model.directory is not None else model.checkpoint.repository,
                                 model.checkpoint.revision,
@@ -259,7 +258,7 @@ def _export_unified(
             raise UsageError(f"{model.directory} lacks tensor files named by its safetensors index")
         with phase(progress, "Download checkpoint"):
             fetch(model, hub_cache, progress_bars=False)
-            model.verify(hub_cache)
+            model.verify(hub_cache, complete=True)
 
     publisher = _publisher(configuration, args, model, hub_cache)
     if publisher.development:
