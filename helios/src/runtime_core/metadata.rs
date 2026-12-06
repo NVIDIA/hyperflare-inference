@@ -252,8 +252,10 @@ fn unverified_payload(
         }
     }
     let mut rank_bodies = Vec::with_capacity(candidate_ranks.len());
+    let mut raw_rank_nbytes = Vec::with_capacity(candidate_ranks.len());
     for signed in candidate_ranks {
         let raw = crate::core::protection::read_rank_body(signed, Some(body_store.as_ref()))?;
+        raw_rank_nbytes.push(raw.len());
         rank_bodies.push(
             crate::core::schema::wire::RankBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid rank body: {e}")))?,
@@ -400,13 +402,31 @@ fn unverified_payload(
             .unwrap_or(Value::Null)
     };
 
+    let mut reconstructed_nbytes = 0u64;
+    for &index in &selected_ranks {
+        let rank_nbytes = crate::core::prepared_weights::reconstructed_rank_nbytes(
+            &rank_bodies[index],
+            raw_rank_nbytes[index],
+        )?;
+        reconstructed_nbytes = reconstructed_nbytes
+            .checked_add(rank_nbytes)
+            .ok_or_else(|| invalid("rank metadata length overflow"))?;
+        if reconstructed_nbytes > crate::core::schema::MAX_SELECTED_RANK_METADATA {
+            return Err(invalid(
+                "unverified reconstructed rank metadata exceeds its limit; pass --tensor-parallel (and --rank if needed) to narrow the selection",
+            ));
+        }
+    }
+
     let mut ranks = Vec::with_capacity(selected_ranks.len());
     for index in selected_ranks {
         let body = &rank_bodies[index];
         let execution = body.execution.as_ref();
+        let rebuild_weights = super::describe::payload_rebuild_weights_json(body, options)?;
         let mut entry = json!({
             "rank": body.rank,
             "deployment": body.deployment_id,
+            "rebuild_weights": rebuild_weights,
         });
         super::describe::insert_rank_dynamic_metadata(
             &mut entry,

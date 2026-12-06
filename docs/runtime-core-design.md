@@ -480,14 +480,23 @@ metadata.
 human-readable scope names and native JSON parameter values) and deprecated
 `RebuildManifest` as `rebuild`, leaving whichever is absent as null. Human-readable
 `flare inspect` renders `reproduction_args` from `preparation` when present,
-falling back to `rebuild` for legacy cores. For logical-resource cores,
-per-rank tensor counts appear under `rebuild_weights` (`--all` includes the
-tensor catalogs). For payload cores `preparation` and `rebuild` come from the
-selected deployment's `DeploymentBody`, read after the signatures verify, or
-from the bounded primary-file metadata with `--unverified`. With `--unverified`
-they are null when no single deployment is selected, and each `deployments[]`
-entry carries its own `preparation` and `rebuild`. `rebuild_weights` is null
-for payload cores.
+falling back to `rebuild` for legacy cores. For both logical-resource and
+payload cores, per-rank catalog version and tensor counts (`version`,
+`tensors`, `unavailable`) appear under each rank's `rebuild_weights` entry
+(`--all` includes each rank's full catalog: `RebuildWeights` for
+logical-resource cores and `PreparedWeightCatalog` for payload cores, decoded
+from inline or compressed rank metadata within the bounded selected-rank
+metadata budget; `null` when absent). For payload cores `preparation` and
+`rebuild` come from the selected deployment's `DeploymentBody`, read after
+the signatures verify, or from the bounded primary-file metadata with
+`--unverified`. With `--unverified` they are null when no single deployment is
+selected, and each `deployments[]` entry carries its own `preparation` and
+`rebuild`, while each `ranks[]` entry carries its `rebuild_weights` bounded
+across the selected ranks. If aggregate reconstructed rank metadata exceeds
+that bound (for example on a large multi-deployment catalog), `--unverified`
+fails until narrowed with `--tensor-parallel` (and `--rank` if needed); a
+corrupt or conflicting catalog in a selected rank also fails inspection loudly
+rather than reporting `null`.
 Helios ignores preparation and rebuild metadata during loading and replay,
 including unfamiliar versions and scopes. Serving validates the execution
 layout and prepared model contract independently. Changing signed preparation
