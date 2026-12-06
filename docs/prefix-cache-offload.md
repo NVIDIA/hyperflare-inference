@@ -703,6 +703,15 @@ version, identity, fingerprint, and name, derives row presence from the size,
 seeds the access order from the modification time, deletes temporary files,
 and deletes any node whose parent is missing together with its descendants.
 An unreadable `.ckpt` entry fails the scan before deleting temporary or invalid files.
+On Unix, each namespace directory maintains a best-effort, CRC32-framed `.catalog`
+sidecar (capped at 512 MiB per namespace outside the checkpoint disk budget, with
+atomic rewrites through `.catalog.tmp`) caching trimmed `.ckpt` headers keyed by
+file name and POSIX inode metadata (`dev`, `ino`, `size`, `mtime`, `ctime`, `mode`,
+`uid`, `gid`). Entries whose stamp matches and are readable by the owning user skip
+opening the `.ckpt` file at startup; any missing, modified, replaced, foreign-owned,
+or unreadable entry falls back to reading the `.ckpt` header from disk. Because a
+catalog hit does not read the `.ckpt` data blocks at boot, silent media errors with
+unchanged inode metadata are detected on subsequent read rather than during startup.
 Leaf-first eviction never unlinks a parent before its children, so orphans
 arise only from interrupted operations or external changes.
 
