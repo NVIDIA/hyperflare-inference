@@ -1094,6 +1094,7 @@ mod tests {
         root
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn active_roce_v2_devices_are_found_in_name_order_with_their_prefixes() {
         let root = scratch("found");
