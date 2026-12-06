@@ -211,6 +211,28 @@ fn parse_thp_enabled(contents: &str) -> ThpEnabled {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_thp_shmem_denied(contents: &str) -> bool {
+    parse_active_sysfs_token(contents) == Some("deny")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn thp_defrag_nonblocking(defrag: ThpDefrag) -> bool {
+    matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_advise_hugepage_nonblocking(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
+    // Conservatively require known `always` or `madvise` (failing closed on `Unknown`),
+    // unlike `select_population_mode` which falls back eagerly when sysfs is unrecognized.
+    matches!(enabled, ThpEnabled::Always | ThpEnabled::Madvise) && thp_defrag_nonblocking(defrag)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_advise_shared_hugepage_nonblocking(shmem_denied: bool, defrag: ThpDefrag) -> bool {
+    !shmem_denied && thp_defrag_nonblocking(defrag)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_thp_defrag(contents: &str) -> ThpDefrag {
     match parse_active_sysfs_token(contents) {
         Some("always") => ThpDefrag::Always,
@@ -261,7 +283,7 @@ fn select_population_mode(
     if hpage_pmd_size.is_none() || enabled == ThpEnabled::Never {
         return PopulationMode::BasePages;
     }
-    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+    if thp_defrag_nonblocking(defrag) {
         return PopulationMode::EagerHugepage;
     }
     if enabled == ThpEnabled::Always
@@ -776,6 +798,57 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
             )
         }
     })
+}
+
+/// Advise Linux `MADV_HUGEPAGE` on `[address, address + bytes)` only when
+/// Linux THP `defrag` is non-blocking (`defer` or `never`) and THP is not
+/// disabled for this mapping kind.
+///
+/// For private anonymous mappings (`shared = false`), requires `enabled` in
+/// `{always, madvise}` and `defrag` in `{defer, never}`. For shared
+/// shmem/tmpfs mappings (`shared = true`), requires `defrag` in `{defer, never}`
+/// and additionally skips when `shmem_enabled` is `[deny]` (named tmpfs mounts
+/// follow their per-mount `huge=` option rather than `shmem_enabled` except for
+/// the global `deny`/`force` overrides; if `shmem_enabled` is absent, only
+/// `defrag` gates advice, and on non-tmpfs filesystems `shmem_enabled=deny`
+/// conservatively skips advice too).
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
+/// page-aligned mapping accessible to the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        if address == 0 || bytes == 0 {
+            return;
+        }
+        let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            .map(|contents| parse_thp_defrag(&contents))
+            .unwrap_or(ThpDefrag::Unknown);
+        if !thp_defrag_nonblocking(defrag) {
+            return;
+        }
+        let permit = if shared {
+            let shmem_denied =
+                std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+                    .map(|contents| is_thp_shmem_denied(&contents))
+                    .unwrap_or(false);
+            should_advise_shared_hugepage_nonblocking(shmem_denied, defrag)
+        } else {
+            let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .map(|contents| parse_thp_enabled(&contents))
+                .unwrap_or(ThpEnabled::Unknown);
+            should_advise_hugepage_nonblocking(enabled, defrag)
+        };
+        if permit {
+            advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, bytes, shared);
+    }
 }
 
 /// # Safety
@@ -1362,5 +1435,223 @@ VmFlags: rd wr mr mw me ac hg sd
             }
         }
         unsafe { unmap_host(base_addr, bytes) };
+    }
+
+    #[test]
+    fn is_thp_shmem_denied_recognizes_deny_and_other_tokens() {
+        assert!(is_thp_shmem_denied(
+            "always within_size advise never [deny] force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "[always] within_size advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always [within_size] advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size [advise] never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise [never] deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise never deny [force]\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied("[unexpected]\n"));
+    }
+
+    #[test]
+    fn nonblocking_hugepage_advice_policy_matrix() {
+        let anon_cases = [
+            (ThpEnabled::Always, ThpDefrag::Always, false),
+            (ThpEnabled::Always, ThpDefrag::Defer, true),
+            (ThpEnabled::Always, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Always, ThpDefrag::Madvise, false),
+            (ThpEnabled::Always, ThpDefrag::Never, true),
+            (ThpEnabled::Always, ThpDefrag::Unknown, false),
+            (ThpEnabled::Madvise, ThpDefrag::Always, false),
+            (ThpEnabled::Madvise, ThpDefrag::Defer, true),
+            (ThpEnabled::Madvise, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Madvise, ThpDefrag::Madvise, false),
+            (ThpEnabled::Madvise, ThpDefrag::Never, true),
+            (ThpEnabled::Madvise, ThpDefrag::Unknown, false),
+            (ThpEnabled::Never, ThpDefrag::Always, false),
+            (ThpEnabled::Never, ThpDefrag::Defer, false),
+            (ThpEnabled::Never, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Never, ThpDefrag::Madvise, false),
+            (ThpEnabled::Never, ThpDefrag::Never, false),
+            (ThpEnabled::Never, ThpDefrag::Unknown, false),
+            (ThpEnabled::Unknown, ThpDefrag::Always, false),
+            (ThpEnabled::Unknown, ThpDefrag::Defer, false),
+            (ThpEnabled::Unknown, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Unknown, ThpDefrag::Madvise, false),
+            (ThpEnabled::Unknown, ThpDefrag::Never, false),
+            (ThpEnabled::Unknown, ThpDefrag::Unknown, false),
+        ];
+        for (enabled, defrag, expected) in anon_cases {
+            assert_eq!(
+                should_advise_hugepage_nonblocking(enabled, defrag),
+                expected,
+                "enabled={enabled:?}, defrag={defrag:?}"
+            );
+        }
+
+        let shared_cases = [
+            (false, ThpDefrag::Always, false),
+            (false, ThpDefrag::Defer, true),
+            (false, ThpDefrag::DeferPlusMadvise, false),
+            (false, ThpDefrag::Madvise, false),
+            (false, ThpDefrag::Never, true),
+            (false, ThpDefrag::Unknown, false),
+            (true, ThpDefrag::Always, false),
+            (true, ThpDefrag::Defer, false),
+            (true, ThpDefrag::DeferPlusMadvise, false),
+            (true, ThpDefrag::Madvise, false),
+            (true, ThpDefrag::Never, false),
+            (true, ThpDefrag::Unknown, false),
+        ];
+        for (shmem_denied, defrag, expected) in shared_cases {
+            assert_eq!(
+                should_advise_shared_hugepage_nonblocking(shmem_denied, defrag),
+                expected,
+                "shmem_denied={shmem_denied}, defrag={defrag:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn advise_hugepage_if_nonblocking_matches_host_thp_policy() {
+        unsafe {
+            advise_hugepage_if_nonblocking(0, 4096, false);
+            advise_hugepage_if_nonblocking(4096, 0, true);
+        }
+
+        let bytes = 2 << 20;
+        let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            .map(|contents| parse_thp_defrag(&contents))
+            .unwrap_or(ThpDefrag::Unknown);
+        let anon_enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map(|contents| parse_thp_enabled(&contents))
+            .unwrap_or(ThpEnabled::Unknown);
+        let expected_anon = should_advise_hugepage_nonblocking(anon_enabled, defrag);
+
+        let thp_present =
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok();
+        let anon = MappingGuard::map(bytes).unwrap();
+        let addr = anon.ptr() as usize;
+        unsafe { advise_hugepage_if_nonblocking(addr, bytes, false) };
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let vmas = parse_smaps_intersecting_vmas(&smaps, addr, addr + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                if !expected_anon {
+                    assert!(
+                        !flags.iter().any(|f| f == "hg"),
+                        "unexpected hg flag under synchronous or disabled THP: {flags:?}"
+                    );
+                } else if thp_present {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg flag when nonblocking advice is permitted: {flags:?}"
+                    );
+                }
+            }
+        }
+        drop(anon);
+
+        // Directly verify that `advise_range(..., MADV_HUGEPAGE)` sets `hg` on a fresh mapping
+        // regardless of the host kernel THP defrag policy.
+        let direct_anon = MappingGuard::map(bytes).unwrap();
+        let direct_addr = direct_anon.ptr() as usize;
+        if thp_present {
+            advise_range(direct_addr as *mut u8, bytes, libc::MADV_HUGEPAGE);
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let vmas = parse_smaps_intersecting_vmas(&smaps, direct_addr, direct_addr + bytes);
+                assert_eq!(vmas.len(), 1);
+                if let Some(flags) = &vmas[0].vm_flags {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg after advise_range MADV_HUGEPAGE: {flags:?}"
+                    );
+                }
+            }
+        }
+        drop(direct_anon);
+
+        let shmem_denied =
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+                .map(|contents| is_thp_shmem_denied(&contents))
+                .unwrap_or(false);
+        let expected_shared = should_advise_shared_hugepage_nonblocking(shmem_denied, defrag);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let filename = format!("flare-eos-thp-test-{}-{stamp}.bin", std::process::id());
+        let open_temp = |dir: std::path::PathBuf| {
+            let path = dir.join(&filename);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map(|file| (path, file))
+        };
+        let (path, file) = open_temp(std::path::PathBuf::from("/dev/shm"))
+            .or_else(|_| open_temp(std::env::temp_dir()))
+            .unwrap();
+        struct Unlink(std::path::PathBuf);
+        impl Drop for Unlink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Unlink(path);
+        file.set_len(bytes as u64).unwrap();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        struct UnmapGuard(*mut libc::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        let _unmap = UnmapGuard(ptr, bytes);
+        let shared_addr = ptr as usize;
+        unsafe { advise_hugepage_if_nonblocking(shared_addr, bytes, true) };
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let vmas = parse_smaps_intersecting_vmas(&smaps, shared_addr, shared_addr + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                if !expected_shared {
+                    assert!(
+                        !flags.iter().any(|f| f == "hg"),
+                        "unexpected hg flag on shared mapping under synchronous or denied THP: {flags:?}"
+                    );
+                } else if thp_present {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg flag on shared mapping when nonblocking advice is permitted: {flags:?}"
+                    );
+                }
+            }
+        }
     }
 }
