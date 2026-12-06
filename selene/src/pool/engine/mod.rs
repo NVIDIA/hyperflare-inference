@@ -593,7 +593,11 @@ impl Engine {
         self.collect_net();
         self.collect_ranks();
         self.collect_outbound_fills();
-        for (owner, result) in poll_jobs(&self.copier, &mut self.jobs) {
+        for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
+            if let Owner::Claim { claim, .. } = owner {
+                self.requester
+                    .note_claim_job_replied(claim, result.is_ok(), active_elapsed);
+            }
             self.copy_done(owner, result);
         }
         self.submit_pending();
@@ -603,7 +607,13 @@ impl Engine {
     }
 
     fn submit_pending(&mut self) {
-        for (owner, result) in submit_pending(&self.copier, &mut self.pending, &mut self.jobs) {
+        let requester = &mut self.requester;
+        let failed = submit_pending_with(&self.copier, &mut self.pending, &mut self.jobs, |owner| {
+            if let Owner::Claim { claim, .. } = owner {
+                requester.note_claim_job_submitted(*claim);
+            }
+        });
+        for (owner, result) in failed {
             self.copy_done(owner, result);
         }
     }
@@ -854,11 +864,21 @@ pub(crate) fn submit_pending<O>(
     pending: &mut VecDeque<(Job, O)>,
     jobs: &mut HashMap<JobId, O>,
 ) -> Vec<(O, crate::Result<()>)> {
+    submit_pending_with(copier, pending, jobs, |_| {})
+}
+
+pub(crate) fn submit_pending_with<O>(
+    copier: &SharedCopier,
+    pending: &mut VecDeque<(Job, O)>,
+    jobs: &mut HashMap<JobId, O>,
+    mut on_submitted: impl FnMut(&O),
+) -> Vec<(O, crate::Result<()>)> {
     let mut failed = Vec::new();
     while let Some((job, owner)) = pending.pop_front() {
         let result = copier.lock().unwrap().submit(job.clone());
         match result {
             Ok(()) => {
+                on_submitted(&owner);
                 jobs.insert(job.id, owner);
             }
             Err(error) => {
@@ -876,11 +896,14 @@ pub(crate) fn submit_pending<O>(
 pub(crate) fn poll_jobs<O>(
     copier: &SharedCopier,
     jobs: &mut HashMap<JobId, O>,
-) -> Vec<(O, crate::Result<()>)> {
+) -> Vec<(O, crate::Result<()>, Option<Duration>)> {
     let mut replies = Vec::new();
     copier.lock().unwrap().poll(&mut replies);
     replies
         .into_iter()
-        .filter_map(|reply| jobs.remove(&reply.id).map(|owner| (owner, reply.result)))
+        .filter_map(|reply| {
+            jobs.remove(&reply.id)
+                .map(|owner| (owner, reply.result, reply.active_elapsed))
+        })
         .collect()
 }

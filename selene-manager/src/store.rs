@@ -683,6 +683,13 @@ fn put_ref(sessions: &HashMap<u64, Session>, connection: u64, transfer: u64) -> 
 
 impl Store {
     pub fn open(config: Config) -> Result<Self> {
+        Self::open_with_direct_probe(config, disk::probe_direct_io)
+    }
+
+    fn open_with_direct_probe(
+        config: Config,
+        probe_direct: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         config.validate()?;
         let memory = usize::try_from(config.memory)
             .map_err(|_| invalid("--memory is too large for this host"))?;
@@ -713,6 +720,9 @@ impl Store {
                     .map_err(|error| step_error("lock the root", root, invalid(error.to_string())))
             })
             .transpose()?;
+        if let Some(root) = &config.root {
+            probe_direct(root).map_err(|error| step_error("probe direct I/O", root, error))?;
+        }
         let recovered = match (&config.root, &lock) {
             (Some(root), Some(_)) => disk::recover(root, &config.name)
                 .map_err(|error| step_error("recover", root, error))?,
@@ -12001,5 +12011,125 @@ mod tests {
         fx.held.take();
         fx.release.send(()).unwrap();
         finish_jobs(&mut fx.store);
+    }
+
+    #[test]
+    fn open_fails_before_creating_shared_memory_regions_when_root_refuses_direct_io() {
+        struct Cleanup {
+            base: PathBuf,
+            shm_dir: PathBuf,
+            shm_lock: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.shm_dir);
+                let _ = fs::remove_file(&self.shm_lock);
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let name = format!(
+            "selene-unit-{}-odirect-refused-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp_base = std::env::var_os("FLARE_OFFLOAD_TEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = temp_base.join(&name);
+        let root = base.join("records");
+        let mut config = Config::new(root.clone(), base.join("manager.sock"), 1 << 20, 64 << 20);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let shm_dir = Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap());
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            shm_dir: shm_dir.clone(),
+            shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
+        };
+
+        let err = match Store::open_with_direct_probe(config.clone(), |dir| {
+            disk::probe_direct_io_with(dir, |path, _| {
+                assert!(
+                    path.exists(),
+                    "probe file must be created before direct open"
+                );
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            })
+        }) {
+            Ok(_) => panic!("expected O_DIRECT probe failure"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let text = err.to_string();
+        assert!(text.contains("probe direct I/O"), "{text}");
+        assert!(text.contains("refuses direct I/O (O_DIRECT)"), "{text}");
+        assert!(text.contains(&root.display().to_string()), "{text}");
+        assert!(
+            !shm_dir.exists(),
+            "shared memory region directory should not be created when O_DIRECT probe fails"
+        );
+        let probe_leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".selene-odirect-probe-"))
+            .collect();
+        assert!(
+            probe_leftovers.is_empty(),
+            "leftover probe files after failed open: {probe_leftovers:?}"
+        );
+
+        // Locks must have been released on startup failure so a subsequent open succeeds cleanly.
+        let store = match Store::open(config.clone()) {
+            Ok(store) => store,
+            Err(err) if err.to_string().contains("refuses direct I/O (O_DIRECT)") => {
+                Store::open_with_direct_probe(config, |_| Ok(())).unwrap()
+            }
+            Err(err) => panic!("unexpected reopen error: {err}"),
+        };
+        let probe_leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".selene-odirect-probe-"))
+            .collect();
+        assert!(
+            probe_leftovers.is_empty(),
+            "leftover probe files in root: {probe_leftovers:?}"
+        );
+        drop(store);
+    }
+
+    #[test]
+    fn dram_only_open_skips_direct_io_probe() {
+        struct Cleanup {
+            shm_dir: PathBuf,
+            shm_lock: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.shm_dir);
+                let _ = fs::remove_file(&self.shm_lock);
+            }
+        }
+
+        let name = format!(
+            "selene-unit-{}-dram-no-odirect-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut config =
+            Config::dram_only(std::env::temp_dir().join(format!("{name}.sock")), 1 << 20);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let _cleanup = Cleanup {
+            shm_dir: Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap()),
+            shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
+        };
+
+        let store = Store::open_with_direct_probe(config, |_| {
+            panic!("DRAM-only store must not probe O_DIRECT");
+        })
+        .unwrap();
+        drop(store);
     }
 }

@@ -380,6 +380,7 @@ pub struct Prepared {
     /// Rank zero's record connection to each peer rank, ranks 1 onward, when the ranks run as
     /// separate processes; see [`shard`].
     pub shards: Vec<crate::shard::Link>,
+    pub(crate) pool_joined: bool,
     pub pool: Option<pool::PreparedPool>,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
@@ -561,6 +562,21 @@ impl Binding {
             .lock()
             .as_ref()
             .is_some_and(|prepared| !prepared.shards.is_empty())
+    }
+
+    /// Whether this prepared store can serve ranks running in separate processes:
+    /// either mirrored disk shards or a joined multi-host pool-only client with
+    /// the exact expected number of peer ranks.
+    pub fn supports_rank_processes(&self, peer_count: usize) -> bool {
+        self.shared.lock().as_ref().is_some_and(|prepared| {
+            (peer_count > 0 && prepared.shards.len() == peer_count)
+                || (prepared.pool_joined
+                    && prepared.pool.as_ref().is_some_and(|pool| {
+                        pool.client.is_some()
+                            && pool.peer_count() > 0
+                            && pool.peer_count() == peer_count
+                    }))
+        })
     }
 }
 
@@ -838,6 +854,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         scanned,
         directory_lock,
         shards: Vec::new(),
+        pool_joined: false,
         pool: None,
         timings,
     })))
@@ -879,6 +896,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         scanned,
         directory_lock,
         shards,
+        pool_joined: _,
         pool,
         timings: _,
     } = prepared;

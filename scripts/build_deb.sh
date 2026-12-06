@@ -48,8 +48,14 @@ if [[ ! "$version" =~ ^[0-9][A-Za-z0-9.+:~\-]*$ ]]; then
     printf 'Invalid Debian package version.\n' >&2
     exit 2
 fi
-if ! git -C "$root" diff --quiet HEAD -- flare helios eos selene selene-manager; then
-    printf 'Commit native source changes before building a release package.\n' >&2
+inputs=(
+    flare flare-cli helios eos selene selene-manager
+    LICENSE NOTICE THIRD_PARTY_NOTICES.md
+    packaging/licenses.py packaging/license-supplements packaging/debian
+)
+untracked=$(git -C "$root" ls-files --others --exclude-standard -- "${inputs[@]}")
+if ! git -C "$root" diff --quiet HEAD -- "${inputs[@]}" || [[ -n "$untracked" ]]; then
+    printf 'Commit package build inputs before building a release package.\n' >&2
     exit 1
 fi
 mkdir -p "$output"

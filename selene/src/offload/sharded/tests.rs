@@ -130,6 +130,9 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     };
     let (zero, zero_directory) = prepare(0);
     let (peer, peer_directory) = prepare(1);
+    let zero_binding = offload::Binding::new(zero.clone(), 0);
+    assert!(!zero_binding.sharded());
+    assert!(!zero_binding.supports_rank_processes(1));
     let (offer_tx, offer_rx) = mpsc::channel();
     let (reply_tx, reply_rx) = mpsc::channel();
     let peer_factory = factory.clone();
@@ -152,6 +155,10 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     })
     .unwrap();
     let service = service.join().unwrap();
+    assert!(zero_binding.sharded());
+    assert!(zero_binding.supports_rank_processes(1));
+    assert!(!zero_binding.supports_rank_processes(0));
+    assert!(!zero_binding.supports_rank_processes(2));
     let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
     let intake = offload::intake_slots(&crate::Layout::new(&[local]).unwrap(), 8);
     let stats = store.stats();

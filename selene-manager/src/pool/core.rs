@@ -400,6 +400,8 @@ pub struct Core {
     pub(super) shutting_down: Option<oneshot::Sender<()>>,
     pub(super) euid: u32,
     pub(super) egid: u32,
+    #[cfg(test)]
+    pub(super) quarantine_logs: Vec<String>,
 }
 
 pub fn random_incarnation() -> u64 {
@@ -469,6 +471,8 @@ impl Core {
             shutting_down: None,
             euid,
             egid,
+            #[cfg(test)]
+            quarantine_logs: Vec::new(),
         };
         core.update_readiness();
         (core, PoolHandle { events, shared }, receiver)
@@ -950,6 +954,7 @@ impl Core {
         self.lookup_pass();
         self.claim_timers(now);
         self.pump_store_windows();
+        self.log_quarantines();
         self.prune_procs();
         self.update_readiness();
         self.refresh_metrics();

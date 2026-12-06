@@ -174,8 +174,11 @@ end: Qwen at TP1 and TP2, and GLM at TP4. Not qualified: Qwen at TP4.
 ## Preparation resources
 
 Core assembly retains file handles and cache leases for every rank's weight
-payloads until publication finishes. For sixteen-rank Kimi exports on Linux, set
-`ulimit -Sn 65536` in the export shell; its hard limit must allow that value.
+payloads until publication finishes. On Unix, assembly preflights `RLIMIT_NOFILE`
+against currently open descriptors, payload handles, and cache leases before
+staging or opening rank payloads and reports the required limit up front. For
+sixteen-rank Kimi exports on Linux, start with at least `ulimit -Sn 65536` in
+the export shell; its hard limit must allow the required value.
 
 Checkpoint reads use b12x's pinned-host reader. Each rank initializes only its
 destination GPU for file transfers, avoiding CUDA contexts on its peers' GPUs.

@@ -146,6 +146,7 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     plans: HashMap<(PrefixKey, u64), Planned>,
     restores: HashMap<PrefixKey, Restore>,
     rates: Ranking,
+    active_rates: Ranking,
     skip: HashMap<(SourceRef, Tier), Instant>,
     inner_events: Vec<StoreEvent>,
     pool_events: Vec<PoolEvent>,
@@ -217,7 +218,8 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     pub fn new(mut inner: S, pool: P, identity: Identity, layout: &crate::Layout) -> Self {
         inner.announce_to(pool.announcer());
         let rates = Ranking::default();
-        let initial_policy = pool_spill_policy_for(pool.remote_manager(), &rates);
+        let active_rates = Ranking::default();
+        let initial_policy = pool_spill_policy_for(pool.remote_manager(), &active_rates);
         let mut store = Self {
             inner,
             pool,
@@ -228,6 +230,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             plans: HashMap::new(),
             restores: HashMap::new(),
             rates,
+            active_rates,
             skip: HashMap::new(),
             inner_events: Vec::new(),
             pool_events: Vec::new(),
@@ -246,7 +249,15 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     }
 
     fn pool_spill_policy(&self) -> crate::store::PoolSpillPolicy {
-        pool_spill_policy_for(self.pool.remote_manager(), &self.rates)
+        pool_spill_policy_for(self.pool.remote_manager(), &self.active_rates)
+    }
+
+    fn sync_pool_spill_policy(&mut self) {
+        let policy = self.pool_spill_policy();
+        if policy.materially_differs_from(&self.last_pool_spill_policy) {
+            self.last_pool_spill_policy = policy;
+            self.inner.set_pool_spill_policy(Some(policy));
+        }
     }
 
     /// The puts that ended since the last call.
@@ -399,6 +410,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         &mut self,
         id: u64,
         result: std::result::Result<u64, super::shared::FetchFailure>,
+        excluded_wait: Duration,
         events: &mut Vec<StoreEvent>,
     ) {
         let Some(key) = self
@@ -413,8 +425,13 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         match result {
             Ok(bytes) => {
                 if !restore.ticket.pages.is_empty() {
-                    self.rates
-                        .observe(restore.level, restore.bytes, restore.started.elapsed());
+                    let elapsed = restore.started.elapsed();
+                    self.rates.observe(restore.level, restore.bytes, elapsed);
+                    self.active_rates.observe(
+                        restore.level,
+                        restore.bytes,
+                        elapsed.saturating_sub(excluded_wait),
+                    );
                 }
                 self.pool_fetched[restore.tier as usize] += 1;
                 self.pool_bytes_in += bytes;
@@ -576,6 +593,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         })?;
         if !ticket.pages.is_empty() {
             self.rates.started(level);
+            self.active_rates.started(level);
         }
         self.restores.insert(
             hit.key,
@@ -595,11 +613,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
         let now = Instant::now();
         self.skip.retain(|_, until| *until > now);
-        let policy = self.pool_spill_policy();
-        if policy.materially_differs_from(&self.last_pool_spill_policy) {
-            self.last_pool_spill_policy = policy;
-            self.inner.set_pool_spill_policy(Some(policy));
-        }
+        self.sync_pool_spill_policy();
         let mut inner_events = std::mem::take(&mut self.inner_events);
         let inner = self.inner.poll(&mut inner_events);
         for event in inner_events.drain(..) {
@@ -639,7 +653,11 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                 PoolEvent::ExportEnded { export } => {
                     events.push(StoreEvent::ExportEnded { export })
                 }
-                PoolEvent::Fetched { id, result } => self.pool_finished(id, result, events),
+                PoolEvent::Fetched {
+                    id,
+                    result,
+                    excluded_wait,
+                } => self.pool_finished(id, result, excluded_wait, events),
                 PoolEvent::Put { id, outcome } => {
                     if !self.cascade.ended(&mut self.inner, id, &outcome) || self.collect_cascade_puts {
                         self.puts.push((id, outcome));
@@ -649,6 +667,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             }
         }
         self.pool_events = pool_events;
+        self.sync_pool_spill_policy();
         self.cascade.pump(&mut self.inner, &mut self.pool);
         inner.and(pool)
     }

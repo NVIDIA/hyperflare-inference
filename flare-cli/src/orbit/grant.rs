@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::identity::{Key, PublicKey};
 use super::{Failure, hex, unhex};
 
+/// Error returned by an agent when a signed grant's expiry has passed.
+pub const GRANT_EXPIRED: &str = "the grant has expired";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signed {

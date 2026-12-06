@@ -393,7 +393,7 @@ in that root under its own name.
 
 | Symptom | Check |
 |---|---|
-| Manager exits at startup | Another manager on the same root or `--name`; a root that cannot do `O_DIRECT`; `the store cannot start its disk threads` (io_uring blocked: run with `--security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json`, Docker's default profile plus the three io_uring calls; disabling seccomp is not needed); a certificate and key that do not match; `--rdma` with TLS. |
+| Manager exits at startup | Another manager on the same root or `--name`; a root that cannot do `O_DIRECT` (`the filesystem refuses direct I/O (O_DIRECT)`); `the store cannot start its disk threads` (io_uring blocked: run with `--security-opt seccomp=selene-manager/deploy/seccomp-io-uring.json`, Docker's default profile plus the three io_uring calls; disabling seccomp is not needed); a certificate and key that do not match; `--rdma` with TLS. |
 | Instances fail to attach the configured pool at startup | The pool address, socket permissions, uid/gid equality, `/dev/shm/selene` mounted at the same path in both containers, `selene_pool_ready`. |
 | `NO_WINDOWS` | `--staging`; `selene_pool_quarantined_bytes`; many large exports at once. |
 | Quarantined bytes do not fall | A hung instance (it will clear when the process exits). |

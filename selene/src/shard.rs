@@ -486,26 +486,30 @@ impl Kind {
         })
     }
 
-    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>) {
+    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>, Duration) {
         match event {
             TransportEvent::Stored { id, result, header } => {
                 debug_assert!(header.as_ref().is_none_or(|h| !h.replicated()));
-                (Self::Stored, *id, copy(result))
+                (Self::Stored, *id, copy(result), Duration::ZERO)
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                (Self::StoreInvalidated, *id, Err(error.clone()))
+                (Self::StoreInvalidated, *id, Err(error.clone()), Duration::ZERO)
             }
-            TransportEvent::Fetched { id, result } => (Self::Fetched, *id, copy(result)),
+            TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            } => (Self::Fetched, *id, copy(result), *excluded_wait),
             TransportEvent::Truncated { id, result } => {
-                (Self::Truncated, *id, copy(result).map(|()| 0))
+                (Self::Truncated, *id, copy(result).map(|()| 0), Duration::ZERO)
             }
             TransportEvent::Unlinked { id, result } => {
-                (Self::Unlinked, *id, copy(result).map(|()| 0))
+                (Self::Unlinked, *id, copy(result).map(|()| 0), Duration::ZERO)
             }
         }
     }
 
-    fn event(self, id: JobId, result: Result<u64>) -> TransportEvent {
+    fn event(self, id: JobId, result: Result<u64>, excluded_wait: Duration) -> TransportEvent {
         match self {
             Self::Stored => TransportEvent::Stored {
                 id,
@@ -518,7 +522,11 @@ impl Kind {
                     .err()
                     .unwrap_or_else(|| invalid("invalidated store lacks a failure")),
             },
-            Self::Fetched => TransportEvent::Fetched { id, result },
+            Self::Fetched => TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            },
             Self::Truncated => TransportEvent::Truncated {
                 id,
                 result: result.map(drop),
@@ -574,6 +582,11 @@ struct Pending {
     path: Option<PathBuf>,
     /// The store a cleanup unlink belongs to, with the failure it reports.
     cleanup: Option<(JobId, Error)>,
+    /// Maximum active fetch duration (`elapsed_since_start - rank_excluded_wait`)
+    /// observed across ranks that completed a fetch successfully.
+    max_active: Duration,
+    /// True when at least one rank reported nonzero `excluded_wait` on a fetch.
+    saw_excluded_wait: bool,
     started: Instant,
 }
 
@@ -634,6 +647,8 @@ impl Sharded {
                 header: None,
                 path,
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
                 started: Instant::now(),
             },
         );
@@ -646,6 +661,7 @@ impl Sharded {
         rank: usize,
         result: Result<u64>,
         header: Option<Box<Header>>,
+        excluded_wait: Duration,
     ) {
         if self.poison.is_some() {
             return;
@@ -662,6 +678,11 @@ impl Sharded {
         }
         if pending.results[rank].is_none() {
             pending.invalidated |= invalidated;
+            if pending_kind == Kind::Fetched && result.is_ok() {
+                let rank_active = pending.started.elapsed().saturating_sub(excluded_wait);
+                pending.max_active = pending.max_active.max(rank_active);
+                pending.saw_excluded_wait |= !excluded_wait.is_zero();
+            }
             pending.results[rank] = Some(result);
         }
         if pending.results.iter().all(Option::is_some) {
@@ -670,8 +691,15 @@ impl Sharded {
         }
     }
 
-    fn record(&mut self, kind: Kind, id: JobId, rank: usize, result: Result<u64>) {
-        self.record_with_header(kind, id, rank, result, None);
+    fn record(
+        &mut self,
+        kind: Kind,
+        id: JobId,
+        rank: usize,
+        result: Result<u64>,
+        excluded_wait: Duration,
+    ) {
+        self.record_with_header(kind, id, rank, result, None, excluded_wait);
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -706,13 +734,18 @@ impl Sharded {
         }
         let Some(error) = failure else {
             let result = pending.results[0].as_ref().map_or(Ok(0), copy);
+            let excluded_wait = if pending.kind == Kind::Fetched && pending.saw_excluded_wait {
+                pending.started.elapsed().saturating_sub(pending.max_active)
+            } else {
+                Duration::ZERO
+            };
             let event = match pending.kind {
                 Kind::Stored => TransportEvent::Stored {
                     id,
                     result,
                     header: pending.header,
                 },
-                kind => kind.event(id, result),
+                kind => kind.event(id, result, excluded_wait),
             };
             self.events.push(event);
             return;
@@ -730,7 +763,7 @@ impl Sharded {
                 self.events
                     .push(TransportEvent::StoreInvalidated { id, error });
             }
-            (kind, _) => self.events.push(kind.event(id, Err(error))),
+            (kind, _) => self.events.push(kind.event(id, Err(error), Duration::ZERO)),
         }
     }
 
@@ -766,6 +799,8 @@ impl Sharded {
             header: None,
             path: None,
             cleanup: Some((store, error)),
+            max_active: Duration::ZERO,
+            saw_excluded_wait: false,
             started: Instant::now(),
         };
         if pending.results.iter().all(Option::is_some) {
@@ -779,12 +814,12 @@ impl Sharded {
         let mut events = Vec::new();
         let _ = self.local.poll(&mut events);
         for event in events {
-            let (kind, id, result) = Kind::of(&event);
+            let (kind, id, result, excluded_wait) = Kind::of(&event);
             let header = match event {
                 TransportEvent::Stored { header, .. } => header,
                 _ => None,
             };
-            self.record_with_header(kind, id, 0, result, header);
+            self.record_with_header(kind, id, 0, result, header, excluded_wait);
         }
     }
 
@@ -795,8 +830,10 @@ impl Sharded {
                 let received = self.peers[index].receive();
                 match received {
                     Ok(None) => break,
-                    Ok(Some((EVENT, payload))) => match decode_event(&payload) {
-                        Ok((kind, id, result)) => self.record(kind, id, rank, result),
+                    Ok(Some((EVENT, payload))) => match decode_event_with_wait(&payload) {
+                        Ok((kind, id, result, excluded_wait)) => {
+                            self.record(kind, id, rank, result, excluded_wait)
+                        }
                         Err(error) => {
                             self.peers[index].fail(error);
                         }
@@ -858,10 +895,25 @@ impl Sharded {
 }
 
 fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
+    encode_event_with_wait(kind, id, result, Duration::ZERO)
+}
+
+fn encode_event_with_wait(
+    kind: Kind,
+    id: JobId,
+    result: &Result<u64>,
+    excluded_wait: Duration,
+) -> Vec<u8> {
     let mut writer = Writer::new(EVENT);
     writer.u8(kind.code()).u64(id.0);
     match result {
-        Ok(value) => writer.u8(1).u64(*value),
+        Ok(value) => {
+            writer.u8(1).u64(*value);
+            if kind == Kind::Fetched && !excluded_wait.is_zero() {
+                let nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
+                writer.u64(nanos);
+            }
+        }
         Err(error) => {
             let code = if error.is_record_read() {
                 3
@@ -870,18 +922,31 @@ fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
             } else {
                 0
             };
-            writer.u8(code).text(&error.to_string())
+            writer.u8(code).text(&error.to_string());
         }
     };
     writer.finish()
 }
 
+#[cfg(test)]
 fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
+    let (kind, id, result, _) = decode_event_with_wait(payload)?;
+    Ok((kind, id, result))
+}
+
+fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, Duration)> {
     let mut reader = Reader(payload);
     let kind = Kind::decode(reader.u8()?)?;
     let id = JobId(reader.u64()?);
+    let mut excluded_wait = Duration::ZERO;
     let result = match reader.u8()? {
-        1 => Ok(reader.u64()?),
+        1 => {
+            let value = reader.u64()?;
+            if kind == Kind::Fetched && !reader.0.is_empty() {
+                excluded_wait = Duration::from_nanos(reader.u64()?);
+            }
+            Ok(value)
+        }
         0 => Err(invalid(reader.text()?.to_owned())),
         2 => Err(Error::caused_by(
             reader.text()?.to_owned(),
@@ -891,7 +956,7 @@ fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
         _ => return Err(invalid("invalid prefix record event result")),
     };
     reader.end()?;
-    Ok((kind, id, result))
+    Ok((kind, id, result, excluded_wait))
 }
 
 impl DiskTransport for Sharded {
@@ -1064,9 +1129,9 @@ impl DiskTransport for Sharded {
                 let done = match self.peers[index].receive() {
                     Ok(Some((EVENT, payload))) => {
                         progressed = true;
-                        match decode_event(&payload) {
-                            Ok((kind, id, result)) => {
-                                self.record(kind, id, rank, result);
+                        match decode_event_with_wait(&payload) {
+                            Ok((kind, id, result, excluded_wait)) => {
+                                self.record(kind, id, rank, result, excluded_wait);
                                 None
                             }
                             Err(error) => Some(Err(self.peers[index].fail(error))),
@@ -1296,8 +1361,9 @@ impl Peer {
         let mut events = Vec::new();
         self.staged.poll(&mut events)?;
         for event in &events {
-            let (kind, id, result) = Kind::of(event);
-            self.link.send(&encode_event(kind, id, &result))?;
+            let (kind, id, result, excluded_wait) = Kind::of(event);
+            self.link
+                .send(&encode_event_with_wait(kind, id, &result, excluded_wait))?;
         }
         Ok(())
     }
@@ -1523,37 +1589,9 @@ pub fn decode_agreed(payload: &[u8]) -> Result<HashMap<PrefixKey, bool>> {
 ///
 /// Failing here stops startup: a predictable token would let any host on the
 /// network claim a peer's record connection.
-#[cfg(unix)]
 pub fn nonce() -> Result<[u8; 16]> {
-    let mut random = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut random))
-        .map_err(|error| record::io_failure("read a prefix record token", error))?;
-    Ok(random)
-}
-
-/// Windows has no `/dev/urandom`; the system-preferred CSPRNG fills the same token.
-#[cfg(windows)]
-pub fn nonce() -> Result<[u8; 16]> {
-    use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-    };
-    let mut random = [0u8; 16];
-    let status = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            random.as_mut_ptr(),
-            random.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if status < 0 {
-        return Err(record::io_failure(
-            "read a prefix record token",
-            std::io::Error::other(format!("BCryptGenRandom failed with NTSTATUS {status:#x}")),
-        ));
-    }
-    Ok(random)
+    crate::shared::identity::random_bytes()
+        .map_err(|error| record::io_failure("read a prefix record token", error))
 }
 
 #[cfg(test)]

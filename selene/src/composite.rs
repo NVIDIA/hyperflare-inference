@@ -2325,7 +2325,7 @@ impl HostStore for CompositeStore {
                         self.stats.progress += 1;
                     }
                 }
-                TransportEvent::Fetched { id, result } if self.jobs.contains_key(&id) => {
+                TransportEvent::Fetched { id, result, .. } if self.jobs.contains_key(&id) => {
                     self.stats.progress += 1;
                     self.disk_read(id, result, events);
                 }
@@ -9897,6 +9897,8 @@ mod tests {
             inner: crate::copier::SharedCopier,
             wall_elapsed: Duration,
             active_elapsed: Duration,
+            delay_inbound: Duration,
+            delayed: std::collections::VecDeque<(Instant, crate::copier::Reply)>,
         }
         impl crate::copier::PageCopier for SplitTimingCopier {
             fn layout(&self) -> &Layout {
@@ -9906,17 +9908,31 @@ mod tests {
                 self.inner.lock().unwrap().submit(job)
             }
             fn poll(&mut self, replies: &mut Vec<crate::copier::Reply>) {
-                let start = replies.len();
-                self.inner.lock().unwrap().poll(replies);
-                for reply in &mut replies[start..] {
+                let mut fresh = Vec::new();
+                self.inner.lock().unwrap().poll(&mut fresh);
+                for mut reply in fresh {
                     if reply.direction == crate::copier::Direction::In && reply.result.is_ok() {
                         reply.elapsed = self.wall_elapsed;
                         reply.active_elapsed = Some(self.active_elapsed);
+                        if !self.delay_inbound.is_zero() {
+                            self.delayed
+                                .push_back((Instant::now() + self.delay_inbound, reply));
+                            continue;
+                        }
                     }
+                    replies.push(reply);
+                }
+                let now = Instant::now();
+                while self
+                    .delayed
+                    .front()
+                    .is_some_and(|(ready_at, _)| *ready_at <= now)
+                {
+                    replies.push(self.delayed.pop_front().unwrap().1);
                 }
             }
             fn in_flight(&self) -> usize {
-                self.inner.lock().unwrap().in_flight()
+                self.inner.lock().unwrap().in_flight() + self.delayed.len()
             }
             fn close(&mut self) -> Result<()> {
                 self.inner.lock().unwrap().close()
@@ -9928,16 +9944,27 @@ mod tests {
         };
         let geom = geometry();
         let layout = Layout::new(&geom).unwrap();
-        let pool = SlabPool::new(layout.page_record_bytes, 24, 4).unwrap();
+        let pool = SlabPool::new(layout.page_record_bytes, 45, 35).unwrap();
         let (base_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
         let mem_copier: crate::copier::SharedCopier =
             Arc::new(std::sync::Mutex::new(SplitTimingCopier {
-                layout,
+                layout: layout.clone(),
                 inner: base_copier,
                 wall_elapsed: Duration::from_millis(500),
                 active_elapsed: Duration::from_micros(10),
+                delay_inbound: Duration::ZERO,
+                delayed: std::collections::VecDeque::new(),
             }));
-        let (disk_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let (disk_base_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let disk_copier: crate::copier::SharedCopier =
+            Arc::new(std::sync::Mutex::new(SplitTimingCopier {
+                layout,
+                inner: disk_base_copier,
+                wall_elapsed: Duration::from_millis(180),
+                active_elapsed: Duration::from_micros(10),
+                delay_inbound: Duration::from_millis(180),
+                delayed: std::collections::VecDeque::new(),
+            }));
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
         let disk = DiskStore::new(
             crate::testing::directory_lock(&directory).unwrap(),
@@ -9987,7 +10014,7 @@ mod tests {
         events.clear();
         poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
 
-        // Online restore admission pricing (CompositeStore::hit) keeps wall-clock inbound_rate (#628).
+        // Online restore admission pricing (CompositeStore::hit) keeps wall-clock inbound_rate.
         let contended_hit = store.lookup(&h, 0, u64::MAX).unwrap();
         assert!(
             !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
@@ -9995,7 +10022,7 @@ mod tests {
             contended_hit.estimated_seconds
         );
 
-        // Parked write-side NVMe spill profitability uses active_inbound_rate (#694/#741).
+        // Parked write-side NVMe spill profitability uses active_inbound_rate.
         assert!(
             store
                 .spill_eligible_nvme(&cp.key, None, true, 100_000_000)
@@ -10028,6 +10055,64 @@ mod tests {
             StoreOutcome::Queued,
             "streamed NVMe spill should remain profitable under fast active_inbound_rate"
         );
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp2.key));
+
+        // Oversize records that bypass DRAM (`!memory.fits(chain_slots)`) pass `None` to
+        // `DiskStore`, which prices spills from `DiskStore::active_inbound_rate` rather than
+        // contended wall-clock `DiskStore::inbound_rate`.
+        let disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
+        store
+            .disk
+            .fetch(
+                disk_hit,
+                InboundTicket {
+                    key: cp2.key,
+                    pages: pages(12..14),
+                    slot: StateSlotId(5),
+                },
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while store.disk.stats().fetched < 1 {
+            assert!(Instant::now() < deadline, "timed out waiting for contended disk fetch");
+            let mut disk_events = Vec::new();
+            store.disk.poll(&mut disk_events).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(contended_disk_hit.estimated_seconds, 0.100),
+            "DiskStore::hit should reflect contended wall-clock wait: estimated={}s (inbound_rate={})",
+            contended_disk_hit.estimated_seconds,
+            store.disk.stats().inbound_rate
+        );
+
+        let mut h3 = PrefixHistory::new(IDENTITY);
+        let over_pages = 10usize;
+        let toks3: Vec<u32> = (0..(over_pages * PAGE_TOKENS as usize) as u32)
+            .map(|t| t.wrapping_mul(53) + 7)
+            .collect();
+        h3.append(&toks3, &[]).unwrap();
+        let mut cp3 = checkpoint(
+            &mut ids,
+            &h3,
+            over_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(30..30 + over_pages as u32),
+            over_pages,
+            StateSlotId(4),
+        );
+        cp3.prefill_saved_ns = 100_000_000;
+        assert!(
+            !store.memory.fits(store.disk.layout().record_slots(over_pages, true)),
+            "cp3 must exceed DRAM slab capacity to exercise the oversize disk bypass path"
+        );
+        assert_eq!(
+            store.store_excluding_reclaiming_dram_only(&cp3, None).unwrap(),
+            StoreOutcome::Queued,
+            "oversize composite record bypassing DRAM must remain eligible under fast disk active_inbound_rate"
+        );
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp3.key));
 
         store.close().unwrap();
         drop(store);

@@ -1992,6 +1992,148 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[test]
+    fn standalone_disk_nvme_spill_survives_gate_contention_while_admission_keeps_wall_rate() {
+        use flare_selene::{
+            HostStore, InboundTicket, StoreEvent, StoreOutcome,
+            disk::DiskThread,
+            disk_store::{DiskStore, Staged},
+            geometry::fingerprint,
+            slab::SlabPool,
+            testing::{Ids, TestHistory, checkpoint, directory_lock, test_directory},
+        };
+
+        let Some(directory) = test_directory("disk-store", "issue741-standalone-gate-wait") else {
+            return;
+        };
+        let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let layout = Layout::new(&geom).unwrap();
+        let fp = fingerprint(&geom);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+
+        let disk_transfers =
+            spawn_test_transfers(&geom, Some(Arc::clone(&gate)), |_rank, job, gate, pb, rb| {
+                let _lease = gate.unwrap().enter_offload_batch();
+                std::thread::sleep(Duration::from_millis(1));
+                (Ok(()), job_bytes(job, pb, rb))
+            });
+        let pool = SlabPool::new(layout.page_record_bytes, 8, 8).unwrap();
+        let mut store = DiskStore::new(
+            directory_lock(&directory).unwrap(),
+            [0x7c; 32],
+            fp,
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_transfers,
+                DiskThread::start("issue741-standalone-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let mut hist_a = TestHistory::new([0x7c; 32]);
+        hist_a.append(&(1..=128u32).collect::<Vec<_>>(), &[]).unwrap();
+        let mut ids = Ids::new();
+        let mut cp_a = checkpoint(
+            &mut ids,
+            &hist_a,
+            128,
+            None,
+            (0..2).map(PageId).collect(),
+            2,
+            StateSlotId(1),
+        );
+        cp_a.prefill_saved_ns = 100_000_000;
+        assert_eq!(store.store(&cp_a).unwrap(), StoreOutcome::Queued);
+        let mut events = Vec::new();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 1,
+        );
+
+        let hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        assert_eq!(hit.tier, flare_selene::Tier::Nvme);
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_a.key,
+                    pages: (10..12).map(PageId).collect(),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        let gate_waiter = Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(160));
+            drop(peer_guard);
+        });
+        events.clear();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.fetched >= 1,
+        );
+        releaser.join().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+        );
+
+        let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        assert!(
+            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "standalone DiskStore online admission lost wall-clock wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
+            contended_hit.estimated_seconds,
+            store.stats().inbound_rate
+        );
+
+        let mut hist_b = TestHistory::new([0x7c; 32]);
+        hist_b
+            .append(&(2001..=2128u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let mut cp_b = checkpoint(
+            &mut ids,
+            &hist_b,
+            128,
+            None,
+            (20..22).map(PageId).collect(),
+            2,
+            StateSlotId(3),
+        );
+        cp_b.prefill_saved_ns = 100_000_000;
+        assert_eq!(store.store(&cp_b).unwrap(), StoreOutcome::Queued);
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 2 || s.spill_skipped_unprofitable[0] > 0,
+        );
+        let stats = store.stats();
+        assert_eq!(
+            stats.spill_skipped_unprofitable[0], 0,
+            "standalone DiskStore NVMe spill was skipped despite fast active copy (wall inbound_rate={} B/s)",
+            stats.inbound_rate
+        );
+        assert!(
+            stats.disk_records >= 2,
+            "expected 2 standalone DiskStore records, got {}",
+            stats.disk_records
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(directory);
+    }
     #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires FLARE_OFFLOAD_TEST_CORE naming an exported core and a free GPU 0"]

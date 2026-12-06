@@ -173,24 +173,49 @@ pub fn instance_id(
     hash.finalize().into()
 }
 
+/// Draw `N` fresh random bytes from the operating system CSPRNG.
+#[cfg(unix)]
+pub(crate) fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    use std::io::Read;
+    let mut bytes = [0u8; N];
+    std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes))?;
+    Ok(bytes)
+}
+
+/// Windows has no `/dev/urandom`; the system-preferred CSPRNG fills the buffer.
+#[cfg(windows)]
+pub(crate) fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    const { assert!(N <= u32::MAX as usize) };
+    let mut bytes = [0u8; N];
+    // SAFETY: `bytes` is valid for writes of `N` bytes, and
+    // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` allows a null algorithm handle.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            N as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(std::io::Error::other(format!(
+            "BCryptGenRandom failed with NTSTATUS {status:#x}"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// 32 fresh random bytes: the secret rank 0 of a multi-process instance gives its peers.
 pub fn secret() -> Result<[u8; 32]> {
-    use std::io::Read;
-    let mut secret = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut secret))
-        .map_err(|error| Error::caused_by("cannot draw a rank secret", error))?;
-    Ok(secret)
+    random_bytes().map_err(|error| Error::caused_by("cannot draw a rank secret", error))
 }
 
 /// 16 fresh random bytes naming this process; unchanged across reconnects.
 pub fn process_nonce() -> Result<[u8; 16]> {
-    use std::io::Read;
-    let mut nonce = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut nonce))
-        .map_err(|error| Error::caused_by("cannot draw a process nonce", error))?;
-    Ok(nonce)
+    random_bytes().map_err(|error| Error::caused_by("cannot draw a process nonce", error))
 }
 
 #[cfg(test)]
@@ -285,5 +310,10 @@ mod tests {
     #[test]
     fn nonces_differ() {
         assert_ne!(process_nonce().unwrap(), process_nonce().unwrap());
+    }
+
+    #[test]
+    fn secrets_differ() {
+        assert_ne!(secret().unwrap(), secret().unwrap());
     }
 }

@@ -1434,7 +1434,7 @@ impl Agent {
     }
 
     fn poll_copier(&mut self) {
-        for (owner, result) in engine::poll_jobs(&self.copier, &mut self.jobs) {
+        for (owner, result, _) in engine::poll_jobs(&self.copier, &mut self.jobs) {
             self.job_done(owner, result.map_err(|e| e.to_string()));
         }
     }
