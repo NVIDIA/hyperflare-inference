@@ -1993,6 +1993,7 @@ mod tests {
                 assert_eq!(&output[350..360], &[2; 10]);
             }
         }
+        drop(files);
         std::fs::remove_dir_all(root).unwrap();
     }
 
