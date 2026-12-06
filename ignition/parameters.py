@@ -724,7 +724,7 @@ class ParameterGroup:
         return parts
 
     def unified_export_variants(
-        self, context: ParameterContext, *, kernel_cache: Any,
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
     ) -> tuple[tuple[str, ParameterGroup, tuple[str, ...], tuple[str, ...]], ...] | None:
         """Return ordered ``(label, group, strip_flags, extra_args)`` when one export builds multiple deployments."""
         return None
@@ -1662,12 +1662,14 @@ class RecipeParameters(ParameterGroup):
         return options
 
     def unified_export_plan(
-        self, context: ParameterContext, *, kernel_cache: Any,
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
     ) -> tuple[tuple[str, RecipeParameters, tuple[str, ...], tuple[str, ...]], ...] | None:
         """Return ordered child deployment specs when one export combines multiple deployments."""
         ctx = replace(context, root=self)
         for dc_field, subgroup in self._subgroups():
-            variants = subgroup.unified_export_variants(ctx, kernel_cache=kernel_cache)
+            variants = subgroup.unified_export_variants(
+                ctx, kernel_cache=kernel_cache, staging_dir=staging_dir,
+            )
             if variants is not None:
                 return tuple(
                     (

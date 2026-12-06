@@ -210,6 +210,8 @@ def _export_unified(
     *,
     cache,
     repository: str | None,
+    parameters=None,
+    context=None,
     runner=_run_unified_child,
 ) -> int:
     import shutil
@@ -263,7 +265,7 @@ def _export_unified(
     if publisher.development:
         development.profile(configuration, publisher)
 
-    staging_parent = configuration.directory("export_staging")
+    staging_parent = configuration.directory("export_staging") or cache
     staging_parent.mkdir(parents=True, exist_ok=True)
     raw_argv = getattr(args, "_raw_argv", None)
     if not raw_argv:
@@ -272,8 +274,17 @@ def _export_unified(
 
     work_dir = Path(tempfile.mkdtemp(prefix=".unified-export-", dir=staging_parent))
     try:
+        run_specs = (
+            parameters.unified_export_plan(
+                context,
+                kernel_cache=configuration.directory("kernel_cache"),
+                staging_dir=work_dir / "shared",
+            )
+            if parameters is not None and context is not None
+            else None
+        ) or plan_specs
         child_dirs: list[Path] = []
-        for idx, (label, _child_params, strip_flags, extra_args) in enumerate(plan_specs):
+        for idx, (label, _child_params, strip_flags, extra_args) in enumerate(run_specs):
             child_dir = work_dir / f"{idx:02d}-{label}"
             child_argv = _rewrite_export_argv(
                 raw_argv,
@@ -351,7 +362,8 @@ def export(args) -> int:
         )
         if unified_specs is not None:
             return _export_unified(
-                args, configuration, model, unified_specs, cache=cache, repository=repository,
+                args, configuration, model, unified_specs,
+                cache=cache, repository=repository, parameters=parameters, context=context,
             )
     weight_source = reuse_weights = None
     if getattr(args, 'reuse_weights', False):
