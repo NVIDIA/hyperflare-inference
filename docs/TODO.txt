@@ -64,11 +64,6 @@
     storage through its final use. Extend helios/src/execution/threaded/cuda_tests.rs;
     see verification/helios-lifecycle/README.md#assumptions-and-limits.
 
-[ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
-    extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
-    control loop against readiness, completion identity/order, partial dispatch,
-    and drain/release invariants.
-
 [ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
     Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
     catalogs, host copy-out pressure, and tensor-parallel execution. See
