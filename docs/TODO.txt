@@ -59,12 +59,14 @@
     helios/src/execution/threaded.rs against real multi-GPU CUDA executors
     (beyond the bounded TLA+ models and CPU coordinator tests).
 
-[ ] Qualify actual threaded executor completion and shutdown on assigned CUDA
-    devices after peer validation failure, local backpressure cancel, failure
-    after local enqueue, cancellation, and poison. Verify completion/drain
-    signals cover every participating rank and protect graph/cache/input-frame
-    storage through its final use. Extend helios/src/execution/threaded/cuda_tests.rs;
-    see verification/helios-lifecycle/README.md#assumptions-and-limits.
+[ ] Qualify threaded executor multi-GPU collective, failure-after-local-enqueue,
+    and graph/cache/input-frame storage-lifetime protection on a real exported
+    TP core via FLARE_THREADED_TEST_CORE in
+    helios/src/execution/threaded/cuda_tests.rs (synthetic 4-GPU CUDA tests
+    now cover pipelining, barrier/window backpressure, coordinate_step
+    cancel, peer-validation failure, failure at local_submit after commit,
+    in-flight drain, poison, and repeated checked teardown). See
+    verification/helios-lifecycle/README.md#assumptions-and-limits.
 
 [ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
     extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
