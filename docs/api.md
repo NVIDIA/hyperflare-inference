@@ -1172,9 +1172,11 @@ to the loaded core's capacity. The catalog uses Codex's freeform `apply_patch`
 tool with completed-input grammar validation.
 The Responses and Messages routes are qualified with Codex 0.162.1 and Claude
 Code 2.1.296; other client versions are not qualified. To qualify a client
-version, run `tests/server/test_coding_clients.py` as shown below: it runs
-Codex, and Claude Code in normal and bare modes, on a file inspection, editing,
-and test-execution task in a temporary repository.
+version, update the version declared here and run
+`tests/server/test_coding_clients.py` as shown below: it verifies the installed
+`codex` and `claude` versions against this declaration, then runs Codex, and
+Claude Code in normal and bare modes, on a file inspection, editing, and
+test-execution task in a temporary repository.
 
 Install SDK test dependencies and run against an idle native service:
 
@@ -1188,7 +1190,8 @@ cargo test --manifest-path helios/Cargo.toml --features server,runtime-core --li
 ```
 
 `FLARE_API_TEST_KEY` supplies an authenticated test endpoint's key. Coding-client
-tests require the `codex` and `claude` executables on `PATH`. Run the scheduler
+tests require the `codex` and `claude` executables matching the declared
+versions on `PATH`. Run the scheduler
 regressions in `tests/server/test_scheduler.py` against services with ordinary,
 fixed-width, and adaptive speculative execution. They are skipped unless
 `FLARE_RUN_CUDA_TESTS=1` and `FLARE_SCHEDULER_TEST_URL` names an otherwise idle

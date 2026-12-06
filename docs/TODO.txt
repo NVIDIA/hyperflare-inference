@@ -189,10 +189,6 @@
     requests that do not set echo. The 0.50x (K=0) and 0.37x (K=20) ratios in
     logprobs-design.md include Completions echo-array formatting.
 
-[ ] Make tests/server/test_coding_clients.py report or assert the codex and
-    claude versions it runs. api.md states the qualified client versions and no
-    test checks them.
-
 [ ] Decide whether default request parameters (thinking, reasoning effort,
     sampling, output limit) get a configuration mechanism beyond
     [server] thinking_token_budget. Close when cli-design.md specifies the keys
