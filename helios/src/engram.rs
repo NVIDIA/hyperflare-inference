@@ -348,6 +348,7 @@ impl Requests {
 const STAGING_FRAMES: usize = 2;
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
+const WAIT_VALUE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReaderAction {
@@ -598,6 +599,49 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
 }
+
+fn validate_delivery_bounds(ranks: usize, max_tokens: usize) -> Result<()> {
+    if ranks == 0 || ranks > 16 || max_tokens == 0 {
+        return Err("invalid embedding delivery geometry".into());
+    }
+    Ok(())
+}
+
+fn validate_delivery_geometry(
+    ranks: usize,
+    max_tokens: usize,
+    tables: usize,
+    readers: usize,
+) -> Result<()> {
+    validate_delivery_bounds(ranks, max_tokens)?;
+    if readers != tables {
+        return Err("invalid embedding delivery geometry".into());
+    }
+    Ok(())
+}
+
+fn probe_disabled_by_env(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(value.and_then(|v| v.to_str()), Some("1" | "true" | "TRUE"))
+}
+
+fn open_probed_stream(context: usize, device: i32, has_tables: bool) -> Result<Stream> {
+    let stream = Stream::open(context, device)?;
+    let skip = probe_disabled_by_env(std::env::var_os("FLARE_SKIP_ENGRAM_STREAM_PROBE").as_deref());
+    if !has_tables || skip {
+        return Ok(stream);
+    }
+    stream
+        .probe_wait_value32(WAIT_VALUE_PROBE_TIMEOUT)
+        .map_err(|error| {
+            // Flush the diagnostic before unwinding into CUDA teardown, which may
+            // block if the driver wedged on the stream memory op.
+            eprintln!(
+                "error: engram embedding startup probe failed: {error} (set FLARE_SKIP_ENGRAM_STREAM_PROBE=1 to bypass)"
+            );
+            error
+        })
+}
+
 impl Shared {
     #[cfg(test)]
     pub(crate) fn layout_fixture(index: Index, ranks: usize) -> Arc<Self> {
@@ -626,6 +670,8 @@ impl Shared {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
+        validate_delivery_bounds(ranks, max_tokens)?;
+        let stream = open_probed_stream(context, device, !index.tables.is_empty())?;
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
         let table_bytes: u128 = index
@@ -655,16 +701,7 @@ impl Shared {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(
-            index,
-            readers,
-            ranks,
-            max_tokens,
-            context,
-            device,
-            stats,
-            prefetch,
-        )
+        Self::with_readers_inner(index, readers, ranks, max_tokens, stream, stats, prefetch)
     }
 
     fn with_readers(
@@ -677,10 +714,21 @@ impl Shared {
         stats: Arc<Stats>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
-        if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
-            return Err("invalid embedding delivery geometry".into());
-        }
-        let stream = Stream::open(context, device)?;
+        validate_delivery_geometry(ranks, max_tokens, index.tables.len(), readers.len())?;
+        let stream = open_probed_stream(context, device, !index.tables.is_empty())?;
+        Self::with_readers_inner(index, readers, ranks, max_tokens, stream, stats, prefetch)
+    }
+
+    fn with_readers_inner(
+        index: Arc<Index>,
+        readers: Vec<reader::Reader>,
+        ranks: usize,
+        max_tokens: usize,
+        stream: Stream,
+        stats: Arc<Stats>,
+        prefetch: bool,
+    ) -> Result<Arc<Self>> {
+        debug_assert_eq!(readers.len(), index.tables.len());
         let mut layers = Vec::new();
         for (table, mut reader) in index.tables.iter().zip(readers) {
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
@@ -1059,6 +1107,25 @@ pub(crate) fn consumes(kind: GraphKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engram_stream_probe_env_override_and_geometry_bounds() {
+        use std::ffi::OsStr;
+        assert!(!probe_disabled_by_env(None));
+        assert!(!probe_disabled_by_env(Some(OsStr::new(""))));
+        assert!(!probe_disabled_by_env(Some(OsStr::new("0"))));
+        assert!(!probe_disabled_by_env(Some(OsStr::new("false"))));
+        assert!(probe_disabled_by_env(Some(OsStr::new("1"))));
+        assert!(probe_disabled_by_env(Some(OsStr::new("true"))));
+        assert!(probe_disabled_by_env(Some(OsStr::new("TRUE"))));
+
+        assert!(validate_delivery_bounds(1, 64).is_ok());
+        assert!(validate_delivery_bounds(0, 64).is_err());
+        assert!(validate_delivery_bounds(17, 64).is_err());
+        assert!(validate_delivery_bounds(1, 0).is_err());
+        assert!(validate_delivery_geometry(1, 64, 2, 2).is_ok());
+        assert!(validate_delivery_geometry(1, 64, 2, 1).is_err());
+    }
 
     #[test]
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {

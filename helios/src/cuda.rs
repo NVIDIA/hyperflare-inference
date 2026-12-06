@@ -981,6 +981,132 @@ impl Stream {
         })
     }
 
+    /// Verify a device-to-host and host-to-device stream memory-op handshake on
+    /// mapped pinned memory within `timeout` (split evenly across the write and
+    /// wait phases):
+    /// 1. Enqueue `cuStreamWriteValue32_v2(ready, 1)`, `cuStreamWaitValue32_v2(go, 1)`,
+    ///    and `cuEventRecord(event)` on `self`.
+    /// 2. Poll until the device publishes `ready == 1` while repeatedly querying
+    ///    `event` to prod driver submission and opportunistically reject premature
+    ///    completion while `go == 0`.
+    /// 3. Publish `go = 1` from the host and wait for `event` to complete within the
+    ///    wait-phase budget.
+    ///
+    /// Consumes `self` and returns it only on success so callers cannot reuse a
+    /// stream with a pending wait after any failure. On any failure from the
+    /// first enqueue onward, early failure paths publish `go = 1` so a slow but
+    /// working stream can still drain, and every post-enqueue failure leaks the
+    /// mapped host allocation (one pinned page) via `std::mem::forget` so an
+    /// undrained stream cannot access freed memory; `Event::drop`
+    /// (`cuEventDestroy_v2`) and `Stream::drop` (`cuStreamDestroy_v2`) destroy
+    /// their handles asynchronously without synchronizing.
+    pub(crate) fn probe_wait_value32(self, timeout: std::time::Duration) -> Result<Self> {
+        let words = self.mapped_host_buffer(2 * std::mem::size_of::<u32>())?;
+        let device_ready = self.mapped_address(&words)?;
+        let device_go = device_ready + std::mem::size_of::<u32>();
+        let event = self.event()?;
+        let base = words.address() as *mut u32;
+        // SAFETY: `cuMemHostAlloc` returns page-aligned storage for two `u32` words
+        // (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`, not write-combined).
+        // Matches the repo-wide mapped host flag convention (`engram::Staging::worker_frame`
+        // and `execution::transport` wake words): CUDA `cuStreamWriteValue32_v2` and
+        // `cuStreamWaitValue32_v2` perform naturally aligned 32-bit system-atomic accesses
+        // on coherent mapped pinned memory. `ready` and `go` are accessed only while
+        // `words` is live, and `words` stays live until `event` completes or is leaked.
+        let (ready, go) = unsafe {
+            (
+                std::sync::atomic::AtomicU32::from_ptr(base),
+                std::sync::atomic::AtomicU32::from_ptr(base.add(1)),
+            )
+        };
+        let leak_and_unblock = |words: PinnedHost| {
+            go.store(1, std::sync::atomic::Ordering::Release);
+            std::mem::forget(words);
+        };
+
+        // Explicitly write 0 and fence so probe validity does not rely on allocator
+        // zeroing or host-architecture store ordering before GPU enqueue.
+        ready.store(0, std::sync::atomic::Ordering::Release);
+        go.store(0, std::sync::atomic::Ordering::Release);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
+        // Fail closed on every enqueue error (including `write_value`, in case an
+        // asynchronous driver status is returned after work was queued).
+        // SAFETY: `device_ready` and `device_go` are valid device-mapped addresses of
+        // `words`, which outlives any queued work on `self` (or is leaked on error).
+        if let Err(error) = unsafe { self.write_value(device_ready, 1) } {
+            leak_and_unblock(words);
+            return Err(error);
+        }
+        // SAFETY: As above.
+        if let Err(error) = unsafe { self.wait_value(device_go, 1) } {
+            leak_and_unblock(words);
+            return Err(error);
+        }
+        if let Err(error) = self.record(&event) {
+            leak_and_unblock(words);
+            return Err(error);
+        }
+
+        // Split the total budget evenly so a slow write phase cannot starve the wait
+        // phase or misattribute its timeout.
+        let phase_budget = timeout / 2;
+        let wait_budget = timeout.saturating_sub(phase_budget);
+
+        // Poll `event.completed()` on every iteration to keep prodding driver
+        // command submission (relevant on batched drivers like WDDM) and to catch
+        // premature completion while `go == 0`, until `ready == 1` is observed.
+        match wait_for_probe_completion(phase_budget, || {
+            if event.completed()? {
+                return Err(probe_premature_completion_error());
+            }
+            Ok(ready.load(std::sync::atomic::Ordering::Acquire) != 0)
+        }) {
+            Ok(true) => {}
+            Ok(false) => {
+                leak_and_unblock(words);
+                return Err(probe_timeout_error("cuStreamWriteValue32_v2", phase_budget));
+            }
+            Err(error) => {
+                leak_and_unblock(words);
+                return Err(error);
+            }
+        }
+
+        // Opportunistic check that `event` did not complete between `ready == 1`
+        // and publishing `go = 1`.
+        match event.completed() {
+            Ok(false) => {}
+            Ok(true) => {
+                leak_and_unblock(words);
+                return Err(probe_premature_completion_error());
+            }
+            Err(error) => {
+                leak_and_unblock(words);
+                return Err(error);
+            }
+        }
+
+        // Publish `go = 1` after the device signaled `ready == 1`.
+        go.store(1, std::sync::atomic::Ordering::Release);
+        match wait_for_probe_completion(wait_budget, || event.completed()) {
+            Ok(true) => Ok(self),
+            Ok(false) => {
+                // `go = 1` is already published above; leak `words` so an undrained
+                // stream cannot access freed host memory while `Event`/`Stream` drop
+                // defers handle destruction asynchronously.
+                std::mem::forget(words);
+                Err(probe_timeout_error("cuStreamWaitValue32_v2", wait_budget))
+            }
+            Err(error) => {
+                // Event status could not confirm drain; leak `words` while `Event`/
+                // `Stream` drop defers handle destruction asynchronously.
+                std::mem::forget(words);
+                Err(error)
+            }
+        }
+    }
+
     /// Write `value` to a mapped host word once all prior work on this stream completed.
     /// The default flags order the stream's earlier memory operations before the write.
     /// The mapped word remains allocated until this stream drains.
@@ -1470,6 +1596,48 @@ impl Drop for Stream {
     }
 }
 
+const PROBE_SPIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(1);
+const PROBE_SLEEP_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn probe_premature_completion_error() -> Error {
+    Error::execution(
+        ExecutionError::State,
+        "CUDA cuStreamWaitValue32_v2 probe completed before the host signaled the mapped flag",
+    )
+}
+
+fn probe_timeout_error(op: &str, timeout: std::time::Duration) -> Error {
+    Error::execution(
+        ExecutionError::State,
+        format!(
+            "CUDA {op} probe on mapped host memory timed out after {} ms; verify the CUDA driver supports stream memory operations or check for GPU contention",
+            timeout.as_millis()
+        ),
+    )
+}
+
+fn wait_for_probe_completion(
+    timeout: std::time::Duration,
+    mut poll: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    let started = std::time::Instant::now();
+    loop {
+        if poll()? {
+            return Ok(true);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return Ok(false);
+        }
+        if elapsed < PROBE_SPIN_LIMIT {
+            std::hint::spin_loop();
+        } else {
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(PROBE_SLEEP_STEP.min(remaining));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,6 +2053,108 @@ mod tests {
         })
         .join()
         .unwrap();
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn wait_for_probe_completion_succeeds_immediately_and_across_spin_and_sleep() {
+        let timeout = std::time::Duration::from_secs(5);
+        assert!(wait_for_probe_completion(timeout, || Ok(true)).unwrap());
+
+        let mut remaining = 4usize;
+        let spin_done = wait_for_probe_completion(timeout, || {
+            if remaining == 0 {
+                Ok(true)
+            } else {
+                remaining -= 1;
+                Ok(false)
+            }
+        })
+        .unwrap();
+        assert!(spin_done);
+        assert_eq!(remaining, 0);
+
+        // Require at least two polls and elapsed time past `PROBE_SPIN_LIMIT`.
+        let started = std::time::Instant::now();
+        let mut polls = 0usize;
+        let sleep_done = wait_for_probe_completion(timeout, || {
+            polls += 1;
+            Ok(polls >= 2 && started.elapsed() >= std::time::Duration::from_millis(3))
+        })
+        .unwrap();
+        assert!(sleep_done);
+        assert!(started.elapsed() >= PROBE_SPIN_LIMIT);
+        assert!(polls >= 2);
+    }
+
+    #[test]
+    fn wait_for_probe_completion_returns_false_on_timeout_and_propagates_errors() {
+        let timed_out =
+            wait_for_probe_completion(std::time::Duration::from_millis(5), || Ok(false)).unwrap();
+        assert!(!timed_out);
+
+        let mut calls = 0usize;
+        let err = wait_for_probe_completion(std::time::Duration::from_secs(5), || {
+            calls += 1;
+            Err(Error::execution(ExecutionError::State, "driver error"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(err.to_string().contains("driver error"));
+
+        let write_msg =
+            probe_timeout_error("cuStreamWriteValue32_v2", std::time::Duration::from_secs(2))
+                .to_string();
+        assert!(write_msg.contains("cuStreamWriteValue32_v2"));
+        assert!(write_msg.contains("2000 ms"));
+
+        let wait_msg =
+            probe_timeout_error("cuStreamWaitValue32_v2", std::time::Duration::from_secs(2))
+                .to_string();
+        assert!(wait_msg.contains("cuStreamWaitValue32_v2"));
+        assert!(wait_msg.contains("2000 ms"));
+
+        assert!(
+            probe_premature_completion_error()
+                .to_string()
+                .contains("before the host signaled")
+        );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn probe_wait_value32_observes_post_enqueue_host_store() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let started = std::time::Instant::now();
+        let stream = stream
+            .probe_wait_value32(std::time::Duration::from_secs(2))
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("probe_wait_value32 live round-trip elapsed: {elapsed:?}");
+        drop(stream);
+        // SAFETY: `context` was created above and `stream` has been dropped.
         unsafe {
             loader
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
