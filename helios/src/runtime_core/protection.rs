@@ -1346,6 +1346,13 @@ impl Protection {
                 return Err(invalid("stored-data content verification failed"));
             }
         }
+        // Verification reads the entire stored payload, which on an integrated GPU (GB10) fills
+        // the shared page cache and depresses MemAvailable. Orbit verifies a staged core in the
+        // agent process immediately before launching the serving rank, so the rank's KV planning
+        // would otherwise observe that polluted baseline and size the cache too small (issue
+        // #630). Drop the clean verification pages here so the rank plans against true free
+        // memory. Advisory and best-effort: failure only leaves the pages cached.
+        archive.release_page_cache();
         Ok(())
     }
     pub fn reader(&self, file: Arc<File>, start: u64, span: &wire::Span) -> Result<ResourceReader> {
