@@ -223,10 +223,6 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Add a fault-injection test across rank processes for sharded-store partial
-    failure: when one rank fails a store, rank zero unlinks the other ranks'
-    files. Only the bookkeeping has unit coverage.
-
 [ ] Test record sharing between a pooled instance whose ranks span hosts and a
     single-process instance of the same TP width: restore a record written by
     one into the other.
