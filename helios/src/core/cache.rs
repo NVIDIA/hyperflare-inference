@@ -40,13 +40,18 @@ use ring::digest::{Context as DigestContext, SHA256};
 use super::{PayloadId, derivation, inverse, invalid, progress, protection, reader, schema::{self, wire}};
 
 #[cfg(test)]
+type HardLinkHook = Box<dyn Fn(&Path, &Path) -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     static PAYLOAD_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HARDLINK_HOOK: std::cell::RefCell<Option<HardLinkHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 use crate::Result;
 use crate::core::container::{
-    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer, link_companion,
-    open_relative, validate_relative_path, write_companion,
+    COMPANION_TENSOR, Container, PAYLOAD_FORMAT, Slice, Source, Writer, companion_prefix,
+    link_companion, open_relative, validate_relative_path, write_companion,
 };
 
 const MAX_NAME: usize = 128;
@@ -1990,6 +1995,351 @@ impl Root {
             return cached;
         }
         self.publish_payload(&transaction, &staged, declared, slice.len()).map(Some)
+    }
+
+    /// Adopt a canonical companion wrapper from an exclusively-locked staging tree into `blobs/`.
+    ///
+    /// Unlike `adopt_companion`, the caller owns the staging tree exclusively and `link_companion`
+    /// already hashes the linked inode against `declared`, so newly installed blobs skip the
+    /// redundant second full read while `AlreadyExists` races still verify the installed blob
+    /// outside the publication lock. Hardlink refusals return `Ok(None)` so publication falls back
+    /// to keeping the staged file.
+    fn adopt_staged_companion(
+        &self,
+        declared: PayloadId,
+        slice: &Slice,
+        label: &str,
+    ) -> Result<Option<PayloadObject>> {
+        // Ensure staged payload bytes are durable before publishing into blobs/.
+        slice.file().sync_all().map_err(failure)?;
+        let transaction = Transaction::begin(self)?;
+        let staged = transaction.staging_file("wrapped")?;
+        if !link_companion(slice, declared, &staged, label)? {
+            return Ok(None);
+        }
+        let destination = self.root.join("blobs").join(declared.file_name());
+        make_immutable(&staged)?;
+        let (guard, installed_slice, verify_existing) = {
+            let _publication = Lock::shared(self.publication_lock())?;
+            match hard_link_file(&staged, &destination) {
+                Ok(()) => {
+                    remove_file(&staged).map_err(failure)?;
+                    syncdir(&self.root.join("blobs"))?;
+                    let guard = Lock::shared(self.lock_path("blobs", &declared.to_hex()))?;
+                    let installed = Container::open(&destination)?;
+                    let (installed_slice, installed_len) = canonical_companion_slice(&installed)?;
+                    if installed_len != slice.len() {
+                        return Err(format!(
+                            "installed object {declared} holds {installed_len} bytes, expected {}",
+                            slice.len()
+                        )
+                        .into());
+                    }
+                    (guard, installed_slice, false)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // Acquire the blob lock in strict `publication -> blob` order, validate the
+                    // canonical wrapper header, then drop `_publication` before hashing so large
+                    // blob verification never stalls concurrent publication/GC locks.
+                    let guard = Lock::shared(self.lock_path("blobs", &declared.to_hex()))?;
+                    let file = match File::open(&destination) {
+                        Ok(file) => file,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            let _ = remove_file(&staged);
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            let _ = remove_file(&staged);
+                            return Err(failure(err));
+                        }
+                    };
+                    let existing = match Container::open_pinned(Arc::new(file))
+                        .and_then(|c| canonical_companion_slice(&c))
+                    {
+                        Ok((existing, existing_len)) if existing_len == slice.len() => existing,
+                        Ok(_) | Err(_) => {
+                            let _ = remove_file(&staged);
+                            return Ok(None);
+                        }
+                    };
+                    (guard, existing, true)
+                }
+                Err(error) => {
+                    let _ = remove_file(&staged);
+                    if !is_hardlink_refusal(&error) {
+                        warn_keeping_staged(
+                            &format!("could not link payload {declared} into blobs/ ({error})"),
+                            label,
+                        );
+                    }
+                    return Ok(None);
+                }
+            }
+        };
+        if verify_existing {
+            if verify_slice(&installed_slice, declared, None).is_err() {
+                let _ = remove_file(&staged);
+                return Ok(None);
+            }
+            let _ = make_immutable(&destination);
+            remove_file(&staged).map_err(failure)?;
+            syncdir(&self.root.join("blobs"))?;
+        }
+        Ok(Some(PayloadObject {
+            id: declared,
+            path: destination,
+            slice: installed_slice,
+            _guard: Arc::new(guard),
+        }))
+    }
+
+    /// Deduplicate canonical single-payload companion files inside a verified staged tree
+    /// through `blobs/` via hardlinks, returning the number of deduplicated companions.
+    ///
+    /// Lock order strictly follows `publication -> blob` and every `PayloadObject` handle is
+    /// dropped as soon as its link is placed inside `staging` (whose exclusive staging lock pins
+    /// all linked inodes against `Root::collect()`), keeping file-descriptor usage O(1).
+    ///
+    /// Legacy cores, non-canonical or multi-payload companions, missing sibling-rank files, and
+    /// filesystems that refuse hardlinks fall back cleanly without failing publication. Lock or
+    /// open I/O errors propagate directly rather than being misclassified as corrupt blobs. If an
+    /// existing file in `blobs/` is corrupt, it is never linked; the staged file is re-verified
+    /// against `declared` and kept so warm-corruption rebuilds recover while corrupt staged data
+    /// always fails closed.
+    pub fn deduplicate_staged_payloads(&self, staging: &Staging) -> Result<usize> {
+        if staging.root.path() != self.path() {
+            return Err("staging tree belongs to another cache".into());
+        }
+        let primary = staging.directory().join("model.safetensors");
+        if !primary.is_file() {
+            return Ok(0);
+        }
+        if reader::declared_format(&primary)?.as_deref() != Some(PAYLOAD_FORMAT) {
+            return Ok(0);
+        }
+        let metadata = reader::Metadata::open(&primary)?;
+        // Map each companion relative path to its unique (PayloadId, tensor) entry. Companion
+        // files referenced by distinct payloads are marked `None` so they stay untouched.
+        let mut by_file: BTreeMap<&str, Option<(PayloadId, &str)>> = BTreeMap::new();
+        for location in &metadata.locations.locations {
+            if location.file.is_empty() {
+                continue;
+            }
+            let Ok(raw_id) = <[u8; 32]>::try_from(location.payload_id.as_slice()) else {
+                continue;
+            };
+            let candidate = (PayloadId::from_bytes(raw_id), location.tensor.as_str());
+            by_file
+                .entry(location.file.as_str())
+                .and_modify(|slot| {
+                    if *slot != Some(candidate) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(candidate));
+        }
+
+        let mut deduplicated = 0usize;
+        for (relative, entry) in by_file {
+            let Some((declared, tensor)) = entry else {
+                continue;
+            };
+            if tensor != COMPANION_TENSOR || validate_relative_path(relative).is_err() {
+                continue;
+            }
+            let staged_path = staging.directory().join(relative);
+            if !fs::symlink_metadata(&staged_path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let staged_inode = inode(&staged_path);
+            let Ok(container) = Container::open(&staged_path) else {
+                continue;
+            };
+            let Ok((slice, length)) = canonical_companion_slice(&container) else {
+                continue;
+            };
+
+            let Some(parent) = staged_path.parent() else {
+                continue;
+            };
+            let Some(file_name) = staged_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let make_temp = || {
+                let seq = TRANSACTION.fetch_add(1, Ordering::Relaxed);
+                parent.join(format!(
+                    ".{file_name}.dedup.{}.{seq}.tmp",
+                    std::process::id()
+                ))
+            };
+
+            enum ExistingState {
+                AlreadyShared,
+                LinkedTemp(PathBuf),
+                LinkRefused,
+                Absent,
+                InvalidBlob(String),
+            }
+
+            // Strictly obey lock order: publication (shared) -> blob (shared). Link to a unique
+            // temp name inside the live staging tree, then release both locks before hashing.
+            let state = {
+                let _publication = Lock::shared(self.publication_lock())?;
+                let _blob = Lock::shared(self.lock_path("blobs", &declared.to_hex()))?;
+                let blob_path = self.root.join("blobs").join(declared.file_name());
+                match fs::symlink_metadata(&blob_path) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => ExistingState::Absent,
+                    Err(err) => return Err(failure(err)),
+                    Ok(meta) if !meta.is_file() => ExistingState::InvalidBlob(format!(
+                        "object {declared} is not a regular file"
+                    )),
+                    Ok(_) => {
+                        if staged_inode.is_some() && staged_inode == inode(&blob_path) {
+                            ExistingState::AlreadyShared
+                        } else {
+                            match File::open(&blob_path) {
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                    ExistingState::Absent
+                                }
+                                Err(err) => return Err(failure(err)),
+                                Ok(file) => match Container::open_pinned(Arc::new(file))
+                                    .and_then(|c| canonical_companion_slice(&c))
+                                {
+                                    Ok((_, existing_len)) if existing_len != length => {
+                                        ExistingState::InvalidBlob(format!(
+                                            "object {declared} holds {existing_len} bytes, expected {length}"
+                                        ))
+                                    }
+                                    Ok(_) => {
+                                        let temp = make_temp();
+                                        match hard_link_file(&blob_path, &temp) {
+                                            Ok(()) => ExistingState::LinkedTemp(temp),
+                                            Err(err) => {
+                                                if !is_hardlink_refusal(&err) {
+                                                    warn_keeping_staged(
+                                                        &format!(
+                                                            "could not hardlink cached blob {declared} ({err})"
+                                                        ),
+                                                        relative,
+                                                    );
+                                                }
+                                                ExistingState::LinkRefused
+                                            }
+                                        }
+                                    }
+                                    Err(err) => ExistingState::InvalidBlob(err.to_string()),
+                                },
+                            }
+                        }
+                    }
+                }
+            };
+
+            match state {
+                ExistingState::AlreadyShared => {
+                    deduplicated += 1;
+                }
+                ExistingState::LinkRefused => {
+                    // Filesystem refused hardlinks; keep the already-verified staged file.
+                }
+                ExistingState::LinkedTemp(temp) => {
+                    // Verify the linked blob outside cache locks and release its page cache.
+                    let verified = verify_linked_temp(&temp, declared, length);
+                    match verified {
+                        Ok(()) => {
+                            drop(slice);
+                            if let Err(err) = fs::rename(&temp, &staged_path) {
+                                let _ = remove_file(&temp);
+                                return Err(failure(err));
+                            }
+                            deduplicated += 1;
+                        }
+                        Err(err) => {
+                            let _ = remove_file(&temp);
+                            warn_keeping_staged(
+                                &format!("cached blob {declared} failed verification ({err})"),
+                                relative,
+                            );
+                            // Fail closed if the staged file itself is also corrupt.
+                            verify_slice(&slice, declared, None)?;
+                        }
+                    }
+                }
+                ExistingState::InvalidBlob(reason) => {
+                    warn_keeping_staged(
+                        &format!("cached blob {declared} is unusable ({reason})"),
+                        relative,
+                    );
+                    // Fail closed if the staged file itself is also corrupt.
+                    verify_slice(&slice, declared, None)?;
+                }
+                ExistingState::Absent => {
+                    let adopted = self.adopt_staged_companion(declared, &slice, relative)?;
+                    let Some(object) = adopted else {
+                        // Hardlink was refused or non-canonical; keep the verified staged file.
+                        continue;
+                    };
+                    let object_inode = inode(object.path());
+                    drop(object);
+                    if staged_inode.is_some() && staged_inode == object_inode {
+                        drop(slice);
+                        deduplicated += 1;
+                        continue;
+                    }
+                    // Another writer won the race into blobs/ with a different inode. Link under
+                    // publication -> blob order, then verify if the inode changed before renaming.
+                    let race_link = {
+                        let _publication = Lock::shared(self.publication_lock())?;
+                        let _blob = Lock::shared(self.lock_path("blobs", &declared.to_hex()))?;
+                        let blob_path = self.root.join("blobs").join(declared.file_name());
+                        match File::open(&blob_path) {
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                            Err(err) => return Err(failure(err)),
+                            Ok(file) => match Container::open_pinned(Arc::new(file))
+                                .and_then(|c| canonical_companion_slice(&c))
+                            {
+                                Ok((_, winner_len)) if winner_len == length => {
+                                    let same_verified_inode = object_inode.is_some()
+                                        && inode(&blob_path) == object_inode;
+                                    let temp = make_temp();
+                                    match hard_link_file(&blob_path, &temp) {
+                                        Ok(()) => Some((temp, same_verified_inode)),
+                                        Err(err) => {
+                                            if !is_hardlink_refusal(&err) {
+                                                warn_keeping_staged(
+                                                    &format!(
+                                                        "could not hardlink blob {declared} ({err})"
+                                                    ),
+                                                    relative,
+                                                );
+                                            }
+                                            None
+                                        }
+                                    }
+                                }
+                                Ok(_) | Err(_) => None,
+                            },
+                        }
+                    };
+                    if let Some((temp, same_verified_inode)) = race_link {
+                        let ok = same_verified_inode
+                            || verify_linked_temp(&temp, declared, length).is_ok();
+                        if ok {
+                            drop(slice);
+                            if let Err(err) = fs::rename(&temp, &staged_path) {
+                                let _ = remove_file(&temp);
+                                return Err(failure(err));
+                            }
+                            deduplicated += 1;
+                        } else {
+                            let _ = remove_file(&temp);
+                            verify_slice(&slice, declared, None)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(deduplicated)
     }
 
     /// A cached object for `id`, verified, when one is already installed.
@@ -4456,6 +4806,112 @@ fn verify_slice(
         return Err(format!("installed object {declared} does not match its payload bytes").into());
     }
     Ok(())
+}
+
+fn hard_link_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        if let Some(result) = HARDLINK_HOOK.with(|slot| {
+            slot.borrow().as_ref().map(|hook| hook(src, dst))
+        }) {
+            return result;
+        }
+    }
+    fs::hard_link(src, dst)
+}
+
+#[cfg(test)]
+fn with_hardlink_hook<T>(
+    hook: impl Fn(&Path, &Path) -> io::Result<()> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HARDLINK_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    HARDLINK_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _reset = Reset;
+    f()
+}
+
+fn warn_keeping_staged(reason: &str, relative: &str) {
+    eprintln!("warning: {reason}; keeping verified staged copy for {relative}");
+}
+
+/// True when `error` indicates the filesystem refused hardlink creation (cross-device, unsupported
+/// filesystem, link-count limit, or permission denial on a link-incapable mount).
+fn is_hardlink_refusal(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::CrossesDevices
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::TooManyLinks
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EXDEV | libc::EPERM | libc::EACCES | libc::EMLINK | libc::EOPNOTSUPP | libc::ENOSYS
+        );
+    }
+    false
+}
+
+/// Validate that `container` uses the exact canonical single-payload companion wrapper layout
+/// (`PAYLOAD_FORMAT`, single `[COMPANION_TENSOR]`, canonical prefix offset, exact file length).
+fn canonical_companion_slice(container: &Container) -> Result<(Slice, u64)> {
+    if container.format() != PAYLOAD_FORMAT {
+        return Err("companion container does not use payload format".into());
+    }
+    let mut names = container.payload_names();
+    if names.next() != Some(COMPANION_TENSOR) || names.next().is_some() {
+        return Err("companion container must hold only the canonical payload tensor".into());
+    }
+    let slice = container.tensor(COMPANION_TENSOR)?;
+    let length = slice.len();
+    let prefix = companion_prefix(length)?;
+    if slice.offset() != prefix.len() as u64 {
+        return Err("companion payload offset is non-canonical".into());
+    }
+    let meta = slice.file().metadata().map_err(failure)?;
+    let expected_total = (prefix.len() as u64)
+        .checked_add(length)
+        .ok_or("companion file length overflow")?;
+    if meta.len() != expected_total {
+        return Err(format!(
+            "companion file length {} differs from canonical total {expected_total}",
+            meta.len()
+        )
+        .into());
+    }
+    Ok((slice, length))
+}
+
+fn verify_linked_temp(temp: &Path, declared: PayloadId, length: u64) -> Result<()> {
+    let container = Container::open(temp)?;
+    let (temp_slice, temp_len) = canonical_companion_slice(&container)?;
+    if temp_len != length {
+        return Err(format!(
+            "linked object {declared} holds {temp_len} bytes, expected {length}"
+        )
+        .into());
+    }
+    let result = verify_slice(&temp_slice, declared, None);
+    crate::os::release_page_cache_range(
+        temp_slice.file(),
+        temp_slice.offset(),
+        temp_slice.len(),
+    );
+    result
 }
 
 /// Hash a supplied source and compare it with an installed object's identity.
@@ -8859,6 +9315,510 @@ mod tests {
             None,
             "pruning without a default ref must not create one"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deduplicate_staged_payloads_adopts_reuses_collects_and_handles_faults() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, publish,
+        };
+        use std::os::unix::fs::MetadataExt;
+
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let core_dir = temporary.0.join("src-core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[31u8; 32]).unwrap();
+        let public_key: [u8; 32] = ring::signature::KeyPair::public_key(&key)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let weights = vec![0x5Au8; 4096];
+        let weight_id = PayloadId::of(&weights);
+        let raw_w = temporary.0.join("w.bin");
+        fs::write(&raw_w, &weights).unwrap();
+        let raw_g = temporary.0.join("g.bin");
+        fs::write(&raw_g, b"graph-bytes").unwrap();
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/dedup-test".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "owner/dedup-test".into(),
+                        identity: "dedup-test-sm120".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: "sm120-tp1".into(),
+                        context: Some(Default::default()),
+                        allocations: vec![wire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: weights.len() as u64,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers: vec![wire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(wire::PayloadUse {
+                                slice: Some(wire::PayloadSlice {
+                                    payload_id: weight_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: weights.len() as u64,
+                                }),
+                                role: wire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: "weights/tp1/rank-0.safetensors".into(),
+                        source: Slice::new(
+                            Arc::new(File::open(&raw_w).unwrap()),
+                            0,
+                            weights.len() as u64,
+                        )
+                        .unwrap(),
+                        id: weight_id,
+                        tensor: None,
+                    }],
+                    resources: vec![PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: raw_g.clone(),
+                        nbytes: 11,
+                    }],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [7u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+
+        let copy_into_staging = |staging: &Staging| {
+            let mut stack = vec![(core_dir.clone(), PathBuf::new())];
+            while let Some((src_dir, rel)) = stack.pop() {
+                for item in fs::read_dir(&src_dir).unwrap() {
+                    let item = item.unwrap();
+                    let next_rel = rel.join(item.file_name());
+                    if item.file_type().unwrap().is_dir() {
+                        stack.push((item.path(), next_rel));
+                    } else {
+                        let dst = staging.directory().join(&next_rel);
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent).unwrap();
+                        }
+                        fs::copy(item.path(), &dst).unwrap();
+                    }
+                }
+            }
+        };
+
+        // 1. Cold blobs/: adopts companion into blobs/ and shares inode (nlink == 2).
+        let staging_1 = root.stage_named("owner_2Fdedup-test", "v1").unwrap();
+        copy_into_staging(&staging_1);
+        let before_meta =
+            fs::metadata(staging_1.directory().join("weights/tp1/rank-0.safetensors")).unwrap();
+        assert_eq!(before_meta.nlink(), 1);
+        assert!(root.deduplicate_staged_payloads(&staging_1).unwrap() >= 1);
+        // Running collect() while staging_1 is still uncommitted must preserve the adopted blob.
+        assert_eq!(root.collect().unwrap().objects, 0);
+        let entry_1 = staging_1.commit().unwrap();
+        // Running collect() after commit must preserve the committed entry's live blob.
+        assert_eq!(root.collect().unwrap().objects, 0);
+        let blob_path = root.path().join("blobs").join(weight_id.file_name());
+        let blob_meta = fs::metadata(&blob_path).unwrap();
+        let e1_meta =
+            fs::metadata(entry_1.directory().join("weights/tp1/rank-0.safetensors")).unwrap();
+        assert_eq!(e1_meta.nlink(), 2);
+        assert_eq!((e1_meta.dev(), e1_meta.ino()), (blob_meta.dev(), blob_meta.ino()));
+
+        // 2. Warm blobs/: replaces exclusive staged copy with hardlink to existing blob (nlink == 3).
+        let staging_2 = root.stage_named("owner_2Fdedup-test", "v2").unwrap();
+        copy_into_staging(&staging_2);
+        assert!(root.deduplicate_staged_payloads(&staging_2).unwrap() >= 1);
+        let entry_2 = staging_2.commit().unwrap();
+        let e2_meta =
+            fs::metadata(entry_2.directory().join("weights/tp1/rank-0.safetensors")).unwrap();
+        assert_eq!(e2_meta.nlink(), 3);
+        assert_eq!((e2_meta.dev(), e2_meta.ino()), (blob_meta.dev(), blob_meta.ino()));
+
+        // 3. Hardlink-refusing filesystems (including EACCES/EOPNOTSUPP/ENOSYS) and ENOSPC fall
+        // back cleanly without aborting publication.
+        for (idx, raw_err) in [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EMLINK,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOSPC,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let staging_fb = root
+                .stage_named("owner_2Fdedup-test", &format!("v-fb-{idx}"))
+                .unwrap();
+            copy_into_staging(&staging_fb);
+            let count = with_hardlink_hook(
+                move |_, _| Err(io::Error::from_raw_os_error(raw_err)),
+                || root.deduplicate_staged_payloads(&staging_fb),
+            )
+            .unwrap();
+            assert_eq!(count, 0);
+            let entry_fb = staging_fb.commit().unwrap();
+            assert_eq!(
+                fs::read(entry_fb.directory().join("weights/tp1/rank-0.safetensors")).unwrap(),
+                fs::read(core_dir.join("weights/tp1/rank-0.safetensors")).unwrap()
+            );
+        }
+
+        // 4. Corrupt blob in blobs/ + clean staged file: never link corrupt bytes; preserve clean.
+        let mut blob_bytes = fs::read(&blob_path).unwrap();
+        let last = blob_bytes.len() - 1;
+        blob_bytes[last] ^= 0xFF;
+        remove_file(&blob_path).unwrap();
+        fs::write(&blob_path, &blob_bytes).unwrap();
+        let corrupt_meta = fs::metadata(&blob_path).unwrap();
+        let staging_3 = root.stage_named("owner_2Fdedup-test", "v3").unwrap();
+        copy_into_staging(&staging_3);
+        root.deduplicate_staged_payloads(&staging_3).unwrap();
+        let entry_3 = staging_3.commit().unwrap();
+        let e3_path = entry_3.directory().join("weights/tp1/rank-0.safetensors");
+        let e3_meta = fs::metadata(&e3_path).unwrap();
+        assert_ne!(
+            (e3_meta.dev(), e3_meta.ino()),
+            (corrupt_meta.dev(), corrupt_meta.ino()),
+            "must never hardlink a corrupt blob"
+        );
+        assert_eq!(
+            fs::read(&e3_path).unwrap(),
+            fs::read(core_dir.join("weights/tp1/rank-0.safetensors")).unwrap(),
+            "recovery entry must retain the clean verified bytes"
+        );
+
+        // 5. Corrupt blob in blobs/ + corrupt staged file must still fail closed.
+        let staging_4 = root.stage_named("owner_2Fdedup-test", "v4").unwrap();
+        copy_into_staging(&staging_4);
+        let bad_staged = staging_4.directory().join("weights/tp1/rank-0.safetensors");
+        let mut bad_bytes = fs::read(&bad_staged).unwrap();
+        let bad_last = bad_bytes.len() - 1;
+        bad_bytes[bad_last] ^= 0xFF;
+        fs::write(&bad_staged, &bad_bytes).unwrap();
+        assert!(
+            root.deduplicate_staged_payloads(&staging_4).is_err(),
+            "corrupted staged companion must fail closed even when blobs/ is also corrupt"
+        );
+        staging_4.abort();
+
+        // 5b. Cold-blob hardlink refusals (including EACCES/EOPNOTSUPP/ENOSYS) and ENOSPC also
+        // fall back cleanly.
+        remove_file(&blob_path).unwrap();
+        for (idx, raw_err) in [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EMLINK,
+            libc::EOPNOTSUPP,
+            libc::ENOSYS,
+            libc::ENOSPC,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let staging_cold_fb = root
+                .stage_named("owner_2Fdedup-test", &format!("v-cold-fb-{idx}"))
+                .unwrap();
+            copy_into_staging(&staging_cold_fb);
+            let count = with_hardlink_hook(
+                move |_, _| Err(io::Error::from_raw_os_error(raw_err)),
+                || root.deduplicate_staged_payloads(&staging_cold_fb),
+            )
+            .unwrap();
+            assert_eq!(count, 0);
+            let entry_cold_fb = staging_cold_fb.commit().unwrap();
+            assert_eq!(
+                fs::read(
+                    entry_cold_fb
+                        .directory()
+                        .join("weights/tp1/rank-0.safetensors")
+                )
+                .unwrap(),
+                fs::read(core_dir.join("weights/tp1/rank-0.safetensors")).unwrap()
+            );
+        }
+
+        // 6. Corrupt staged file when blobs/ is absent must fail closed.
+        let _ = remove_file(&blob_path);
+        let staging_5 = root.stage_named("owner_2Fdedup-test", "v5").unwrap();
+        copy_into_staging(&staging_5);
+        let bad_staged_5 = staging_5.directory().join("weights/tp1/rank-0.safetensors");
+        fs::write(&bad_staged_5, &bad_bytes).unwrap();
+        assert!(
+            root.deduplicate_staged_payloads(&staging_5).is_err(),
+            "corrupted staged companion must fail closed when blobs/ is absent"
+        );
+        staging_5.abort();
+
+        // 7. Blob lock errors must propagate directly instead of being misclassified as InvalidBlob
+        // or silently returning Ok(0), both when the blob is absent and when it exists.
+        let lock_path = root.lock_path("blobs", &weight_id.to_hex());
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).unwrap();
+        let staging_lock_absent = root
+            .stage_named("owner_2Fdedup-test", "v-lock-absent")
+            .unwrap();
+        copy_into_staging(&staging_lock_absent);
+        assert!(
+            root.deduplicate_staged_payloads(&staging_lock_absent)
+                .is_err(),
+            "blob lock failure with absent blob must propagate instead of falling back as InvalidBlob"
+        );
+        staging_lock_absent.abort();
+        fs::remove_dir(&lock_path).unwrap();
+
+        // Re-populate blob cleanly, then obstruct its lock path again.
+        let staging_repop = root
+            .stage_named("owner_2Fdedup-test", "v-repop")
+            .unwrap();
+        copy_into_staging(&staging_repop);
+        assert!(root.deduplicate_staged_payloads(&staging_repop).unwrap() >= 1);
+        let _entry_repop = staging_repop.commit().unwrap();
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).unwrap();
+        let staging_lock_present = root
+            .stage_named("owner_2Fdedup-test", "v-lock-present")
+            .unwrap();
+        copy_into_staging(&staging_lock_present);
+        assert!(
+            root.deduplicate_staged_payloads(&staging_lock_present)
+                .is_err(),
+            "blob lock failure with existing blob must propagate instead of falling back as InvalidBlob"
+        );
+        staging_lock_present.abort();
+        fs::remove_dir(&lock_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deduplicate_staged_payloads_races_safely_with_concurrent_collect() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, publish,
+        };
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::AtomicBool;
+
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let core_dir = temporary.0.join("src-core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[32u8; 32]).unwrap();
+        let public_key: [u8; 32] = ring::signature::KeyPair::public_key(&key)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let weights = vec![0x6Bu8; 4096];
+        let weight_id = PayloadId::of(&weights);
+        let raw_w = temporary.0.join("w.bin");
+        fs::write(&raw_w, &weights).unwrap();
+        let raw_g = temporary.0.join("g.bin");
+        fs::write(&raw_g, b"graph-bytes").unwrap();
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/dedup-gc".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "owner/dedup-gc".into(),
+                        identity: "dedup-gc-sm120".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: "sm120-tp1".into(),
+                        context: Some(Default::default()),
+                        allocations: vec![wire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: weights.len() as u64,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers: vec![wire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(wire::PayloadUse {
+                                slice: Some(wire::PayloadSlice {
+                                    payload_id: weight_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: weights.len() as u64,
+                                }),
+                                role: wire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: "weights/tp1/rank-0.safetensors".into(),
+                        source: Slice::new(
+                            Arc::new(File::open(&raw_w).unwrap()),
+                            0,
+                            weights.len() as u64,
+                        )
+                        .unwrap(),
+                        id: weight_id,
+                        tensor: None,
+                    }],
+                    resources: vec![PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: raw_g.clone(),
+                        nbytes: 11,
+                    }],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [8u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+
+        let done = AtomicBool::new(false);
+        let root_path = root.path().to_path_buf();
+        std::thread::scope(|scope| {
+            let gc = scope.spawn(|| {
+                let gc_root = Root::open(&root_path).unwrap();
+                while !done.load(Ordering::Relaxed) {
+                    gc_root.collect().unwrap();
+                }
+            });
+            let mut entries = Vec::new();
+            for i in 0..8 {
+                let staging = root
+                    .stage_named("owner_2Fdedup-gc", &format!("v{i}"))
+                    .unwrap();
+                let mut stack = vec![(core_dir.clone(), PathBuf::new())];
+                while let Some((src_dir, rel)) = stack.pop() {
+                    for item in fs::read_dir(&src_dir).unwrap() {
+                        let item = item.unwrap();
+                        let next_rel = rel.join(item.file_name());
+                        if item.file_type().unwrap().is_dir() {
+                            stack.push((item.path(), next_rel));
+                        } else {
+                            let dst = staging.directory().join(&next_rel);
+                            if let Some(parent) = dst.parent() {
+                                fs::create_dir_all(parent).unwrap();
+                            }
+                            fs::copy(item.path(), &dst).unwrap();
+                        }
+                    }
+                }
+                root.deduplicate_staged_payloads(&staging).unwrap();
+                entries.push(staging.commit().unwrap());
+            }
+            done.store(true, Ordering::Relaxed);
+            gc.join().unwrap();
+            let first = fs::metadata(
+                entries[0]
+                    .directory()
+                    .join("weights/tp1/rank-0.safetensors"),
+            )
+            .unwrap();
+            assert!(first.nlink() >= 2);
+            for entry in &entries[1..] {
+                let meta =
+                    fs::metadata(entry.directory().join("weights/tp1/rank-0.safetensors")).unwrap();
+                assert_eq!((meta.dev(), meta.ino()), (first.dev(), first.ino()));
+            }
+        });
     }
 }
 

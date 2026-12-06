@@ -1952,6 +1952,10 @@ the authenticated streams before assembling and signing the core.
 through CX7. `flare orbit push --to NODE,...` prestages through agents. A
 target list with one node per core rank stages each rank's data on its node in
 rank order; any other node count stages the complete core on every listed node.
+Pass `--rank RANK` to override the target-count rule and stage a single rank on
+every listed node (`--rank 0` stages the complete core; `--rank R` with `R > 0`
+stages only rank `R`'s files); `--rank` cannot be combined with `--roce-ring` or
+`--roce-chain`.
 Ring and chain prestaging require one node per rank in physical order. Both Orbit commands accept
 `--transfer-streams N` (1..64, default 8). Named groups retain the stream count;
 an explicit value overrides it. Agent control and prestaging use paired
