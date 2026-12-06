@@ -270,9 +270,6 @@
     conditions, to selene-manager/docs/qualification.md; the suites in
     selene-manager/tests/ use loopback only.
 
-[ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
-    Store::open in selene-manager/src/store.rs probes only io_uring.
-
 [ ] Correct comments in selene/proto/selene.proto that contradict the
     implementation: the location of instance_id and scope_id (they are in
     selene/src/shared/identity.rs), "replaced atomically" for superseded
