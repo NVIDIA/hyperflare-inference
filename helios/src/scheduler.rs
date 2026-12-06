@@ -667,6 +667,7 @@ pub struct RequestScheduler {
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
+    projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -769,6 +770,9 @@ impl RequestScheduler {
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
+            projection_scratch: std::cell::RefCell::new(
+                cache_memory::ProjectionScratch::default(),
+            ),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
