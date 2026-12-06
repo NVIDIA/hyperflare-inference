@@ -324,12 +324,6 @@
     them. release.yml builds no .deb, and no tracked tool builds or signs an
     APT index. See debian.md and release.md.
 
-[ ] Decide whether an XTML typed argument value that is not valid JSON is
-    retained as a string, as tagged and DeepSeek string="false" values are.
-    helios/src/output/xtml.rs fails the call with "invalid XTML JSON argument".
-    Close when XTML retains the text with tests, or docs/api.md states that the
-    difference is intended.
-
 [ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
     whose Jinja prompt skips a marker spelled by request text, with the gated
     checkpoint tokenizer and prepared chat template; Muse Spark remains

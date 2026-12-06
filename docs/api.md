@@ -729,8 +729,12 @@ guide argument conversion where the tool syntax requires it; unknown tools have
 no schema for that conversion. Malformed envelopes and empty names still fail
 parsing. Tagged parameters, as in GLM, retain malformed JSON values as strings.
 DeepSeek retains the original text of a `string="false"` parameter that cannot
-be decoded inside the argument object. Invalid JSON in a whole argument document
-or a typed XTML value fails parsing. Required mode needs at least one declared
+be decoded inside the argument object. XTML retains the original text of a
+typed argument (`number`, `boolean`, `object`, `array`, or `null`) that is not
+valid JSON as a string, while still rejecting unknown `type` attributes, valid
+JSON values that do not match their declared XTML `type`, and duplicate keys.
+Invalid JSON in a whole argument document (including XTML `<|open|>json`) still
+fails parsing. Required mode needs at least one declared
 tool. Jinja-template and TMLv0 prompt encoders add a system instruction to call
 a tool to the prompt. The native DeepSeek V4 and V4.1 prompt encoders add none:
 in thinking mode they render required mode identically to `"auto"` so reasoning
