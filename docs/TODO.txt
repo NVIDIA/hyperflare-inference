@@ -163,12 +163,6 @@
     helios/licenses/*.txt. Close when scripts/build_deb.sh produces a package
     that contains every license file.
 
-[ ] Confirm and repair `flare orbit run ORG/NAME`. The agent's DOWNLOAD reply
-    names the cache entry directory (download in flare-cli/src/orbit/agent.rs),
-    the controller passes that path to STAT (resolve_core_from in
-    flare-cli/src/orbit/controller.rs), and STAT accepts only a regular file.
-    Close when a repository launch reaches rank start in a test.
-
 [ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
     description in ignition/cli/__init__.py and ignition/cli/help.py reads
     "package requires speculation at runtime".

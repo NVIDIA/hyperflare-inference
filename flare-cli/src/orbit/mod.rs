@@ -24,6 +24,8 @@ pub mod gpu;
 pub mod grant;
 pub mod identity;
 pub mod plan;
+#[cfg(test)]
+mod repository_tests;
 pub mod session;
 pub mod store;
 

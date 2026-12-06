@@ -142,6 +142,9 @@ fn download(
     // lease must outlive this request rather than dropping with the Entry.
     let root = crate::cache_support::model_root(request.options.core_cache.as_deref())?;
     let primary = flare_helios::core::cache::Root::open(root)?.primary(&path)?;
+    let parent = primary.parent().ok_or("core primary has no directory")?;
+    let file_name = primary.file_name().ok_or("core primary has no file name")?;
+    let primary = fs::canonicalize(parent)?.join(file_name);
     Ok((serde_json::to_vec(&json!({"path": primary}))?, path))
 }
 
@@ -761,6 +764,11 @@ fn entry_inventory(
     }
 }
 
+fn canonical_core_cache(path: PathBuf) -> Result<PathBuf, Failure> {
+    let _ = CacheRoot::open(&path).map_err(|e| Failure::from(e.to_string()))?;
+    Ok(fs::canonicalize(&path)?)
+}
+
 fn entry_file_path(entry: &CacheEntry, primary: &str, name: &str) -> PathBuf {
     if name == primary {
         entry.directory().join("model.safetensors")
@@ -788,7 +796,7 @@ impl Agent {
         for directory in ["bin", "publishers"] {
             fs::create_dir_all(cache.join(directory))?;
         }
-        let core_cache = cache::cores_directory(&cache);
+        let core_cache = canonical_core_cache(cache::cores_directory(&cache))?;
         let agent = Self {
             dir,
             key,
@@ -813,7 +821,7 @@ impl Agent {
 
     /// Override the managed `helios::core::cache::Root` from `--core-cache` or `[paths].core_cache`.
     pub fn with_core_cache(mut self, core_cache: PathBuf) -> Result<Self, Failure> {
-        self.core_cache = core_cache;
+        self.core_cache = canonical_core_cache(core_cache)?;
         self.init_core_cache()?;
         Ok(self)
     }
@@ -2946,6 +2954,41 @@ pub mod tests {
             controller: Key::from_seed(&[seed; 32]).unwrap(),
             temp,
             verified,
+        }
+    }
+
+    /// Like [`harness`], but backed by production [`Agent::new`] verification
+    /// (`verify_envelope_on_run = true`), an optional core-cache override, and
+    /// a caller-supplied rank script.
+    pub(crate) fn real_harness_with_script(
+        seed: u8,
+        script: &str,
+        core_cache: Option<PathBuf>,
+    ) -> Harness {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = AgentDir::new(temp.path().join("agent"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut agent = Agent::new(dir, temp.path().join("cache")).unwrap();
+        if let Some(core_cache) = core_cache {
+            agent = agent.with_core_cache(core_cache).unwrap();
+        }
+        agent.gpus = Box::new(|| Ok(fake_gpus()));
+        agent.executable = temp.path().join("installed-flare");
+        agent.fabric_endpoints = Some(b"loopback 127.0.0.1/8 -\n".to_vec());
+        fs::write(&agent.executable, script).unwrap();
+        fs::set_permissions(&agent.executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = Arc::new(agent);
+        {
+            let agent = agent.clone();
+            thread::spawn(move || serve_on(listener, agent));
+        }
+        Harness {
+            address,
+            agent,
+            controller: Key::from_seed(&[seed; 32]).unwrap(),
+            temp,
+            verified: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
