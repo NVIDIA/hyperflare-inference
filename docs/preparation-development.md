@@ -401,7 +401,12 @@ Preparation-time search ends before graph handoff.
   rank without variants left, or without room for a compiler, compiles another
   rank's variant from that rank's traced forward metadata. Compiler pools are
   budgeted for their host's ranks and close when their local and borrowed work
-  finishes, before ranks exchange completion results. Ranks on one host share its cache directory;
+  finishes, before ranks exchange completion results. While any rank compiles or
+  closes its compiler pool, all ranks periodically exchange compact status
+  tokens on the Gloo control group well below its timeout so multi-forward
+  compilations do not expire waiting peers while preserving per-completion stall
+  bounds, bounded pool shutdown, peer-failure propagation, and dead-peer
+  detection. Ranks on one host share its cache directory;
   ranks on other hosts receive the artifacts they lack. Every rank loads the same
   artifacts, binds its tensors and native handles, and participates in ordered
   warmup and local capture. Inductor's first owner-process warmup may tune the
