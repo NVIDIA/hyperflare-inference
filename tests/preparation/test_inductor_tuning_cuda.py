@@ -597,7 +597,7 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
             for identity, _, tuner in self.forwards[id(bound)][2].values():
                 self.candidates.setdefault(identity, [_portable(result) for result in tuner.compile_results])
 
-        def _reconcile(self, bindings):
+        def _reconcile_identities(self, bindings):
             local = {key: tuner for key, _, tuner in bindings.values()}
             choices = self._gather({key: vars(inductor_tuning._selected(tuner).config)
                                    for key, tuner in local.items()})
@@ -612,7 +612,7 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
                         self.injected += 1
                         break
                 assert self.injected == 1, 'fixture requires a real multi-candidate kernel'
-            super()._reconcile(bindings)
+            return super()._reconcile_identities(bindings)
 
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'shared-owner-tuning'},

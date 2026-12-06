@@ -169,18 +169,23 @@ class CompilePool:
         # Nested Inductor pools would escape the host's admitted process budget.
         self.options = dict(options, compile_threads=1)
 
-    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
+    @staticmethod
+    def compile_payload(forward, *, example_args=None, isolate_outputs=False):
         from .aot import _StageCompilePayload
+
+        if example_args is None and not isolate_outputs:
+            return forward
+        return _StageCompilePayload(
+            forward,
+            None if example_args is None else tuple(example_args),
+            isolate_outputs=isolate_outputs,
+        )
+
+    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
         from .forward_metadata import dumps
 
-        target = (
-            forward
-            if (example_args is None and not isolate_outputs)
-            else _StageCompilePayload(
-                forward,
-                None if example_args is None else tuple(example_args),
-                isolate_outputs=isolate_outputs,
-            )
+        target = self.compile_payload(
+            forward, example_args=example_args, isolate_outputs=isolate_outputs,
         )
         return self.submit_payload(dumps(target), path)
 

@@ -529,3 +529,267 @@ def test_composite_in_place_writes_and_carry_bytes():
     carry_bytes = _composite_carry_bytes((s_begin, s_stem, s_inplace, s_tail), templates_big)
     assert carry_bytes == (1 << 20) + (160 << 20) + (2 << 20)
 
+
+def test_storage_backend_zero_element_view_does_not_claim_non_empty_storage():
+    from ignition.preparation.aot import StorageBackend
+
+    base = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    other = torch.tensor([99.0, 98.0, 97.0, 96.0], dtype=torch.float32)
+
+    class _Module(torch.nn.Module):
+        def forward(self, empty_view, live, empty_offset):
+            return live + 1.0, empty_view.sum() + empty_offset.sum()
+
+    # Empty view `base[:0]` precedes its non-empty base `base`, and `base[2:2]` is an offset zero view.
+    backend = StorageBackend(_Module(), (base[:0], base, base[2:2]))
+    out_live, out_zero = backend(torch.empty((0,), dtype=torch.float32), base, other[2:2])
+    assert torch.equal(out_live, base + 1.0)
+    assert out_zero.item() == 0.0
+
+    # Passing a zero-element view of a different live tensor must not alias `live` to `other`.
+    out_live2, out_zero2 = backend(other[:0], base, other[2:2])
+    assert torch.equal(out_live2, base + 1.0)
+    assert out_zero2.item() == 0.0
+
+
+def test_composite_drop_slots_multi_slot_writes_and_indexed_reads():
+    class _MockBound:
+        def __init__(self, fn):
+            self._fn = fn
+            self.capture_allocation_sizes = (1024,)
+
+        def run_for(self, owner, args=None):
+            return self._fn() if args is None else self._fn(args)
+
+    s_prod = CompiledStage(
+        "prod", object(), None, writes=(("pair", 2), ("stack", -1)),
+    )
+    assert s_prod.isolate_outputs is True
+    assert CompiledStage("default", object(), None, writes=None).isolate_outputs is False
+    assert CompiledStage("inplace", object(), None, writes=()).isolate_outputs is False
+
+    s_mid = CompiledStage(
+        "mid",
+        object(),
+        (StageTensorSpec((2,), torch.float32, "cpu"),) * 3,
+        reads=("pair", ("stack", 1)),
+        writes="merged",
+        drop_slots=("pair",),
+    )
+    s_tail = CompiledStage(
+        "tail",
+        object(),
+        (StageTensorSpec((2,), torch.float32, "cpu"),),
+        reads=("merged", ("stack", 0)),
+        writes=None,
+    )
+
+    a = torch.tensor([1.0, 2.0])
+    b = torch.tensor([3.0, 4.0])
+    stacked = torch.tensor([[10.0, 20.0], [30.0, 40.0]])
+    templates = {
+        s_prod.template_key: _MockBound(lambda: (a, b, stacked)),
+        s_mid.template_key: _MockBound(lambda args: (args[0] + args[1] + args[2],)),
+        s_tail.template_key: _MockBound(lambda args: args[0] + args[1]),
+    }
+    comp = CompiledCompositeForward(
+        owner=object(),
+        stages=(s_prod, s_mid, s_tail),
+        templates=templates,
+        cache_hit=True,
+        capture_allocation_sizes=(1024,),
+    )
+    result = comp()
+    assert torch.equal(result, torch.tensor([44.0, 66.0]))
+
+    # Reading a dropped slot fails with KeyError, and wrong tuple arity fails with ValueError.
+    s_bad_read = CompiledStage("bad_read", object(), (StageTensorSpec((2,), torch.float32, "cpu"),), reads=("pair",))
+    comp_dropped = CompiledCompositeForward(
+        owner=object(),
+        stages=(s_prod, s_mid, s_bad_read),
+        templates={**templates, s_bad_read.template_key: _MockBound(lambda args: args[0])},
+        cache_hit=True,
+        capture_allocation_sizes=(1024,),
+    )
+    with pytest.raises(KeyError, match="pair"):
+        comp_dropped()
+
+    s_bad_arity = CompiledStage("bad_arity", object(), None, writes=(("only_one", 1),))
+    comp_arity = CompiledCompositeForward(
+        owner=object(),
+        stages=(s_bad_arity, s_tail),
+        templates={
+            s_bad_arity.template_key: _MockBound(lambda: (a, b)),
+            s_tail.template_key: _MockBound(lambda args: args[0]),
+        },
+        cache_hit=True,
+        capture_allocation_sizes=(1024,),
+    )
+    with pytest.raises(ValueError, match="returned 2 tensors for slot layout"):
+        comp_arity()
+
+
+def test_warm_staged_single_recompiles_spec_stage_after_materialize_mismatch(tmp_path, monkeypatch):
+    from types import MappingProxyType
+
+    recompiled = []
+    released = []
+
+    spec = StageTensorSpec((4,), torch.float32, "cpu")
+    s0 = CompiledStage("s0", SimpleNamespace(name="s0"), None)
+    s1 = CompiledStage("s1", SimpleNamespace(name="s1"), (spec,))
+    stages = (s0, s1)
+    stage_paths = {s0.template_key: tmp_path / "s0.bin", s1.template_key: tmp_path / "s1.bin"}
+    stage_cached_hits = {s0.template_key, s1.template_key}
+    stage_saved = set()
+    mismatched_once = {"s1": True}
+
+    class FakeBound:
+        def __init__(self, key):
+            self.key = key
+            self.cache_hit = False
+            self.execution_identity = f"id-{key}"
+            self.capture_allocation_sizes = (1024,)
+            self.backend = SimpleNamespace(_tuning_frozen=True)
+            self.artifact = SimpleNamespace(key=key)
+
+        def run_for(self, owner, args=None):
+            if self.key == "s1" and mismatched_once["s1"]:
+                raise BindingMismatch("post-materialize guard mismatch on s1")
+            return torch.ones((4,)) if args is None else args[0] + 1.0
+
+        def prepare_capture(self):
+            return 0
+
+    class FakeSelections:
+        def __init__(self):
+            self.registered = set()
+
+        def register(self, bound):
+            self.registered.add(id(bound))
+
+        def warm_composite(self, bounds, composite, warmup, *, before_run=None):
+            composite()
+            return frozenset()
+
+        def freeze(self, bound, *, update_serialized=True):
+            pass
+
+        def release(self, bound):
+            released.append(bound.key)
+            self.registered.discard(id(bound))
+
+    cache = ForwardCache.__new__(ForwardCache)
+    cache.root = tmp_path
+    cache.device = "cpu"
+    cache.options = MappingProxyType({"memory_pool": "combined"})
+
+    def fake_load_stage(self, group_stages, path, *, required=False, before_run=None, deferred_specs=False):
+        return FakeBound(group_stages[0].key)
+
+    def fake_aot_forward(forward, *, options=None, example_args=None):
+        recompiled.append(forward.name)
+        mismatched_once[forward.name] = False
+        return SimpleNamespace(name=forward.name)
+
+    monkeypatch.setattr(ForwardCache, "_load_stage", fake_load_stage)
+    monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: path.write_bytes(b"ok"))
+    monkeypatch.setattr(aot, "release_unused", lambda **kw: None)
+
+    selections = FakeSelections()
+    result = cache._warm_staged_single(
+        "fwd", object(), stages,
+        stage_paths=stage_paths,
+        stage_cached_hits=stage_cached_hits,
+        stage_saved=stage_saved,
+        composite_sizes=(1024, 1024),
+        selections=selections,
+        warmup=nullcontext,
+        before_run=None,
+        materialize=lambda: None,
+        stream=False,
+    )
+    assert isinstance(result, CompiledCompositeForward)
+    assert recompiled == ["s1"]
+    assert s1.template_key not in stage_cached_hits
+    assert s1.template_key in stage_saved
+    assert result.cache_hit is False
+    assert released.count("s0") == 2 and released.count("s1") == 2
+
+
+class _PicklableConfig:
+    def __init__(self, block):
+        self.block = block
+
+
+class _PicklableKernel:
+    def __init__(self, raw, path):
+        self.cubin_raw = raw
+        self.cubin_path = str(path)
+
+
+class _PicklableResult:
+    def __init__(self, block, raw, path):
+        self.config = _PicklableConfig(block)
+        self._flare_config_state = {"block": block}
+        self.compile_meta = {"device": 0}
+        self.kernel = _PicklableKernel(raw, path)
+
+    def reload_cubin_path(self):
+        pass
+
+
+def test_tuner_matches_winner_and_installed_updates_cleared_after_warm(tmp_path, monkeypatch):
+    import pickle
+    from ignition.preparation import inductor_tuning
+
+    cubin_path = tmp_path / "k.cubin"
+    cubin_bytes = b"ELF-cubin-v1"
+    cubin_path.write_bytes(cubin_bytes)
+
+    class FakeTuner:
+        def __init__(self, result):
+            self.triton_meta = {"device": 0}
+            self.inductor_meta = {}
+            self.compile_results = [result]
+            self.launchers = [object()]
+            self._cached_launcher = None
+
+        def _make_launchers(self):
+            self.launchers = [object()]
+
+    tuner = FakeTuner(_PicklableResult(64, b"old-cubin", cubin_path))
+    winner = _PicklableResult(128, cubin_bytes, cubin_path)
+    winner_key = ({"block": 128}, cubin_bytes)
+    assert inductor_tuning._tuner_matches_winner(tuner, winner_key) is False
+
+    inductor_tuning._install(tuner, pickle.dumps(winner))
+    assert inductor_tuning._tuner_matches_winner(tuner, winner_key) is True
+    assert inductor_tuning._tuner_matches_winner(tuner, ({"block": 64}, cubin_bytes)) is False
+
+    # Warming an unreleased bound clears `_installed_updates` so a second warm skips replay.
+    calls = []
+    sel = inductor_tuning.InductorSelections("cpu")
+    bound_obj = SimpleNamespace(owner=SimpleNamespace(compilation_variant="shared"))
+    sel.forwards[id(bound_obj)] = (
+        SimpleNamespace(_tuning_frozen=True),
+        SimpleNamespace(),
+        {"k0": ("id0", None, tuner)},
+    )
+    sel._installed_updates.add(id(bound_obj))
+    monkeypatch.setattr(sel, "_tuning", lambda bindings, *, frozen: nullcontext())
+    monkeypatch.setattr(sel, "_reconcile_identities", lambda bindings: set())
+    monkeypatch.setattr(inductor_tuning, "_selected", lambda t: t.compile_results[0])
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(synchronize=lambda: None))
+
+    modified1 = sel._warm_bounds((bound_obj,), lambda: calls.append("run"), nullcontext, variant_tag="shared")
+    assert id(bound_obj) in modified1
+    assert id(bound_obj) not in sel._installed_updates
+    assert len(calls) == 2
+
+    modified2 = sel._warm_bounds((bound_obj,), lambda: calls.append("run"), nullcontext, variant_tag="shared")
+    assert modified2 == frozenset()
+    assert len(calls) == 3
+
+

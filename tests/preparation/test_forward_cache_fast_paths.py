@@ -67,7 +67,7 @@ def _ast_reference_device_source(source, original, target, kernel_keys=None):
 @pytest.mark.parametrize("original,target", [(0, 0), (0, 3), (2, 0)])
 def test_device_source_matches_ast_reference_across_strings_comments_and_triton(original, target):
     source = f"""
-# comment mentioning get_raw_stream(99) and DeviceProperties(index=99) and '''
+# comment mentioning get_raw_stream(99) and DeviceProperties(index=99) and ''' and ''' and '''
 msg = "literal get_raw_stream(99) and ''' not triple"
 doc = '''
 triple string mentioning torch.cuda.set_device(99) and DeviceProperties(index=99)
@@ -78,6 +78,7 @@ meta = dict(device=DeviceProperties(type='cuda', index={original}, cc=120))
 ''', device_str='cuda')
 
 def call(args):
+    other = obj.get_raw_stream(99)
     with torch.cuda._DeviceGuard({original}):
         torch.cuda.set_device({original})
         stream0 = get_raw_stream({original})
@@ -284,3 +285,127 @@ def test_warm_skips_second_replay_and_disk_rewrite_on_unchanged_frozen_cache_hit
     cache._warm(fresh, tmp_path / "fresh.bin", name="decode1")
     assert freeze_calls == [False, True]
     assert saves == [tmp_path / "fresh.bin"]
+
+
+def test_trial_session_preserves_forward_namespace_extras(monkeypatch):
+    from b12x.preparation import FrozenMapping
+    from ignition.preparation import composition_tuning, tuning
+
+    captured = []
+
+    def fake_session(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.setattr(tuning, "RecordedPreparationSession", fake_session)
+    parent = SimpleNamespace(
+        namespace=FrozenMapping({
+            "checkpoint": "rev-1",
+            "workload_schema": "schema-1",
+            "numerical_policy": "fp4",
+            "tp": 1,
+        }),
+        forward_namespace=FrozenMapping({
+            "checkpoint": "rev-1",
+            "workload_schema": "schema-1",
+            "numerical_policy": "fp4",
+            "tp": 1,
+            "tiered_moe_offload": "learned",
+        }),
+        requested_compile_workers=2,
+        autotune_effort="default",
+        headroom_bytes=0,
+        lock_gpu_clocks=False,
+    )
+
+    composition_tuning.trial_session(parent, device="cpu", coordinator=None)
+    assert captured[-1]["forward_namespace"] == {"tiered_moe_offload": "learned"}
+
+    composition_tuning.trial_session(
+        parent, device="cpu", coordinator=None, forward_namespace={"tiered_moe_offload": "off"},
+    )
+    assert captured[-1]["forward_namespace"] == {"tiered_moe_offload": "off"}
+
+
+def test_capture_forwards_preserves_empty_forward_namespace(monkeypatch, tmp_path):
+    from b12x.preparation import FrozenMapping
+    from ignition.preparation import capture
+
+    seen_namespaces = []
+
+    class FakeCache:
+        def __init__(self, *, namespace, **kwargs):
+            seen_namespaces.append(namespace)
+            self.root = tmp_path
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            return {}
+
+    monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+    monkeypatch.setattr(capture, "_warmup_stream", lambda device: SimpleNamespace(
+        wait_stream=lambda s: None, synchronize=lambda: None,
+    ))
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture, "_seed_library_device_caches", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+
+    session = SimpleNamespace(
+        namespace=FrozenMapping({"model": "fallback"}),
+        forward_namespace=FrozenMapping({}),
+        autotune=False,
+        capture=nullcontext,
+    )
+    capture.capture_forwards(
+        {}, {}, session=session, device="cpu", stream=SimpleNamespace(wait_stream=lambda s: None), pool=None,
+    )
+    assert seen_namespaces == [{}]
+
+
+def test_deferred_composite_missing_template_key_and_rank_variant_collision(tmp_path, monkeypatch):
+    class Owner:
+        def compiled_stages(self):
+            return (aot.CompiledStage("s0", object(), None),)
+
+    deferred = aot.DeferredCompositeForward(
+        cache=SimpleNamespace(root=tmp_path),
+        owner=Owner(),
+        template_paths=(),
+        cache_hit=True,
+        capture_allocation_sizes=(),
+    )
+    with pytest.raises(RuntimeError, match="absent from deferred cache paths"):
+        deferred.materialize_for_capture()
+
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path
+    cache.device = "cpu"
+    cache.headroom_bytes = 0
+    cache.options = MappingProxyType({})
+    cache.compile_workers = 1
+    cache.lock_gpu_clocks = False
+
+    class CollidingOwner:
+        def compiled_stages(self):
+            return (
+                aot.CompiledStage("dup", object(), None, variant="a"),
+                aot.CompiledStage("dup", object(), None, variant="b"),
+            )
+
+    coordinator = SimpleNamespace(group=None, ranks=(0,), hosts=("local",), spans_hosts=False)
+    with pytest.raises(ValueError, match="collides on item key"):
+        cache._prepare_ranks(
+            {"fwd": CollidingOwner()},
+            {"fwd": GraphSignature("decode", 1, 1)},
+            coordinator,
+            progress=None,
+            materialize=None,
+            warmup=nullcontext,
+            before_run=None,
+            stream=True,
+        )

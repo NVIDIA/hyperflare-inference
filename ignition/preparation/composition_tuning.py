@@ -105,9 +105,19 @@ def trial_session(session, *, device, coordinator, **overrides):
     """
     from .tuning import RecordedPreparationSession
 
-    namespace = session.namespace.to_dict()
+    base_namespace = session.namespace.to_dict()
+    namespace = dict(base_namespace)
     checkpoint, schema, numerics = (namespace.pop(key) for key in (
         "checkpoint", "workload_schema", "numerical_policy"))
+    if "forward_namespace" not in overrides and hasattr(session, "forward_namespace"):
+        forward_ns = session.forward_namespace.to_dict()
+        extra = {
+            key: value
+            for key, value in forward_ns.items()
+            if key not in base_namespace or base_namespace[key] != value
+        }
+        if extra:
+            overrides["forward_namespace"] = extra
     return RecordedPreparationSession(device=device, checkpoint=checkpoint, workload_schema=schema,
         numerical_policy=numerics, namespace=namespace, coordinator=coordinator,
         compile_workers=session.requested_compile_workers, autotune_effort=session.autotune_effort,

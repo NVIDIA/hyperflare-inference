@@ -4,7 +4,6 @@
 
 """Agree and retain compiled Inductor kernel selections before graph capture."""
 
-import ast
 import copy
 import inspect
 import hashlib
@@ -285,59 +284,9 @@ class InductorSelections:
                 else:
                     delattr(tuner, name)
 
-    def warm(self, bound, warmup, *, before_run=None):
-        backend, _, bindings = self.forwards[id(bound)]
-        was_frozen = bool(backend._tuning_frozen)
-        inventory = sorted({identity for identity, _, _ in bindings.values()})
-        variants = {}
-        for variant, identities in self._gather((getattr(bound.owner, 'compilation_variant', 'shared'), inventory)):
-            if variant in variants and variants[variant] != identities:
-                raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
-            variants[variant] = identities
-        failure = None
-        try:
-            with warmup(), self._tuning(bindings, frozen=was_frozen):
-                if before_run is not None:
-                    before_run()
-                bound()
-            torch.cuda.current_stream(self.device).synchronize()
-        except Exception as error:
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
-        reconciled_changed = self._reconcile(bindings)
-        local_modified = (not was_frozen) or reconciled_changed or (id(bound) in self._installed_updates)
-        # Ranks executing collective forwards must agree before skipping the post-reconcile replay.
-        any_modified = any(self._gather(local_modified))
-        if any_modified:
-            failure = None
-            try:
-                with warmup(), self._tuning(bindings, frozen=True):
-                    if before_run is not None:
-                        before_run()
-                    bound()
-                torch.cuda.current_stream(self.device).synchronize()
-            except Exception as error:
-                failure = f"{type(error).__name__}: {error}"
-            self._check(failure)
-        actual, failure = {}, None
-        try:
-            for identity, _, tuner in bindings.values():
-                selected = _selected(tuner)
-                actual[identity] = vars(selected.config), selected.kernel.cubin_raw
-        except Exception as error:
-            failure = f"{type(error).__name__}: {error}"
-        self._check(failure)
-        gathered = self._gather(actual)
-        agreed = {}
-        for rank in gathered:
-            for identity, selection in rank.items():
-                if identity in agreed and agreed[identity] != selection:
-                    raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
-                agreed[identity] = selection
-        return any_modified
+    def _warm_bounds(self, bounds, run_fn, warmup, *, variant_tag, before_run=None):
+        from .aot import BindingMismatch
 
-    def warm_composite(self, bounds, run_fn, warmup, *, before_run=None):
-        """Warm and reconcile a sequence of compiled stage templates executed together via ``run_fn``."""
         bounds = tuple(bounds)
         combined_bindings = {}
         per_bound_was_frozen = []
@@ -353,11 +302,6 @@ class InductorSelections:
         was_all_frozen = all(per_bound_was_frozen)
         inventory = sorted({identity for identity, _, _ in combined_bindings.values()})
         variants = {}
-        variant_tag = tuple(
-            bound.variant if getattr(bound, 'variant', None) is not None
-            else getattr(bound.owner, 'compilation_variant', 'shared')
-            for bound in bounds
-        )
         for variant, identities in self._gather((variant_tag, inventory)):
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
@@ -370,6 +314,8 @@ class InductorSelections:
                 run_fn()
             torch.cuda.current_stream(self.device).synchronize()
         except Exception as error:
+            if self.coordinator is None and isinstance(error, BindingMismatch):
+                raise
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
         reconciled_identities = self._reconcile_identities(combined_bindings)
@@ -384,8 +330,7 @@ class InductorSelections:
             any(rank_flags[index] for rank_flags in gathered_flags)
             for index in range(len(bounds))
         )
-        any_modified = any(any_bound_modified)
-        if any_modified:
+        if any(any_bound_modified):
             failure = None
             try:
                 with warmup(), self._tuning(combined_bindings, frozen=True):
@@ -394,6 +339,8 @@ class InductorSelections:
                     run_fn()
                 torch.cuda.current_stream(self.device).synchronize()
             except Exception as error:
+                if self.coordinator is None and isinstance(error, BindingMismatch):
+                    raise
                 failure = f"{type(error).__name__}: {error}"
             self._check(failure)
         actual, failure = {}, None
@@ -411,7 +358,23 @@ class InductorSelections:
                 if identity in agreed and agreed[identity] != selection:
                     raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
                 agreed[identity] = selection
+        for bound in bounds:
+            self._installed_updates.discard(id(bound))
         return frozenset(id(bound) for bound, modified in zip(bounds, any_bound_modified, strict=True) if modified)
+
+    def warm(self, bound, warmup, *, before_run=None):
+        variant_tag = getattr(bound.owner, 'compilation_variant', 'shared')
+        return bool(self._warm_bounds((bound,), bound, warmup, variant_tag=variant_tag, before_run=before_run))
+
+    def warm_composite(self, bounds, run_fn, warmup, *, before_run=None):
+        """Warm and reconcile a sequence of compiled stage templates executed together via ``run_fn``."""
+        bounds = tuple(bounds)
+        variant_tag = tuple(
+            bound.variant if getattr(bound, 'variant', None) is not None
+            else getattr(bound.owner, 'compilation_variant', 'shared')
+            for bound in bounds
+        )
+        return self._warm_bounds(bounds, run_fn, warmup, variant_tag=variant_tag, before_run=before_run)
 
     def _reconcile_identities(self, bindings):
         import torch.distributed as dist
@@ -458,9 +421,6 @@ class InductorSelections:
         self._check(failure)
         return changed
 
-    def _reconcile(self, bindings):
-        return bool(self._reconcile_identities(bindings))
-
     def freeze(self, bound, *, update_serialized=True):
         import zlib
 
@@ -492,7 +452,11 @@ class InductorSelections:
                 description)
 
     def release(self, bound):
-        self.forwards.pop(id(bound))
+        _, _, bindings = self.forwards.pop(id(bound))
         self._installed_updates.discard(id(bound))
+        for identity, _, tuner in bindings.values():
+            instances = self.instances.get(identity)
+            if instances is not None:
+                instances.pop(id(tuner), None)
         if not self.forwards:
             self.instances.clear()

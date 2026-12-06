@@ -99,6 +99,37 @@ before the session's capture guard forbids further kernel resolution.
   override mapping (for example, `{'reorder_for_peak_memory': False}`) through
   `capture_forwards` to `ForwardCache`, where it merges over the module defaults
   without mutating them.
+- **Reuse repeated layer patterns through staged forward compilation.** A
+  prepared forward may implement `compiled_stages()` returning an ordered
+  sequence of `CompiledStage` entries (`ignition/preparation/aot.py`) that
+  `ForwardCache` deduplicates by `(key, variant, namespace_exclude, signature)`,
+  compiles once per unique template, warms together through
+  `CompiledCompositeForward` / `InductorSelections.warm_composite`, and captures
+  as a single whole-forward CUDA graph. Stages taking runtime carry tensors from
+  earlier stages declare zero-VRAM `StageTensorSpec` placeholders in
+  `example_args` and rebase per-layer slice views to `storage_offset=0` via
+  `rebase_view` so matching layers share one template signature. Slot wiring
+  uses `reads`, `writes`, and `drop_slots`: `writes=None` writes the default
+  `"carry"` slot and contributes to carry-byte estimation while keeping
+  `memory_pool="combined"`; `writes=()` denotes in-place carry updates with no
+  new carry slot allocation; and explicit named slot targets (`str` or a tuple
+  of `(slot_name, count)` pairs) set `CompiledStage.isolate_outputs` so
+  compilation switches `memory_pool="combined"` to `"intermediates"` and keeps
+  live inter-stage carry tensors from pinning upstream intermediate pools in the
+  shared CUDA graph pool. When a catalog includes staged forwards with positive
+  carry allocation estimates, `capture_forwards` primes the shared CUDA graph
+  pool once with disjoint work, carry, and 32 MiB stream-workspace segments
+  before capturing the first graph.
+- **Separate tuning and forward cache namespaces.** Put settings that change
+  only compiled forwards (such as tiered MoE offload mode) in
+  `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
+  so b12x kernel tuning entries stay shared across export modes; `trial_session`
+  propagates `forward_namespace` extras into child composition trials. Forwards
+  and stages independent of forward-only keys declare
+  `compilation_namespace_exclude` or `CompiledStage.namespace_exclude` to share
+  compiled artifacts under the filtered sibling cache root, and
+  `ForwardCache._publication_lock` acquires locks across every distinct touched
+  cache root in sorted path order.
 
 `ignition.runtime_patches.apply()` installs process-local Dynamo, Inductor, and
 Triton fixes after dependency environment setup and before compilation or artifact
@@ -367,8 +398,11 @@ Preparation-time search ends before graph handoff.
   boundary, ranks adopt one measured selection and compiled kernel for each exact
   generated source and candidate contract, with only the CUDA ordinal normalized.
   The first canonical selection remains authoritative across the complete catalog.
-  A second warmup verifies the frozen selections before capture; cached artifacts
-  retain those selections on single-rank and tensor-parallel reloads. No selection
+  When a bound forward or stage is unfrozen or its kernel selections change
+  during registration or reconciliation on any rank, a second warmup verifies
+  the frozen selections before capture and persists the frozen artifact to
+  cache; frozen cache hits whose selections already match across ranks skip the
+  redundant replay and disk rewrite. No selection
   exchange occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
   bindings when they do not change the computation. For distinct rank behavior,
   select a variant key through `compilation_variant` on each rank. Every

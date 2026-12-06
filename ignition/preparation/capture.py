@@ -12,7 +12,7 @@ import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import DeferredCompiledForward, ForwardCache, allocation_order
+from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -214,7 +214,9 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _seed_library_device_caches(device, warmup_storage=warmup_storage)
     with ExitStack() as capture_scope:
         if compile_decoder:
-            forward_ns = getattr(session, "forward_namespace", None) or session.namespace
+            forward_ns = getattr(session, "forward_namespace", None)
+            if forward_ns is None:
+                forward_ns = session.namespace
             cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
                                  headroom_bytes=getattr(session, "headroom_bytes", 0),
                                  options=compile_options,
@@ -225,7 +227,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             stream_compiled = not retain_forwards
             hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
             if hold_lock:
-                capture_scope.enter_context(cache._publication_lock(coordinator))
+                if hasattr(cache, "_catalog_roots"):
+                    capture_scope.enter_context(
+                        cache._publication_lock(coordinator, roots=cache._catalog_roots(forwards))
+                    )
+                else:
+                    capture_scope.enter_context(cache._publication_lock(coordinator))
             warm.wait_stream(torch.cuda.current_stream(device))
             warm.wait_stream(stream)
             retention = nullcontext() if warmup_storage is None else warmup_storage.retain_transient_backing()

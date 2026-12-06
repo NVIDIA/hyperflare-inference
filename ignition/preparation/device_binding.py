@@ -37,7 +37,6 @@ _SKIP_EXPR = re.compile(
     r"|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
     r"|[()]"
 )
-_SIMPLE_INT_CALL = re.compile(r"(\d+)\s*\)$")
 
 
 @contextmanager
@@ -69,14 +68,14 @@ def restore_prepared_device(kind, state):
     return value
 
 
-def _in_line_comment_or_string(source, pos):
+def _line_comment_or_string_end(source, pos):
     line_start = source.rfind("\n", 0, pos) + 1
     for match in _LINE_GUARD.finditer(source, line_start):
         if match.start() >= pos:
-            return False
+            return None
         if match.end() > pos:
-            return True
-    return False
+            return match.end()
+    return None
 
 
 def _find_triple_string_end(source, start, quote):
@@ -135,12 +134,17 @@ def _iter_triton_assignments(source):
         if match is None:
             break
         if match.lastgroup == "tstr":
-            if _in_line_comment_or_string(source, match.start()):
-                pos = match.start() + 1
+            guard_end = _line_comment_or_string_end(source, match.start())
+            if guard_end is not None:
+                pos = guard_end
                 continue
             pos = _find_triple_string_end(source, match.start(), match.group(0))
             continue
-        if _in_line_comment_or_string(source, match.start()):
+        guard_end = _line_comment_or_string_end(source, match.start())
+        if guard_end is not None:
+            pos = guard_end
+            continue
+        if match.start() > 0 and source[match.start() - 1] == ".":
             pos = match.end()
             continue
         line_start = source.rfind("\n", 0, match.start()) + 1
@@ -175,16 +179,22 @@ def _device_source(source, original, target, kernel_keys=None):
             break
         kind = match.lastgroup
         if kind == "tstr":
-            if _in_line_comment_or_string(source, match.start()):
-                parts.append(source[pos:match.start() + 1])
-                pos = match.start() + 1
+            guard_end = _line_comment_or_string_end(source, match.start())
+            if guard_end is not None:
+                parts.append(source[pos:guard_end])
+                pos = guard_end
                 continue
             end = _find_triple_string_end(source, match.start(), match.group(0))
             parts.append(source[pos:end])
             pos = end
             continue
         call_start = match.start()
-        if _in_line_comment_or_string(source, call_start):
+        guard_end = _line_comment_or_string_end(source, call_start)
+        if guard_end is not None:
+            parts.append(source[pos:guard_end])
+            pos = guard_end
+            continue
+        if call_start > 0 and source[call_start - 1] == ".":
             parts.append(source[pos:match.end()])
             pos = match.end()
             continue
