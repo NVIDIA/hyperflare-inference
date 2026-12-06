@@ -7,6 +7,8 @@
 //! Native rank coordination over process-local CUDA executors and control sockets.
 
 #[cfg(test)]
+mod socket_tests;
+#[cfg(test)]
 mod tests;
 mod wire;
 
@@ -96,15 +98,95 @@ fn read_identity(bytes: &[u8]) -> Result<(Fence, usize)> {
     Ok(value)
 }
 
+trait RankEngine {
+    fn manifest(&self) -> &ExecutionManifest;
+    fn outstanding(&self) -> usize;
+    fn park(&self) -> bool;
+    fn can_submit(&self, grammar: bool) -> bool;
+    fn next_fence(&self) -> Result<Fence>;
+    fn validate_submission(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>>;
+    fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>>;
+    fn poll(&mut self) -> Result<Option<FrameCompletion>>;
+    fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
+    fn finish_startup(&mut self) -> Result<()>;
+    fn close(&mut self) -> Shutdown;
+    fn abandon(&mut self, error: Error) -> Shutdown;
+}
+
+impl RankEngine for GraphExecutor {
+    #[inline]
+    fn manifest(&self) -> &ExecutionManifest {
+        GraphExecutor::manifest(self)
+    }
+    #[inline]
+    fn outstanding(&self) -> usize {
+        GraphExecutor::outstanding(self)
+    }
+    #[inline]
+    fn park(&self) -> bool {
+        GraphExecutor::park(self)
+    }
+    #[inline]
+    fn can_submit(&self, grammar: bool) -> bool {
+        GraphExecutor::can_submit(self, grammar)
+    }
+    #[inline]
+    fn next_fence(&self) -> Result<Fence> {
+        GraphExecutor::next_fence(self)
+    }
+    #[inline]
+    fn validate_submission(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::validate_submission(self, graph, uploads, grammar)
+    }
+    #[inline]
+    fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::submit(self, graph, uploads, grammar)
+    }
+    #[inline]
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        GraphExecutor::poll(self)
+    }
+    #[inline]
+    fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+        GraphExecutor::run_tuning_graph(self, index)
+    }
+    #[inline]
+    fn finish_startup(&mut self) -> Result<()> {
+        GraphExecutor::finish_startup(self)
+    }
+    #[inline]
+    fn close(&mut self) -> Shutdown {
+        GraphExecutor::close(self)
+    }
+    #[inline]
+    fn abandon(&mut self, error: Error) -> Shutdown {
+        GraphExecutor::abandon(self, error)
+    }
+}
+
 /// Rank zero owns request scheduling; peer processes execute identical graph steps.
 /// Two frame slots include preparation and unconsumed all-rank completions.
-pub struct TensorParallelExecutor {
-    local: GraphExecutor,
-    peers: Vec<Peer>,
-    pending: VecDeque<Pending>,
-    poison: Option<Error>,
-    shutdown: Option<Shutdown>,
-}
+pub struct TensorParallelExecutor(Coordinator<GraphExecutor>);
 
 impl TensorParallelExecutor {
     /// # Safety
@@ -112,6 +194,67 @@ impl TensorParallelExecutor {
     /// distinct prepared rank in order 1..world; every owner includes its b12x IPC
     /// runtime and remains retained until coordinated shutdown confirms drain.
     pub unsafe fn new(manifest: ExecutionManifest, sockets: Vec<RankStream>) -> Result<Self> {
+        Coordinator::new_with(manifest, sockets, |manifest| {
+            // SAFETY: The caller retains all rank-local prepared resources through drain.
+            unsafe { GraphExecutor::new_unstarted(manifest) }
+        })
+        .map(Self)
+    }
+
+    pub fn outstanding(&self) -> usize {
+        self.0.outstanding()
+    }
+
+    /// Park on rank zero's own running frame; peers' completions arrive over their sockets
+    /// and are polled by the caller as before. See [`GraphExecutor::park`].
+    pub fn park(&self) -> bool {
+        self.0.park()
+    }
+
+    pub fn manifest(&self) -> &ExecutionManifest {
+        self.0.manifest()
+    }
+
+    pub fn can_submit(&self, grammar: bool) -> bool {
+        self.0.can_submit(grammar)
+    }
+
+    pub fn next_fence(&self) -> Result<Fence> {
+        self.0.next_fence()
+    }
+
+    pub fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        self.0.submit(graph, uploads, grammar)
+    }
+
+    pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.0.poll()
+    }
+
+    pub fn close(&mut self) -> Shutdown {
+        self.0.close()
+    }
+}
+
+struct Coordinator<E: RankEngine> {
+    local: E,
+    peers: Vec<Peer>,
+    pending: VecDeque<Pending>,
+    poison: Option<Error>,
+    shutdown: Option<Shutdown>,
+}
+
+impl<E: RankEngine> Coordinator<E> {
+    fn new_with(
+        manifest: ExecutionManifest,
+        sockets: Vec<RankStream>,
+        build_local: impl FnOnce(ExecutionManifest) -> Result<E>,
+    ) -> Result<Self> {
         let world = sockets.len() + 1;
         if world > 16 {
             return Err(invalid("tensor parallelism supports at most sixteen ranks"));
@@ -141,8 +284,7 @@ impl TensorParallelExecutor {
                 channel,
             });
         }
-        // SAFETY: The caller retains all rank-local prepared resources through drain.
-        let mut local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let mut local = build_local(manifest)?;
         let startup = (|| -> Result<()> {
             for index in local.manifest().referenced_tuning_graphs() {
                 let mut bytes = Vec::new();
@@ -436,7 +578,7 @@ impl TensorParallelExecutor {
     }
 }
 
-impl Drop for TensorParallelExecutor {
+impl<E: RankEngine> Drop for Coordinator<E> {
     fn drop(&mut self) {
         self.close();
     }
@@ -525,7 +667,11 @@ pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) 
     Ok(())
 }
 
-fn startup_message(channel: &mut Channel, executor: &mut GraphExecutor, expected: u8) -> Result<Option<Vec<u8>>> {
+fn startup_message<E: RankEngine>(
+    channel: &mut Channel,
+    executor: &mut E,
+    expected: u8,
+) -> Result<Option<Vec<u8>>> {
     let (tag, bytes) = channel.wait(false)?;
     if tag == DRAIN && bytes.is_empty() {
         let shutdown = executor.close();
@@ -565,7 +711,7 @@ pub unsafe fn serve_rank(
     if let Err(error) = manifest.validate().and_then(|_| wire::validate_completion_packet(&manifest)) {
         return Shutdown { drained: true, error: Some(error) };
     }
-    let mut leases = crate::offload::PeerGraphLeases::new(
+    let leases = crate::offload::PeerGraphLeases::new(
         manifest.offload.as_ref().and_then(|b| b.copy_gate()),
         manifest.peer_copy_graphs.clone(),
     );
@@ -579,6 +725,20 @@ pub unsafe fn serve_rank(
         }
     };
     executor.copy_logprobs = false;
+    serve_rank_with(socket, rank, world, leases, executor)
+}
+
+fn serve_rank_with<E: RankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+) -> Shutdown {
+    // Rebind in original serve_rank declaration order so local-variable LIFO drop
+    // guarantees executor always drops before leases on return, error, or unwind.
+    let mut leases = leases;
+    let mut executor = executor;
     let result = (|| -> Result<()> {
         if world < 2 || !(1..world).contains(&rank) {
             return Err(invalid("invalid tensor-parallel peer identity"));
