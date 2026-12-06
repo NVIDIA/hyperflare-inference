@@ -273,13 +273,6 @@
 [ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
     Store::open in selene-manager/src/store.rs probes only io_uring.
 
-[ ] Correct comments in selene/proto/selene.proto that contradict the
-    implementation: the location of instance_id and scope_id (they are in
-    selene/src/shared/identity.rs), "replaced atomically" for superseded
-    sessions, the size check ordering relative to pinning, GENERATION_CHANGED
-    as a claim reason, and the BUDGET refusal advancing a record to the next
-    tier.
-
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
     Close each when preparation, export, native serving, signed-core

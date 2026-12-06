@@ -32,8 +32,8 @@
 //                        incarnation. A new Session by the same instance_id
 //                        supersedes the old one (newer incarnation wins).
 //   instance_id          16 bytes, STABLE across restarts. Derived by
-//                        `selene::pool::instance_id` (crate `flare-selene`,
-//                        src/pool/identity.rs), which documents the byte layout:
+//                        `flare_selene::shared::instance_id` (crate `flare-selene`,
+//                        selene/src/shared/identity.rs), which documents the byte layout:
 //                        BLAKE2b-128 over "selene-instance-v2", then the pool name,
 //                        the model identity, the layout fingerprint and the GPU
 //                        UUIDs in ascending byte order, each preceded by its
@@ -114,8 +114,8 @@ message Scope {
   // interpret layouts.
   Geometry geometry = 4;
 }
-// scope_id is derived by `selene::pool::scope_id` (crate `flare-selene`,
-// src/pool/identity.rs), which documents the byte layout: BLAKE2b-256 over
+// scope_id is derived by `flare_selene::shared::scope_id` (crate `flare-selene`,
+// selene/src/shared/identity.rs), which documents the byte layout: BLAKE2b-256 over
 // "selene-scope-v2", the model identity, the layout fingerprint, the pool name as one
 // length byte then its bytes, and the canonical bytes of `geometry` (all integers
 // little-endian). The manager calls that function from the same crate and
@@ -355,9 +355,10 @@ message OpenSession {
   // whose instance_id already has a live session replaces it: the newer
   // incarnation wins and the older session is fenced (SessionClosing SUPERSEDED;
   // its claims fail, its windows stay quarantined until its process is confirmed
-  // exited, its pins are not attestable). The older session's entries are not
-  // offered from that moment and are replaced atomically when the newer session's
-  // snapshot installs.
+  // exited, its pins are not attestable). The older session's entries are
+  // cleared immediately on supersession; the newer session's snapshot announces
+  // its holdings chunk by chunk (chunks upsert live, so lookups may see a
+  // partial snapshot until ResyncEnd).
   bytes instance_id = 2;
   Scope scope = 4;
   // 16 random bytes, fresh per process, constant across reconnects of the same
@@ -865,9 +866,10 @@ message ExportRequest {
   // differs discards the request and answers PinAck{REFUSED, STALE_SOURCE}.
   uint64 session_incarnation = 10;
   // Bytes of retained staging the manager has reserved for this export (windows
-  // and row). Always set for a GPU-tier export. The source computes the actual
-  // size of the chain before pinning and refuses NO_WINDOWS if it exceeds this.
-  // For host tiers 0 means the claim will stream.
+  // and row). Always set for a GPU-tier export; for host tiers 0 means the claim
+  // will stream. After pinning, the source checks the pinned chain's actual size
+  // against this reservation before answering PinAck; if it exceeds this, the
+  // source releases the pin and refuses NO_WINDOWS.
   uint64 reserved_bytes = 11;
   // Set when the source has no shared memory with the manager (a TCP session):
   // the source connects to this transfer after PINNED and writes each window it
@@ -888,9 +890,9 @@ enum PinResult {
 // The answer to an ExportRequest. PINNED means: the whole chain from
 // begin_tokens to the endpoint, and the endpoint row if wanted, is pinned in the
 // source and will stay until the source sends ExportEnd. REFUSED carries the
-// reason (NOT_FOUND, GENERATION_CHANGED, CHAIN_GAP, NO_HEADROOM, SOURCE_BUSY,
-// INVALID_CLAIM) and means nothing is pinned. Sent at most once per export_id;
-// duplicates are ignored.
+// reason (NOT_FOUND, CHAIN_GAP, NO_HEADROOM, NO_WINDOWS, SOURCE_BUSY,
+// INVALID_CLAIM, STALE_SOURCE, or CANCELLED) and means nothing is pinned. Sent
+// at most once per export_id; duplicates are ignored.
 message PinAck {
   uint64 export_id = 1;
   PinResult result = 2;
@@ -975,15 +977,17 @@ enum Reason {
   REASON_UNSPECIFIED = 0;
   PRESENT = 1;     // already stored and committed: a successful deduplication.
   INFLIGHT = 2;    // a put for the same key is running.
-  BUDGET = 3;      // out of write budget or full: the writer advances the record to the next tier now; no retry loop.
+  BUDGET = 3;      // out of write budget or full: back off, retry once unless leaf-only, then fallback/drop.
   OVERSIZE = 4;    // can never fit; do not retry.
   INVALID = 6;
   QUEUE = 7;       // max_open_puts reached.
   IO = 8;          // a manager device error; the manager is unhealthy.
   PUT_NOT_READY = 9;
 }
-// BUDGET and "full" are the writer's cue to advance the record to the next
-// configured tier immediately, not to wait (PROTOCOL.md section 11).
+// Under the pressure policy (PROTOCOL.md section 11), BUDGET and INFLIGHT back
+// off and retry once unless already leaf-only: an ancestor whose retry is
+// exhausted falls back to a leaf-only put, and a leaf whose retry is exhausted
+// or a refused leaf-only put is dropped.
 
 enum CaptureRole {
   LEGACY = 0;
