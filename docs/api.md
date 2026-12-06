@@ -790,26 +790,37 @@ at IEEE 754 binary64 precision and must have magnitude strictly below `2^53`
 identifiers or decimal values that must be represented exactly.
 
 Range bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`)
-are converted to IEEE 754 binary64 by the grammar compiler. For bounds with
-magnitude at or above `2^53`, binary64 representation and exclusive-bound
-adjustment can round endpoints in either direction, admitting an out-of-range
-neighbor or excluding an in-range value: on an `integer` property,
-`minimum: 9007199254740993` admits `9007199254740992`,
-`exclusiveMinimum: 9007199254740992` admits `9007199254740992`, and
-`maximum: 9007199254740993` rejects `9007199254740993`, whereas inclusive
-`maximum: 9007199254740992` (`2^53`), `maximum: 1000000000000000000` (`10^18`),
-and `maximum: 9223372036854775807` (`2^63 - 1`) accept the endpoint and reject
-the next integer. Below `2^53`, integer-valued bounds are exact, while
-fractional `number` bounds beyond binary64 precision likewise round to the
-nearest binary64 value (for example, `minimum: 0.30000000000000001` admits
-`0.3`). Some large bounds fail grammar compilation and are rejected at
-admission with HTTP 400, such as `minimum: -9223372036854775808` (`-2^63`) on
-`integer` or `minimum: 1152921504606846976` (`2^60`) on `number`. Where an
-admitted schema uses bounds with magnitude at or above `2^53`, or fractional
-bounds with more than 15 significant digits, validate tool arguments with exact
-integer or decimal arithmetic from the raw JSON argument text (rather than
-after binary64 JSON parsing) before tool execution. Post-validation catches
-over-admission, but cannot recover valid values the grammar excludes.
+are validated against the exact decimal value in the HTTP request JSON before
+grammar compilation. Every admitted bound of either sign is enforced at its
+exact decimal value; any bound that binary64 conversion, integer bound
+adjustment, or the grammar compiler cannot represent and enforce exactly is
+rejected at admission with HTTP 400 (`invalid_grammar`, or `invalid_request_error` if a numeric token overflows binary64 during JSON request decoding such as `1e400`). In particular:
+
+- On `integer` schemas, bounds whose effective inclusive integer endpoint
+  changes under IEEE 754 binary64 conversion or exclusive-bound adjustment
+  (such as `minimum: 9007199254740993`, `maximum: 9007199254740993`,
+  `exclusiveMinimum: 9007199254740992`, `exclusiveMaximum: -9007199254740992`,
+  `minimum: 9007199254740992.5`, `minimum: 1.00000000000000001`,
+  `maximum: 9223372036854775806`, or `minimum: -9223372036854775808`) are
+  rejected with HTTP 400, while satisfiable exact bounds that compile cleanly
+  (including all satisfiable integer-valued bounds strictly below `2^53` in
+  magnitude, as well as exact endpoints such as inclusive
+  `maximum: 9007199254740992`, `maximum: 1000000000000000000`, and
+  `maximum: 9223372036854775807`) are admitted and enforced at their exact
+  value.
+- On `number` schemas, bounds whose exact decimal value is not preserved by
+  IEEE 754 binary64 formatting (such as `minimum: 0.30000000000000001`,
+  `maximum: -0.30000000000000001`, `minimum: 9007199254740993`, or
+  `minimum: 9007199254740992.5`), large bounds beyond grammar compiler range
+  (such as `minimum: 1152921504606846976`), and exclusive integer-boundary
+  sub-unit ranges that the grammar compiler would over-admit (such as
+  `exclusiveMinimum: 0` with `maximum: 0.5`, or `minimum: -0.5` with
+  `exclusiveMaximum: 0`) are rejected with HTTP 400. Admitted bounded
+  `number` schemas enforce exact decimal endpoints without admitting
+  out-of-range values, while retaining `llguidance` decimal spelling rules
+  (no scientific notation, and fixed-prefix fractional spellings such as
+  `0.20` rather than `0.2` when an upper-magnitude bound has two or more
+  fractional digits like `maximum: 0.25`).
 
 With an active strict tool, TMLv0 recognizes only declared tool names,
 including under `tool_choice: "auto"`.
