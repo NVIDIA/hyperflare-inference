@@ -547,6 +547,16 @@ fn parse_shmem_thp(contents: &str) -> ShmemThp {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shmem_thp_needs_supply_check(shmem: ShmemThp, defrag: ThpDefrag) -> bool {
+    !matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown)
+        && !matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+        && !(matches!(
+            shmem,
+            ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
+        ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn shmem_thp_advice_decision(
     shmem: ShmemThp,
     defrag: ThpDefrag,
@@ -559,11 +569,7 @@ fn shmem_thp_advice_decision(
     if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
         return crate::ThpAdvice::Huge;
     }
-    if matches!(
-        shmem,
-        ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
-    ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise)
-    {
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
         // The kernel already uses THP for these shmem policies. Do not turn an
         // opportunistic fault into a madvise-triggered direct-compaction fault.
         return crate::ThpAdvice::Default;
@@ -594,14 +600,7 @@ pub fn shmem_thp_advice(bytes: usize) -> crate::ThpAdvice {
         .ok()
         .map(|contents| parse_thp_defrag(&contents))
         .unwrap_or(ThpDefrag::Unknown);
-    let kernel_default = matches!(
-        shmem,
-        ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
-    ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise);
-    if matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown)
-        || matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
-        || kernel_default
-    {
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
         return shmem_thp_advice_decision(shmem, defrag, None, None);
     }
     let base_page_size = page_size();
@@ -609,6 +608,7 @@ pub fn shmem_thp_advice(bytes: usize) -> crate::ThpAdvice {
         return crate::ThpAdvice::NoHuge;
     };
     let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let required = buddyinfo_required_hugepages(required, required);
     let allowed_nodes = read_mems_allowed_list();
     let free =
         read_buddyinfo_free_hugepages(hpage_pmd_size, base_page_size, allowed_nodes.as_deref());
