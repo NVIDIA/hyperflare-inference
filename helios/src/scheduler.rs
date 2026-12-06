@@ -1238,6 +1238,17 @@ impl RequestScheduler {
         })
     }
 
+    pub(super) fn plan_waits_for_grammar_feedback(&self, plan: &ScheduledPlan) -> bool {
+        plan.lanes.iter().enumerate().any(|(row, lane)| {
+            matches!(
+                plan.step.lane_kind(row),
+                GraphKind::Decode | GraphKind::Speculative
+            ) && self
+                .request(lane.request)
+                .is_ok_and(|request| request.grammar_constrained && request.pending > 0)
+        })
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
             plan.packed_token_capacity, plan.prefill_capacity());
@@ -2547,7 +2558,9 @@ impl RequestScheduler {
         {
             return Err("submission window or feedback barrier is full".into());
         }
-        if !self.submission_window_available(plan.estimated_duration_ns) {
+        if !self.submission_window_available(plan.estimated_duration_ns)
+            || self.plan_waits_for_grammar_feedback(plan)
+        {
             return Err("in-flight execution requires completion feedback".into());
         }
         for (lane, epoch) in step.lanes.iter().zip(&plan.epochs) {

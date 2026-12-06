@@ -2080,80 +2080,340 @@ fn plan_lane_tokens(plan: &ScheduledPlan, handle: RequestHandle) -> Option<usize
         .map(|lane| lane.tokens)
 }
 
-#[test]
-fn constrained_lane_does_not_serialize_unconstrained_decode_or_speculation() {
-    for speculative in [false, true] {
-        let (mut s, handles) = decoding_scheduler(&[true, false], speculative);
-        let (constrained, interactive) = (handles[0], handles[1]);
-        let width = if speculative { 8 } else { 1 };
-
-        let first = s.plan().unwrap();
-        assert_eq!(plan_lane_tokens(&first, constrained), Some(1));
-        assert_eq!(plan_lane_tokens(&first, interactive), Some(width));
-        assert!(!first.requires_feedback);
-        let first_fence = Fence(s.submitted.0 + 1);
-        s.commit(&first, first_fence).unwrap();
-
-        // The interactive request queues its next round while the mixed frame runs.
-        let second = s.plan().expect("unconstrained request must stay pipelined");
-        assert_eq!(plan_lane_tokens(&second, constrained), None);
-        assert_eq!(plan_lane_tokens(&second, interactive), Some(width));
-        assert!(!second.requires_feedback);
-        s.commit(&second, Fence(first_fence.0 + 1)).unwrap();
-        assert_eq!(s.submissions.len(), 2);
-        assert!(s.plan().is_none());
-
-        // After its own completion, the constrained request rejoins behind the queued round.
-        let records = accept_all_records(&s, first_fence);
-        s.complete(first_fence, &records, Default::default())
-            .unwrap();
-        assert_eq!(s.request(constrained).unwrap().pending(), 0);
-        let third = s.plan().unwrap();
-        assert_eq!(plan_lane_tokens(&third, constrained), Some(1));
-        assert_eq!(plan_lane_tokens(&third, interactive), Some(width));
-        assert!(!third.requires_feedback);
-        s.commit(&third, Fence(first_fence.0 + 2)).unwrap();
-        assert_eq!(s.submissions.len(), 2);
-        assert_eq!(s.request(constrained).unwrap().pending(), 1);
-        assert_eq!(s.request(interactive).unwrap().pending(), 2);
+fn asymmetric_spec_scheduler(
+    constrained: &[bool],
+    policy: PolicyConfig,
+    spec_timings: &[(usize, usize, u64)],
+) -> (RequestScheduler, Vec<RequestHandle>) {
+    let slots = constrained.len().max(2).next_power_of_two();
+    let mut s = scheduler(slots, 512, 16);
+    s.configure_policy(policy).unwrap();
+    let mut widths: Vec<usize> = spec_timings.iter().map(|&(_, w, _)| w).collect();
+    widths.sort_unstable();
+    widths.dedup();
+    if !widths.is_empty() {
+        s.enable_speculation(&widths).unwrap();
     }
+    let mut graphs = duration_graphs(slots);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    for &(b, w, ns) in spec_timings {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("spec_b{b}_w{w}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: crate::execution::SamplingMode::General,
+            batch_capacity: b,
+            draft_tokens: w - 1,
+            token_capacity: w,
+            packed_token_capacity: b * w,
+            confidence_width: 0,
+            handle: 1,
+            estimated_duration_ns: ns,
+            prefill_capacity: 0,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    let handles = constrained
+        .iter()
+        .enumerate()
+        .map(|(index, &grammar)| {
+            let mut request = spec(63, 400);
+            request.prompt[0] = 1000 + index as u32;
+            request.grammar_constrained = grammar;
+            s.admit(request).unwrap()
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..64 {
+        if handles
+            .iter()
+            .all(|handle| s.request(*handle).unwrap().phase == RequestPhase::Decode)
+        {
+            return (s, handles);
+        }
+        let plan = s
+            .plan()
+            .expect("warmup must reach decode through real plans");
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let records = accept_all_records(&s, fence);
+        s.complete(fence, &records, Default::default()).unwrap();
+    }
+    panic!("requests did not reach decode");
 }
 
 #[test]
-fn constrained_request_advances_every_other_frame_beside_pipelined_peers() {
-    for speculative in [false, true] {
-        let (mut s, handles) = decoding_scheduler(&[false, true, false, false], speculative);
-        let constrained = handles[1];
-        let mut frames_without_constrained = 0;
-        let mut drained_windows = 0;
-        let mut frames = 0;
-        while frames < 40 {
-            while let Some(plan) = s.plan() {
-                assert!(!plan.requires_feedback);
-                if let Some(tokens) = plan_lane_tokens(&plan, constrained) {
-                    assert_eq!(s.request(constrained).unwrap().pending(), 0);
-                    assert_eq!(tokens, 1);
-                    frames_without_constrained = 0;
-                } else {
-                    frames_without_constrained += 1;
-                    assert!(
-                        frames_without_constrained <= 1,
-                        "constrained request skipped consecutive frames while eligible"
-                    );
-                }
-                drained_windows += usize::from(s.submissions.is_empty() && frames != 0);
-                s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
-                frames += 1;
-                assert!(s.request(constrained).unwrap().pending() <= 1);
-            }
-            let (&fence, _) = s.submissions.first_key_value().unwrap();
-            let records = accept_all_records(&s, fence);
-            s.complete(fence, &records, Default::default()).unwrap();
+fn constrained_lane_pipelines_higher_value_unconstrained_round() {
+    // Under throughput policy with high speculative yield on the unconstrained stream,
+    // solo unconstrained b=1,w=8 outscores mixed b=2,w=1 and b=2,w=8, so it pipelines
+    // immediately behind a constrained frame without a batch-wide feedback barrier.
+    let (mut s, handles) = asymmetric_spec_scheduler(
+        &[true, false],
+        PolicyConfig::throughput(),
+        &[
+            (1, 1, 31_000_000),
+            (2, 1, 40_000_000),
+            (1, 8, 25_000_000),
+            (2, 8, 65_000_000),
+        ],
+    );
+    let (constrained, interactive) = (handles[0], handles[1]);
+
+    // Drive a few real accepted speculative rounds so the unconstrained request's
+    // acceptance curve reflects realistic high yield (> 4 tokens/round), then catch the
+    // first frame containing the constrained request where solo b=1,w=8 pipelines behind it.
+    let mut now_ns = 1_000_000_000u64;
+    s.advance_to(now_ns).unwrap();
+    let mut pipelined_behind_constrained = false;
+    for _ in 0..32 {
+        let first = s.plan().unwrap();
+        if !first.origin.is_probe() {
+            assert!(!first.requires_feedback);
         }
-        // Each frame after the first was queued behind another, so the executor window never
-        // drained, and the constrained request advanced in every other frame.
-        assert_eq!(drained_windows, 0);
+        let f1 = Fence(s.submitted.0 + 1);
+        let dur1 = first.estimated_duration_ns().max(1);
+        s.commit(&first, f1).unwrap();
+        if plan_lane_tokens(&first, constrained).is_some() {
+            assert_eq!(s.request(constrained).unwrap().pending(), 1);
+            if let Some(second) = s.plan() {
+                assert_eq!(plan_lane_tokens(&second, constrained), None);
+                assert_eq!(plan_lane_tokens(&second, interactive), Some(8));
+                assert!(!second.requires_feedback);
+                let f2 = Fence(s.submitted.0 + 1);
+                s.commit(&second, f2).unwrap();
+                assert_eq!(s.submissions.len(), 2);
+                assert_eq!(s.request(constrained).unwrap().pending(), 1);
+                assert!(s.plan().is_none());
+
+                now_ns += dur1;
+                s.advance_to(now_ns).unwrap();
+                let recs1 = accept_all_records(&s, f1);
+                let mut timing1 = crate::execution::ExecutionTiming {
+                    wall_ns: dur1,
+                    queued: false,
+                    ..Default::default()
+                };
+                timing1.gpu_ns[0] = Some(dur1);
+                s.complete(f1, &recs1, timing1).unwrap();
+                assert_eq!(s.request(constrained).unwrap().pending(), 0);
+                assert_eq!(s.submissions.len(), 1);
+                pipelined_behind_constrained = true;
+                break;
+            }
+        }
+        now_ns += dur1;
+        s.advance_to(now_ns).unwrap();
+        let recs = accept_all_records(&s, f1);
+        let mut timing = crate::execution::ExecutionTiming {
+            wall_ns: dur1,
+            queued: false,
+            ..Default::default()
+        };
+        timing.gpu_ns[0] = Some(dur1);
+        s.complete(f1, &recs, timing).unwrap();
     }
+    assert!(
+        pipelined_behind_constrained,
+        "higher-value unconstrained b=1,w=8 round must pipeline behind a constrained frame"
+    );
+}
+
+#[test]
+fn winning_full_cohort_with_pending_constrained_lane_drains_instead_of_padding() {
+    // 1C+3U with b=1,2,4 graphs: full 4-lane b=4,w=8 (145ms, 0 padded lanes) strictly
+    // dominates 3-of-4 padded b=4,w=8 (145ms, 1 padded lane). While Frame 1 containing C
+    // is in flight, C must remain visible so the full cohort wins and drains instead of
+    // dispatching the strictly lower-value 3-lane padded graph.
+    let (mut s, handles) = asymmetric_spec_scheduler(
+        &[true, false, false, false],
+        PolicyConfig::default(),
+        &[
+            (1, 1, 31_000_000),
+            (2, 1, 40_000_000),
+            (4, 1, 52_000_000),
+            (1, 8, 68_000_000),
+            (2, 8, 105_000_000),
+            (4, 8, 145_000_000),
+        ],
+    );
+    let constrained = handles[0];
+    let first = s.plan().unwrap();
+    assert_eq!(first.lanes.len(), 4);
+    assert_eq!(plan_lane_tokens(&first, constrained), Some(1));
+    assert!(!first.requires_feedback);
+
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    assert_eq!(s.request(constrained).unwrap().pending(), 1);
+
+    // Lower-value 3-of-4 padded unconstrained work must not displace the full 4-lane cohort.
+    assert!(
+        s.plan().is_none(),
+        "winning full cohort with a pending constrained lane must drain instead of padding"
+    );
+
+    // Once Frame 1 completes, the full 4-lane cohort is immediately submittable again.
+    let recs = accept_all_records(&s, f1);
+    s.complete(f1, &recs, Default::default()).unwrap();
+    assert_eq!(s.request(constrained).unwrap().pending(), 0);
+    let next = s.plan().expect("full cohort must dispatch after drain");
+    assert_eq!(next.lanes.len(), 4);
+    assert_eq!(plan_lane_tokens(&next, constrained), Some(1));
+}
+
+#[test]
+fn disjoint_constrained_cohorts_pipeline_across_both_frames() {
+    // With 4 constrained requests and max graph batch=2, Frame 1 serves two constrained
+    // requests and Frame 2 immediately pipelines the disjoint pair with pending <= 1 each.
+    let (mut s, handles) = asymmetric_spec_scheduler(
+        &[true, true, true, true],
+        PolicyConfig::default(),
+        &[(1, 1, 31_000_000), (2, 1, 40_000_000)],
+    );
+
+    let first = s.plan().unwrap();
+    assert_eq!(first.lanes.len(), 2);
+    assert!(!first.requires_feedback);
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+
+    let second = s
+        .plan()
+        .expect("disjoint constrained cohort must pipeline into the second frame");
+    assert_eq!(second.lanes.len(), 2);
+    assert!(!second.requires_feedback);
+    for lane in &second.lanes {
+        assert!(
+            !first.lanes.iter().any(|l| l.request == lane.request),
+            "second frame must not reuse an in-flight constrained request"
+        );
+    }
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&second, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    for &h in &handles {
+        assert_eq!(s.request(h).unwrap().pending(), 1);
+    }
+    assert!(s.plan().is_none());
+}
+
+#[test]
+fn constrained_request_rejoins_without_starvation_beside_pipelined_peers() {
+    // 1C + 4U with max graph batch=4: a full 4U speculative round (b=4,w=8) has strictly
+    // higher throughput than 1C+3U, so it pipelines behind frames containing C while C
+    // stays bounded to pending <= 1 and advances without starvation.
+    let (mut s, handles) = asymmetric_spec_scheduler(
+        &[true, false, false, false, false],
+        PolicyConfig::default(),
+        &[
+            (1, 1, 31_000_000),
+            (2, 1, 40_000_000),
+            (4, 1, 52_000_000),
+            (1, 8, 68_000_000),
+            (2, 8, 105_000_000),
+            (4, 8, 145_000_000),
+        ],
+    );
+    let constrained = handles[0];
+    let mut pipelined_frames = 0usize;
+    let mut constrained_steps = 0usize;
+    let mut frames = 0usize;
+    while frames < 40 {
+        while let Some(plan) = s.plan() {
+            assert!(!plan.requires_feedback);
+            if let Some(tokens) = plan_lane_tokens(&plan, constrained) {
+                assert_eq!(s.request(constrained).unwrap().pending(), 0);
+                assert_eq!(tokens, 1);
+                constrained_steps += 1;
+            }
+            if !s.submissions.is_empty() {
+                pipelined_frames += 1;
+            }
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&plan, f).unwrap();
+            frames += 1;
+            assert!(s.request(constrained).unwrap().pending() <= 1);
+        }
+        let (&fence, _) = s.submissions.first_key_value().unwrap();
+        let records = accept_all_records(&s, fence);
+        s.complete(fence, &records, Default::default()).unwrap();
+    }
+    assert!(pipelined_frames > 0, "unconstrained full cohort must pipeline");
+    assert!(constrained_steps > 0, "constrained request must not starve");
+}
+
+#[test]
+fn commit_rejects_duplicate_constrained_decode_frame_and_accepts_after_completion() {
+    let (mut s, handles) = decoding_scheduler(&[true, false], false);
+    let constrained = handles[0];
+    let first = s.plan().unwrap();
+    assert_eq!(plan_lane_tokens(&first, constrained), Some(1));
+    let saved_duplicate = first.clone();
+
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    assert_eq!(s.request(constrained).unwrap().pending(), 1);
+
+    // A second commit referencing the same constrained request while pending > 0 must fail.
+    assert!(
+        s.commit(&saved_duplicate, Fence(f1.0 + 1)).is_err(),
+        "commit must reject a second in-flight decode frame for a constrained request"
+    );
+    assert_eq!(s.submissions.len(), 1);
+
+    // After completion clears pending, a fresh plan for the constrained request commits cleanly.
+    let recs = accept_all_records(&s, f1);
+    s.complete(f1, &recs, Default::default()).unwrap();
+    assert_eq!(s.request(constrained).unwrap().pending(), 0);
+    let next = s.plan().unwrap();
+    assert_eq!(plan_lane_tokens(&next, constrained), Some(1));
+    s.commit(&next, Fence(f1.0 + 1)).unwrap();
+    assert_eq!(s.request(constrained).unwrap().pending(), 1);
+}
+
+#[test]
+fn stale_winning_unconstrained_shape_drains_once_and_refreshes() {
+    let (mut s, handles) = asymmetric_spec_scheduler(
+        &[true, false],
+        PolicyConfig::throughput(),
+        &[
+            (1, 1, 31_000_000),
+            (2, 1, 40_000_000),
+            (1, 8, 25_000_000),
+            (2, 8, 65_000_000),
+        ],
+    );
+    let (constrained, interactive) = (handles[0], handles[1]);
+
+    // Advance past the 30s estimate TTL so b=1,w=8 becomes stale, while refreshing b=2,w=1.
+    let mut now = 40_000_000_000u64;
+    s.advance_to(now).unwrap();
+    // Run one solo/mixed step or let b=1,w=8 win while stale.
+    let first = s.plan().unwrap();
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    now += 60_000_000;
+    s.advance_to(now).unwrap();
+    let recs = accept_all_records(&s, f1);
+    let mut timing = crate::execution::ExecutionTiming {
+        wall_ns: 60_000_000,
+        queued: false,
+        ..Default::default()
+    };
+    timing.gpu_ns[0] = Some(60_000_000);
+    s.complete(f1, &recs, timing).unwrap();
+
+    // After executing on the drained window, the previously stale shape is fresh and can pipeline.
+    let key = cost::Key {
+        drafts: first.draft_tokens,
+        kind: first.kind,
+        batch: first.batch_capacity,
+        tokens: first.token_capacity,
+        prefill: 0,
+        packed: first.packed_token_capacity,
+    };
+    assert!(s.costs.is_fresh(key), "draining stale winner must refresh its cost");
+    let _ = (constrained, interactive);
 }
 
 #[test]

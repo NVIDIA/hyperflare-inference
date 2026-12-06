@@ -677,10 +677,16 @@ committed cursors, history inputs, and phase transitions also require completion
 feedback. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
 
-A grammar-constrained request is not offered a step while its own step is
-queued, because its next device mask depends on that step's sampled token; this
-dependency belongs to the constrained request and does not drain the window for
-unconstrained peers in the same batch.
+A grammar-constrained decoding request needs its own completion before another
+step can reference it, because its next device mask depends on that step's
+sampled token. Rather than hiding the request during selection or draining the
+window unconditionally for the whole batch, it remains visible while queued so
+full-cohort plans compete on projected value rate against partial cohorts: if
+the winning plan references any constrained decode or speculative lane with
+work in flight, the scheduler submits nothing until that frame completes; if a
+higher-value plan whose constrained lanes are all idle wins (such as an
+unconstrained cohort or a disjoint constrained cohort), it queues immediately
+into the second frame.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend under the anchor-budgeting and shared request-local allowance rules in

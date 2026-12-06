@@ -372,20 +372,20 @@ impl RequestScheduler {
         {
             return false;
         }
-        // A request with queued work may receive a second pipelined frame only when that
-        // frame does not depend on the queued completion. The device grammar mask for a
-        // constrained request's next token is computed on the host from the token its
-        // queued frame samples, so such a request waits for its own completion. Other
-        // requests in the same steps keep their two-frame window.
+        // A request with queued work may remain visible as a second-frame candidate while
+        // its first frame runs. Unconstrained decode and non-terminal prefill can queue a
+        // second frame immediately; a grammar-constrained decode request remains visible so
+        // full-cohort plans compete against lower-value partial work, and drains in
+        // `available_plan` if a plan referencing it wins.
         if request.pending > 0
             && !((request.phase == RequestPhase::Decode
                 || (request.phase == RequestPhase::Prefill
                     && !request.prompt_logprobs
                     && request.checkpoint_capture.is_none()
                     && request.scheduled_consumed < request.prefill_limit() as u64
-                    && request.scheduled_consumed < request.prompt_tokens as u64))
-                && request.pending < 2
-                && !request.grammar_constrained)
+                    && request.scheduled_consumed < request.prompt_tokens as u64
+                    && !request.grammar_constrained))
+                && request.pending < 2)
         {
             return false;
         }
@@ -2158,6 +2158,7 @@ impl RequestScheduler {
         // A winning feedback operation drains the queue instead of yielding to
         // lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
+            || self.plan_waits_for_grammar_feedback(&plan)
             || (self.plan_requires_feedback(&plan) && !self.submissions.is_empty()) {
             return None;
         }

@@ -1253,13 +1253,14 @@ the token sampled at step k, so each constrained request has at most one step
 in flight: the Rust-owned host grammar engine advances on the transferred
 token, writes the lane's mask into the staging buffer, and the sampling
 operation applies the mask before filtering. The dependency belongs to the
-constrained request, not to the step. Unconstrained requests in the same batch
-keep up to two steps in flight, and the constrained request becomes eligible
-again for the first step planned after its own completion. While unconstrained
-requests keep the window full, a constrained request therefore joins at most
-every other step. Dependency-free ordinary and speculative generation keep up
-to two steps in flight. Grammar compilation and advancement do not call
-Python.
+constrained request, not to the step. While a constrained request's frame is in
+flight, it remains visible to value-rate selection so lower-value partial
+cohorts cannot displace a higher-value full cohort; if the winning plan needs
+that in-flight constrained lane, the scheduler drains the window for it, while
+a higher-value plan whose constrained lanes are idle (unconstrained peers or a
+disjoint constrained cohort) queues immediately into the second frame.
+Dependency-free ordinary and speculative generation keep up to two steps in
+flight. Grammar compilation and advancement do not call Python.
 
 Device completion flags suppress further mutation for finished requests. Slot
 retirement waits for every submitted operation that can reference the slot.
