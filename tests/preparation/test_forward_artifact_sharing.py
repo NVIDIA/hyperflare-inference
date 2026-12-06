@@ -493,3 +493,189 @@ def test_cached_catalog_releases_restoration_owners_before_rebinding(tmp_path, d
         process.join(timeout=60)
         assert process.exitcode == 0
     assert results == {rank: list("abcd") for rank in range(3)}
+
+
+def _rank_heterogeneous_share(rank, world, store, cache_root, class_key, owned, outcome):
+    import torch.distributed as dist
+
+    from ignition.preparation.aot import _share_artifacts
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        _share_artifacts(owned, dist.group.WORLD, tuple(range(world)), root=cache_root, class_key=class_key)
+        outcome.put((rank, (cache_root / "f.bin").read_bytes()))
+        dist.destroy_process_group()
+    except Exception as error:  # noqa: BLE001 - The parent reports every rank's failure.
+        outcome.put((rank, repr(error)))
+
+
+def test_share_artifacts_isolates_heterogeneous_gpu_classes(tmp_path):
+    context = multiprocessing.get_context("fork")
+    roots = [tmp_path / f"rank{rank}" / "forwards" for rank in range(4)]
+    for root in roots:
+        root.mkdir(parents=True)
+    # Ranks 0 and 2 share class_a; ranks 1 and 3 share class_b. Both compile the same relative filename.
+    (roots[0] / "f.bin").write_bytes(b"class-a-cubin")
+    (roots[1] / "f.bin").write_bytes(b"class-b-cubin")
+    classes = ("class_a", "class_b", "class_a", "class_b")
+    owned = [["f.bin"], ["f.bin"], [], []]
+    outcome = context.Queue()
+    processes = [context.Process(
+        target=_rank_heterogeneous_share,
+        args=(rank, 4, tmp_path / "store", roots[rank], classes[rank], owned, outcome),
+    ) for rank in range(4)]
+    for process in processes:
+        process.start()
+    results = dict(outcome.get(timeout=60) for _ in processes)
+    for process in processes:
+        process.join(timeout=60)
+        assert process.exitcode == 0
+    assert results == {0: b"class-a-cubin", 1: b"class-b-cubin", 2: b"class-a-cubin", 3: b"class-b-cubin"}
+
+
+def _rank_mixed_gpu_inductor(rank, world, store, source_identity, initial_cubin, outcome):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch
+    import torch.distributed as dist
+
+    from ignition.preparation import inductor_tuning
+
+    class _FakeTuner:
+        def __init__(self, cubin):
+            self.cubin = cubin
+            self.config = {"BLOCK": 64 if cubin.startswith(b"a") else 128}
+            self.autotune_to_one_config = lambda *a, **kw: None
+            self._combo_sequential_autotune = lambda *a, **kw: None
+            self.coordinate_descent_tuning = lambda *a, **kw: None
+            self.bench = lambda *a, **kw: None
+            self._precompile_config = lambda *a, **kw: None
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        torch.cuda.current_stream = lambda device: SimpleNamespace(synchronize=lambda: None)
+        inductor_tuning._selected = lambda tuner: SimpleNamespace(
+            config=SimpleNamespace(**tuner.config),
+            kernel=SimpleNamespace(cubin_raw=tuner.cubin),
+        )
+
+        def fake_install(tuner, encoded):
+            import pickle
+
+            result = pickle.loads(encoded)
+            tuner.config = dict(vars(result.config))
+            tuner.cubin = result.kernel.cubin_raw
+
+        inductor_tuning._install = fake_install
+        coordinator = SimpleNamespace(group=dist.group.WORLD, ranks=tuple(range(world)))
+        selections = inductor_tuning.InductorSelections("cpu", coordinator=coordinator, source_identity=source_identity)
+        tuner = _FakeTuner(initial_cubin)
+        bound = type("_Bound", (), {"owner": _Forward("shared"), "__call__": lambda self: None})()
+        backend = SimpleNamespace(_tuning_frozen=False)
+        identity = "shared_triton_source_hash"
+        key = selections._key(identity)
+        selections.instances.setdefault(key, {})[id(tuner)] = tuner
+        selections.forwards[id(bound)] = backend, SimpleNamespace(), {"k": (identity, None, tuner)}
+        selections.warm(bound, nullcontext)
+        outcome.put((rank, (tuner.cubin, tuner.config)))
+        dist.destroy_process_group()
+    except Exception:  # noqa: BLE001 - The parent reports every rank's failure.
+        import traceback
+
+        outcome.put((rank, traceback.format_exc()))
+
+
+def test_inductor_selections_reconcile_per_source_identity(tmp_path):
+    context = multiprocessing.get_context("fork")
+    classes = ("class_a", "class_b", "class_a", "class_b")
+    # Ranks 0 and 1 are owners of class_a and class_b; ranks 2 and 3 start with stale cubins in each class.
+    cubins = (b"a-winner", b"b-winner", b"a-peer", b"b-peer")
+    outcome = context.Queue()
+    processes = [context.Process(
+        target=_rank_mixed_gpu_inductor,
+        args=(rank, 4, tmp_path / "store", classes[rank], cubins[rank], outcome),
+    ) for rank in range(4)]
+    for process in processes:
+        process.start()
+    results = dict(outcome.get(timeout=60) for _ in processes)
+    for process in processes:
+        process.join(timeout=60)
+        assert process.exitcode == 0
+    assert results == {
+        0: (b"a-winner", {"BLOCK": 64}),
+        1: (b"b-winner", {"BLOCK": 128}),
+        2: (b"a-winner", {"BLOCK": 64}),
+        3: (b"b-winner", {"BLOCK": 128}),
+    }
+
+
+def _rank_mixed_host_prepare(rank, world, store, root_base, class_name, outcome):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool
+
+    try:
+        compile_pool.CompilePool = _Pool
+        _replace_gpu_preparation()
+        # Constrain host admission so only 1 worker would be allocated if GPU classes were not separated.
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            1, 40 << 30, 16, 32 << 30, 8 << 30)
+        aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
+            _Artifact(lambda owner: None, Path(path).read_bytes()), forward, True)
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        root = root_base / class_name
+        root.mkdir(parents=True, exist_ok=True)
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root, cache.device, cache.headroom_bytes, cache.options = root, "cpu", 0, aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+        functions = {name: _Forward("shared") for name in "ab"}
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD, ranks=tuple(range(world)), hosts=("host",) * world,
+            spans_hosts=False, local_ranks=world,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        with cache._publication_lock(coordinator):
+            selected = cache._prepare_ranks(
+                functions, {name: name for name in functions}, coordinator,
+                progress=None, materialize=None, warmup=nullcontext, before_run=None,
+            )
+        compiled = sorted(path.read_text() for path in root.glob("*.bin"))
+        outcome.put((rank, (sorted(selected), compiled)))
+        dist.destroy_process_group()
+    except Exception:  # noqa: BLE001 - The parent reports every rank's failure.
+        import traceback
+
+        outcome.put((rank, traceback.format_exc()))
+
+
+def test_mixed_gpu_classes_on_one_host_compile_and_lock_independently(tmp_path):
+    context = multiprocessing.get_context("fork")
+    classes = ("class_a", "class_b", "class_a", "class_b")
+    outcome = context.Queue()
+    processes = [context.Process(
+        target=_rank_mixed_host_prepare,
+        args=(rank, 4, tmp_path / "store", tmp_path / "cache", classes[rank], outcome),
+    ) for rank in range(4)]
+    for process in processes:
+        process.start()
+    results = dict(outcome.get(timeout=120) for _ in processes)
+    for process in processes:
+        process.join(timeout=60)
+        assert process.exitcode == 0
+    assert (tmp_path / "cache" / "class_a" / "publication.lock").exists()
+    assert (tmp_path / "cache" / "class_b" / "publication.lock").exists()
+    for rank, result in results.items():
+        assert isinstance(result, tuple), f"rank {rank} failed:\n{result}"
+        selected, compiled = result
+        assert selected == ["a", "b"]
+        assert len(compiled) == 2
+        if classes[rank] == "class_a":
+            assert all("rank 0" in entry or "rank 2" in entry for entry in compiled)
+        else:
+            assert all("rank 1" in entry or "rank 3" in entry for entry in compiled)

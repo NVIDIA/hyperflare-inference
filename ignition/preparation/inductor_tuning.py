@@ -161,6 +161,10 @@ class InductorSelections:
         self.instances = {}
         self.forwards = {}
 
+    def _key(self, identity):
+        """Scope kernel reconciliation keys by GPU compatibility class (`source_identity`)."""
+        return identity if self.source_identity is None else (self.source_identity, identity)
+
     def _gather(self, value):
         if self.coordinator is None:
             return [value]
@@ -203,12 +207,13 @@ class InductorSelections:
                     f'autotuner binding: live_type={kind}, source_key={cache_key}, '
                     f'bundled={cache_key in entries}, static_entries={len(entries)}')
             identity = CompiledTritonKernels.key(_device_source(source, original, 0))
+            key = self._key(identity)
             bindings[cache_key] = identity, entries[cache_key], tuner
-            instances = self.instances.setdefault(identity, {})
+            instances = self.instances.setdefault(key, {})
             if id(tuner) not in instances:
                 instances[id(tuner)] = tuner
-                if identity in self.winners:
-                    _install(tuner, self.winners[identity])
+                if key in self.winners:
+                    _install(tuner, self.winners[key])
         # Epilogue-fusion benchmarking bundles template candidates that final code never names.
         if any(entries[key].kernel_name in graph.source_code for key in set(entries) - set(bindings)):
             raise ValueError("compiled forward has unbound static Inductor kernels")
@@ -280,7 +285,9 @@ class InductorSelections:
         bindings = self.forwards[id(bound)][2]
         inventory = sorted({identity for identity, _, _ in bindings.values()})
         variants = {}
-        for variant, identities in self._gather((getattr(bound.owner, 'compilation_variant', 'shared'), inventory)):
+        # Forwards compile per GPU compatibility class (see aot.py), so only same-class ranks must share kernels.
+        variant = (self.source_identity, getattr(bound.owner, 'compilation_variant', 'shared'))
+        for variant, identities in self._gather((variant, inventory)):
             if variant in variants and variants[variant] != identities:
                 raise RuntimeError(f"equivalent compiled forward variant {variant!r} has different Inductor kernels")
             variants[variant] = identities
@@ -309,34 +316,34 @@ class InductorSelections:
         try:
             for identity, _, tuner in bindings.values():
                 selected = _selected(tuner)
-                actual[identity] = vars(selected.config), selected.kernel.cubin_raw
+                actual[self._key(identity)] = vars(selected.config), selected.kernel.cubin_raw
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
         gathered = self._gather(actual)
         agreed = {}
         for rank in gathered:
-            for identity, selection in rank.items():
-                if identity in agreed and agreed[identity] != selection:
+            for key, selection in rank.items():
+                if key in agreed and agreed[key] != selection:
                     raise RuntimeError("equivalent Inductor kernels disagree after frozen warmup")
-                agreed[identity] = selection
+                agreed[key] = selection
 
     def _reconcile(self, bindings):
         import torch.distributed as dist
 
-        local = {identity: tuner for identity, _, tuner in bindings.values()}
+        local = {self._key(identity): tuner for identity, _, tuner in bindings.values()}
         inventories = self._gather(sorted(local))
         owners = {}
-        for rank, identities in enumerate(inventories):
-            for identity in identities:
-                if identity not in self.winners:
-                    owners.setdefault(identity, rank)
+        for rank, keys in enumerate(inventories):
+            for key in keys:
+                if key not in self.winners:
+                    owners.setdefault(key, rank)
         me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
         payload, failure = {}, None
         try:
-            for identity, owner in owners.items():
+            for key, owner in owners.items():
                 if owner == me:
-                    payload[identity] = pickle.dumps(_selected(local[identity]))
+                    payload[key] = pickle.dumps(_selected(local[key]))
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
@@ -348,9 +355,9 @@ class InductorSelections:
             self.winners.update(message[0])
         failure = None
         try:
-            for identity in set(local) | set(owners):
-                for tuner in self.instances.get(identity, {}).values():
-                    _install(tuner, self.winners[identity])
+            for key in set(local) | set(owners):
+                for tuner in self.instances.get(key, {}).values():
+                    _install(tuner, self.winners[key])
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)

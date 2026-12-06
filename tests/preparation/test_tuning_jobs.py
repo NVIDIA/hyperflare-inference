@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tuning on a unified-memory GPU splits into jobs that ranks enter together."""
+"""Tuning splits large catalogs into bounded jobs that ranks enter together."""
 
 from types import SimpleNamespace
 
@@ -18,8 +18,10 @@ def jobs(requests, *, coordinator=True, unified=True):
     return [[item.name for item in job] for job in RecordedPreparationSession._jobs(session, tuple(requests))]
 
 
-def test_one_job_without_unified_memory():
-    assert jobs([request("a", collective=True), request("b")], unified=False) == [["a", "b"]]
+def test_discrete_gpu_splits_large_catalogs_into_matching_jobs(monkeypatch):
+    monkeypatch.setattr(tuning, "_COLLECTIVES_PER_JOB", 2)
+    items = [request(f"r{i}", collective=True) for i in range(3)] + [request("tail")]
+    assert jobs(items, unified=False) == [["r0", "r1"], ["r2", "tail"]]
 
 
 def test_jobs_end_after_matching_collectives_and_keep_dependency_groups(monkeypatch):

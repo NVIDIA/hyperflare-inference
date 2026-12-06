@@ -26,8 +26,8 @@ from .tuning_shards import component_key, local_components, materialization_key,
 from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, tuning_limits
 
 
-# Requests per tuning job on an integrated GPU: collective declarations with a coordinator,
-# otherwise all requests. Each job's compiler processes then stay within about a gigabyte.
+# Requests per tuning job: collective declarations with a coordinator, otherwise all requests.
+# Bounding job size keeps each job's compiler processes from exhausting shared host memory.
 _COLLECTIVES_PER_JOB = 96
 _REQUESTS_PER_JOB = 192
 
@@ -155,15 +155,14 @@ class RecordedPreparationSession(PreparationSession):
         return torch.cuda.get_device_properties(self.device.ordinal).is_integrated
 
     def _jobs(self, requests):
-        """Split tuning into jobs on an integrated GPU, whose compiler processes share system memory.
+        """Split tuning into bounded jobs so compiler processes do not exhaust host memory.
 
         b12x's compiler processes keep every program they compile, about 2.4 MB each, and
-        last for one job; across a catalog the size of GLM's they would exhaust GB10's memory.
+        last for one job; a single catalog-wide job across large multi-GPU preparations can
+        exhaust shared host RAM on both integrated and discrete-GPU hosts.
         Jobs keep dependency groups whole. With a coordinator, every job ends after the same
         collective declarations on every rank, so ranks enter matching jobs together.
         """
-        if not self._integrated:
-            return (requests,)
         names = {request.name: index for index, request in enumerate(requests)}
         parent = list(range(len(requests)))
 
