@@ -437,7 +437,14 @@ context limit. `prefill_capacities` in
 capacities: they double from 128 tokens up to a step of at least 512 tokens and
 about one eighth of the chunk, advance by that step, and end with the chunk
 size itself; a limit of 64 captures one 64-token graph. Helios's
-`prefill_capacities` in `helios/src/scheduler.rs` computes the same list. Preparation
+`prefill_capacities` in `helios/src/scheduler.rs` computes the same default
+list. Recipes requiring a tensor-parallel token quantum (such as multiples of
+384 or 768 on TP3) may pass `alignment` (a positive multiple of 64) so every
+intermediate capacity at or above `alignment` stays aligned to that quantum
+while keeping the caller's chunk size last; callers requiring the chunk itself
+to stay aligned must pass a chunk size divisible by `alignment`. Helios accepts
+any distinct multiple-of-64 prepared prefill catalog ending at the chunk size
+(`helios/src/model/catalog.rs`, `helios/src/scheduler.rs`). Preparation
 validates every operator geometry and workspace envelope. An unsupported
 capacity fails instead of silently shrinking the chunk or omitting a variant.
 

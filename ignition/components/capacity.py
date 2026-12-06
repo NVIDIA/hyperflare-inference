@@ -44,15 +44,34 @@ def image_capacity(concurrency: int, capacity: int | None = None) -> int:
     return capacity
 
 
-def prefill_capacities(chunk_size: int) -> tuple[int, ...]:
+def prefill_capacities(chunk_size: int, *, alignment: int | None = None) -> tuple[int, ...]:
     """Token capacities offered to Helios for prompt chunk scheduling.
 
-    Capacities double from 128 tokens to a step of at least 512 tokens and about an eighth of the
-    chunk, then grow by that step, so a partial chunk pads by less than one step; the chunk size
-    itself is last. Helios's `prefill_capacities` must agree.
+    Capacities double from 128 tokens below `alignment` (default 512), double from
+    `max(alignment, 128)` below the linear step, and then grow by that step; `chunk_size` itself
+    is always last. The linear step is the largest multiple of `alignment` at or below an eighth
+    of `chunk_size`, floored at `ceil(512 / alignment) * alignment` to bound graph count, so every
+    intermediate capacity at or above `alignment` is a multiple of `alignment` and partial chunks
+    above `step` pad by less than one step. Callers requiring `chunk_size` itself to satisfy the
+    alignment or Helios's multiple-of-64 catalog contract must pass an aligned `chunk_size`.
+    Without `alignment`, Helios's default `prefill_capacities` computes the same list.
     """
-    step = max(512, chunk_size // 8 // 512 * 512)
-    capacities, capacity = [], 128
+    if type(chunk_size) is not int or chunk_size <= 0:
+        raise ValueError("prefill chunk size must be a positive integer")
+    if alignment is None:
+        unit = 512
+    else:
+        if type(alignment) is not int or alignment < 64 or alignment % 64:
+            raise ValueError("prefill capacity alignment must be a positive multiple of 64")
+        unit = alignment
+    min_step = ((512 + unit - 1) // unit) * unit
+    step = max(min_step, chunk_size // 8 // unit * unit)
+    capacities: list[int] = []
+    capacity = 128
+    while capacity < min(chunk_size, unit):
+        capacities.append(capacity)
+        capacity *= 2
+    capacity = max(unit, 128)
     while capacity < min(chunk_size, step):
         capacities.append(capacity)
         capacity *= 2
@@ -139,17 +158,18 @@ def proposal_shapes(concurrency, drafts):
     return tuple((batch, drafts) for batch in batch_capacities(concurrency))
 
 
-def mixed_shapes(concurrency, chunk_size, widths=(1,), token_capacity=None):
+def mixed_shapes(concurrency, chunk_size, widths=(1,), token_capacity=None, *, prefill_alignment=None):
     """Cover prompt lengths and verification depths without their Cartesian product.
 
     Each batch retains every prompt bucket at width one and every other width
     at a common prompt bucket. The anchor minimizes the worst multiplicative
     distance to the shortest and longest chunks, balancing padding of short
     prompts against subdivision of long prompts. Pure and mixed graphs use the
-    same bounded batch/width coverage. This is a bounded coverage policy, not a latency model.
+    same bounded batch/width coverage. When `prefill_alignment` is given, it is forwarded to
+    `prefill_capacities` as `alignment`. This is a bounded coverage policy, not a latency model.
     """
     shapes = set(speculative_shapes(concurrency, widths, token_capacity))
-    prompts = prefill_capacities(chunk_size)
+    prompts = prefill_capacities(chunk_size, alignment=prefill_alignment)
     anchor = min(prompts, key=lambda p: (max(p / prompts[0], prompts[-1] / p), p))
     return tuple((batch, width, prompt)
         for batch in reversed(batch_capacities(concurrency)) if batch > 1
