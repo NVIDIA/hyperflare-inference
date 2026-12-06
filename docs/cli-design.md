@@ -1850,31 +1850,42 @@ local sources use absolute checkpoint directories and the revision `local`.
 3. Anything else is an alias.
 
 Any other directory or repository is served by the recipe whose architecture
-its `config.json` names. When active recipes declare checkpoints with a
-`CheckpointOverlay`, local directories check declared overlay manifests after
-MXFP4-CSF `manifest.json` containers (which take precedence). For remote
-repositories, declared overlay repositories at non-pinned revisions check their
-declared overlay manifests first; undeclared repositories read root
-`config.json` and `model.safetensors.index.json` first and check declared
-overlay manifests only when root metadata is absent or matches an architecture
-whose recipes declare overlays, so plain architectures perform no extra Hub
-requests. A directory or repository matching a declared overlay manifest
-(`overlay.manifest` with `schema == overlay.schema`) reads `config.json` and the
-carrier safetensors index from `overlay.assets_subdir` (or the checkpoint root
-when empty), sizes stored bytes as carrier payload plus manifest-declared
-`files` bytes, and matches checkpoints declaring that overlay. Matching multiple
-overlay specifications with conflicting `assets_subdir` values, or declaring a
-matching overlay schema without carrier metadata under `assets_subdir`, is a
-usage error. Pre-download verification of a remote overlay checkpoint checks any
-present overlay manifest and carrier index metadata without requiring
-not-yet-downloaded shards or sidecars; local directories, overlay cache checks,
-and post-download verification require every required file, manifest-declared
-file size, and non-empty carrier shard. For a repository, Flare reads the
-metadata files from the hub without downloading tensors; without `@revision` it
-uses the repository's current commit and reports it. The estimate sizes weights
-from that index (plus manifest-declared overlay files) and the recipe's
-placement. The recipe's canonical model name remains the serving alias. An
-architecture no recipe supports, or an alias no recipe declares, is a usage
+its `config.json` names. When active recipes declare overlay checkpoints—packaging
+sidecar files alongside carrier safetensors via `CheckpointOverlay`—local
+directories check declared overlay manifests after MXFP4-CSF `manifest.json`
+containers (which take precedence). For remote repositories, declared overlay
+repositories at non-pinned revisions check their declared overlay manifest
+filenames first and match parsed manifests against every declared overlay
+sharing that filename; undeclared repositories read root `config.json` and
+`model.safetensors.index.json` first and check declared overlay manifests only
+when root metadata is absent, matches an architecture whose recipes declare
+overlays, or names an architecture no plain recipe supports, so supported plain
+architectures perform no extra Hub requests. Missing repositories or revisions fail immediately without additional
+overlay probes, and when an unpinned or mutable Hub revision resolves its first
+downloaded metadata file to a 40-hex snapshot commit hash, subsequent metadata
+downloads in the same resolution pin to that commit so manifest and carrier
+metadata always come from one commit. A directory or repository matching a
+declared overlay manifest (`overlay.manifest` with `schema == overlay.schema`
+and a nonempty `files` list of canonical relative paths with positive byte
+sizes) reads `config.json` and the carrier safetensors index from
+`overlay.assets_subdir` (or the checkpoint root when empty), sizes stored bytes
+as carrier payload plus manifest-declared `files` bytes, passes that carrier
+metadata directory (`overlay.assets_subdir` when nonempty, matching MXFP4-CSF's
+`metadata/`, not the overlay root holding `overlay.manifest`) to
+`Recipe.inspect_replacement(metadata_dir, replacement)`, and matches checkpoints
+declaring that overlay. Matching multiple overlay specifications with
+conflicting `assets_subdir` values, omitting `files`, or declaring a matching
+overlay schema without carrier metadata under `assets_subdir` is a usage error.
+Pre-download verification of a remote overlay checkpoint checks any present
+overlay manifest and carrier index metadata without requiring not-yet-downloaded
+shards or sidecars; local directories, overlay cache checks, and post-download
+verification require every required file, every manifest-declared file at its
+declared byte size, and every non-empty carrier shard. For a repository, Flare
+reads the metadata files from the hub without downloading tensors; without
+`@revision` it uses the repository's current commit and reports it. The estimate
+sizes weights from that index (plus manifest-declared overlay files) and the
+recipe's placement. The recipe's canonical model name remains the serving alias.
+An architecture no recipe supports, or an alias no recipe declares, is a usage
 error listing the supported aliases; a repository the hub cannot provide is a
 fetch error.
 
@@ -1916,13 +1927,16 @@ Every recipe declares:
 - image limits;
 - per checkpoint, optionally, a declarative `CheckpointOverlay(manifest, schema,
   assets_subdir, required_files)` when the checkpoint packages sidecar payloads
-  at the root beside carrier safetensors and frontend assets; core Ignition
-  validates the manifest schema, required root-relative paths, declared file
-  sizes, and carrier safetensors shards, passes the checkpoint root to
-  preparation so recipes can load sidecars, and exposes carrier/frontend asset
-  lookup through `ResolvedModel.assets(hub_cache)`, `checkpoint_assets_root`,
-  and `prepare_frontend(..., overlay=...)` while keeping format-specific
-  manifest validation in the recipe;
+  at the root beside carrier safetensors and frontend assets; every overlay
+  manifest declares a nonempty `files` list of canonical relative paths and
+  positive byte sizes so core Ignition validates the manifest schema, required
+  root-relative paths, declared file sizes, and carrier safetensors shards,
+  passes the checkpoint root to preparation so recipes can load sidecars,
+  provides `read_overlay_manifest` for speculative probing, and exposes
+  fail-closed carrier/frontend asset lookup through
+  `ResolvedModel.assets(hub_cache)`, `checkpoint_assets_root`, and
+  `prepare_frontend(..., overlay=...)` while keeping format-specific manifest
+  validation in the recipe;
 - per checkpoint, optionally, the bytes of weights one decode step reads for
   one request across every rank, dense weights plus the experts one token
   activates at their stored precision, which the serving contract records as
