@@ -811,8 +811,9 @@ speculative models keep full speculative widths and two-frame pipelining active
 and transition via in-place toggle or terminal-checkpoint restore (falling back
 to rollback on burst overshoot or grammar rejection). Outside open
 reasoning—including prose when `tool_choice: "auto"` produces only prose—device
-grammar enforcement applies at MTP width one with one step in flight for any
-decode batch containing it. See the
+grammar enforcement applies at MTP width one with one step in flight for the
+constrained request. Unconstrained requests batched with it keep their
+speculative widths and two steps in flight. See the
 [native replay loop](core-design.md#native-replay-loop).
 Active strict tools on unsupported parsers, `strict: true` on custom or
 Messages tools, and invalid strict schemas return HTTP 400. Custom Lark

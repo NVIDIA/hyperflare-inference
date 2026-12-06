@@ -414,15 +414,17 @@ on the device; grammar-constrained MTP requests use width one while device
 grammar masks are active because the
 runtime does not provide valid masks for those device-generated conditional
 prefixes. One grammar mask reused across draft positions is invalid.
-Device-constrained rounds require a step-level feedback barrier
-across the executor window until the native grammar state and uploaded masks
-are ready.
+A device-constrained request has at most one round in flight: the scheduler
+offers its next round only after its completion has advanced the native grammar
+state and updated its uploaded mask. The dependency is per request.
+Unconstrained requests in the same rounds keep their speculative widths and
+two-frame executor pipelining.
 
 While a grammar-constrained request is inside an open reasoning region declared
 by its output envelope (including reasoning opened after a constrained recipient
 or content-header frame), the runtime validates each emitted token against the
 request grammar on the host without recomputing the full vocabulary mask. On
-non-speculative models, the request keeps a step-level feedback barrier with
+non-speculative models, the request keeps one step in flight with
 device `GrammarEnabled` active and a cached all-ones mask during open
 reasoning, and toggles the synced vocabulary mask in place on the live slot
 when reasoning closes or re-opens without thinking-budget expansion (or
@@ -573,7 +575,7 @@ groups of four and page boundaries of 64; all graph buckets and padded lanes;
 width-eight to width-one transitions with eight preceding accepted inputs;
 cold/prefix-hit/branch continuation; image-conditioned prompts; PLE history;
 EOS, stop and budget clipping; penalties and RNG progression; slot generations;
-cancellation and the single-round submission barrier; grammar barriers; and snapshot/page
+cancellation and the single-round submission barrier; the one-round limit for grammar-constrained requests; and snapshot/page
 pressure. Prompt counts are initialized once, generated counts advance once,
 and rejected proposals never enter committed state or public output.
 

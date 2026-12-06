@@ -1,3 +1,11 @@
+[ ] Qualify per-request grammar dependencies on GPU: serve a speculative core
+    through `flare run` (single-GPU and TP2) with concurrent `json_schema` and
+    unconstrained chat requests. Check that constrained output stays
+    grammar-valid, `flare_constrained_max_inflight` stays 1, unconstrained steps
+    keep two frames in flight, and record unconstrained and constrained decode
+    rates against the same core on a build that drains the window for every
+    constrained step. Close when those runs pass and the measurements are recorded.
+
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

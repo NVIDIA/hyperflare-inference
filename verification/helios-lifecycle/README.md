@@ -33,7 +33,8 @@ assertion, or a TLC violation fails the command. Temporary TLA modules and test
 inputs are removed on exit.
 
 In an idle worktree, add `--mutations` to check deliberate Rust faults in
-retirement fencing, generation validation, unconfirmed drain, rank readiness,
+retirement fencing, generation validation, unconfirmed drain, the one-frame
+limit for grammar-constrained requests, rank readiness,
 rank completion, commit dispatch, inherited cache fences, offload aggregation,
 speculative pending bounds, and full-lane page reservation. The runner
 temporarily edits the corresponding Rust source, requires each
@@ -50,9 +51,11 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 `Lifecycle.tla` checks two request slots, two queued submissions, four submission
 identities, and two generations per slot. Its initial state represents two
 requests ready for ordinary decode. A slot is free, live, retiring, or paused
-for a checkpoint-preserving park. Each submission retains its fence,
+for a checkpoint-preserving park, and a live request is either unconstrained
+or grammar-constrained. Each submission retains its fence,
 participating slots and generations, and whether it requires exclusive
-execution. Completion consumes the oldest submission.
+execution. A grammar-constrained request joins a submission only when no queued
+submission references it. Completion consumes the oldest submission.
 
 | Model operation | Rust implementation |
 |---|---|
@@ -66,8 +69,9 @@ execution. Completion consumes the oldest submission.
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
-identity for every queued reference, retirement through the last-use fence, and
-exclusive feedback-dependent submissions. Submission and generation bounds stop
+identity for every queued reference, retirement through the last-use fence,
+exclusive feedback-dependent submissions, and at most one queued submission
+referencing each grammar-constrained request. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
 Confirmed drain clears ownership but does not prohibit later admission through
 the scheduler API.

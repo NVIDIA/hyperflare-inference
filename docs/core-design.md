@@ -1249,12 +1249,17 @@ the projected age. Validated completion updates observed service; actual output
 publication alone resets observed visible-output age.
 
 A grammar-constrained request needs a vocabulary mask for step k+1 derived from
-the token sampled at step k. While any constrained request is in the decode
-batch, the loop runs one step in flight: the Rust-owned host grammar engine
-advances on the transferred token, writes each constrained lane's mask into the
-staging buffer, and the sampling operation applies the mask before filtering.
-Dependency-free ordinary and speculative generation keep up to two steps in flight. Grammar compilation and
-advancement do not call Python.
+the token sampled at step k, so each constrained request has at most one step
+in flight: the Rust-owned host grammar engine advances on the transferred
+token, writes the lane's mask into the staging buffer, and the sampling
+operation applies the mask before filtering. The dependency belongs to the
+constrained request, not to the step. Unconstrained requests in the same batch
+keep up to two steps in flight, and the constrained request becomes eligible
+again for the first step planned after its own completion. While unconstrained
+requests keep the window full, a constrained request therefore joins at most
+every other step. Dependency-free ordinary and speculative generation keep up
+to two steps in flight. Grammar compilation and advancement do not call
+Python.
 
 Device completion flags suppress further mutation for finished requests. Slot
 retirement waits for every submitted operation that can reference the slot.
@@ -1790,8 +1795,8 @@ Required cases:
 - Penalty histograms after admission from a cold prompt and after a prefix hit.
 - Exact-once prompt and generated-token penalty counts across prefill, decode,
   and full-prompt resume sampling.
-- Grammar-constrained decode with one step in flight batched with unconstrained
-  requests.
+- Grammar-constrained decode with one step in flight per constrained request,
+  batched with unconstrained requests that keep two steps in flight.
 - Native template bytes and tokenizer IDs against the locked Transformers
   reference for tools, tool results, reasoning controls, assistant continuation,
   Unicode, and image-bearing messages.

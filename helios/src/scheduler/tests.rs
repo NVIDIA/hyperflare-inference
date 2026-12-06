@@ -1952,7 +1952,7 @@ fn speculative_bad_vector_is_transactional_and_cancel_waits_for_round_fence() {
     assert_eq!(next.generation, h.generation + 1);
 }
 #[test]
-fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
+fn fixed_graph_masks_grammar_to_one_token_and_waits_for_its_own_completion() {
     for grammar in [false, true] {
         let (mut s, h) = speculative_scheduler(65, 32);
         let mut graphs = duration_graphs(1);
@@ -1963,8 +1963,9 @@ fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
         let step = s.plan().unwrap();
         assert_eq!(step.token_capacity, 8);
         assert_eq!(step.lanes[0].tokens, if grammar { 1 } else { 8 });
-        assert_eq!(step.requires_feedback, grammar);
+        assert!(!step.requires_feedback);
         s.commit(&step, Fence(4)).unwrap();
+        // Only an unconstrained request may queue a second round behind its own.
         assert_eq!(s.plan().is_some(), !grammar);
         s.complete(
             Fence(4),
@@ -1975,6 +1976,193 @@ fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
         assert!(s.plan().is_some());
     }
 }
+/// Completes a submitted step as if every lane accepted its full frozen extent.
+pub(crate) fn accept_all_records(s: &RequestScheduler, fence: Fence) -> Vec<CompletionRecord> {
+    let step = s.submitted_step(fence).unwrap();
+    let mut records = vec![CompletionRecord::default(); s.slots.len()];
+    for (row, lane) in step.lanes.iter().enumerate() {
+        let Ok(request) = s.request(lane.request) else {
+            continue;
+        };
+        let kind = step.lane_kind(row);
+        let transfer = matches!(
+            kind,
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot
+        );
+        let consumed = if transfer {
+            request.consumed_tokens
+        } else {
+            lane.start_position + lane.tokens as u64
+        };
+        let emitted = match kind {
+            _ if transfer => 0,
+            GraphKind::Speculative => lane.tokens,
+            kind if kind.is_prefill() => usize::from(consumed >= request.prompt_tokens as u64),
+            _ => 1,
+        };
+        let tokens = (0..emitted as i64).map(|i| 100 + i).collect::<Vec<_>>();
+        let vector = (kind == GraphKind::Speculative).then(|| {
+            let mut vector = crate::execution::TokenVector {
+                emitted_count: emitted as i64,
+                offered_drafts: emitted as i64 - 1,
+                accepted_drafts: emitted as i64 - 1,
+                draft_cache_consumed: consumed as i64 - 1,
+                verification_width: step.token_capacity as i64,
+                ..Default::default()
+            };
+            vector.tokens[..emitted].copy_from_slice(&tokens);
+            vector
+        });
+        records[lane.request.slot as usize] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: fence.0 as i64,
+            consumed_tokens: consumed as i64,
+            generated_tokens: i64::from(request.generated_tokens) + emitted as i64,
+            token_id: tokens.last().copied().unwrap_or(-1),
+            status: 1,
+            vector,
+            ..Default::default()
+        };
+    }
+    records
+}
+
+/// Admits one request per entry of `constrained` and drives every request to decode through
+/// real plans. With `speculative`, requests verify fixed eight-token rounds.
+pub(crate) fn decoding_scheduler(
+    constrained: &[bool],
+    speculative: bool,
+) -> (RequestScheduler, Vec<RequestHandle>) {
+    let mut s = scheduler(constrained.len(), 256, 16);
+    let mut graphs = duration_graphs(constrained.len());
+    if speculative {
+        s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+        s.speculative_fixed_width = Some(8);
+        graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 8);
+        graphs
+            .iter_mut()
+            .filter(|graph| graph.kind == GraphKind::Speculative)
+            .for_each(|graph| graph.estimated_duration_ns = 1000);
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    let handles = constrained
+        .iter()
+        .enumerate()
+        .map(|(index, &grammar)| {
+            let mut request = spec(63, 400);
+            request.prompt[0] = 1000 + index as u32;
+            request.grammar_constrained = grammar;
+            s.admit(request).unwrap()
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..32 {
+        if handles
+            .iter()
+            .all(|handle| s.request(*handle).unwrap().phase == RequestPhase::Decode)
+        {
+            return (s, handles);
+        }
+        let plan = s
+            .plan()
+            .expect("warmup must reach decode through real plans");
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        let records = accept_all_records(&s, fence);
+        s.complete(fence, &records, Default::default()).unwrap();
+    }
+    panic!("requests did not reach decode");
+}
+
+fn lane_tokens(plan: &ScheduledPlan, handle: RequestHandle) -> Option<usize> {
+    plan.lanes
+        .iter()
+        .find(|lane| lane.request == handle)
+        .map(|lane| lane.tokens)
+}
+
+#[test]
+fn constrained_lane_does_not_serialize_unconstrained_decode_or_speculation() {
+    for speculative in [false, true] {
+        let (mut s, handles) = decoding_scheduler(&[true, false], speculative);
+        let (constrained, interactive) = (handles[0], handles[1]);
+        let width = if speculative { 8 } else { 1 };
+
+        let first = s.plan().unwrap();
+        assert_eq!(lane_tokens(&first, constrained), Some(1));
+        assert_eq!(lane_tokens(&first, interactive), Some(width));
+        assert!(!first.requires_feedback);
+        let first_fence = Fence(s.submitted.0 + 1);
+        s.commit(&first, first_fence).unwrap();
+
+        // The interactive request queues its next round while the mixed frame runs.
+        let second = s.plan().expect("unconstrained request must stay pipelined");
+        assert_eq!(lane_tokens(&second, constrained), None);
+        assert_eq!(lane_tokens(&second, interactive), Some(width));
+        assert!(!second.requires_feedback);
+        s.commit(&second, Fence(first_fence.0 + 1)).unwrap();
+        assert_eq!(s.submissions.len(), 2);
+        assert!(s.plan().is_none());
+
+        // After its own completion, the constrained request rejoins behind the queued round.
+        let records = accept_all_records(&s, first_fence);
+        s.complete(first_fence, &records, Default::default())
+            .unwrap();
+        assert_eq!(s.request(constrained).unwrap().pending(), 0);
+        let third = s.plan().unwrap();
+        assert_eq!(lane_tokens(&third, constrained), Some(1));
+        assert_eq!(lane_tokens(&third, interactive), Some(width));
+        assert!(!third.requires_feedback);
+        s.commit(&third, Fence(first_fence.0 + 2)).unwrap();
+        assert_eq!(s.submissions.len(), 2);
+        assert_eq!(s.request(constrained).unwrap().pending(), 1);
+        assert_eq!(s.request(interactive).unwrap().pending(), 2);
+    }
+}
+
+#[test]
+fn constrained_request_advances_every_other_frame_beside_pipelined_peers() {
+    for speculative in [false, true] {
+        let (mut s, handles) = decoding_scheduler(&[false, true, false, false], speculative);
+        let constrained = handles[1];
+        let start = s.request(constrained).unwrap().generated_tokens;
+        let mut frames_without_constrained = 0;
+        let mut drained_windows = 0;
+        let mut frames = 0;
+        while frames < 40 {
+            while let Some(plan) = s.plan() {
+                assert!(!plan.requires_feedback);
+                if lane_tokens(&plan, constrained).is_some() {
+                    assert_eq!(s.request(constrained).unwrap().pending(), 0);
+                    assert_eq!(lane_tokens(&plan, constrained), Some(1));
+                    frames_without_constrained = 0;
+                } else {
+                    frames_without_constrained += 1;
+                    assert!(
+                        frames_without_constrained <= 1,
+                        "constrained request skipped consecutive frames while eligible"
+                    );
+                }
+                drained_windows += usize::from(s.submissions.is_empty() && frames != 0);
+                s.commit(&plan, Fence(s.submitted.0 + 1)).unwrap();
+                frames += 1;
+                assert!(s.request(constrained).unwrap().pending() <= 1);
+            }
+            let (&fence, _) = s.submissions.first_key_value().unwrap();
+            let records = accept_all_records(&s, fence);
+            s.complete(fence, &records, Default::default()).unwrap();
+        }
+        // Each frame after the first was queued behind another, so the executor window never
+        // drained, and the constrained request advanced in every other frame.
+        assert_eq!(drained_windows, 0);
+        let advanced = s.request(constrained).unwrap().generated_tokens - start;
+        let in_flight = s.request(constrained).unwrap().pending() as u32;
+        assert!(
+            advanced + in_flight >= frames / 2,
+            "advanced {advanced} in {frames} frames"
+        );
+    }
+}
+
 #[test]
 fn speculative_width_catalog_is_validated() {
     use super::speculation::validate_widths;
@@ -4292,10 +4480,10 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
         .unwrap();
     assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
 
-    // Toggling grammar_constrained changes feedback requirements so stale plans are rejected.
+    // Toggling grammar_constrained changes the request epoch, so plans built under the
+    // previous mode are rejected.
     let stale_plan = s.plan().unwrap();
     assert_eq!(stale_plan.kind, GraphKind::Decode);
-    assert!(stale_plan.requires_feedback);
     s.set_grammar_constrained(h, false).unwrap();
     assert!(!s.request(h).unwrap().grammar_constrained);
     assert!(s.commit(&stale_plan, Fence(4)).is_err());

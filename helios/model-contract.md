@@ -237,8 +237,10 @@ The single terminal completion reports actual offers, accepted drafts, and
 emitted tokens. Helios validates each offer against its reserved lane ceiling
 and the aggregate P before updating request state. Compatible decode and
 speculative programs may occupy both execution frames. Host-fed pending tokens,
-grammar, host stops, history inputs, unknown or stale costs, and operations that
-change phase require completion feedback. Cancellation suppresses publication
+host stops, history inputs, unknown or stale costs, and operations that
+change phase require completion feedback. A grammar-constrained request waits
+for its own completion before its next step; other requests in that step keep
+both frames. Cancellation suppresses publication
 while retaining slots, pages, mailboxes, scratch, and captured owners through
 the terminal fence. Engram uses two host staging frames per table; a frame cannot
 be reused until every participating rank retires its consumer.
@@ -442,7 +444,8 @@ graph launches, prefix reuse, snapshot publication and eviction, and resource
 capacity. Metric labels contain no request identifiers, prompt contents, or token IDs.
 `flare_mixed_grammar_decode_steps_total` counts successful decode and speculative
 submissions whose actual request lanes include both constrained and unconstrained
-requests. `flare_constrained_max_inflight` records the maximum outstanding
-executor frames immediately after a successful constrained submission. It is zero
-before any constrained submission and must remain one afterward. Both
+requests. `flare_constrained_max_inflight` records the maximum number of
+submitted frames that reference one constrained request, measured after each
+successful submission that includes a constrained request. It is zero before
+any constrained submission and must remain one afterward. Both
 measurements cover the lifetime of the native model worker.

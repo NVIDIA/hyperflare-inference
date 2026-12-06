@@ -19,7 +19,7 @@ TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -348,6 +348,9 @@ def main():
             model_mutations = [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
+                ("Lifecycle",
+                 "       /\\ \\A s \\in selected : before.constrained[s] = 1 => ~Queued(before, s)\n",
+                 "", "ConstrainedFrameIsExclusive"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -519,6 +522,10 @@ def main():
                  "        if request.paused_for_park\n            || request.window_snapshot_ready",
                  "        if request.window_snapshot_ready",
                  "paused_for_park request was scheduled into a new plan"),
+                ("grammar-constrained request queued behind its own work",
+                 "                && request.pending < 2\n                && !request.grammar_constrained)",
+                 "                && request.pending < 2)",
+                 "grammar-constrained request was offered behind its own pending work"),
             ])
             check_mutations(
                 cargo,

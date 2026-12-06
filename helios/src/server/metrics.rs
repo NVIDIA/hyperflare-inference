@@ -470,9 +470,9 @@ impl Metrics {
         }
     }
 
-    pub fn constrained_submission(&self, outstanding: usize, mixed_decode: bool) {
+    pub fn constrained_submission(&self, request_inflight: usize, mixed_decode: bool) {
         self.constrained_max_inflight
-            .fetch_max(outstanding as u64, Ordering::Relaxed);
+            .fetch_max(request_inflight as u64, Ordering::Relaxed);
         if mixed_decode {
             self.mixed_grammar_decode_steps
                 .fetch_add(1, Ordering::Relaxed);
@@ -1307,7 +1307,7 @@ impl Metrics {
         for (name, help, value) in [
             (
                 "constrained_max_inflight",
-                "Maximum outstanding executor frames immediately after a successful grammar-constrained graph submission; zero until the first such submission.",
+                "Maximum submitted frames referencing one grammar-constrained request, measured after each successful submission that includes such a request; zero until the first such submission.",
                 &self.constrained_max_inflight,
             ),
             (

@@ -672,9 +672,11 @@ land on a checkpoint cut, and only when no active age-priced decoding, resume,
 or terminal-cleanup stream exists so active decoders re-compete with actual
 completion feedback after every prefill chunk. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
 mixed execution, resume, vision, and state operations drain the window. Unknown
-or stale costs, grammar, copy-only proposals, host-fed pending tokens or
+or stale costs, copy-only proposals, host-fed pending tokens or
 committed cursors, history inputs, and phase transitions also require completion
-feedback. Dependency checks apply to the actual selected program. A finishing
+feedback. A grammar-constrained request is not offered a step while its own
+step is queued, because its next device mask depends on that step's sampled
+token; this dependency does not drain the window for other requests. Dependency checks apply to the actual selected program. A finishing
 prefill exposes its decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native

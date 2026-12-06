@@ -106,7 +106,8 @@ consumed-token counts, and status, and rank zero delivers sampled output.
 
 At most two coordinated steps are outstanding. A second step is admitted only
 after the first has been committed, and only when both are ordinary
-decode or complete speculative steps without grammar state; every other
+decode or complete speculative steps that do not require completion feedback
+(the step's `grammar` flag); every other
 operation requires an empty window (`can_submit_pending` in
 `helios/src/execution/threaded/protocol.rs`). A 120-second completion
 deadline bounds stranded collectives. Input frames, completion frames, graph

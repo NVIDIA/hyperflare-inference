@@ -373,6 +373,11 @@ impl RequestScheduler {
         {
             return false;
         }
+        // A request with queued work may receive a second pipelined frame only when that
+        // frame does not depend on the queued completion. The device grammar mask for a
+        // constrained request's next token is computed on the host from the token its
+        // queued frame samples, so such a request waits for its own completion. Other
+        // requests in the same steps keep their two-frame window.
         if request.pending > 0
             && !((request.phase == RequestPhase::Decode
                 || (request.phase == RequestPhase::Prefill
@@ -1747,10 +1752,7 @@ impl RequestScheduler {
         let feedback = !self.costs.is_fresh(cost::Key { drafts,
             kind, batch, tokens: capacity, prefill: 0, packed,
         })
-            || !kind.pipelines()
-            || bits(selected).any(|slot| {
-                self.slots[slot].request.as_ref().unwrap().grammar_constrained
-            });
+            || !kind.pipelines();
         let (selected, rate) = self
             .continuation_candidate(
                 kind,
