@@ -760,13 +760,18 @@ impl Drop for DiskTimings<'_> {
 }
 
 impl DiskReader {
-    fn from_files(files: &[Arc<File>], stats: Arc<Stats>, workers: usize) -> Result<Self> {
+    fn from_files_with_depth(
+        files: &[Arc<File>],
+        stats: Arc<Stats>,
+        workers: usize,
+        #[cfg_attr(windows, allow(unused_variables))] total_depth: usize,
+    ) -> Result<Self> {
         if !matches!(workers, 1 | 2 | 4 | 8) {
             return Err("embedding table workers must be 1, 2, 4, or 8".into());
         }
         #[cfg(unix)]
         let lanes = {
-            let depth = DEPTH / workers;
+            let depth = (total_depth / workers).max(1);
             let mut lanes = Vec::with_capacity(workers);
             for _ in 0..workers {
                 lanes.push(UnixLane::new(depth, files)?);
@@ -1343,6 +1348,57 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            DEPTH,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_with_depth(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        total_depth: usize,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            total_depth,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_files_impl(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        total_depth: usize,
+    ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
@@ -1358,7 +1414,8 @@ impl Reader {
                     .transpose()?,
             )
         } else {
-            let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
+            let mut disk =
+                DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 if let Some(scale_plane) = planes.scales {
                     disk.resident_scales = Some(Resident::load(&files[scale_plane.file], scale_plane)?);

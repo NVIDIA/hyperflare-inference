@@ -690,7 +690,10 @@ gather time (`flare_engram_gather_nanoseconds_total`, excluding deferred
 row-cache insertion), disk traffic, cache hits, misses, evictions, occupancy,
 capacity, bytes,
 and advisory lookahead warming counters (`flare_engram_prefetch_rows_loaded_total`
-and `flare_engram_prefetch_errors_total`). When a disk-backed core declares
+and `flare_engram_prefetch_errors_total`). On single-process multi-rank deployments
+with rank-partitioned tables, `/metrics` aggregates these counters and gauges across
+all unique local rank stores while deduplicating shared stores; multi-process
+deployments report the local process's store. When a disk-backed core declares
 per-table `prefetch_buffer` mailboxes and `--no-embedding-table-prefetch` is not
 set, each table reader snapshots next-chunk advisory row IDs before signaling
 `engram_ready` and warms the row cache between synchronous gathers, pinning

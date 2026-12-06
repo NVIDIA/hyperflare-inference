@@ -921,6 +921,36 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
 }
 
+/// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
+///
+/// Replicated tables share one `engram::Shared` (and one `Stats`) across every participating
+/// rank, so deduplicating by pointer identity avoids double-counting while rank-partitioned
+/// tables contribute every local rank's independent store. Multi-process peers own separate
+/// stores in their own processes, so `RankPeers::Processes` reports only the local rank.
+fn collect_engram_stats(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> Vec<Arc<crate::engram::Stats>> {
+    let mut stats: Vec<Arc<crate::engram::Stats>> = Vec::new();
+    let mut push_unique = |binding: &crate::engram::Binding| {
+        let store = binding.shared.stats();
+        if !stats.iter().any(|existing| Arc::ptr_eq(existing, &store)) {
+            stats.push(store);
+        }
+    };
+    if let Some(binding) = &manifest.engram {
+        push_unique(binding);
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(binding) = &peer.engram {
+                push_unique(binding);
+            }
+        }
+    }
+    stats
+}
+
 fn validate_rank_process_offload(
     peers: Option<&crate::execution::RankPeers>,
     offload: Option<&crate::offload::Binding>,
@@ -998,10 +1028,7 @@ impl ModelRuntime {
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
             );
-        metrics.engram = manifest
-            .engram
-            .as_ref()
-            .map(|binding| binding.shared.stats());
+        metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
             .first()
@@ -5558,6 +5585,204 @@ mod tests {
         );
 
         peer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn collect_engram_stats_deduplicates_shared_and_aggregates_partitioned_local_ranks() {
+        use crate::engram::{Binding, Index, Plane, Planes, Shared, Table};
+        use crate::execution::{ExecutionManifest, RankPeers};
+
+        let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
+            engram,
+            collectives: None,
+            cache: None,
+            offload: None,
+            abi_version: 1,
+            completion_token_capacity: 64,
+            context: device as usize + 1,
+            device,
+            max_active: 1,
+            input_frame_bytes: 0,
+            buffers: Vec::new(),
+            graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(),
+            tuning_graphs: Vec::new(),
+            persistent_workers: Vec::new(),
+        };
+
+        let make_shared = |partition: Option<usize>, ranks: usize| {
+            Shared::layout_fixture(
+                Index {
+                    tables: vec![Table {
+                        planes: Planes::two(
+                            Plane {
+                                file: partition.unwrap_or(0),
+                                offset: 0,
+                                nbytes: 2560,
+                                row_bytes: 256,
+                            },
+                            Plane {
+                                file: partition.unwrap_or(0),
+                                offset: 2560,
+                                nbytes: 80,
+                                row_bytes: 8,
+                            },
+                        ),
+                        partition,
+                        heads: 8,
+                        weights: "w".into(),
+                        scales: Some("s".into()),
+                        hashes: "h".into(),
+                        event: "ready".into(),
+                        request: Some("req".into()),
+                        prefetch: Some(("prefetch".into(), 64)),
+                    }],
+                },
+                ranks,
+            )
+        };
+
+        // 1. No Engram binding -> empty Vec and zero flare_engram_ metrics rendered.
+        let none_stats = collect_engram_stats(&empty_manifest(0, None), None);
+        assert!(none_stats.is_empty());
+        let mut metrics = super::super::metrics::Metrics::new(16, 16, 0, 64);
+        metrics.engram = none_stats;
+        assert!(!metrics.render().contains("flare_engram_"));
+
+        // 2. Single rank -> 1 store.
+        let single = make_shared(None, 1);
+        let single_stats = collect_engram_stats(
+            &empty_manifest(
+                0,
+                Some(Binding {
+                    shared: single.clone(),
+                    rank: 0,
+                    events: vec![1],
+                }),
+            ),
+            None,
+        );
+        assert_eq!(single_stats.len(), 1);
+        assert!(Arc::ptr_eq(&single_stats[0], &single.stats()));
+
+        // 3. Replicated/shared 4-rank in-process TP -> deduplicated to 1 (no double-counting).
+        let shared4 = make_shared(None, 4);
+        shared4.stats().record_for_test(12, 8192, 0, 0);
+        let shared_manifests: Vec<_> = (0..4)
+            .map(|r| {
+                empty_manifest(
+                    r as i32,
+                    Some(Binding {
+                        shared: shared4.clone(),
+                        rank: r,
+                        events: vec![r + 1],
+                    }),
+                )
+            })
+            .collect();
+        let peers_shared = RankPeers::Threads(shared_manifests[1..].to_vec());
+        let dedup_stats = collect_engram_stats(&shared_manifests[0], Some(&peers_shared));
+        assert_eq!(dedup_stats.len(), 1);
+        metrics.engram = dedup_stats;
+        let rendered_shared = metrics.render();
+        assert!(rendered_shared.contains("flare_engram_gathers_total 12\n"));
+        assert!(rendered_shared.contains("flare_engram_row_cache_bytes 8192\n"));
+
+        // 4. Rank-partitioned 4-rank in-process TP -> all 4 distinct rank stores collected & summed.
+        let partitioned: Vec<_> = (0..4)
+            .map(|r| {
+                let s = make_shared(Some(r), 1);
+                s.stats().record_for_test(
+                    (r as u64 + 1) * 5,
+                    4096,
+                    (r as u64 + 1) * 100,
+                    u64::from(r == 3),
+                );
+                s
+            })
+            .collect();
+        let part_manifests: Vec<_> = partitioned
+            .iter()
+            .enumerate()
+            .map(|(r, shared)| {
+                empty_manifest(
+                    r as i32,
+                    Some(Binding {
+                        shared: shared.clone(),
+                        rank: 0,
+                        events: vec![r + 1],
+                    }),
+                )
+            })
+            .collect();
+        let peers_part = RankPeers::Threads(part_manifests[1..].to_vec());
+        let part_stats = collect_engram_stats(&part_manifests[0], Some(&peers_part));
+        assert_eq!(part_stats.len(), 4);
+        for (got, expected) in part_stats.iter().zip(&partitioned) {
+            assert!(Arc::ptr_eq(got, &expected.stats()));
+        }
+        metrics.engram = part_stats;
+        let rendered_part = metrics.render();
+        assert!(rendered_part.contains("flare_engram_gathers_total 50\n"));
+        assert!(rendered_part.contains("flare_engram_row_cache_bytes 16384\n"));
+        assert!(rendered_part.contains("flare_engram_prefetch_rows_loaded_total 1000\n"));
+        assert!(rendered_part.contains("flare_engram_prefetch_errors_total 1\n"));
+
+        // 5. Partial sharing (2 delivery groups across 4 ranks) -> deduplicated to 2 stores.
+        let group_a = make_shared(Some(0), 2);
+        let group_b = make_shared(Some(1), 2);
+        let mixed_manifests = vec![
+            empty_manifest(
+                0,
+                Some(Binding {
+                    shared: group_a.clone(),
+                    rank: 0,
+                    events: vec![1],
+                }),
+            ),
+            empty_manifest(
+                1,
+                Some(Binding {
+                    shared: group_a.clone(),
+                    rank: 1,
+                    events: vec![2],
+                }),
+            ),
+            empty_manifest(
+                2,
+                Some(Binding {
+                    shared: group_b.clone(),
+                    rank: 0,
+                    events: vec![3],
+                }),
+            ),
+            empty_manifest(
+                3,
+                Some(Binding {
+                    shared: group_b.clone(),
+                    rank: 1,
+                    events: vec![4],
+                }),
+            ),
+        ];
+        let peers_mixed = RankPeers::Threads(mixed_manifests[1..].to_vec());
+        let mixed_stats = collect_engram_stats(&mixed_manifests[0], Some(&peers_mixed));
+        assert_eq!(mixed_stats.len(), 2);
+        assert!(Arc::ptr_eq(&mixed_stats[0], &group_a.stats()));
+        assert!(Arc::ptr_eq(&mixed_stats[1], &group_b.stats()));
+
+        // 6. Multi-process peers -> only rank 0's local store is in-process.
+        let (peer_stream, _client) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            (crate::execution::RankStream::Tcp(server), client)
+        };
+        let peers_proc = RankPeers::Processes(vec![peer_stream]);
+        let proc_stats = collect_engram_stats(&part_manifests[0], Some(&peers_proc));
+        assert_eq!(proc_stats.len(), 1);
+        assert!(Arc::ptr_eq(&proc_stats[0], &partitioned[0].stats()));
     }
 }
 
