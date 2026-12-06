@@ -82,7 +82,10 @@ caches work across shard counts). Resource-dependent cooperative launch
 rejections retry on restart; fatal CUDA errors require fresh processes.
 
 `--compile-workers N` (overriding `[preparation] compile_workers`) budgets
-per-host CPU compiler processes shared across local ranks; automatic sizing
+per-host CPU compiler processes shared across local ranks (ranks without a
+local compiler lend missing forwards to other ranks on that host, or across
+hosts with a matching forward cache scope when no rank on their host can admit
+a compiler for that scope); automatic sizing
 lives in `ignition/preparation/host_memory.py` (32 GiB/forward worker, 2 GiB
 single-worker floor; Linux `<= 16 GiB` integrated SoCs use a 128 MiB OS floor,
 2 GiB/forward worker with 256 MiB floor, and 1 GiB/tuning worker with 128 MiB

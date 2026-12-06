@@ -856,3 +856,197 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
     with pytest.raises(ValueError, match="positive"):
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
+
+
+def test_cross_host_admission_lends_when_one_host_lacks_compiler_capacity():
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    # Three GB10-style integrated hosts, one rank per host: rank 0 meets the 12 GiB floor
+    # (8 GiB headroom + 4 GiB min worker), while ranks 1 and 2 fall just short.
+    capable_gb10 = CompilerResources(1, 13 << 30, 8, 34 << 30, 8 << 30)
+    tight_gb10 = CompilerResources(1, 11 << 30, 8, 34 << 30, 8 << 30)
+    assert allocate_workers(
+        [capable_gb10, tight_gb10, tight_gb10],
+        [13, 13, 12],
+        ["spark-0", "spark-1", "spark-2"],
+        scopes=["gb10", "gb10", "gb10"],
+        allow_cross_host=True,
+    ) == [1, 0, 0]
+
+    # Default allow_cross_host=False preserves strict per-host admission for callers that only
+    # balance within each host.
+    with pytest.raises(MemoryError, match="host 'spark-1'.*10 missing forwards.*no capacity"):
+        allocate_workers(
+            [capable_gb10, tight_gb10],
+            [4, 10],
+            ["spark-0", "spark-1"],
+        )
+
+    # A cached peer host with zero local missing forwards admits a worker to compile for a
+    # stranded host.
+    assert allocate_workers(
+        [capable_gb10, tight_gb10],
+        [0, 10],
+        ["cached-host", "stranded-host"],
+        scopes=["gb10", "gb10"],
+        allow_cross_host=True,
+    ) == [1, 0]
+
+    # A peer host with spare RAM expands beyond its own local job count to help a stranded host.
+    spacious = CompilerResources(8, 72 << 30, 8, 32 << 30, 8 << 30)
+    empty = CompilerResources(0, 0, 8, 32 << 30, 8 << 30)
+    assert allocate_workers([spacious, empty], [1, 10], ["a", "b"], allow_cross_host=True) == [2, 0]
+
+    # Do not over-admit workers across multiple cached peer hosts for a single stranded forward.
+    assert allocate_workers(
+        [spacious, empty, spacious], [0, 1, 0], ["a", "b", "c"], allow_cross_host=True,
+    ) == [1, 0, 0]
+
+    # Feasible multi-scope matching: host A supports scopes X and Y with 1 slot, host B supports
+    # only X with 1 slot, and stranded hosts need X and Y. Must reserve A->Y and B->X instead of
+    # greedily spending A's single slot on X.
+    one_slot = CompilerResources(1, 40 << 30, 1, 32 << 30, 8 << 30)
+    assert allocate_workers(
+        [one_slot, one_slot, one_slot, empty, empty],
+        [0, 0, 0, 1, 1],
+        ["host-a", "host-a", "host-b", "stranded-x", "stranded-y"],
+        scopes=["X", "Y", "X", "X", "Y"],
+        allow_cross_host=True,
+    ) == [0, 1, 1, 0, 0]
+
+    # Phase 1 local slot contention across scopes on one host (2 slots, X has 2 jobs cap 2, Y has
+    # 1 job cap 1): reserve one worker per demanded scope before expanding local concurrency.
+    two_slot_x = CompilerResources(2, 80 << 30, 2, 32 << 30, 8 << 30)
+    two_slot_y = CompilerResources(1, 80 << 30, 2, 32 << 30, 8 << 30)
+    assert allocate_workers(
+        [two_slot_x, two_slot_y],
+        [2, 1],
+        ["host-a", "host-a"],
+        scopes=["X", "Y"],
+        allow_cross_host=False,
+    ) == [1, 1]
+
+    # Phase 1 local slot contention resolved cross-host: host A has 1 slot with local demand in
+    # both X and Y, while host B has 1 slot for X with zero local demand. Global reservation must
+    # assign A->Y and B->X instead of letting Phase 1 lock A's only slot to X and fail Y.
+    assert allocate_workers(
+        [one_slot, one_slot, one_slot],
+        [1, 1, 0],
+        ["host-a", "host-a", "host-b"],
+        scopes=["X", "Y", "X"],
+        allow_cross_host=True,
+    ) == [0, 1, 1]
+
+    # Mixed-scope host: rank 0 (scope X) has a compiler, rank 1 (scope Y) shares host RAM but has
+    # zero device capacity and missing forwards. Scope Y is stranded per (host, scope) and must
+    # borrow from a scope-Y peer instead of being treated as locally covered by scope X.
+    zero_gpu_cap = CompilerResources(0, 13 << 30, 8, 34 << 30, 8 << 30)
+    assert allocate_workers(
+        [capable_gb10, zero_gpu_cap, capable_gb10],
+        [1, 2, 0],
+        ["mixed-host", "mixed-host", "peer-y"],
+        scopes=["X", "Y", "Y"],
+        allow_cross_host=True,
+    ) == [1, 0, 1]
+    with pytest.raises(MemoryError, match="host 'mixed-host'.*2 missing forwards.*no capacity"):
+        allocate_workers(
+            [capable_gb10, zero_gpu_cap],
+            [1, 2],
+            ["mixed-host", "mixed-host"],
+            scopes=["X", "Y"],
+            allow_cross_host=False,
+        )
+
+    # When every host lacks capacity, fail fast with the first stranded host's memory budget.
+    with pytest.raises(MemoryError, match="host 'spark-0'.*13 missing forwards.*no capacity"):
+        allocate_workers(
+            [tight_gb10, tight_gb10, tight_gb10],
+            [13, 13, 12],
+            ["spark-0", "spark-1", "spark-2"],
+            scopes=["gb10", "gb10", "gb10"],
+            allow_cross_host=True,
+        )
+
+    # Incompatible cache scopes (for example mixed GPU SKUs) must not lend across scopes.
+    with pytest.raises(MemoryError, match="host 'spark-1'.*10 missing forwards.*no capacity"):
+        allocate_workers(
+            [capable_gb10, tight_gb10],
+            [4, 10],
+            ["spark-0", "spark-1"],
+            scopes=["rtx5090", "gb10"],
+            allow_cross_host=True,
+        )
+
+    # Prefer the lowest-cost eligible rank within a scope so a pricier rank does not starve a
+    # sibling scope on the same host (64 GiB after headroom: 40 vs 32 GiB in X, 32 GiB in Y).
+    cost_40 = CompilerResources(1, 72 << 30, 2, 40 << 30, 8 << 30)
+    cost_32 = CompilerResources(1, 72 << 30, 2, 32 << 30, 8 << 30)
+    assert allocate_workers(
+        [cost_40, cost_32, cost_32],
+        [1, 1, 1],
+        ["host-a", "host-a", "host-a"],
+        scopes=["X", "X", "Y"],
+        allow_cross_host=False,
+    ) == [0, 1, 1]
+
+    # Once a host admits a single worker via the minimum-allowance fallback (below its full
+    # concurrency estimate), it must not admit a second concurrent worker for another scope.
+    big_fallback = CompilerResources(1, 48 << 30, 2, 64 << 30, 8 << 30, min_worker_bytes=2 << 30)
+    small_full = CompilerResources(1, 48 << 30, 2, 32 << 30, 8 << 30)
+    with pytest.raises(MemoryError, match="host 'host-a'.*1 missing forwards.*no capacity"):
+        allocate_workers(
+            [big_fallback, small_full],
+            [1, 1],
+            ["host-a", "host-a"],
+            scopes=["X", "Y"],
+            allow_cross_host=False,
+        )
+
+    with pytest.raises(ValueError, match="same length"):
+        allocate_workers([capable_gb10], [1, 2], ["a"])
+    with pytest.raises(ValueError, match="scopes"):
+        allocate_workers([capable_gb10], [1], ["a"], scopes=["s1", "s2"])
+
+
+def test_assign_compilations_balances_stranded_hosts_across_compatible_peers():
+    from ignition.preparation.aot import _assign_compilations
+
+    # Capable hosts keep their own forwards local; stranded host B's forwards spread across
+    # capable peers A (2 local, 1 worker) and C (6 local, 1 worker) to minimize total batches.
+    assigned = _assign_compilations(
+        counts=[2, 4, 6],
+        workers=[1, 0, 1],
+        hosts=["a", "b", "c"],
+        scopes=["s", "s", "s"],
+    )
+    assert assigned[1] == []
+    assert len(assigned[0]) == 6
+    assert len(assigned[2]) == 6
+    assert sorted(assigned[0] + assigned[2]) == (
+        [(0, 0), (0, 1)] + [(1, i) for i in range(4)] + [(2, i) for i in range(6)]
+    )
+
+    # Stranded ranks with multiple owners interleave highest-priority (index 0) forwards across
+    # capable borrowers instead of stacking every heaviest forward on one peer.
+    interleaved = _assign_compilations(
+        counts=[0, 2, 0, 2],
+        workers=[1, 0, 1, 0],
+        hosts=["a", "b", "c", "b"],
+        scopes=["s", "s", "s", "s"],
+    )
+    assert interleaved[0] == [(1, 0), (1, 1)]
+    assert interleaved[2] == [(3, 0), (3, 1)]
+
+    # Mixed-scope host: rank 1 (scope Y) must never be assigned to rank 0 (scope X) on the same host.
+    mixed = _assign_compilations(
+        counts=[1, 2, 0],
+        workers=[1, 0, 1],
+        hosts=["mixed-host", "mixed-host", "peer-y"],
+        scopes=["X", "Y", "Y"],
+    )
+    assert mixed[0] == [(0, 0)]
+    assert mixed[1] == []
+    assert mixed[2] == [(1, 0), (1, 1)]
+
+    with pytest.raises(MemoryError, match="no compatible rank"):
+        _assign_compilations([1, 2], [1, 0], ["a", "b"], scopes=["sku-a", "sku-b"])

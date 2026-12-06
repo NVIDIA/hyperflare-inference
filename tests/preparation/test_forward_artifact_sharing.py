@@ -925,3 +925,398 @@ def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path)
         assert not any(message.startswith("Compile model forwards complete in") for message in messages)
     assert not list(root.rglob("*.forward"))
     assert not list(root.rglob("*.tmp"))
+
+
+class _StagedForward:
+    def __init__(self, name, variant, rank, namespace_exclude=("excluded",)):
+        self.name = name
+        self.variant = variant
+        self.rank = rank
+        self.namespace_exclude = namespace_exclude
+
+    def compiled_stages(self):
+        from ignition.preparation.aot import CompiledStage
+
+        stage_fwd = _Forward(self.variant)
+        stage_fwd.rank = self.rank
+        return (
+            CompiledStage(
+                key=f"{self.name}-stage",
+                forward=stage_fwd,
+                example_args=None,
+                variant=self.variant,
+                namespace_exclude=self.namespace_exclude,
+                writes="out",
+            ),
+        )
+
+
+def _cross_host_lending_rank(rank, world, store, base_root, outcome, scenario):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool, forward_metadata
+    from ignition.preparation.forward_metadata import loads
+
+    messages = []
+    submitted_payloads = []
+    seen_stage_isolate = []
+    try:
+        real_compile_pool = compile_pool.CompilePool
+
+        class RemoteTestPool(_Pool):
+            compile_payload = staticmethod(real_compile_pool.compile_payload)
+
+            def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
+                target = self.compile_payload(
+                    forward, example_args=example_args, isolate_outputs=isolate_outputs,
+                )
+                return self.submit_payload(forward_metadata.dumps(target), path)
+
+            def submit_payload(self, payload, path):
+                submitted_payloads.append(Path(path).name)
+                loaded = loads(payload)
+                if isinstance(loaded, aot._StageCompilePayload):
+                    seen_stage_isolate.append(loaded.isolate_outputs)
+                    loaded = loaded.forward
+                    payload = forward_metadata.dumps(loaded)
+                if scenario == "remote_worker_failure" and rank == 0:
+                    if getattr(loaded, "compilation_variant", None) == "consume":
+                        future = Future()
+                        future.set_exception(RuntimeError("remote borrowed worker failed on rank 0"))
+                        return future
+                return super().submit_payload(payload, path)
+
+        compile_pool.CompilePool = RemoteTestPool
+        _replace_gpu_preparation()
+
+        if scenario == "three_hosts_one_capable":
+            hosts = ("spark-0", "spark-1", "spark-2")
+            capacity = 1 if rank == 0 else 0
+            available_gib = 13 if rank == 0 else 11
+            worker_gib = 34
+            scope_dir = "scope-gb10"
+            # Force multi-chunk P2P transfer across hosts to cover chunked send/recv framing.
+            aot._REMOTE_LOAN_CHUNK_BYTES = 16
+        elif scenario == "three_hosts_rank0_stranded":
+            # Exact Issue #242 Comment 1 direction: rank 0's host lacks compiler capacity while
+            # rank 1's host has a worker (owner rank < borrower rank).
+            hosts = ("spark-0", "spark-1", "spark-2")
+            capacity = 1 if rank == 1 else 0
+            available_gib = 13 if rank == 1 else 11
+            worker_gib = 34
+            scope_dir = "scope-gb10"
+            aot._REMOTE_LOAN_CHUNK_BYTES = 16
+        elif scenario == "cached_peer_helps_stranded":
+            hosts = ("host-a", "host-b")
+            capacity = 1 if rank == 0 else 0
+            available_gib = 13 if rank == 0 else 11
+            worker_gib = 34
+            scope_dir = "scope-gb10"
+        elif scenario == "incompatible_scopes_fails_fast":
+            hosts = ("host-a", "host-b")
+            capacity = 1 if rank == 0 else 0
+            available_gib = 13 if rank == 0 else 11
+            worker_gib = 34
+            scope_dir = f"scope-{rank}"
+        elif scenario in (
+            "remote_worker_failure",
+            "remote_serialization_failure",
+            "remote_borrower_disk_failure",
+            "remote_borrower_midstream_write_failure",
+            "remote_staged_forward",
+        ):
+            hosts = ("host-a", "host-b")
+            capacity = 1 if rank == 0 else 0
+            available_gib = 13 if rank == 0 else 11
+            worker_gib = 34
+            scope_dir = "scope-gb10"
+            if scenario == "remote_borrower_midstream_write_failure":
+                aot._REMOTE_LOAN_CHUNK_BYTES = 16
+        else:
+            raise ValueError(f"unknown scenario: {scenario}")
+
+        # Distinct absolute cache directories per host verify relative-path transfer.
+        host_forwards_root = base_root / f"cache-{hosts[rank]}" / "forwards"
+        cache_root = host_forwards_root / scope_dir
+        cache_root.mkdir(parents=True, exist_ok=True)
+
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            capacity, available_gib << 30, 8, worker_gib << 30, 8 << 30
+        )
+        if scenario == "remote_serialization_failure" and rank == 1:
+            real_dumps = forward_metadata.dumps
+
+            def failing_dumps(obj):
+                if getattr(obj, "compilation_variant", None) == "consume":
+                    raise TypeError("unserializable remote forward metadata on rank 1")
+                return real_dumps(obj)
+
+            forward_metadata.dumps = failing_dumps
+
+        if scenario == "remote_borrower_disk_failure" and rank == 0:
+            real_replace = aot.os.replace
+            replaced = 0
+
+            def failing_replace(src, dst):
+                nonlocal replaced
+                if str(dst).endswith(".forward"):
+                    replaced += 1
+                    if replaced == 2:
+                        raise OSError("simulated borrower disk full on second remote job")
+                return real_replace(src, dst)
+
+            aot.os.replace = failing_replace
+
+        if scenario == "remote_borrower_midstream_write_failure" and rank == 0:
+            real_ntf = aot.tempfile.NamedTemporaryFile
+            created = 0
+
+            class _FailingMidstreamFile:
+                def __init__(self, inner, fail_on_write):
+                    self._inner = inner
+                    self._fail_on_write = fail_on_write
+                    self._writes = 0
+                    self.name = inner.name
+
+                def write(self, data):
+                    if isinstance(data, memoryview):
+                        self._writes += 1
+                        if self._fail_on_write and self._writes == 2:
+                            raise OSError("simulated borrower midstream write ENOSPC")
+                    return self._inner.write(data)
+
+                def close(self):
+                    return self._inner.close()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    return self._inner.__exit__(*args)
+
+                def __getattr__(self, item):
+                    return getattr(self._inner, item)
+
+            def wrapped_ntf(*args, **kwargs):
+                nonlocal created
+                inner = real_ntf(*args, **kwargs)
+                if str(kwargs.get("dir", "")).endswith("lent"):
+                    created += 1
+                    return _FailingMidstreamFile(inner, fail_on_write=(created == 2))
+                return inner
+
+            aot.tempfile.NamedTemporaryFile = wrapped_ntf
+
+        aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
+            _Artifact(lambda owner: None, Path(path).read_bytes()), forward, True
+        )
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world)
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache._forwards_root = host_forwards_root
+        cache._namespace = {"model": "test", "excluded": "yes", "other": "no"}
+        cache._key_tail = (scope_dir,)
+        cache._sources_digest = "00" * 32
+        cache._excluded_roots = {}
+        cache.root = cache_root
+        cache.device = "cpu"
+        cache.headroom_bytes = 0
+        cache.options = aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+
+        variant = "sample" if rank == 0 else "consume"
+        if scenario == "remote_staged_forward":
+            # Two staged forwards with identical stage key/signature under DIFFERENT namespace_exclude
+            # subdirectories share the exact same .bin filename stem, verifying collision-free borrower
+            # job naming and excluded-namespace subdir placement.
+            functions = {
+                "a": _StagedForward("same", variant, rank, namespace_exclude=("excluded",)),
+                "b": _StagedForward("same", variant, rank, namespace_exclude=("other",)),
+            }
+            cache._load_stage = lambda stages, path, required=False, before_run=None: aot.BoundForward(
+                _Artifact(lambda owner: None, Path(path).read_bytes()), stages[0].forward, True
+            )
+            cache._restore_stage = lambda entries, path, deferred=False, before_run=None: (
+                (cache._load_stage([stage for _, stage in entries], path), path)
+                if Path(path).is_file() else (None, path)
+            )
+        else:
+            functions = {name: _Forward(variant) for name in "abcd"}
+            for forward in functions.values():
+                forward.rank = rank
+
+        if scenario == "cached_peer_helps_stranded" and rank == 0:
+            for name, forward in functions.items():
+                cached_path = cache._path(forward, name=f"{name}.{variant}", signature=name)
+                cached_path.parent.mkdir(parents=True, exist_ok=True)
+                cached_path.write_text(f"{variant} cached on rank 0")
+
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD,
+            ranks=tuple(range(world)),
+            hosts=hosts,
+            spans_hosts=True,
+            local_ranks=1,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        selected = cache._prepare_ranks(
+            functions,
+            {name: name for name in functions},
+            coordinator,
+            progress=messages.append,
+            materialize=lambda: None,
+            warmup=nullcontext,
+            before_run=None,
+        )
+        artifacts = sorted(
+            (path.relative_to(host_forwards_root).as_posix(), path.read_text())
+            for path in host_forwards_root.rglob("*.bin")
+        )
+        cache_hits = {name: bound.cache_hit for name, bound in selected.items()}
+        outcome.put((rank, ("ok", sorted(selected), artifacts, cache_hits, messages, submitted_payloads, seen_stage_isolate)))
+    except Exception:  # noqa: BLE001 - Report child failures to parent.
+        import traceback
+
+        outcome.put((rank, ("error", traceback.format_exc(), messages, submitted_payloads)))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "three_hosts_one_capable",
+        "three_hosts_rank0_stranded",
+        "cached_peer_helps_stranded",
+        "incompatible_scopes_fails_fast",
+        "remote_worker_failure",
+        "remote_serialization_failure",
+        "remote_borrower_disk_failure",
+        "remote_borrower_midstream_write_failure",
+        "remote_staged_forward",
+    ],
+)
+def test_cross_host_lending_when_peer_host_lacks_compiler_capacity(tmp_path, scenario):
+    context = multiprocessing.get_context("fork")
+    world = 3 if scenario in ("three_hosts_one_capable", "three_hosts_rank0_stranded") else 2
+    base_root = tmp_path / "hosts"
+    base_root.mkdir()
+    outcome = context.Queue()
+    processes = [
+        context.Process(
+            target=_cross_host_lending_rank,
+            args=(rank, world, tmp_path / "store", base_root, outcome, scenario),
+        )
+        for rank in range(world)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=120) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        if scenario in ("three_hosts_one_capable", "three_hosts_rank0_stranded"):
+            compiler_rank = 0 if scenario == "three_hosts_one_capable" else 1
+            for rank in range(world):
+                assert results[rank][0] == "ok", results[rank]
+                _, selected, artifacts, cache_hits, messages, submitted, _ = results[rank]
+                assert selected == list("abcd")
+                assert len(artifacts) == 8
+                assert [text for _, text in artifacts].count(f"sample compiled by rank {compiler_rank}") == 4
+                assert [text for _, text in artifacts].count(f"consume compiled by rank {compiler_rank}") == 4
+                assert all(hit is False for hit in cache_hits.values())
+                assert any("cross-host lent" in msg for msg in messages)
+                assert any(msg.startswith("Compile model forwards complete in") for msg in messages)
+                if rank == compiler_rank:
+                    assert len(submitted) == 8
+                else:
+                    assert submitted == []
+            assert results[0][2] == results[1][2] == results[2][2]
+        elif scenario == "cached_peer_helps_stranded":
+            for rank in range(world):
+                assert results[rank][0] == "ok", results[rank]
+                _, selected, artifacts, cache_hits, messages, submitted, _ = results[rank]
+                assert selected == list("abcd")
+                assert [text for _, text in artifacts].count("sample cached on rank 0") == 4
+                assert [text for _, text in artifacts].count("consume compiled by rank 0") == 4
+                if rank == 0:
+                    assert all(hit is True for hit in cache_hits.values())
+                    assert len(submitted) == 4
+                else:
+                    assert all(hit is False for hit in cache_hits.values())
+                    assert submitted == []
+            assert results[0][2] == results[1][2]
+        elif scenario == "remote_staged_forward":
+            for rank in range(world):
+                assert results[rank][0] == "ok", results[rank]
+                _, selected, artifacts, cache_hits, messages, submitted, seen_isolate = results[rank]
+                assert selected == ["a", "b"]
+                assert len(artifacts) == 4
+                assert [text for _, text in artifacts].count("sample compiled by rank 0") == 2
+                assert [text for _, text in artifacts].count("consume compiled by rank 0") == 2
+                # Every staged artifact must live in its excluded-namespace directory (distinct from scope-gb10),
+                # and the two excluded namespaces must be distinct directories sharing identical filenames.
+                subdirs = {Path(rel).parent.as_posix() for rel, _ in artifacts}
+                assert len(subdirs) == 2
+                assert "scope-gb10" not in subdirs
+                assert len({Path(rel).name for rel, _ in artifacts}) == 2
+                assert all(hit is False for hit in cache_hits.values())
+                if rank == 0:
+                    assert len(submitted) == 4
+                    assert seen_isolate == [True, True, True, True]
+                else:
+                    assert submitted == []
+            assert results[0][2] == results[1][2]
+        elif scenario == "incompatible_scopes_fails_fast":
+            for rank in range(world):
+                status, failure, messages, submitted = results[rank]
+                assert status == "error", results[rank]
+                assert "no capacity for a forward compiler" in failure
+                assert submitted == []
+                assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+                assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
+            assert not list(base_root.rglob("*.bin"))
+        elif scenario == "remote_worker_failure":
+            for rank in range(world):
+                status, failure, messages, _ = results[rank]
+                assert status == "error", results[rank]
+                assert "remote borrowed worker failed on rank 0" in failure
+                assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+                assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
+        elif scenario == "remote_serialization_failure":
+            for rank in range(world):
+                status, failure, messages, submitted = results[rank]
+                assert status == "error", results[rank]
+                assert "unserializable remote forward metadata on rank 1" in failure
+                assert submitted == []
+                assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+                assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
+        elif scenario in ("remote_borrower_disk_failure", "remote_borrower_midstream_write_failure"):
+            expected_err = (
+                "simulated borrower disk full on second remote job"
+                if scenario == "remote_borrower_disk_failure"
+                else "simulated borrower midstream write ENOSPC"
+            )
+            for rank in range(world):
+                status, failure, messages, submitted = results[rank]
+                assert status == "error", results[rank]
+                assert expected_err in failure
+                assert submitted == []
+                assert any(msg.startswith("Compile model forwards failed in") for msg in messages)
+                assert not any(msg.startswith("Compile model forwards complete in") for msg in messages)
+        assert not list(base_root.rglob("*.forward"))
+        assert not list(base_root.rglob("*.tmp"))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)

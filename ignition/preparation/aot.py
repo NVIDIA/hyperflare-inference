@@ -1461,6 +1461,68 @@ def _balance_compilations(counts, workers):
         assigned[idlest].append(assigned[busiest].pop())
 
 
+_REMOTE_LOAN_CHUNK_BYTES = 4 << 20
+
+
+class _RemoteBorrowed:
+    """Marker for a cross-host borrowed compilation whose artifact lives on the borrower's disk."""
+
+    __slots__ = ("item_key", "variant", "rel_path")
+
+    def __init__(self, item_key, variant, rel_path):
+        self.item_key = item_key
+        self.variant = variant
+        self.rel_path = rel_path
+
+
+def _assign_compilations(counts, workers, hosts, scopes=None):
+    """Assign each rank's missing forwards per `(host, scope)`, lending stranded groups cross-host.
+
+    Each `(host, scope)` group that admits at least one compiler balances its missing forwards
+    locally via `_balance_compilations`. When a `(host, scope)` group has missing forwards and
+    zero admitted local workers, each stranded forward is interleaved across compatible peer
+    compilers (matching cache scope) minimizing projected compilation batches.
+    """
+    rank_scopes = [None] * len(counts) if scopes is None else list(scopes)
+    assigned = [[] for _ in counts]
+    stranded_owners = []
+    for host, scope in dict.fromkeys(zip(hosts, rank_scopes)):
+        members = [
+            index for index, (name, rank_scope) in enumerate(zip(hosts, rank_scopes))
+            if name == host and rank_scope == scope
+        ]
+        if not any(counts[index] for index in members):
+            continue
+        if any(workers[index] for index in members):
+            local = _balance_compilations([counts[index] for index in members],
+                                          [workers[index] for index in members])
+            for borrower, forwards in zip(members, local):
+                assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+        else:
+            stranded_owners.extend(index for index in members if counts[index])
+    if stranded_owners:
+        def finish(rank, extra=0):
+            return -(-(len(assigned[rank]) + extra) // workers[rank])
+
+        able_by_scope = {}
+        for owner in stranded_owners:
+            scope = rank_scopes[owner]
+            if scope not in able_by_scope:
+                able = [rank for rank, count in enumerate(workers) if count and rank_scopes[rank] == scope]
+                if not able:
+                    raise MemoryError("no compatible rank has room for a forward compiler")
+                able_by_scope[scope] = able
+        max_count = max(counts[owner] for owner in stranded_owners)
+        for index in range(max_count):
+            for owner in stranded_owners:
+                if index >= counts[owner]:
+                    continue
+                able = able_by_scope[rank_scopes[owner]]
+                idlest = min(able, key=lambda rank: (finish(rank, 1), rank))
+                assigned[idlest].append((owner, index))
+    return assigned
+
+
 def _resolve_shared_path(root, name):
     candidate = Path(name)
     if root is None:
@@ -2009,6 +2071,7 @@ class ForwardCache:
         import torch.distributed as dist
         from ignition.progress import phase
         from .compile_pool import CompilePool, allocate_workers, compiler_resources
+        from .forward_metadata import dumps
         from .inductor_tuning import InductorSelections
 
         group, ranks = coordinator.group, coordinator.ranks
@@ -2122,36 +2185,43 @@ class ForwardCache:
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
-            dist.all_gather_object(demand, (len(missing), resources, error), group=group)
+            dist.all_gather_object(demand, (len(missing), resources, error, self.root.name), group=group)
+            remote_targets, remote_manifest, borrowed_remote = [], [], []
             try:
-                failures = [(rank, failure) for rank, (_, _, failure) in zip(ranks, demand) if failure is not None]
-                if failures:
-                    raise RuntimeError(f"forward compiler resource collection failed: {failures}")
-                counts = [count for count, _, _ in demand]
-                workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
-                assigned = [[] for _ in ranks]
-                for host in dict.fromkeys(coordinator.hosts):
-                    members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                    if not any(counts[index] for index in members):
-                        continue
-                    local = _balance_compilations([counts[index] for index in members],
-                                                  [workers[index] for index in members])
-                    for borrower, forwards in zip(members, local):
-                        assigned[borrower] = [(members[owner], index) for owner, index in forwards]
-                if workers[share]:
-                    compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share]))
-                loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
-                         for owner, index in forwards if owner == share and borrower != share]
-                lent = {(work[index].item_key, work[index].variant) for _, index in loans}
-                from .forward_metadata import dumps
+                try:
+                    failures = [(rank, failure) for rank, (_, _, failure, _) in zip(ranks, demand) if failure is not None]
+                    if failures:
+                        raise RuntimeError(f"forward compiler resource collection failed: {failures}")
+                    counts = [count for count, _, _, _ in demand]
+                    scopes = [scope for _, _, _, scope in demand]
+                    workers = allocate_workers(
+                        [res for _, res, _, _ in demand],
+                        counts,
+                        coordinator.hosts,
+                        scopes=scopes,
+                        allow_cross_host=bool(getattr(coordinator, "spans_hosts", False)),
+                    )
+                    assigned = _assign_compilations(counts, workers, coordinator.hosts, scopes=scopes)
+                    remote_count = sum(
+                        1 for borrower, forwards in enumerate(assigned)
+                        for owner, _index in forwards
+                        if coordinator.hosts[borrower] != coordinator.hosts[owner]
+                    )
+                    if remote_count:
+                        stage.update(
+                            f"{sum(workers)} compiler workers; per rank {workers}; "
+                            f"{remote_count} cross-host lent"
+                        )
+                    else:
+                        stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                    if workers[share]:
+                        compiler = compiler_scope.enter_context(CompilePool(
+                            self.device, options=self.options, workers=workers[share]))
+                    loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
+                             for owner, index in forwards if owner == share and borrower != share]
+                    lent = {(work[index].item_key, work[index].variant) for _, index in loans}
 
-                if loans:
-                    jobs = self.root / 'lent'
-                    jobs.mkdir(parents=True, exist_ok=True)
-                    for borrower, index in loans:
-                        unit = work[index]
+                    def _loan_target(unit):
                         if unit.kind == "stage":
                             rep_stage = unit.payload[0][1]
                             path = self._stage_path(rep_stage)
@@ -2164,31 +2234,184 @@ class ForwardCache:
                             name, forward = unit.target_key, unit.payload
                             path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
                             target = forward
-                        job = jobs / f"{path.stem}.forward"
-                        _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
-                        sent.append((borrower, str(job)))
-                        # The borrower compiles it before every rank gathers the outcome below.
-                        paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
-            except Exception as failure:
-                error = error or f"{type(failure).__name__}: {failure}"
-            mailed = [None] * len(ranks)
-            dist.all_gather_object(mailed, sent, group=group)
-            borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
-            heartbeat = _CompilationHeartbeat(group, len(ranks))
-            try:
+                        return path, target
+
+                    local_loans = [(borrower, index) for borrower, index in loans
+                                   if coordinator.hosts[borrower] == coordinator.hosts[share]]
+                    remote_loans = [(borrower, index) for borrower, index in loans
+                                    if coordinator.hosts[borrower] != coordinator.hosts[share]]
+                    if local_loans:
+                        jobs = self.root / 'lent'
+                        jobs.mkdir(parents=True, exist_ok=True)
+                        for borrower, index in local_loans:
+                            unit = work[index]
+                            path, target = _loan_target(unit)
+                            job = jobs / f"local-{share}-{len(sent)}-{path.stem}.forward"
+                            _atomic_write_file(
+                                job,
+                                lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file),
+                            )
+                            sent.append((borrower, str(job)))
+                            # The borrower compiles it into our shared host cache before every rank gathers the outcome below.
+                            paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                    for borrower, index in remote_loans:
+                        unit = work[index]
+                        path, target = _loan_target(unit)
+                        rel_path = path.relative_to(share_root).as_posix()
+                        remote_targets.append((borrower, unit.item_key, unit.variant, rel_path, target))
+                        remote_manifest.append((borrower, unit.item_key, unit.variant, rel_path))
+                except Exception as failure:
+                    error = error or f"{type(failure).__name__}: {failure}"
+                mailed = [None] * len(ranks)
+                dist.all_gather_object(mailed, (sent, remote_manifest, error is not None), group=group)
+                borrowed = [job for local_sent, _, _ in mailed for borrower, job in local_sent if borrower == share]
+                remote_transfer_failed = False
+                has_remote = any(owner_remotes for _, owner_remotes, _ in mailed)
+                if has_remote and not any(failed for _, _, failed in mailed):
+                    remote_jobs_dir = self.root / 'lent'
+                    remote_iter = iter(remote_targets)
+                    for owner_idx, (_, owner_remotes, _) in enumerate(mailed):
+                        for borrower, item_key, variant, rel_path in owner_remotes:
+                            if owner_idx == share:
+                                _, _, _, _, target = next(remote_iter)
+                                payload_bytes = None
+                                payload_view = None
+                                send_buf = None
+                                send_view = None
+                                send_tensor = None
+                                if error is None:
+                                    try:
+                                        payload_bytes = dumps(target)
+                                        if payload_bytes:
+                                            payload_view = memoryview(payload_bytes)
+                                            send_buf = bytearray(min(len(payload_bytes), _REMOTE_LOAN_CHUNK_BYTES))
+                                            send_view = memoryview(send_buf)
+                                            send_tensor = torch.frombuffer(send_buf, dtype=torch.uint8)
+                                    except Exception as failure:
+                                        error = error or f"{type(failure).__name__}: {failure}"
+                                        payload_bytes = None
+                                        payload_view = None
+                                        send_buf = None
+                                        send_view = None
+                                        send_tensor = None
+                                length = -1 if payload_bytes is None else len(payload_bytes)
+                                dist.send(torch.tensor([length], dtype=torch.int64),
+                                          dst=ranks[borrower], group=group)
+                                if length >= 0:
+                                    ack = torch.zeros(1, dtype=torch.int64)
+                                    dist.recv(ack, src=ranks[borrower], group=group)
+                                    if int(ack.item()) == 1 and length > 0:
+                                        for offset in range(0, length, _REMOTE_LOAN_CHUNK_BYTES):
+                                            size = min(_REMOTE_LOAN_CHUNK_BYTES, length - offset)
+                                            send_view[:size] = payload_view[offset:offset + size]
+                                            dist.send(send_tensor[:size], dst=ranks[borrower], group=group)
+                                if payload_view is not None:
+                                    payload_view.release()
+                                if send_view is not None:
+                                    send_view.release()
+                                payload_bytes = None
+                                payload_view = None
+                                send_buf = None
+                                send_view = None
+                                send_tensor = None
+                            elif borrower == share:
+                                header = torch.zeros(1, dtype=torch.int64)
+                                dist.recv(header, src=ranks[owner_idx], group=group)
+                                length = int(header.item())
+                                if length >= 0:
+                                    if error is not None:
+                                        dist.send(torch.zeros(1, dtype=torch.int64),
+                                                  dst=ranks[owner_idx], group=group)
+                                        continue
+                                    tmp_path = None
+                                    tmp_file = None
+                                    chunk_buf = None
+                                    chunk_view = None
+                                    try:
+                                        target_path = _resolve_shared_path(share_root, rel_path)
+                                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                                        remote_jobs_dir.mkdir(parents=True, exist_ok=True)
+                                        job = (
+                                            remote_jobs_dir
+                                            / f"remote-{owner_idx}-{share}-{len(borrowed_remote)}-{target_path.stem}.forward"
+                                        )
+                                        if length > 0:
+                                            chunk_buf = torch.empty(min(length, _REMOTE_LOAN_CHUNK_BYTES), dtype=torch.uint8)
+                                            chunk_view = memoryview(chunk_buf.numpy())
+                                        tmp_file = tempfile.NamedTemporaryFile(
+                                            dir=remote_jobs_dir, suffix='.tmp', delete=False,
+                                        )
+                                        tmp_path = Path(tmp_file.name)
+                                        pickle.dump((str(target_path), item_key, variant, rel_path, length), tmp_file)
+                                    except Exception as failure:
+                                        if tmp_file is not None:
+                                            try:
+                                                tmp_file.close()
+                                            except Exception:
+                                                pass
+                                        if tmp_path is not None:
+                                            try:
+                                                tmp_path.unlink(missing_ok=True)
+                                            except Exception:
+                                                pass
+                                        error = error or f"{type(failure).__name__}: {failure}"
+                                        dist.send(torch.zeros(1, dtype=torch.int64),
+                                                  dst=ranks[owner_idx], group=group)
+                                        continue
+                                    dist.send(torch.tensor([1], dtype=torch.int64),
+                                              dst=ranks[owner_idx], group=group)
+                                    write_ok = True
+                                    try:
+                                        with tmp_file:
+                                            for offset in range(0, length, _REMOTE_LOAN_CHUNK_BYTES):
+                                                size = min(_REMOTE_LOAN_CHUNK_BYTES, length - offset)
+                                                dist.recv(chunk_buf[:size], src=ranks[owner_idx], group=group)
+                                                if write_ok:
+                                                    try:
+                                                        tmp_file.write(chunk_view[:size])
+                                                    except Exception as failure:
+                                                        write_ok = False
+                                                        error = error or f"{type(failure).__name__}: {failure}"
+                                        if write_ok:
+                                            os.replace(tmp_path, job)
+                                            borrowed_remote.append(str(job))
+                                    except Exception as failure:
+                                        write_ok = False
+                                        error = error or f"{type(failure).__name__}: {failure}"
+                                    finally:
+                                        if not write_ok:
+                                            try:
+                                                tmp_path.unlink(missing_ok=True)
+                                            except Exception:
+                                                pass
+                    transfer_errors = [None] * len(ranks)
+                    dist.all_gather_object(transfer_errors, error, group=group)
+                    remote_transfer_failed = any(err is not None for err in transfer_errors)
+                heartbeat = _CompilationHeartbeat(group, len(ranks))
                 try:
                     if error is not None:
                         raise RuntimeError(error)
+                    if remote_transfer_failed:
+                        raise _PeerCompilationFailed
                     pending = []
 
                     def finish():
                         unit, bound, path = heartbeat.next_completed(pending)
                         if bound.pending is not None:
                             bound.pending.result()
-                        elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
+                        elif isinstance(unit, _CompileUnit) and unit.kind == "forward" and materialize is None and not stream:
                             # Restored and bound to this rank's own forward already.
                             selected[unit.item_key] = bound
-                        if unit is not None:
+                        if isinstance(unit, _RemoteBorrowed):
+                            # _variant_compilers assigns each (item_key, variant) to a single owner
+                            # across the group, so borrower paths keys cannot collide with any peer.
+                            # Recording the remotely compiled artifact in this borrower's outcome lets
+                            # _share_artifacts broadcast it from this host's disk to the owner host.
+                            key = (unit.item_key, unit.variant)
+                            if key in paths:
+                                raise RuntimeError(f"duplicate compiled forward key {key!r} on borrower rank")
+                            paths[key] = unit.rel_path, True
+                        elif unit is not None:
                             # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
                             paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
                             stage.update(advance=1)
@@ -2237,6 +2460,22 @@ class ForwardCache:
                         pending.append((None, BoundForward(None, None, False, future), path))
                         if len(pending) >= compiler.workers:
                             finish()
+                    for job in borrowed_remote:
+                        heartbeat.poll()
+                        with open(job, 'rb') as file:
+                            path, item_key, variant, rel_path, payload_len = pickle.load(file)
+                            payload = file.read(payload_len)
+                        os.unlink(job)
+                        if len(payload) != payload_len:
+                            raise OSError(
+                                f"truncated remote forward job {job!r}: expected {payload_len} bytes, got {len(payload)}"
+                            )
+                        future = compiler.submit_payload(payload, Path(path))
+                        payload = None
+                        pending.append((_RemoteBorrowed(item_key, variant, rel_path),
+                                        BoundForward(None, None, False, future), path))
+                        if len(pending) >= compiler.workers:
+                            finish()
                     while pending:
                         finish()
                     outcome = paths, None
@@ -2266,6 +2505,8 @@ class ForwardCache:
                 dist.all_gather_object(outcomes, outcome, group=group)
             finally:
                 for _, job in sent:
+                    Path(job).unlink(missing_ok=True)
+                for job in borrowed_remote:
                     Path(job).unlink(missing_ok=True)
             # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
             # outcomes, so every rank raises here and none skips a collective.

@@ -91,36 +91,226 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
 
 
-def allocate_workers(resources, counts, hosts):
-    """Admit forward compiler workers once per host, including zero-worker owners."""
+def _admit_host_workers(members, resources, workers, remaining, slots, *, host_has_worker=False):
+    """Admit up to `slots` additional workers across `members`, returning `(remaining, added)`."""
+    added = 0
+    for _ in range(slots):
+        able = [rank for rank in members if workers[rank] < resources[rank].capacity
+                and resources[rank].worker_bytes <= remaining]
+        if not able:
+            break
+        rank = min(able, key=lambda rank: (workers[rank], resources[rank].worker_bytes, rank))
+        workers[rank] += 1
+        remaining -= resources[rank].worker_bytes
+        added += 1
+    if not host_has_worker and not any(workers[rank] for rank in members):
+        # Small forwards can fit below the concurrency estimate. Preserve one worker per host
+        # under the minimum allowance without multiplying that allowance by the rank count.
+        able = [rank for rank in members if resources[rank].capacity
+                and resources[rank].min_worker_bytes <= remaining]
+        if able:
+            rank = min(able, key=lambda rank: (resources[rank].min_worker_bytes, rank))
+            workers[rank] = 1
+            # A minimum-allowance placement already operates below the concurrency estimate, so
+            # it consumes the host's remaining admission capacity against concurrent workers.
+            remaining = 0
+            added += 1
+    return remaining, added
+
+
+def _can_admit_one_worker(eligible, resources, workers, remaining, free_slots, *, host_has_worker):
+    """Return whether one additional worker can be admitted on `eligible` under host budgets."""
+    if free_slots <= 0 or not eligible:
+        return False
+    if any(workers[rank] < resources[rank].capacity and resources[rank].worker_bytes <= remaining
+           for rank in eligible):
+        return True
+    if not host_has_worker:
+        return any(resources[rank].capacity and resources[rank].min_worker_bytes <= remaining
+                   for rank in eligible)
+    return False
+
+
+def allocate_workers(resources, counts, hosts, *, scopes=None, allow_cross_host=False):
+    """Admit forward compiler workers per `(host, scope)`, optionally lending across compatible hosts."""
+    if len(counts) != len(resources) or len(hosts) != len(resources):
+        raise ValueError("resources, counts, and hosts must have the same length")
+    if scopes is not None and len(scopes) != len(resources):
+        raise ValueError("scopes must have the same length as resources")
+    rank_scopes = [None] * len(resources) if scopes is None else list(scopes)
     workers = [0] * len(resources)
+    host_states = []
+    local_demand = []
+    stranded = []
+
     for host in dict.fromkeys(hosts):
         members = [rank for rank, name in enumerate(hosts) if name == host]
-        jobs = sum(counts[rank] for rank in members)
-        if not jobs:
-            continue
         available = min(resources[rank].available for rank in members)
         headroom = max(resources[rank].headroom for rank in members)
-        limit = min(jobs, min(resources[rank].limit for rank in members))
+        host_limit = min(resources[rank].limit for rank in members)
         remaining = available - headroom
-        for _ in range(limit):
-            able = [rank for rank in members if workers[rank] < resources[rank].capacity
-                    and resources[rank].worker_bytes <= remaining]
-            if not able:
+        host_idx = len(host_states)
+        host_states.append([host, members, host_limit, remaining, available, headroom])
+        # Phase 1a: reserve one worker per demanded `(host, scope)` before expanding concurrency,
+        # so an earlier scope on a multi-scope host cannot starve a sibling scope of its only slot.
+        scope_groups = []
+        for scope in dict.fromkeys(rank_scopes[rank] for rank in members):
+            scope_members = [rank for rank in members if rank_scopes[rank] == scope]
+            scope_jobs = sum(counts[rank] for rank in scope_members)
+            if not scope_jobs:
+                continue
+            scope_groups.append((scope, scope_members, scope_jobs))
+            used_slots = sum(workers[rank] for rank in members)
+            if host_limit - used_slots > 0:
+                remaining, _ = _admit_host_workers(
+                    scope_members, resources, workers, remaining, 1,
+                    host_has_worker=used_slots > 0,
+                )
+            if not any(workers[rank] for rank in scope_members):
+                stranded.append((host, scope, scope_jobs, available, headroom))
+        # Phase 1b: expand remaining local demand within this host's remaining slots and RAM.
+        for scope, scope_members, scope_jobs in scope_groups:
+            local_demand.append((host_idx, scope, scope_members, scope_jobs))
+            admitted = sum(workers[rank] for rank in scope_members)
+            if not admitted or admitted >= scope_jobs:
+                continue
+            used_slots = sum(workers[rank] for rank in members)
+            free_slots = host_limit - used_slots
+            if free_slots > 0:
+                remaining, _ = _admit_host_workers(
+                    scope_members, resources, workers, remaining, min(scope_jobs - admitted, free_slots),
+                    host_has_worker=True,
+                )
+        host_states[host_idx][3] = remaining
+
+    if not stranded:
+        return workers
+    if not allow_cross_host:
+        host, _scope, jobs, available, headroom = stranded[0]
+        raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
+                          f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
+
+    def _reserve_scopes(pending_scopes, state_list, worker_list, reserved_out):
+        def _candidates_for(scope):
+            result = []
+            for idx, (_host, members, host_limit, remaining, _avail, _head) in enumerate(state_list):
+                eligible = [rank for rank in members if rank_scopes[rank] == scope]
+                used_slots = sum(worker_list[rank] for rank in members)
+                if _can_admit_one_worker(
+                    eligible, resources, worker_list, remaining, host_limit - used_slots,
+                    host_has_worker=used_slots > 0,
+                ):
+                    result.append(idx)
+            return result
+
+        def _search(remaining_scopes):
+            if not remaining_scopes:
+                return True
+            options = {scope: _candidates_for(scope) for scope in remaining_scopes}
+            scope = min(remaining_scopes, key=lambda s: (len(options[s]), remaining_scopes.index(s)))
+            candidates = options[scope]
+            if not candidates:
+                return False
+            rest = [s for s in remaining_scopes if s != scope]
+            ordered = sorted(
+                candidates,
+                key=lambda idx: (
+                    sum(1 for other in rest if idx in options[other]),
+                    0 if any(counts[r] for r in state_list[idx][1] if rank_scopes[r] == scope) else 1,
+                    idx,
+                ),
+            )
+            for idx in ordered:
+                _host, members, _host_limit, prev_remaining, _avail, _head = state_list[idx]
+                eligible = [rank for rank in members if rank_scopes[rank] == scope]
+                used_slots = sum(worker_list[rank] for rank in members)
+                prev_workers = list(worker_list)
+                new_remaining, added = _admit_host_workers(
+                    eligible, resources, worker_list, prev_remaining, 1,
+                    host_has_worker=used_slots > 0,
+                )
+                if added:
+                    state_list[idx][3] = new_remaining
+                    reserved_out[scope] = reserved_out.get(scope, 0) + added
+                    if _search(rest):
+                        return True
+                    reserved_out[scope] -= added
+                    state_list[idx][3] = prev_remaining
+                    worker_list[:] = prev_workers
+            return False
+
+        return _search(list(pending_scopes))
+
+    # Phase 2a: reserve at least one compiler worker for every uncovered stranded scope via MRV
+    # backtracking. If Phase 1 local placement blocked a feasible multi-scope placement (for
+    # example host A spent its only slot on scope X when host B could cover X and only A can
+    # cover Y), retry global scope reservation from a fresh state across all demanded scopes.
+    stranded_jobs_by_scope = {}
+    for _host, scope, jobs, _available, _headroom in stranded:
+        stranded_jobs_by_scope[scope] = stranded_jobs_by_scope.get(scope, 0) + jobs
+    uncovered_scopes = [
+        scope for scope in stranded_jobs_by_scope
+        if not any(workers[rank] for rank, rank_scope in enumerate(rank_scopes) if rank_scope == scope)
+    ]
+    reserved_by_scope = {}
+    if uncovered_scopes and not _reserve_scopes(uncovered_scopes, host_states, workers, reserved_by_scope):
+        all_demanded_scopes = list(dict.fromkeys(
+            rank_scopes[rank] for rank, count in enumerate(counts) if count
+        ))
+        fresh_workers = [0] * len(resources)
+        fresh_states = [
+            [host, members, host_limit, avail - head, avail, head]
+            for host, members, host_limit, _rem, avail, head in host_states
+        ]
+        fresh_reserved = {}
+        if not _reserve_scopes(all_demanded_scopes, fresh_states, fresh_workers, fresh_reserved):
+            for host, scope, jobs, available, headroom in stranded:
+                if not any(workers[rank] for rank, rank_scope in enumerate(rank_scopes) if rank_scope == scope):
+                    raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
+                                      f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
+        workers = fresh_workers
+        host_states = fresh_states
+        reserved_by_scope = fresh_reserved
+        # Expand remaining local demand on hosts that received workers in global reservation.
+        for host_idx, _scope, scope_members, scope_jobs in local_demand:
+            admitted = sum(workers[rank] for rank in scope_members)
+            if not admitted or admitted >= scope_jobs:
+                continue
+            members = host_states[host_idx][1]
+            host_limit = host_states[host_idx][2]
+            free_slots = host_limit - sum(workers[rank] for rank in members)
+            if free_slots > 0:
+                host_states[host_idx][3], _ = _admit_host_workers(
+                    scope_members, resources, workers, host_states[host_idx][3],
+                    min(scope_jobs - admitted, free_slots),
+                    host_has_worker=True,
+                )
+        # Recompute stranded demand after global reservation.
+        stranded_jobs_by_scope = {}
+        for host_idx, scope, scope_members, scope_jobs in local_demand:
+            if not any(workers[rank] for rank in scope_members):
+                stranded_jobs_by_scope[scope] = stranded_jobs_by_scope.get(scope, 0) + scope_jobs
+
+    # Phase 2b: expand additional workers across capable peer hosts up to remaining stranded demand.
+    for scope, extra_jobs in stranded_jobs_by_scope.items():
+        remaining_extra = max(0, extra_jobs - reserved_by_scope.get(scope, 0))
+        for state in host_states:
+            if remaining_extra <= 0:
                 break
-            rank = min(able, key=lambda rank: (workers[rank], rank))
-            workers[rank] += 1
-            remaining -= resources[rank].worker_bytes
-        if not any(workers[rank] for rank in members):
-            # Small forwards can fit below the concurrency estimate. Preserve one worker per host
-            # under the minimum allowance without multiplying that allowance by the rank count.
-            able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].min_worker_bytes <= remaining]
-            if able:
-                workers[able[0]] = 1
-            else:
-                raise MemoryError(f"host {host!r} has {jobs} missing forwards but no capacity for a forward compiler "
-                                  f"({available >> 20} MiB available host memory, {headroom >> 20} MiB headroom)")
+            _host, members, host_limit, remaining, _avail, _head = state
+            eligible = [rank for rank in members if rank_scopes[rank] == scope]
+            if not eligible:
+                continue
+            used_slots = sum(workers[rank] for rank in members)
+            free_slots = host_limit - used_slots
+            if free_slots <= 0:
+                continue
+            remaining, added = _admit_host_workers(
+                eligible, resources, workers, remaining, min(remaining_extra, free_slots),
+                host_has_worker=used_slots > 0,
+            )
+            state[3] = remaining
+            remaining_extra -= added
     return workers
 
 
