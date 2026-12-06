@@ -836,16 +836,6 @@ impl NativeModel {
                         .checked_add(plane.resident_bytes()? as u64)
                         .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
                 })?;
-            // Decide the shmem THP policy once for all groups so concurrent loaders
-            // cannot each spend the same free-PMD supply.
-            #[cfg(target_os = "linux")]
-            let embedding_thp = if resident_bytes == 0 {
-                ThpAdvice::Default
-            } else {
-                crate::os::shmem_thp_advice(resident_bytes as usize)
-            };
-            #[cfg(not(target_os = "linux"))]
-            let embedding_thp = ThpAdvice::Default;
             let embedding_table_cache_bytes = options.embedding_cache_bytes(
                 !engram.is_empty(),
                 model.ranks.iter().any(|rank| rank.integrated),
@@ -969,8 +959,21 @@ impl NativeModel {
                 if resident_bytes != 0 {
                     phase.advance_bytes(0);
                 }
+                // Decide shmem THP after model allocation, weight loading, kernel
+                // preparation, and execution preparation have consumed host memory.
+                // Probing free PMDs before those stages can return a stale Huge
+                // decision when the earlier stages drain the hugepage supply.
+                #[cfg(target_os = "linux")]
+                let embedding_thp = if resident_bytes == 0 {
+                    ThpAdvice::Default
+                } else {
+                    crate::os::shmem_thp_advice(resident_bytes as usize)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let embedding_thp = ThpAdvice::Default;
                 let storage = options.embedding_table_storage.unwrap_or_default();
-                let group_budget = embedding_table_cache_bytes / engram.len() as u64;
+                let group_count = engram.len();
+                let group_budget = embedding_table_cache_bytes / group_count as u64;
                 // Open direct-I/O handles only for containers that actually carry embedding
                 // planes rather than every weight companion in the deployment.
                 let mut mapped_files = std::collections::BTreeMap::new();
@@ -999,13 +1002,14 @@ impl NativeModel {
                 // Shard groups are independent. Load them concurrently, then join in
                 // group order so binding order and final state remain deterministic.
                 let mut bindings = Vec::new();
-                let groups: Vec<_> = engram.into_iter().zip(engram_tokens).collect();
                 let direct_files = &direct_files;
                 let embedding_workers = options.embedding_workers();
                 let phase_ref = &phase;
                 thread::scope(|scope| -> Result<()> {
-                    let mut handles = Vec::with_capacity(groups.len());
-                    for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                    let mut handles = Vec::with_capacity(group_count);
+                    for (group, ((index, ranks), tokens)) in
+                        engram.into_iter().zip(engram_tokens).enumerate()
+                    {
                         let first = ranks[0];
                         let context = model.ranks[first].context as usize;
                         let device = devices[first];
