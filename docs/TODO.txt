@@ -155,13 +155,9 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Repair the Debian package build. packaging/debian/Dockerfile builds
-    flare-cli/Cargo.toml without copying flare-cli/ into the build stage,
-    scripts/build_deb.sh omits flare-cli from its uncommitted-change check, and
-    packaging/debian/Dockerfile.dockerignore admits only
-    helios/licenses/PyTorch.txt although packaging/debian/package.sh installs
-    helios/licenses/*.txt. Close when scripts/build_deb.sh produces a package
-    that contains every license file.
+[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
+    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
+    emitted package contains every helios/licenses/*.txt file.
 
 [ ] Confirm and repair `flare orbit run ORG/NAME`. The agent's DOWNLOAD reply
     names the cache entry directory (download in flare-cli/src/orbit/agent.rs),
