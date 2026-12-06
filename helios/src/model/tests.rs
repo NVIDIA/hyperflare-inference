@@ -88,13 +88,11 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         CoreParameter {
             name: "gain".into(),
             default_value: 0.,
-            range: Some(CoreParameterRange { min: 0., max: 1. }),
-        },
+            range: Some(CoreParameterRange { min: 0., max: 1. }), internal: false },
         CoreParameter {
             name: "offset".into(),
             default_value: 0.25,
-            range: None,
-        },
+            range: None, internal: false },
     ];
     bind_text_forward_core_parameters(
         &mut config.contract,
@@ -362,8 +360,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
     config.contract.core_parameters = vec![CoreParameter {
         name: "gain".into(),
         default_value: 0.25,
-        range: None,
-    }];
+        range: None, internal: false }];
     bind_text_forward_core_parameters(
         &mut config.contract,
         &[("request_gain", "gain")],
@@ -2665,4 +2662,64 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         spans: vec![1..5, 6..10],
     };
     assert!(validate_continuation_prompt_data(&cfg, &span_tokens, &bad_span_end, 6).is_err());
+}
+
+
+#[test]
+fn prepared_contract_v4_validates_overlay_contract_and_gates_legacy_versions() {
+    use crate::model::contract::{OverlayBufferContract, OverlayContract};
+
+    let mut cfg = config();
+    cfg.contract.version = 4;
+    cfg.contract.core_parameters = vec![CoreParameter {
+        name: "overlay_slot".into(),
+        default_value: 0.0,
+        range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+        internal: true,
+    }];
+    cfg.contract.overlay = Some(OverlayContract {
+        selector_parameter: "overlay_slot".into(),
+        max_slots: 4,
+        compatibility_tag: "compat-v1-test".into(),
+        buffers: vec![OverlayBufferContract {
+            allocation: "overlay_pool".into(),
+            tensor: "pool".into(),
+            slot_bytes: 1024,
+            align_bytes: 16,
+            require_finite_f32: true,
+            replicated: false,
+        }],
+    });
+    bind_text_forward_core_parameters(
+        &mut cfg.contract,
+        &[("request_overlay_slot", "overlay_slot")],
+        InputIndexing::RequestRow,
+    );
+    let manifest = manifest(&cfg);
+    cfg.contract.validate(&manifest).unwrap();
+
+    // Legacy version 3 must reject overlay contract and internal parameters.
+    let mut legacy = cfg.contract.clone();
+    legacy.version = 3;
+    assert!(legacy.validate(&manifest).is_err());
+
+    let mut legacy_internal_only = cfg.contract.clone();
+    legacy_internal_only.version = 3;
+    legacy_internal_only.overlay = None;
+    assert!(legacy_internal_only.validate(&manifest).is_err());
+
+    // Non-internal selector must be rejected.
+    let mut non_internal = cfg.contract.clone();
+    non_internal.core_parameters[0].internal = false;
+    assert!(non_internal.validate(&manifest).is_err());
+
+    // Selector range mismatch must be rejected.
+    let mut bad_range = cfg.contract.clone();
+    bad_range.core_parameters[0].range = Some(CoreParameterRange { min: 0.0, max: 3.0 });
+    assert!(bad_range.validate(&manifest).is_err());
+
+    // Unaligned slot_bytes must be rejected.
+    let mut bad_align = cfg.contract.clone();
+    bad_align.overlay.as_mut().unwrap().buffers[0].slot_bytes = 1020;
+    assert!(bad_align.validate(&manifest).is_err());
 }

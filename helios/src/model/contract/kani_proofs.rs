@@ -93,6 +93,7 @@ fn core_parameter_validation_enforces_finite_ordered_bounds() {
         name: if empty_name { String::new() } else { "x".into() },
         default_value,
         range: has_range.then_some(CoreParameterRange { min, max }),
+        internal: kani::any(),
     };
     let expected = !empty_name
         && default_value.is_finite()
@@ -115,6 +116,7 @@ fn core_parameter_resolution_produces_valid_canonical_value() {
         name: "x".into(),
         default_value,
         range: has_range.then_some(CoreParameterRange { min, max }),
+        internal: kani::any(),
     };
     kani::assume(parameter.validate().is_ok());
 

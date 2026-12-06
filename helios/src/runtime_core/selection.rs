@@ -44,6 +44,8 @@ pub struct LoadOptions {
     pub prefix_cache: crate::offload::PrefixCacheOffload,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// Operator-configured `--overlay NAME=PATH` files uploaded into declared overlay slots.
+    pub overlays: Vec<super::overlay::OverlaySpec>,
 }
 
 impl LoadOptions {

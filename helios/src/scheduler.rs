@@ -108,6 +108,9 @@ pub struct SchedulerCapabilities {
     pub state_rows_per_request: Option<usize>,
     /// Core-declared FP32 forward parameters validated and hashed into every admission plan.
     pub core_parameters: Vec<crate::model::contract::CoreParameter>,
+    /// Optional internal core parameter selecting runtime overlay slot (`0` base, `1..=max_slots`).
+    /// Excluded from float prefix-history hashing and replaced with content SHA-256 salting.
+    pub overlay_selector_parameter: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -726,6 +729,30 @@ impl RequestScheduler {
         limits.validate_prefill()?;
         capabilities.vision.validate()?;
         crate::model::contract::validate_core_parameter_declarations(&capabilities.core_parameters)?;
+        if let Some(selector) = &capabilities.overlay_selector_parameter {
+            let param = capabilities
+                .core_parameters
+                .iter()
+                .find(|p| p.name == *selector)
+                .ok_or_else(|| {
+                    crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "overlay_selector_parameter must reference a declared core parameter",
+                    )
+                })?;
+            let valid_range = param.range.is_some_and(|range| {
+                range.min.to_bits() == 0.0f32.to_bits()
+                    && range.max.fract() == 0.0
+                    && range.max >= 1.0
+                    && range.max <= crate::model::contract::MAX_OVERLAY_SLOTS as f32
+            });
+            if !param.internal || param.default_value.to_bits() != 0.0f32.to_bits() || !valid_range {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "overlay_selector_parameter must be an internal core parameter defaulting to 0.0 with integer range [0.0, max_slots]",
+                ));
+            }
+        }
         if capabilities.completion_token_capacity == 0
             || capabilities.draft_pages_per_request > limits.pages as usize
             || capabilities.vocabulary == 0
@@ -1639,6 +1666,18 @@ impl RequestScheduler {
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_and_overlay(spec, core_parameters, None)
+    }
+
+    /// Validates the request, resolved core parameters, and optional runtime overlay
+    /// content digest, builds its slot-reorder-invariant prefix history, and looks up
+    /// the GPU cache without reserving anything.
+    pub fn plan_admission_with_core_parameters_and_overlay(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        overlay_digest: Option<[u8; 32]>,
+    ) -> Result<AdmissionPlan> {
         let parameters = &self.capabilities.core_parameters;
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
@@ -1661,14 +1700,45 @@ impl RequestScheduler {
                 "request requires a nonempty prompt, positive output limit, bounded total tokens, and resolved core parameters",
             ));
         }
+        let selector = self.capabilities.overlay_selector_parameter.as_deref();
+        match selector {
+            None => {
+                if overlay_digest.is_some() {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "overlay digest supplied for a model core without an overlay contract",
+                    ));
+                }
+            }
+            Some(selector_name) => {
+                let slot = core_parameters[selector_name];
+                if slot < 0.0
+                    || slot.fract() != 0.0
+                    || (slot == 0.0 && overlay_digest.is_some())
+                    || (slot > 0.0 && overlay_digest.is_none())
+                {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "overlay selector slot and content digest disagree",
+                    ));
+                }
+            }
+        }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
+        let parameter_values = parameters
+            .iter()
+            .filter(|parameter| Some(parameter.name.as_str()) != selector)
+            .map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
+        let mut history = PrefixHistory::with_core_parameters_and_overlay(
+            self.identity,
+            parameter_values,
+            overlay_digest,
+        );
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,

@@ -328,8 +328,40 @@ impl Bootstrap {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
+        let runtime_overlays = match object.get("runtime_overlays") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    let entry = item
+                        .as_object()
+                        .ok_or("server configuration runtime_overlays entries must be JSON objects")?;
+                    let name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or("runtime_overlays entry requires string name")?;
+                    let slot = entry
+                        .get("slot")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| u32::try_from(value).ok())
+                        .ok_or("runtime_overlays entry requires positive 32-bit integer slot")?;
+                    let sha256 = entry
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .ok_or("runtime_overlays entry requires hex sha256 string")?;
+                    super::overlay::OverlayVariant::from_hex(name, slot, sha256)
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err("server configuration runtime_overlays must be an array".into()),
+        };
+        super::overlay::OverlayRegistry::from_model_and_config(
+            &model,
+            &served_names,
+            &runtime_overlays,
+        )?;
         let server = ServerConfig {
             log_to_stderr: true,
+            runtime_overlays,
             scheduling_policy,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
@@ -889,5 +921,158 @@ mod tests {
                 .contains("invalid prepared frontend settings"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn bootstrap_validates_runtime_overlays_against_model_contract_and_served_names() {
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing,
+            OverlayBufferContract, OverlayContract, ValueBinding, ValueSource,
+        };
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("flare-bootstrap-overlay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let directory = Guard(dir);
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab(
+                    [("<eos>", 0), ("a", 1)]
+                        .into_iter()
+                        .map(|(t, i)| (t.into(), i))
+                        .collect(),
+                )
+                .unk_token("<eos>".into())
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = directory.0.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tokenizer_asset = json!({
+            "path": tok_path,
+            "sha256": format!("{:x}", Sha256::digest(&tok_bytes)),
+        });
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = directory.0.join("chat_template.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let template_asset = json!({
+            "path": tpl_path,
+            "sha256": format!("{:x}", Sha256::digest(tpl_bytes)),
+        });
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 1,
+            max_active: 1,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![0];
+        model.contract.version = 4;
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative && graph.graph.split('-').nth(1) == Some("1")
+        });
+        model.contract.core_parameters = vec![CoreParameter {
+            name: "overlay_slot".into(),
+            default_value: 0.0,
+            range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+            internal: true,
+        }];
+        model.contract.overlay = Some(OverlayContract {
+            selector_parameter: "overlay_slot".into(),
+            max_slots: 2,
+            compatibility_tag: "compat-bootstrap".into(),
+            buffers: vec![OverlayBufferContract {
+                allocation: "overlay_pool".into(),
+                tensor: "pool".into(),
+                slot_bytes: 64,
+                align_bytes: 4,
+                require_finite_f32: true,
+                replicated: true,
+            }],
+        });
+        for graph in &mut model.contract.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Decode
+                    | GraphOperation::Resume
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+            ) {
+                graph.inputs.push(ValueBinding {
+                    buffer: "request_overlay_slot".into(),
+                    source: ValueSource::CoreParameter,
+                    indexing: InputIndexing::RequestRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: "overlay_slot".into(),
+                });
+            }
+        }
+        let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        crate::model::catalog::validate(&model, &manifest).unwrap();
+
+        let base_config = json!({
+            "identity": "11".repeat(32),
+            "model_id": "org/base",
+            "served_names": ["base-alias"],
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+            "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+            "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+        });
+
+        let mut valid = base_config.clone();
+        valid["runtime_overlays"] = json!([
+            {"name": "org/steered", "slot": 1, "sha256": "ab".repeat(32)}
+        ]);
+        let loaded = Bootstrap::load(&valid.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.server.runtime_overlays.len(), 1);
+        assert_eq!(loaded.server.runtime_overlays[0].name, "org/steered");
+        assert_eq!(loaded.server.runtime_overlays[0].slot, 1);
+
+        // Collision with served_names fails closed.
+        let mut collides = base_config.clone();
+        collides["runtime_overlays"] = json!([
+            {"name": "base-alias", "slot": 1, "sha256": "ab".repeat(32)}
+        ]);
+        assert!(Bootstrap::load(&collides.to_string(), &manifest).is_err());
+
+        // Slot out of contract max_slots range fails closed.
+        let mut bad_slot = base_config.clone();
+        bad_slot["runtime_overlays"] = json!([
+            {"name": "org/steered", "slot": 3, "sha256": "ab".repeat(32)}
+        ]);
+        assert!(Bootstrap::load(&bad_slot.to_string(), &manifest).is_err());
+
+        // Invalid hex digest fails closed.
+        let mut bad_hex = base_config;
+        bad_hex["runtime_overlays"] = json!([
+            {"name": "org/steered", "slot": 1, "sha256": "not-hex"}
+        ]);
+        assert!(Bootstrap::load(&bad_hex.to_string(), &manifest).is_err());
     }
 }

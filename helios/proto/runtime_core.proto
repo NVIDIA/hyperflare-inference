@@ -273,11 +273,40 @@ message ModelContract {
   FrontendContract frontend = 7;
   // Generic per-request FP32 values consumed by CORE_PARAMETER graph bindings.
   repeated CoreParameter core_parameters = 8;
+  // Optional opaque per-slot runtime overlay contract (requires version >= 4).
+  OverlayContract overlay = 9;
 }
 message CoreParameter {
   string name = 1;
   optional float default_value = 2;
   CoreParameterRange range = 3;
+  // Server-controlled parameter hidden from /v1/models and rejected if supplied by clients
+  // (requires version >= 4).
+  bool internal = 4;
+}
+message OverlayBuffer {
+  // Rank device allocation receiving per-slot uploads (size must equal max_slots * slot_bytes).
+  string allocation = 1;
+  // Base safetensors key ("{tensor}.tp{r}" per global TP rank when replicated is false).
+  string tensor = 2;
+  // Fixed byte stride reserved per overlay slot inside `allocation`.
+  uint64 slot_bytes = 3;
+  // Power-of-two byte alignment required for `slot_bytes` and each tensor byte length.
+  uint64 align_bytes = 4;
+  // When true, require safetensors dtype "F32" and reject non-finite values.
+  bool require_finite_f32 = 5;
+  // When true, upload the same tensor key to every rank; otherwise read "{tensor}.tp{r}".
+  bool replicated = 6;
+}
+message OverlayContract {
+  // Name of an internal CoreParameter selecting slot 0 (base) or 1..=max_slots.
+  string selector_parameter = 1;
+  // Maximum number of runtime-loaded overlay slots (1..=1024).
+  uint32 max_slots = 2;
+  // Required non-empty tag matched verbatim against safetensors __metadata__.
+  string compatibility_tag = 3;
+  // Opaque per-slot device buffers populated at startup on each rank.
+  repeated OverlayBuffer buffers = 4;
 }
 message CoreParameterRange {
   optional float min = 1;

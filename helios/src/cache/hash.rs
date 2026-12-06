@@ -42,9 +42,29 @@ impl PrefixHistory {
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
     ) -> Self {
+        Self::with_core_parameters_and_overlay(identity, parameters, None)
+    }
+
+    /// Builds a prefix history salted by public core parameters and an optional
+    /// runtime-overlay content SHA-256 digest. When `overlay_digest` is `None`,
+    /// the root digest is byte-for-byte identical to `with_core_parameters`.
+    pub fn with_core_parameters_and_overlay<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        overlay_digest: Option<[u8; 32]>,
+    ) -> Self {
         let mut hash = Blake2b::<U16>::new();
-        hash.update(b"flare-prefix-root-v1\0");
-        hash.update(identity);
+        match overlay_digest {
+            None => {
+                hash.update(b"flare-prefix-root-v1\0");
+                hash.update(identity);
+            }
+            Some(digest) => {
+                hash.update(b"flare-prefix-root-overlay-v1\0");
+                hash.update(identity);
+                hash.update(digest);
+            }
+        }
         for (name, value) in parameters {
             let value = crate::model::contract::canonical_core_parameter(value);
             hash.update((name.len() as u64).to_le_bytes());

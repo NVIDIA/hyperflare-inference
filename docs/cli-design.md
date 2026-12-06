@@ -758,6 +758,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--host ADDR` | Listener IP address, IPv4 or IPv6 | `[server] host`, otherwise `127.0.0.1` |
 | `--port N` | Listener port | `[server] port`, otherwise `8000` |
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
+| `--overlay NAME=PATH` | Repeatable runtime overlay safetensors file exposed as a selectable model variant (single-host only; conflicts with `--hosts` and `--rank`; 256 MiB file cap, 1 MiB header cap, 1 GiB aggregate upload cap) | None |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
 | `--no-advertise` | Do not advertise the HTTP endpoint over mDNS | `[server] advertise`, otherwise a non-loopback listener is advertised |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |

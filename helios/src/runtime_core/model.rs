@@ -581,6 +581,64 @@ impl NativeModel {
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
+        // Always clear any pre-existing `runtime_overlays` key so only overlays verified and
+        // uploaded during this startup can ever be advertised or routed.
+        if let Some(object) = server_config.as_object_mut() {
+            object.remove("runtime_overlays");
+        }
+        if cluster.is_some() && !options.overlays.is_empty() {
+            return Err(invalid(
+                "--overlay is not yet supported on multi-host cluster cores",
+            ));
+        }
+        let overlay_plan = match (&prepared.overlay, options.overlays.is_empty()) {
+            (None, false) => {
+                return Err(invalid(
+                    "--overlay requires a model core declaring an overlay contract",
+                ));
+            }
+            (None, true) => None,
+            (Some(contract), _) => {
+                for core in &cores {
+                    super::overlay::validate_rank_overlay_allocations(contract, core)?;
+                }
+                let global_ranks: Vec<usize> = (0..cores.len()).collect();
+                let mut reserved_owned: Vec<String> = Vec::new();
+                if let Some(model_id) = server_config["model_id"].as_str()
+                    && !model_id.is_empty()
+                {
+                    reserved_owned.push(model_id.to_owned());
+                }
+                if let Some(names) = server_config["served_names"].as_array() {
+                    for name in names.iter().filter_map(serde_json::Value::as_str) {
+                        if !name.is_empty() {
+                            reserved_owned.push(name.to_owned());
+                        }
+                    }
+                }
+                let reserved_refs: Vec<&str> = reserved_owned.iter().map(String::as_str).collect();
+                let loaded = super::overlay::load_overlays_for_ranks(
+                    contract,
+                    &options.overlays,
+                    &reserved_refs,
+                    &global_ranks,
+                )?;
+                if !loaded.is_empty() {
+                    let metadata: Vec<serde_json::Value> = loaded
+                        .iter()
+                        .map(|overlay| {
+                            serde_json::json!({
+                                "name": overlay.name,
+                                "slot": overlay.slot,
+                                "sha256": overlay.sha256_hex,
+                            })
+                        })
+                        .collect();
+                    server_config["runtime_overlays"] = serde_json::Value::Array(metadata);
+                }
+                Some((contract.clone(), loaded))
+            }
+        };
         if prepared
             .graphs
             .iter()
@@ -908,6 +966,51 @@ impl NativeModel {
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
             ));
+            if let Some((ref overlay_contract, ref loaded_overlays)) = overlay_plan {
+                let total_overlay_bytes: u64 = loaded_overlays
+                    .iter()
+                    .flat_map(|o| &o.rank_uploads)
+                    .flat_map(|uploads| uploads.iter())
+                    .map(|u| u.bytes.len() as u64)
+                    .sum();
+                let phase = progress.phase(
+                    "Load runtime overlays",
+                    (total_overlay_bytes > 0).then_some(total_overlay_bytes),
+                );
+                let rank_results: Vec<Result<()>> = thread::scope(|scope| {
+                    let handles: Vec<_> = model
+                        .ranks
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(local_rank, rank)| {
+                            let uploads: Vec<super::overlay::OverlayUpload> = loaded_overlays
+                                .iter()
+                                .flat_map(|overlay| {
+                                    overlay.uploads_for_rank(local_rank).iter().cloned()
+                                })
+                                .collect();
+                            scope.spawn(move || rank.apply_overlays(overlay_contract, &uploads))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|_| Err(invalid("overlay upload thread panicked")))
+                        })
+                        .collect()
+                });
+                for result in rank_results {
+                    result?;
+                }
+                phase.finish(format!(
+                    "{} overlay{} · {:.1} MiB",
+                    loaded_overlays.len(),
+                    if loaded_overlays.len() == 1 { "" } else { "s" },
+                    total_overlay_bytes as f64 / (1u64 << 20) as f64,
+                ));
+            }
             let kernels = cores
                 .iter()
                 .map(|p| p.functions.len() as u64)

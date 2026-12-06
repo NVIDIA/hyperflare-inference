@@ -18,7 +18,7 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, OverlaySpec, PoolMemoryLimit},
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -536,6 +536,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            overlays: Vec::new(),
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -732,6 +733,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            overlays: Vec::new(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -800,6 +802,18 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Load a runtime overlay safetensors file and expose it as a selectable model variant.
+    /// May be repeated up to the core's declared overlay slot capacity.
+    #[arg(
+        long = "overlay",
+        value_name = "NAME=PATH",
+        action = clap::ArgAction::Append,
+        value_parser = overlay_spec,
+        conflicts_with_all = ["hosts", "rank"],
+        help_heading = "Serving options"
+    )]
+    pub overlays: Vec<OverlaySpec>,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
@@ -1127,6 +1141,10 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn overlay_spec(value: &str) -> Result<OverlaySpec, String> {
+    OverlaySpec::parse(value).map_err(|error| error.to_string())
+}
+
 fn scheduler_coefficient(value: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
@@ -1171,7 +1189,9 @@ impl Run {
     }
 
     pub fn load_options(&self) -> LoadOptions {
-        self.serving.load_options(self.rank)
+        let mut options = self.serving.load_options(self.rank);
+        options.overlays = self.overlays.clone();
+        options
     }
 }
 
@@ -1356,6 +1376,7 @@ impl ServingOptions {
                 }),
             },
             cluster_rank,
+            overlays: Vec::new(),
         }
     }
 }
@@ -1715,6 +1736,70 @@ mod tests {
         assert_eq!(options.mtp_max_verification_token_budget, None);
         assert_eq!(options.adaptive_verification, None);
         assert_eq!(options.prefix_cache, PrefixCacheOffload::default());
+        assert!(options.overlays.is_empty());
+    }
+
+    #[test]
+    fn repeatable_overlay_flags_append_in_order_and_reject_invalid_specs() {
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--overlay",
+            "alpha=/tmp/a.safetensors",
+            "--overlay",
+            "org/beta=/tmp/b=2.safetensors",
+        ]);
+        assert_eq!(
+            args.overlays,
+            vec![
+                OverlaySpec {
+                    name: "alpha".into(),
+                    path: PathBuf::from("/tmp/a.safetensors"),
+                },
+                OverlaySpec {
+                    name: "org/beta".into(),
+                    path: PathBuf::from("/tmp/b=2.safetensors"),
+                },
+            ]
+        );
+        assert_eq!(args.load_options().overlays, args.overlays);
+
+        for bad in ["missing-equals", "=only-path", "only-name=", "/leading=/p", " space=/p"] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "model.safetensors", "--overlay", bad])
+                    .is_err(),
+                "expected invalid overlay spec {bad:?} to fail"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--hosts",
+                "a,b",
+                "--overlay",
+                "alpha=/tmp/a.safetensors",
+            ])
+            .is_err(),
+            "--overlay must conflict with --hosts because peer launch does not distribute local overlay files"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--rank",
+                "0",
+                "--rendezvous",
+                "127.0.0.1:9000",
+                "--overlay",
+                "alpha=/tmp/a.safetensors",
+            ])
+            .is_err(),
+            "--overlay must conflict with --rank until cross-host overlay agreement is implemented"
+        );
     }
 
     #[test]

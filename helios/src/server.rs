@@ -17,6 +17,7 @@ mod metrics;
 mod models;
 mod observation;
 pub(crate) mod output;
+pub mod overlay;
 mod logprobs;
 mod protocol;
 mod request;
@@ -129,6 +130,8 @@ pub struct ServerConfig {
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
+    /// Startup-loaded runtime overlay variants advertised alongside the base model.
+    pub runtime_overlays: Vec<overlay::OverlayVariant>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -145,6 +148,7 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            runtime_overlays: Vec::new(),
         }
     }
 }
@@ -170,6 +174,7 @@ struct HttpState {
     context_hint: String,
     capacity_hint: String,
     response_model: String,
+    overlays: overlay::OverlayRegistry,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
@@ -280,6 +285,11 @@ impl Server {
         let delimiters =
             crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
         config.validate_thinking_budget(&frontend, &model)?;
+        let overlays = overlay::OverlayRegistry::from_model_and_config(
+            &model,
+            &config.served_names,
+            &config.runtime_overlays,
+        )?;
         let grammar = Arc::new(crate::grammar::GrammarCompiler::new(
             frontend.tokenizer(),
             model.contract.vocabulary,
@@ -328,6 +338,7 @@ impl Server {
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
+            overlays,
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
@@ -585,10 +596,11 @@ impl Drop for Server {
 /// and metrics expose no request content and stay unauthenticated.
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     Router::new()
-        .merge(models::router(
+        .merge(models::router_with_overlays(
             state.model.config(),
             served_names,
             state.thinking_token_budget,
+            &state.overlays,
         ))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

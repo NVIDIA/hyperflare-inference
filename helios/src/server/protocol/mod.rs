@@ -10,7 +10,7 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
-pub(super) use decode::decode;
+pub(super) use decode::{core_parameter_map, decode};
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 
@@ -59,6 +59,7 @@ impl Protocol {
     }
 }
 pub(super) struct Decoded {
+    pub requested_model: Option<String>,
     pub request: inference::Request,
     pub stream: bool,
     pub echo: bool,

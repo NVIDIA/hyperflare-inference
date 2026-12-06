@@ -212,6 +212,14 @@ pub(super) async fn generate(
         let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)
             .map_err(|(status, message)| PreparationError::Http(status, message))?;
         let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+        let resolved_variant = prepare_state
+            .overlays
+            .resolve(
+                decoded.requested_model.as_deref(),
+                &decoded.request.options.core_parameters,
+            )
+            .map_err(|(status, message)| PreparationError::Http(status, message))?;
+        decoded.request.options.core_parameters = resolved_variant.effective_core_parameters;
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -266,24 +274,31 @@ pub(super) async fn generate(
                 .map_err(preparation_error)?;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    &prepare_state.grammar,
-                    prepare_state.model.config(),
-                    &decoded.request,
-                    index,
-                    count,
-                    prepare_state.model.input_store(),
-                )
-                .map_err(preparation_error)?,
-            );
+            let mut item = request::prepare_validated_inference(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                &prepare_state.grammar,
+                prepare_state.model.config(),
+                &decoded.request,
+                index,
+                count,
+                prepare_state.model.input_store(),
+            )
+            .map_err(preparation_error)?;
+            item.prompt.overlay_digest = resolved_variant.overlay_digest;
+            prepared.push(item);
         }
-        Ok((decoded, prepared, extra, tool_grammars, strict_validators))
+        Ok((
+            decoded,
+            prepared,
+            extra,
+            tool_grammars,
+            strict_validators,
+            resolved_variant.response_model,
+        ))
     })
     .await;
-    let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
+    let (decoded, prepared, extra, tool_grammars, strict_validators, response_model) = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(PreparationError::Http(status, message))) => return error(protocol, status, message),
         Ok(Err(PreparationError::Failure(failure))) => {
@@ -367,7 +382,7 @@ pub(super) async fn generate(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model,
         created,
         decoded.request.choices,
         prompt_usage,

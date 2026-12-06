@@ -35,6 +35,7 @@ pub struct Prompt {
     pub conditioning: Vec<ConditioningEvent>,
     pub sampling: SamplingParameters,
     pub core_parameters: crate::model::CoreParameters,
+    pub overlay_digest: Option<[u8; 32]>,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -1932,6 +1933,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
+                        overlay_digest: incoming.prompt.overlay_digest,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -1953,6 +1955,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.overlay_digest,
                     checkpoint_accounting,
                 )
             };
@@ -3797,9 +3800,10 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
+        let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_overlay(
             &incoming.spec(false),
             &incoming.prompt.core_parameters,
+            incoming.prompt.overlay_digest,
         ) else {
             return false;
         };
@@ -3816,9 +3820,14 @@ fn admit_with_checkpoint_accounting(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
+    overlay_digest: Option<[u8; 32]>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
+    let plan = scheduler.plan_admission_with_core_parameters_and_overlay(
+        &spec,
+        core_parameters,
+        overlay_digest,
+    )?;
     Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
 }
 
@@ -3889,6 +3898,7 @@ struct HostAdmissionProbe<'a> {
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
+    overlay_digest: Option<[u8; 32]>,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -3911,6 +3921,7 @@ fn admit_with_host_store(
         prefill_spans,
         conditioned_images,
         core_parameters,
+        overlay_digest,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -3923,7 +3934,11 @@ fn admit_with_host_store(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+        (None, _) => scheduler.plan_admission_with_core_parameters_and_overlay(
+            &spec,
+            core_parameters,
+            overlay_digest,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -4023,6 +4038,7 @@ fn admit_with_host_store(
                     scheduler,
                     spec,
                     core_parameters,
+                    overlay_digest,
                     accounting.clone(),
                 )?;
                 scheduler.record_host_lookup();
@@ -4051,6 +4067,7 @@ fn admit_with_host_store(
                 scheduler,
                 spec,
                 core_parameters,
+                overlay_digest,
                 Some(admitted_accounting),
             )
             .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
@@ -4320,8 +4337,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
-                core_parameters: vec![],
-            },
+                core_parameters: vec![], overlay_selector_parameter: None },
         )
         .unwrap();
         scheduler
@@ -4412,7 +4428,7 @@ mod tests {
                 conditioned_inputs: vec![],
                 conditioning: vec![],
                 sampling: SamplingParameters::default(),
-                core_parameters: Default::default(),
+                core_parameters: Default::default(), overlay_digest: None,
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 stop_sequences: vec![],
@@ -4586,8 +4602,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
-                core_parameters: vec![],
-            },
+                core_parameters: vec![], overlay_selector_parameter: None },
         )
         .unwrap();
         scheduler
@@ -5287,8 +5302,7 @@ mod tests {
                 completion_inputs: vec![],
 
                 state_rows_per_request: None,
-                core_parameters: vec![],
-            },
+                core_parameters: vec![], overlay_selector_parameter: None },
         )
         .unwrap();
         let spec = || RequestSpec {

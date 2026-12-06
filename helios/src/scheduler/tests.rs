@@ -146,8 +146,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
-            core_parameters: vec![],
-        },
+            core_parameters: vec![], overlay_selector_parameter: None },
     )
     .unwrap();
     scheduler
@@ -607,8 +606,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
-                core_parameters: vec![],
-            },
+                core_parameters: vec![], overlay_selector_parameter: None },
         )
         .unwrap();
         scheduler
@@ -688,8 +686,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
-                core_parameters: vec![],
-            },
+                core_parameters: vec![], overlay_selector_parameter: None },
         );
         assert!(matches!(
             result.err().unwrap(),
@@ -2408,8 +2405,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
         completion_inputs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
-        core_parameters: vec![],
-    };
+        core_parameters: vec![], overlay_selector_parameter: None };
     let limits = SchedulerLimits {
         request_slots: 1,
         max_active: 1,
@@ -2460,31 +2456,26 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
         SchedulerCapabilities {
             completion_token_capacity: 16,
             vocabulary: 0,
-            ..capabilities.clone()
-        },
+            ..capabilities.clone() },
         SchedulerCapabilities {
             completion_token_capacity: 16,
             draft_pages_per_request: 9,
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
-            ..capabilities.clone()
-        },
+            ..capabilities.clone() },
         SchedulerCapabilities {
             core_parameters: vec![
                 crate::model::contract::CoreParameter {
                     name: "gain".into(),
                     default_value: 0.5,
-                    range: None,
-                },
+                    range: None, internal: false },
                 crate::model::contract::CoreParameter {
                     name: "gain".into(),
                     default_value: 0.5,
-                    range: None,
-                },
+                    range: None, internal: false },
             ],
-            ..capabilities
-        },
+            ..capabilities },
     ] {
         assert!(RequestScheduler::new([1; 32], limits, bad).is_err());
     }
@@ -4330,4 +4321,127 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
         .unwrap();
     assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
     assert!(s.finish(h).unwrap().is_some());
+}
+
+
+#[test]
+fn scheduler_overlay_prefix_history_isolates_variants_and_survives_slot_swap() {
+    use crate::model::contract::{CoreParameter, CoreParameterRange};
+
+    let capabilities = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        vocabulary: 32000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        speculative_allocations: vec![],
+        state_rows_per_request: Some(1),
+        core_parameters: vec![
+            CoreParameter {
+                name: "overlay_slot".into(),
+                default_value: 0.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 4.0 }),
+                internal: true,
+            },
+            CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 1.0,
+                range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+                internal: false,
+            },
+        ],
+        overlay_selector_parameter: Some("overlay_slot".into()),
+    };
+    let mut scheduler = RequestScheduler::new(
+        [9u8; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 4,
+            max_sequence_tokens: 512,
+            prefill_chunk_size: 64,
+            pages: 16,
+            snapshots: 4,
+        },
+        capabilities,
+    )
+    .unwrap();
+
+    let req = spec(64, 8);
+    let make_params = |slot: f32, scale: f32| {
+        let mut map = crate::model::CoreParameters::new();
+        map.insert("overlay_slot".into(), slot);
+        map.insert("steering_scale".into(), scale);
+        map
+    };
+
+    let digest_a = [0xaa; 32];
+    let digest_b = [0xbb; 32];
+
+    // Base vs overlay A vs overlay B produce distinct prefix keys.
+    let plan_base = scheduler
+        .plan_admission_with_core_parameters_and_overlay(&req, &make_params(0.0, 0.75), None)
+        .unwrap();
+    let plan_a_slot1 = scheduler
+        .plan_admission_with_core_parameters_and_overlay(
+            &req,
+            &make_params(1.0, 0.75),
+            Some(digest_a),
+        )
+        .unwrap();
+    let plan_b_slot2 = scheduler
+        .plan_admission_with_core_parameters_and_overlay(
+            &req,
+            &make_params(2.0, 0.75),
+            Some(digest_b),
+        )
+        .unwrap();
+    assert_ne!(plan_base.history().key_at(64), plan_a_slot1.history().key_at(64));
+    assert_ne!(plan_base.history().key_at(64), plan_b_slot2.history().key_at(64));
+    assert_ne!(plan_a_slot1.history().key_at(64), plan_b_slot2.history().key_at(64));
+
+    // Reordering overlay A from slot 1 to slot 2 preserves the exact prefix key.
+    let plan_a_slot2 = scheduler
+        .plan_admission_with_core_parameters_and_overlay(
+            &req,
+            &make_params(2.0, 0.75),
+            Some(digest_a),
+        )
+        .unwrap();
+    assert_eq!(plan_a_slot1.history().key_at(64), plan_a_slot2.history().key_at(64));
+
+    // Changing public steering_scale still isolates prefix cache.
+    let plan_a_other_scale = scheduler
+        .plan_admission_with_core_parameters_and_overlay(
+            &req,
+            &make_params(1.0, 1.25),
+            Some(digest_a),
+        )
+        .unwrap();
+    assert_ne!(plan_a_slot1.history().key_at(64), plan_a_other_scale.history().key_at(64));
+
+    // Fail-closed: base slot with digest, overlay slot without digest, or fractional slot rejected.
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters_and_overlay(
+                &req,
+                &make_params(0.0, 0.75),
+                Some(digest_a),
+            )
+            .is_err()
+    );
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters_and_overlay(&req, &make_params(1.0, 0.75), None)
+            .is_err()
+    );
+    assert!(
+        scheduler
+            .plan_admission_with_core_parameters_and_overlay(
+                &req,
+                &make_params(1.5, 0.75),
+                Some(digest_a),
+            )
+            .is_err()
+    );
 }

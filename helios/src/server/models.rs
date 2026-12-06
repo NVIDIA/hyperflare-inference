@@ -18,16 +18,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 struct ModelCatalog {
+    #[cfg(test)]
     card: Value,
+    cards: Vec<Value>,
+    card_by_name: BTreeMap<String, usize>,
+    #[cfg(test)]
     names: HashSet<String>,
+    #[cfg(test)]
     ollama_model: Value,
+    ollama_models: Vec<Value>,
+    #[cfg(test)]
     ollama_info: Value,
+    ollama_info_by_name: BTreeMap<String, Value>,
 }
 
 pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [String]) -> &'a str {
@@ -39,10 +47,25 @@ pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [Strin
 }
 
 impl ModelCatalog {
+    #[cfg(test)]
     fn new(
         model: &ModelConfig,
         served_names: &[String],
         thinking_token_budget: Option<u32>,
+    ) -> Self {
+        let overlays = super::overlay::OverlayRegistry::empty(
+            response_name(model, served_names),
+            std::iter::once(model.model_id.clone()).chain(served_names.iter().cloned()),
+            std::iter::empty(),
+        );
+        Self::with_overlays(model, served_names, thinking_token_budget, &overlays)
+    }
+
+    fn with_overlays(
+        model: &ModelConfig,
+        served_names: &[String],
+        thinking_token_budget: Option<u32>,
+        overlays: &super::overlay::OverlayRegistry,
     ) -> Self {
         // The timestamp describes this serving instance, not the source checkpoint.
         let created = SystemTime::now()
@@ -50,7 +73,7 @@ impl ModelCatalog {
             .unwrap_or_default()
             .as_secs();
         let id = response_name(model, served_names);
-        let names = std::iter::once(&model.model_id)
+        let names: HashSet<String> = std::iter::once(&model.model_id)
             .chain(served_names)
             .filter(|name| !name.is_empty())
             .cloned()
@@ -73,6 +96,7 @@ impl ModelCatalog {
             .contract
             .core_parameters
             .iter()
+            .filter(|parameter| !parameter.internal && !overlays.is_internal_parameter(&parameter.name))
             .map(|parameter| {
                 let range = parameter.range.map(|range| {
                     crate::model::contract::CoreParameterRange {
@@ -172,21 +196,93 @@ impl ModelCatalog {
             "modified_at": "0001-01-01T00:00:00Z",
             "size": 0,
             "digest": format!("{:x}", digest.finalize()),
-            "details": details,
+            "details": details.clone(),
         });
+
+        let mut cards = vec![card.clone()];
+        let mut card_by_name = BTreeMap::new();
+        for name in &names {
+            card_by_name.insert(name.clone(), 0);
+        }
+        let mut ollama_models = vec![ollama_model.clone()];
+        let mut ollama_info_by_name = BTreeMap::new();
+        for name in &names {
+            ollama_info_by_name.insert(name.clone(), ollama_info.clone());
+        }
+        let mut all_names = names;
+
+        for variant in overlays.variants() {
+            let mut overlay_card = card.clone();
+            overlay_card["id"] = json!(&variant.name);
+            overlay_card["parent"] = json!(id);
+            overlay_card["flare"]["overlay"] = json!({
+                "slot": variant.slot,
+                "sha256": &variant.sha256_hex,
+            });
+            let idx = cards.len();
+            cards.push(overlay_card);
+            card_by_name.insert(variant.name.clone(), idx);
+            all_names.insert(variant.name.clone());
+
+            let mut variant_details = details.clone();
+            variant_details["parent_model"] = json!(id);
+            let mut variant_ollama_info = ollama_info.clone();
+            variant_ollama_info["details"] = variant_details.clone();
+            variant_ollama_info["model_info"]["general.name"] = json!(&variant.name);
+            let mut vdigest = Sha256::new();
+            vdigest.update(model.identity);
+            vdigest.update(variant.sha256);
+            vdigest.update(variant_ollama_info.to_string().as_bytes());
+            ollama_models.push(json!({
+                "name": &variant.name,
+                "model": &variant.name,
+                "modified_at": "0001-01-01T00:00:00Z",
+                "size": 0,
+                "digest": format!("{:x}", vdigest.finalize()),
+                "details": variant_details,
+            }));
+            ollama_info_by_name.insert(variant.name.clone(), variant_ollama_info);
+        }
+
         Self {
+            #[cfg(test)]
             card,
-            names,
+            cards,
+            card_by_name,
+            #[cfg(test)]
+            names: all_names,
+            #[cfg(test)]
             ollama_model,
+            ollama_models,
+            #[cfg(test)]
             ollama_info,
+            ollama_info_by_name,
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn router<S>(
     model: &ModelConfig,
     served_names: &[String],
     thinking_token_budget: Option<u32>,
+) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let overlays = super::overlay::OverlayRegistry::empty(
+        response_name(model, served_names),
+        std::iter::once(model.model_id.clone()).chain(served_names.iter().cloned()),
+        std::iter::empty(),
+    );
+    router_with_overlays(model, served_names, thinking_token_budget, &overlays)
+}
+
+pub(super) fn router_with_overlays<S>(
+    model: &ModelConfig,
+    served_names: &[String],
+    thinking_token_budget: Option<u32>,
+    overlays: &super::overlay::OverlayRegistry,
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -197,15 +293,16 @@ where
         .route("/v1/models/{*model}", get(retrieve))
         .route("/api/tags", get(ollama_list))
         .route("/api/show", post(ollama_show))
-        .with_state(Arc::new(ModelCatalog::new(
+        .with_state(Arc::new(ModelCatalog::with_overlays(
             model,
             served_names,
             thinking_token_budget,
+            overlays,
         )))
 }
 
 async fn ollama_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"models": [&catalog.ollama_model]}))
+    Json(json!({"models": &catalog.ollama_models}))
 }
 
 #[derive(Deserialize)]
@@ -237,8 +334,8 @@ async fn ollama_show(
         )
             .into_response();
     }
-    if catalog.names.contains(&request.model) {
-        Json(catalog.ollama_info.clone()).into_response()
+    if let Some(info) = catalog.ollama_info_by_name.get(&request.model) {
+        Json(info.clone()).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -251,12 +348,12 @@ async fn ollama_show(
 }
 
 async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [&catalog.card]}))
+    Json(json!({"object": "list", "data": &catalog.cards}))
 }
 
 async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
-    if catalog.names.contains(&model) {
-        Json(catalog.card.clone()).into_response()
+    if let Some(&idx) = catalog.card_by_name.get(&model) {
+        Json(catalog.cards[idx].clone()).into_response()
     } else {
         (
             StatusCode::NOT_FOUND,
@@ -347,13 +444,11 @@ mod tests {
                 range: Some(crate::model::contract::CoreParameterRange {
                     min: -0.,
                     max: 1.,
-                }),
-            },
+                }), internal: false },
             crate::model::contract::CoreParameter {
                 name: "residual_gain".into(),
                 default_value: 0.25,
-                range: None,
-            },
+                range: None, internal: false },
         ];
         let parameter_card = ModelCatalog::new(&model, &[], None).card;
         assert_eq!(
@@ -649,6 +744,138 @@ mod tests {
                 assert_eq!(error["error"]["param"], "model");
                 assert_eq!(error["error"]["code"], "model_not_found");
             }
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
+
+    #[test]
+    fn model_catalog_exposes_overlays_and_hides_internal_core_parameters() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "overlay_slot".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 4.0 }), internal: false },
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }), internal: false },
+        ];
+        let served = vec!["my-base".to_owned()];
+        let overlays = super::super::overlay::OverlayRegistry::with_variants(
+            "my-base",
+            [model.model_id.clone(), "my-base".to_owned()],
+            "overlay_slot",
+            [],
+            vec![super::super::overlay::OverlayVariant {
+                name: "my-base-steered".into(),
+                slot: 1,
+                sha256: [0xab; 32],
+                sha256_hex: "ab".repeat(32),
+            }],
+        )
+        .unwrap();
+
+        let catalog = ModelCatalog::with_overlays(&model, &served, None, &overlays);
+        assert_eq!(catalog.cards.len(), 2);
+        assert_eq!(catalog.cards[0]["id"], "my-base");
+        assert_eq!(catalog.cards[0]["parent"], Value::Null);
+        assert!(catalog.cards[0]["flare"].get("overlay").is_none());
+        assert_eq!(
+            catalog.cards[0]["flare"]["core_parameters"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            catalog.cards[0]["flare"]["core_parameters"][0]["name"],
+            "steering_scale"
+        );
+
+        assert_eq!(catalog.cards[1]["id"], "my-base-steered");
+        assert_eq!(catalog.cards[1]["parent"], "my-base");
+        assert_eq!(catalog.cards[1]["root"], model.model_id);
+        assert_eq!(catalog.cards[1]["flare"]["overlay"]["slot"], 1);
+        assert_eq!(catalog.cards[1]["flare"]["overlay"]["sha256"], "ab".repeat(32));
+        assert_eq!(
+            catalog.cards[1]["flare"]["core_parameters"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(catalog.card_by_name.get("my-base-steered"), Some(&1));
+        assert_eq!(catalog.card_by_name.get("unknown"), None);
+    }
+
+    #[tokio::test]
+    async fn overlay_routes_serve_v1_models_and_ollama_endpoints() {
+        let mut model = config();
+        model.contract.core_parameters = vec![
+            crate::model::contract::CoreParameter {
+                name: "overlay_slot".into(),
+                default_value: 0.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+                internal: true,
+            },
+            crate::model::contract::CoreParameter {
+                name: "steering_scale".into(),
+                default_value: 1.0,
+                range: Some(crate::model::contract::CoreParameterRange { min: 0.0, max: 2.0 }),
+                internal: false,
+            },
+        ];
+        let served = vec!["my-base".to_owned()];
+        let overlays = super::super::overlay::OverlayRegistry::with_variants(
+            "my-base",
+            [model.model_id.clone(), "my-base".to_owned()],
+            "overlay_slot",
+            [],
+            vec![super::super::overlay::OverlayVariant {
+                name: "org/my-overlay".into(),
+                slot: 1,
+                sha256: [0xcd; 32],
+                sha256_hex: "cd".repeat(32),
+            }],
+        )
+        .unwrap();
+        let router = router_with_overlays(&model, &served, None, &overlays).with_state(());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            assert_eq!(list["data"].as_array().unwrap().len(), 2);
+            assert_eq!(list["data"][0]["id"], "my-base");
+            assert_eq!(list["data"][1]["id"], "org/my-overlay");
+            assert_eq!(list["data"][1]["parent"], "my-base");
+            assert_eq!(list["data"][1]["flare"]["overlay"]["slot"], 1);
+            assert_eq!(list["data"][1]["flare"]["overlay"]["sha256"], "cd".repeat(32));
+            assert_eq!(
+                list["data"][0]["flare"]["core_parameters"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                list["data"][1]["flare"]["core_parameters"].as_array().unwrap().len(),
+                1
+            );
+
+            let (status, retrieve) = get(address, "/v1/models/org/my-overlay");
+            assert_eq!(status, 200);
+            assert_eq!(retrieve["id"], "org/my-overlay");
+
+            let (status, tags) = get(address, "/api/tags");
+            assert_eq!(status, 200);
+            assert_eq!(tags["models"].as_array().unwrap().len(), 2);
+            assert_eq!(tags["models"][1]["name"], "org/my-overlay");
+
+            let (status, show) = request(
+                address,
+                "POST",
+                "/api/show",
+                &json!({"model": "org/my-overlay"}).to_string(),
+            );
+            assert_eq!(status, 200);
+            assert_eq!(show["model_info"]["general.name"], "org/my-overlay");
+            assert_eq!(show["details"]["parent_model"], "my-base");
         })
         .await;
         serving.abort();

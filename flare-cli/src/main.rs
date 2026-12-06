@@ -297,6 +297,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if membership.is_some() {
         cluster::require_transport()?;
     }
+    if let Some(base_name) = &args.served_model_name
+        && args.overlays.iter().any(|overlay| overlay.name == *base_name)
+    {
+        return Err(format!(
+            "overlay name {base_name:?} collides with --served-model-name"
+        )
+        .into());
+    }
     let options = args.load_options();
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;

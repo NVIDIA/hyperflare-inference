@@ -29,8 +29,7 @@ struct Question {
 
 #[derive(Debug, Deserialize)]
 struct SystemOne {
-    #[serde(rename = "model")]
-    _model: String,
+    model: String,
     state: Value,
     questions: Map<String, Value>,
     #[serde(default)]
@@ -188,14 +187,31 @@ pub(in crate::server) async fn generate(
         let _permit = permit;
         let _ingress = preparation_ingress;
         let response_questions = body["questions"].clone();
-        let (input, questions, assets) = if decisions {
+        let requested_core_parameters = match body.get("core_parameters") {
+            None | Some(Value::Null) => crate::model::CoreParameters::new(),
+            Some(value) => protocol::core_parameter_map(value).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
+                )
+            })?,
+        };
+        let mut body = body;
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("core_parameters");
+        }
+        let (requested_model, input, questions, assets) = if decisions {
+            let requested_model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let (input, questions) = adapter::parse(body).map_err(|error| {
                 (
                     StatusCode::BAD_REQUEST,
                     protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
                 )
             })?;
-            (input, questions, Map::new())
+            (requested_model, input, questions, Map::new())
         } else {
             let (parsed, questions) = parse_systemone(body)?;
             let assets = image_assets(
@@ -210,23 +226,42 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
                 )
             })?;
-            (parsed.state, questions, assets)
+            (Some(parsed.model), parsed.state, questions, assets)
         };
-        let prompts =
-            prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
-                let error = match error {
-                    Error::Admission(_) => error,
-                    _ => error.admission_context(AdmissionError::Invalid),
-                };
-                (
-                    crate::server::status(&error),
-                    protocol::Protocol::Chat.failure(&error),
-                )
+        let resolved_variant = prepare_state
+            .overlays
+            .resolve(requested_model.as_deref(), &requested_core_parameters)
+            .map_err(|(status, message)| {
+                (status, protocol::Protocol::Chat.error(status, message))
             })?;
-        Ok::<_, (StatusCode, Value)>((response_questions, prompts))
+        // Preserve legacy `model_id` response field when no overlays are loaded.
+        let response_model = if prepare_state.overlays.is_active() {
+            resolved_variant.response_model.clone()
+        } else {
+            prepare_state.model.config().model_id.clone()
+        };
+        let prompts = prepare_questions(
+            &prepare_state,
+            &input,
+            &questions,
+            &assets,
+            &resolved_variant.effective_core_parameters,
+            resolved_variant.overlay_digest,
+        )
+        .map_err(|error| {
+            let error = match error {
+                Error::Admission(_) => error,
+                _ => error.admission_context(AdmissionError::Invalid),
+            };
+            (
+                crate::server::status(&error),
+                protocol::Protocol::Chat.failure(&error),
+            )
+        })?;
+        Ok::<_, (StatusCode, Value)>((response_questions, response_model, prompts))
     })
     .await;
-    let (response_questions, prompts) = match prepared {
+    let (response_questions, response_model, prompts) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, body))) => return (status, Json(body)).into_response(),
         Err(error) => {
@@ -270,7 +305,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.model.config().model_id,"answers":answers,
+                json!({"model":response_model,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -714,6 +749,8 @@ fn prepare_questions(
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
+    core_parameters: &crate::model::CoreParameters,
+    overlay_digest: Option<[u8; 32]>,
 ) -> Result<Vec<Prompt>> {
     let config = state.model.config();
     if config.logprob_token_id_capacity == 0 {
@@ -798,7 +835,8 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
+            decoded.request.options.core_parameters = core_parameters.clone();
+            let mut prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
                 &state.grammar,
@@ -817,6 +855,7 @@ fn prepare_questions(
                     "decision scoring requires a nonthinking assistant generation prompt".into(),
                 );
             }
+            prepared.prompt.overlay_digest = overlay_digest;
             crate::model::admission::validate_prompt(config, &prepared.prompt)?;
             prompts.push(prepared.prompt);
         }

@@ -204,7 +204,7 @@ impl Fixture {
             conditioned_inputs: vec![],
             conditioning: vec![],
             sampling: SamplingParameters::default(),
-            core_parameters: Default::default(),
+            core_parameters: Default::default(), overlay_digest: None,
             max_new_tokens: limit,
             reasoning_cut: None,
             stop_sequences: vec![],
@@ -4579,6 +4579,12 @@ fn http_state_for(
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
+    let overlays = super::super::overlay::OverlayRegistry::from_model_and_config(
+        model.config(),
+        served_names,
+        &[],
+    )
+    .unwrap();
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
@@ -4598,6 +4604,7 @@ fn http_state_for(
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
+        overlays,
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
@@ -7318,8 +7325,7 @@ fn enable_core_parameter(config: &mut ModelConfig) {
         range: Some(crate::model::contract::CoreParameterRange {
             min: 0.,
             max: 1.,
-        }),
-    }];
+        }), internal: false }];
     for graph in &mut config.contract.graphs {
         if !matches!(
             graph.kind,

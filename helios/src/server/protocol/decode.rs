@@ -46,7 +46,7 @@ fn reject(v: &Value, keys: &[&str]) -> Result<()> {
     }
     Ok(())
 }
-fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
+pub(in crate::server) fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
     let object = value
         .as_object()
         .ok_or("core_parameters must be a JSON object")?;
@@ -998,7 +998,14 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             "token observation extensions require /v1/chat/completions",
         ));
     }
+    // Preserve legacy zero-overlay ignoring of non-string `model`; active overlay routing
+    // treats `None` as missing and returns HTTP 400 fail-closed.
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(Decoded {
+        requested_model,
         request,
         stream: flag(&body, "stream", false)?,
         echo: flag(&body, "echo", false)?,
@@ -1092,6 +1099,9 @@ mod tests {
             serde_json::from_str("340282346638528859811704183484516925441").unwrap();
         let decoded = chat(json!({"core_parameters": {"alpha": boundary}})).unwrap();
         assert_eq!(decoded.request.options.core_parameters["alpha"], f32::MAX);
+        // Non-string model values map to None so legacy zero-overlay serving still ignores them.
+        let non_string_model = chat(json!({"model": 123})).unwrap();
+        assert_eq!(non_string_model.requested_model, None);
         for invalid in [
             json!({"core_parameters": []}),
             json!({"core_parameters": 1}),

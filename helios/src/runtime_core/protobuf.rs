@@ -52,6 +52,14 @@ pub(super) fn size(value: u64) -> Result<usize> {
 }
 
 pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+    if contract.version < 4
+        && (contract.overlay.is_some()
+            || contract.core_parameters.iter().any(|parameter| parameter.internal))
+    {
+        return Err(invalid(
+            "overlay contracts and internal core parameters require model contract version 4",
+        ));
+    }
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -66,10 +74,34 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
             name: parameter.name.clone(),
             default_value,
             range,
+            internal: parameter.internal,
         });
     }
     crate::model::contract::validate_core_parameter_declarations(&parsed)
-        .map_err(|error| invalid(error.to_string()))
+        .map_err(|error| invalid(error.to_string()))?;
+    if let Some(overlay) = &contract.overlay {
+        let parsed_overlay = crate::model::contract::OverlayContract {
+            selector_parameter: overlay.selector_parameter.clone(),
+            max_slots: overlay.max_slots,
+            compatibility_tag: overlay.compatibility_tag.clone(),
+            buffers: overlay
+                .buffers
+                .iter()
+                .map(|buffer| crate::model::contract::OverlayBufferContract {
+                    allocation: buffer.allocation.clone(),
+                    tensor: buffer.tensor.clone(),
+                    slot_bytes: buffer.slot_bytes,
+                    align_bytes: buffer.align_bytes,
+                    require_finite_f32: buffer.require_finite_f32,
+                    replicated: buffer.replicated,
+                })
+                .collect(),
+        };
+        parsed_overlay
+            .validate(&parsed)
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    Ok(())
 }
 
 pub(super) fn serving_contract(
@@ -79,7 +111,7 @@ pub(super) fn serving_contract(
     let Some(contract) = value.model_contract.as_ref() else {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     };
-    if !(1..=3).contains(&contract.version) {
+    if !(1..=4).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameter_declarations(contract)?;
@@ -1056,11 +1088,13 @@ mod tests {
                         min: Some(0.),
                         max: Some(1.),
                     }),
+                    internal: false,
                 },
                 wire::CoreParameter {
                     name: "residual_gain".into(),
                     default_value: Some(0.25),
                     range: None,
+                    internal: false,
                 },
             ],
             graphs: vec![wire::GraphContract {
@@ -1100,6 +1134,7 @@ mod tests {
                     name: "gain".into(),
                     default_value: None,
                     range: None,
+                    internal: false,
                 }],
                 ..Default::default()
             },
@@ -1112,6 +1147,7 @@ mod tests {
                         min: Some(0.0),
                         max: None,
                     }),
+                    internal: false,
                 }],
                 ..Default::default()
             },
@@ -1124,6 +1160,7 @@ mod tests {
                         min: Some(0.0),
                         max: Some(1.0),
                     }),
+                    internal: false,
                 }],
                 ..Default::default()
             },
@@ -1133,6 +1170,7 @@ mod tests {
                     name: "gain".into(),
                     default_value: Some(f32::NAN),
                     range: None,
+                    internal: false,
                 }],
                 ..Default::default()
             },
@@ -1141,6 +1179,109 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn model_contract_v4_overlay_and_internal_parameters_round_trip_and_gate_legacy_versions() {
+        let valid_v4 = wire::ModelContract {
+            version: 4,
+            core_parameters: vec![
+                wire::CoreParameter {
+                    name: "overlay_slot".into(),
+                    default_value: Some(0.0),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: Some(4.0),
+                    }),
+                    internal: true,
+                },
+                wire::CoreParameter {
+                    name: "steering_scale".into(),
+                    default_value: Some(1.0),
+                    range: Some(wire::CoreParameterRange {
+                        min: Some(0.0),
+                        max: Some(2.0),
+                    }),
+                    internal: false,
+                },
+            ],
+            overlay: Some(wire::OverlayContract {
+                selector_parameter: "overlay_slot".into(),
+                max_slots: 4,
+                compatibility_tag: "compat-v1-deadbeef".into(),
+                buffers: vec![
+                    wire::OverlayBuffer {
+                        allocation: "overlay_meta".into(),
+                        tensor: "meta".into(),
+                        slot_bytes: 64,
+                        align_bytes: 4,
+                        require_finite_f32: false,
+                        replicated: true,
+                    },
+                    wire::OverlayBuffer {
+                        allocation: "overlay_pool".into(),
+                        tensor: "pool".into(),
+                        slot_bytes: 4096,
+                        align_bytes: 16,
+                        require_finite_f32: true,
+                        replicated: false,
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let restored = wire::ModelContract::decode(valid_v4.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, valid_v4);
+        validate_core_parameter_declarations(&restored).unwrap();
+
+        // Fail-closed: version < 4 must reject internal parameters and overlay contracts.
+        let mut legacy_internal = valid_v4.clone();
+        legacy_internal.version = 3;
+        legacy_internal.overlay = None;
+        assert!(validate_core_parameter_declarations(&legacy_internal).is_err());
+
+        let mut legacy_overlay = valid_v4.clone();
+        legacy_overlay.version = 3;
+        assert!(validate_core_parameter_declarations(&legacy_overlay).is_err());
+
+        // Selector must be declared internal, default to 0.0, and span [0.0, max_slots].
+        let mut public_selector = valid_v4.clone();
+        public_selector.core_parameters[0].internal = false;
+        assert!(validate_core_parameter_declarations(&public_selector).is_err());
+
+        let mut wrong_range = valid_v4.clone();
+        wrong_range.core_parameters[0].range = Some(wire::CoreParameterRange {
+            min: Some(0.0),
+            max: Some(3.0),
+        });
+        assert!(validate_core_parameter_declarations(&wrong_range).is_err());
+
+        let mut neg_zero_default = valid_v4.clone();
+        neg_zero_default.core_parameters[0].default_value = Some(-0.0);
+        assert!(validate_core_parameter_declarations(&neg_zero_default).is_err());
+
+        // Empty compatibility tag or duplicate allocation/tensor must fail closed.
+        let mut empty_tag = valid_v4.clone();
+        empty_tag.overlay.as_mut().unwrap().compatibility_tag = String::new();
+        assert!(validate_core_parameter_declarations(&empty_tag).is_err());
+
+        let mut dup_alloc = valid_v4.clone();
+        dup_alloc.overlay.as_mut().unwrap().buffers[1].allocation = "overlay_meta".into();
+        assert!(validate_core_parameter_declarations(&dup_alloc).is_err());
+
+        // Version 5 remains unsupported until explicitly introduced.
+        let mut v5 = valid_v4;
+        v5.version = 5;
+        assert!(
+            serving_contract(
+                wire::ServingContract {
+                    model_contract: Some(v5),
+                    ..Default::default()
+                },
+                1,
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn serialized_terminal_prefill_preserves_operation_and_kind() {
         // GraphContract(graph="terminal", kind=14)
@@ -1216,7 +1357,7 @@ mod tests {
 
     #[test]
     fn unknown_prepared_contract_versions_are_rejected() {
-        for version in [0, 4, u32::MAX] {
+        for version in [0, 5, u32::MAX] {
             let value = wire::ServingContract { model_contract: Some(wire::ModelContract {
                 version, ..Default::default()
             }), ..Default::default() };

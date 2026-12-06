@@ -239,6 +239,7 @@ pub fn metadata() -> PreparedContract {
             image_tokens: None,
         },
         core_parameters: vec![],
+        overlay: None,
     }
 }
 

@@ -39,6 +39,7 @@ pub use metadata::{
 mod memory;
 pub use memory::MemorySnapshot;
 mod model;
+pub mod overlay;
 mod payload;
 mod peer_access;
 mod persistent_worker;
@@ -84,6 +85,7 @@ pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster, rank_needs,
     rank_ranges, reserve_bytes,
 };
+pub use overlay::OverlaySpec;
 pub use selection::LoadOptions;
 
 use std::collections::{HashMap, HashSet};
@@ -141,6 +143,8 @@ pub struct NativeResources {
     peer_refs: Option<(HashSet<String>, Vec<(u64, u64)>)>,
     /// Loaded CUDA modules whose globals reference `Memory::Peer` storage.
     peer_modules: HashSet<String>,
+    /// Declared read-only runtime overlay device allocations populated before graph preparation.
+    overlay_allocations: HashSet<String>,
     reservations: Vec<(u64, usize)>,
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
@@ -278,6 +282,29 @@ fn collect_peer_referencing_allocations(
     }
     let intervals = storage_intervals(peer_refs.iter().filter_map(|name| allocations.get(name)));
     (peer_refs, intervals)
+}
+
+/// Reject captured graph `Copy` and `Memset` nodes targeting a declared read-only overlay
+/// allocation.
+fn reject_overlay_write_node(node: &Node, overlay_allocations: &HashSet<String>) -> Result<()> {
+    if overlay_allocations.is_empty() {
+        return Ok(());
+    }
+    match node {
+        Node::Copy { destination, .. } | Node::Memset { destination, .. }
+            if overlay_allocations.contains(&destination.allocation) =>
+        {
+            Err(invalid(format!(
+                "captured graph node writes to read-only overlay allocation {:?}",
+                destination.allocation
+            )))
+        }
+        Node::Kernel { .. }
+        | Node::Copy { .. }
+        | Node::Memset { .. }
+        | Node::Empty
+        | Node::EventWait { .. } => Ok(()),
+    }
 }
 
 /// Inspect one graph node and return `(has_peer_copy_node, has_peer_access)`.
@@ -655,6 +682,7 @@ impl NativeResources {
                 peer_table_allocations: HashSet::new(),
                 peer_refs: None,
                 peer_modules: HashSet::new(),
+                overlay_allocations: HashSet::new(),
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
@@ -995,6 +1023,93 @@ impl NativeResources {
         Ok(())
     }
 
+    /// Zero-fills every declared overlay buffer allocation on this rank and uploads validated
+    /// per-slot overlay bytes before graph preparation and startup tuning run.
+    pub(super) unsafe fn apply_overlays(
+        &mut self,
+        contract: &crate::model::contract::OverlayContract,
+        uploads: &[overlay::OverlayUpload],
+    ) -> Result<()> {
+        let driver = self.driver.clone();
+        unsafe {
+            driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+            for spec in &contract.buffers {
+                let storage = self.allocations.get(&spec.allocation).ok_or_else(|| {
+                    invalid(format!(
+                        "rank lacks allocated overlay buffer {:?}",
+                        spec.allocation
+                    ))
+                })?;
+                if !matches!(storage.memory, Memory::Device) {
+                    return Err(invalid(format!(
+                        "overlay buffer {:?} must reside in device memory",
+                        spec.allocation
+                    )));
+                }
+                let expected = spec
+                    .slot_bytes
+                    .checked_mul(u64::from(contract.max_slots))
+                    .ok_or_else(|| invalid("overlay buffer size overflows u64"))?;
+                if storage.nbytes as u64 != expected {
+                    return Err(invalid(format!(
+                        "allocated overlay buffer {:?} size {} differs from contract size {expected}",
+                        spec.allocation, storage.nbytes
+                    )));
+                }
+                if !storage.address.is_multiple_of(spec.align_bytes) {
+                    return Err(invalid(format!(
+                        "allocated overlay buffer {:?} address {:#x} is not aligned to {} bytes",
+                        spec.allocation, storage.address, spec.align_bytes
+                    )));
+                }
+                self.overlay_allocations.insert(spec.allocation.clone());
+                driver.check(
+                    "cuMemsetD8_v2(overlay)",
+                    (driver.zero)(storage.address, 0, storage.nbytes),
+                )?;
+            }
+            for upload in uploads {
+                let storage = self.allocations.get(&upload.allocation).ok_or_else(|| {
+                    invalid(format!(
+                        "overlay upload targets missing allocation {:?}",
+                        upload.allocation
+                    ))
+                })?;
+                if (upload.bytes.len() as u64) > upload.slot_bytes {
+                    return Err(invalid(format!(
+                        "overlay upload exceeds slot capacity for {:?}",
+                        upload.allocation
+                    )));
+                }
+                let offset = usize::try_from(upload.destination_offset)
+                    .map_err(|_| invalid("overlay upload offset exceeds host address space"))?;
+                let slot_len = usize::try_from(upload.slot_bytes)
+                    .map_err(|_| invalid("overlay slot_bytes exceeds host address space"))?;
+                if offset
+                    .checked_add(slot_len)
+                    .is_none_or(|end| end > storage.nbytes)
+                {
+                    return Err(invalid(format!(
+                        "overlay upload exceeds allocation {:?} bounds",
+                        upload.allocation
+                    )));
+                }
+                if !upload.bytes.is_empty() {
+                    let dst = storage
+                        .address
+                        .checked_add(upload.destination_offset)
+                        .ok_or_else(|| invalid("overlay destination address overflows u64"))?;
+                    driver.check(
+                        "cuMemcpyHtoD_v2(overlay)",
+                        (driver.upload)(dst, upload.bytes.as_ptr().cast(), upload.bytes.len()),
+                    )?;
+                }
+            }
+            driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+        }
+        Ok(())
+    }
+
     unsafe fn prepare_kernels<F: payload::Files>(
         &mut self,
         files: &F,
@@ -1261,6 +1376,7 @@ impl NativeResources {
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
+                    reject_overlay_write_node(&node, &self.overlay_allocations)?;
                     if let Node::Kernel { function, .. } = &node {
                         if !graph.functions.contains(function) {
                             return Err(invalid(
@@ -2711,5 +2827,38 @@ mod peer_usage_tests {
         assert!(worker_stopped);
 
         assert!(stop_rank_workers(|| Ok(()), || Ok(())));
+    }
+
+    #[test]
+    fn reject_overlay_write_node_blocks_copy_and_memset_to_overlay_allocation() {
+        let overlays: HashSet<String> = ["overlay_a".to_string()].into_iter().collect();
+        let make_ref = |name: &str| Reference {
+            allocation: name.to_string(),
+            offset: 0,
+        };
+        let write_copy = Node::Copy {
+            source: make_ref("scratch"),
+            destination: make_ref("overlay_a"),
+            nbytes: 64,
+        };
+        assert!(reject_overlay_write_node(&write_copy, &overlays).is_err());
+
+        let write_memset = Node::Memset {
+            destination: make_ref("overlay_a"),
+            pitch: 64,
+            value: 0,
+            element_size: 4,
+            width: 16,
+            height: 1,
+        };
+        assert!(reject_overlay_write_node(&write_memset, &overlays).is_err());
+
+        let read_copy = Node::Copy {
+            source: make_ref("overlay_a"),
+            destination: make_ref("scratch"),
+            nbytes: 64,
+        };
+        reject_overlay_write_node(&read_copy, &overlays)
+            .expect("reading from an overlay allocation must be permitted");
     }
 }

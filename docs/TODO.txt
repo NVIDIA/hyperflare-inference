@@ -20,6 +20,15 @@
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
 
+[ ] Complete Ignition export, GPU qualification, and multi-host agreement for
+    ModelContract version 4 runtime overlays (`--overlay NAME=PATH`, #599):
+    emit `OverlayContract` and `CoreParameter.internal` from Ignition export,
+    qualify startup `cuMemsetD8_v2`/`cuMemcpyHtoD_v2` upload and co-batched
+    base/overlay forward execution on SM103/SM120/SM121, and add cross-rank
+    ordered `(name, slot, sha256)` agreement in `load_agreeing` before enabling
+    `--overlay` with `--rank` or `--hosts`. Close when GPU serving and
+    multi-host agreement pass and the status note in `docs/api.md` is updated.
+
 [ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
     run a fresh in-tree `ignition export`, verify joint per-row output parity
     inside a proven co-batched `batch >= 2` native `flare run` wave, and

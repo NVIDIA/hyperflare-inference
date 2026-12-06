@@ -42,7 +42,8 @@ The additional `flare` object reports prepared and selected serving metadata:
 | `sampling_defaults` | Prepared seed, temperature, filters, and penalties used for omitted request fields |
 | `thinking_token_budget` | Operator default reasoning-token cap for conversational requests; null when unset |
 | `sampling_ranges` | Inclusive `{min, max}` bounds for distribution parameters; null fixes a parameter at its prepared default; seed is request-controlled |
-| `core_parameters` | Ordered per-request FP32 parameters declared by the model core; each entry contains `name`, `default`, and an optional inclusive `range` with `min` and `max` |
+| `core_parameters` | Ordered public per-request FP32 parameters declared by the model core; server-controlled `internal` parameters are omitted; each entry contains `name`, `default`, and an optional inclusive `range` with `min` and `max` |
+| `overlay` | Present only on runtime-loaded overlay model cards; object containing `slot` (1-based device slot index) and `sha256` (lowercase hexadecimal SHA-256 digest of the loaded safetensors file) |
 | `max_images_per_prompt` | Context-derived upper bound on image count; image sizes, framing, text, output, and HTTP body size further constrain admission; zero for text-only cores |
 | `max_image_tokens_per_prompt` | Context-derived upper bound on image tokens across the entire conversation; text, framing, and output also occupy context; zero for text-only cores |
 | `image_feature_window_tokens` | Prepared feature storage per active image request; chunked prefill reuses this storage across windows, so it does not limit total conversation image tokens |
@@ -52,10 +53,41 @@ The additional `flare` object reports prepared and selected serving metadata:
 | `input_modalities` | `text`, plus `image` when vision is prepared |
 | `output_modalities` | `text` |
 
-Generation requests always use the loaded model, regardless of the request's
-`model` string. Returned generation objects carry the first non-empty served
-name when one is configured, and the loaded model's identifier otherwise;
-`/v1/models` advertises that same name.
+When no runtime overlays are loaded, generation requests use the loaded base
+model regardless of the request's `model` string. Returned generation objects
+carry the first non-empty served name when one is configured, and the loaded
+model's identifier otherwise; `/v1/models` advertises that same name.
+
+When one or more runtime overlays are loaded via repeatable
+`flare run --overlay NAME=PATH` flags on a `ModelContract` version 4 core that
+declares an `OverlayContract`, `/v1/models`, `/api/tags`, and `/api/show`
+advertise each overlay alongside the base model. Each overlay card sets
+`parent` to the base served model identifier, `root` to the base checkpoint
+identifier, and `flare.overlay` to `{"slot": k, "sha256": "<hex>"}`. Inbound
+generation and decision requests route fail-closed by `model`: matching the
+base model identifier or a configured served alias selects base slot `0`;
+matching a loaded overlay name selects its slot `k`; omitting `model` or
+sending an empty string returns HTTP 400; sending an unknown model name returns
+HTTP 404. Returned responses carry the selected overlay name for overlay
+requests and the base served name for base requests.
+
+Any `CoreParameter` marked `internal = true` in the core contract (including
+`OverlayContract.selector_parameter`) is hidden from `flare.core_parameters`
+and rejected with HTTP 400 if supplied by a client, whether or not `--overlay`
+flags are active. Prefix-cache keys exclude `OverlayContract.selector_parameter`
+from float parameter hashing and instead salt the root with the active overlay
+file's SHA-256 digest under the domain tag `flare-prefix-root-overlay-v1`, so
+disk prefix caches stay isolated across variants and survive `--overlay`
+reorderings across restarts. Base requests and non-overlay cores retain the
+`flare-prefix-root-v1` root tag.
+
+Implementation status: the Helios contract version 4 validator, safetensors
+loader, per-slot device upload path, prefix-cache salting, fail-closed HTTP
+routing, and single-host `flare run --overlay NAME=PATH` CLI flag are
+implemented and CPU-tested. Ignition exporter emission of `ModelContract`
+version 4 `OverlayContract`, live GPU upload and forward qualification, and
+multi-host cross-rank overlay agreement remain unimplemented and tracked in
+`docs/TODO.txt`.
 
 ## Ollama model discovery
 

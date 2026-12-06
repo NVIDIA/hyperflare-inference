@@ -109,6 +109,47 @@ pub struct PreparedContract {
     pub frontend: FrontendContract,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub core_parameters: Vec<CoreParameter>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub overlay: Option<OverlayContract>,
+}
+
+/// Conservative upper bound on runtime overlay slots, well within FP32 exact integer range.
+pub const MAX_OVERLAY_SLOTS: u32 = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayBufferContract {
+    pub allocation: String,
+    pub tensor: String,
+    pub slot_bytes: u64,
+    pub align_bytes: u64,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub require_finite_f32: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub replicated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct OverlayContract {
+    pub selector_parameter: String,
+    pub max_slots: u32,
+    pub compatibility_tag: String,
+    pub buffers: Vec<OverlayBufferContract>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +179,8 @@ pub struct CoreParameter {
     pub name: String,
     pub default_value: f32,
     pub range: Option<CoreParameterRange>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub internal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +515,85 @@ pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Res
     Ok(())
 }
 
+impl OverlayContract {
+    /// Validates layout geometry (slot count, compatibility tag, unique buffers, alignment,
+    /// and checked total capacity) independently of `core_parameters`.
+    pub fn validate_geometry(&self) -> Result<()> {
+        if self.selector_parameter.is_empty() {
+            return Err("overlay selector_parameter must be nonempty".into());
+        }
+        if self.max_slots == 0 || self.max_slots > MAX_OVERLAY_SLOTS {
+            return Err(format!("overlay max_slots must be in 1..={MAX_OVERLAY_SLOTS}").into());
+        }
+        if self.compatibility_tag.is_empty()
+            || self.compatibility_tag.trim() != self.compatibility_tag
+            || self.compatibility_tag.chars().any(char::is_control)
+        {
+            return Err(
+                "overlay compatibility_tag must be nonempty without surrounding whitespace or control characters"
+                    .into(),
+            );
+        }
+        if self.buffers.is_empty() {
+            return Err("overlay contract must declare at least one buffer".into());
+        }
+        let mut allocations = std::collections::HashSet::new();
+        let mut tensors = std::collections::HashSet::new();
+        for buffer in &self.buffers {
+            if buffer.allocation.is_empty() || buffer.tensor.is_empty() {
+                return Err("overlay buffer allocation and tensor names must be nonempty".into());
+            }
+            if !allocations.insert(buffer.allocation.as_str()) {
+                return Err("duplicate overlay buffer allocation declaration".into());
+            }
+            if !tensors.insert(buffer.tensor.as_str()) {
+                return Err("duplicate overlay buffer tensor declaration".into());
+            }
+            if buffer.align_bytes == 0 || !buffer.align_bytes.is_power_of_two() {
+                return Err("overlay buffer align_bytes must be a power of two".into());
+            }
+            if buffer.slot_bytes == 0 || !buffer.slot_bytes.is_multiple_of(buffer.align_bytes) {
+                return Err(
+                    "overlay buffer slot_bytes must be a positive multiple of align_bytes".into(),
+                );
+            }
+            if buffer.require_finite_f32 && !buffer.slot_bytes.is_multiple_of(4) {
+                return Err("finite F32 overlay buffer slot_bytes must be a multiple of 4".into());
+            }
+            let total_bytes = buffer
+                .slot_bytes
+                .checked_mul(u64::from(self.max_slots))
+                .ok_or("overlay buffer total size overflows u64")?;
+            usize::try_from(total_bytes)
+                .map_err(|_| "overlay buffer total size exceeds host address space")?;
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, parameters: &[CoreParameter]) -> Result<()> {
+        self.validate_geometry()?;
+        let selector = parameters
+            .iter()
+            .find(|parameter| parameter.name == self.selector_parameter)
+            .ok_or("overlay selector_parameter must reference a declared core parameter")?;
+        if !selector.internal {
+            return Err("overlay selector_parameter must be declared internal".into());
+        }
+        let expected_max = self.max_slots as f32;
+        if selector.default_value.to_bits() != 0.0f32.to_bits()
+            || selector.range.is_none_or(|range| {
+                range.min.to_bits() != 0.0f32.to_bits()
+                    || range.max.to_bits() != expected_max.to_bits()
+            })
+        {
+            return Err(
+                "overlay selector_parameter must default to 0.0 with range [0.0, max_slots]".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_resolved_core_parameters(
     parameters: &[CoreParameter],
     values: &crate::model::CoreParameters,
@@ -526,9 +648,25 @@ impl PreparedContract {
         validate_resolved_core_parameters(&self.core_parameters, values)
     }
 
+    pub fn internal_core_parameter_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.core_parameters
+            .iter()
+            .filter(|parameter| parameter.internal)
+            .map(|parameter| parameter.name.as_str())
+    }
+
     pub fn validate(&self, manifest: &ExecutionManifest) -> Result<()> {
-        if !(1..=3).contains(&self.version) {
+        if !(1..=4).contains(&self.version) {
             return Err("unsupported prepared model contract version; re-export the model core".into());
+        }
+        if self.version < 4
+            && (self.overlay.is_some()
+                || self.core_parameters.iter().any(|parameter| parameter.internal))
+        {
+            return Err(
+                "overlay contracts and internal core parameters require model contract version 4"
+                    .into(),
+            );
         }
         if self.vocabulary == 0
             || self.input_vocabulary < self.vocabulary
@@ -540,6 +678,9 @@ impl PreparedContract {
         }
         self.vision.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
+        if let Some(overlay) = &self.overlay {
+            overlay.validate(&self.core_parameters)?;
+        }
         let mut saw_text_forward = false;
         self.frontend.validate()?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()

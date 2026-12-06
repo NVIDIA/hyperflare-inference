@@ -66,6 +66,13 @@ fn main() {
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
+            .field_attribute(".flare.runtime.CoreParameter.internal", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelContract.overlay", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.OverlayBuffer.require_finite_f32",
+                "#[serde(default)]",
+            )
+            .field_attribute(".flare.runtime.OverlayBuffer.replicated", "#[serde(default)]")
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types

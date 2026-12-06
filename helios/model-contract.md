@@ -76,14 +76,15 @@ serving contract and replay path unchanged.
 
 | Field | Meaning |
 |---|---|
-| `version` | Semantic contract version, 1, 2, or 3; exporters write 3 |
+| `version` | Semantic contract version, 1, 2, 3, or 4; version 4 is required when `overlay` is present or any `CoreParameter.internal` is true |
 | `vocabulary` | Valid sampled token range and histogram/mask geometry |
 | `input_vocabulary` | Valid input range, including declared nonsampled image sentinels |
 | `vision` | Feature-slot and per-window feature capacities, patch-to-feature ratio, and captured patch capacities |
 | `cache` | Logical page tokens, attention-history storage, and page-table views |
 | `graphs` | Per-program operation, value bindings, persistent-state accesses, and resource dependencies |
 | `frontend` | Independent parser and image implementation identifiers plus their syntax and layout data |
-| `core_parameters` | Ordered per-request FP32 core parameters, each with a unique nonempty name, finite default, and optional inclusive range |
+| `core_parameters` | Ordered per-request FP32 core parameters, each with a unique nonempty name, finite default, optional inclusive range, and optional `internal` server-only flag (version 4) |
+| `overlay` | Optional opaque per-slot runtime overlay contract (`selector_parameter`, `max_slots` in 1..=1024, `compatibility_tag`, and per-slot device `buffers`; version 4) |
 
 Every enum has an unspecified zero value, which cannot select an implementation.
 Unknown identifiers, unsupported versions, and unknown semantic JSON fields are

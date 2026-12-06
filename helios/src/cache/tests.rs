@@ -1629,3 +1629,56 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     assert!(cache.checkpoint(fresh).is_ok());
     assert!(cache.checkpoint(chain_head).is_ok());
 }
+
+#[test]
+fn overlay_digest_preserves_base_root_and_isolates_variants_across_slot_reorders() {
+    let identity = [9u8; 32];
+    let digest_a = [0xAAu8; 32];
+    let digest_b = [0xBBu8; 32];
+    let tokens: Vec<u32> = (1..=128).collect();
+
+    let mut base_legacy = PrefixHistory::with_core_parameters(identity, [("steering_scale", 1.0)]);
+    let mut base_none =
+        PrefixHistory::with_core_parameters_and_overlay(identity, [("steering_scale", 1.0)], None);
+    base_legacy.append(&tokens, &[]).unwrap();
+    base_none.append(&tokens, &[]).unwrap();
+    assert_eq!(base_legacy.key_at(64), base_none.key_at(64));
+    assert_eq!(base_legacy.key_at(128), base_none.key_at(128));
+
+    // Overlay A hashed by content SHA-256 (not slot index) stays identical across restarts
+    // even when --overlay arguments are reordered, and stays isolated from Base and Overlay B.
+    let mut overlay_a_run1 = PrefixHistory::with_core_parameters_and_overlay(
+        identity,
+        [("steering_scale", 1.0)],
+        Some(digest_a),
+    );
+    let mut overlay_a_run2 = PrefixHistory::with_core_parameters_and_overlay(
+        identity,
+        [("steering_scale", 1.0)],
+        Some(digest_a),
+    );
+    let mut overlay_b = PrefixHistory::with_core_parameters_and_overlay(
+        identity,
+        [("steering_scale", 1.0)],
+        Some(digest_b),
+    );
+    let mut overlay_a_scaled = PrefixHistory::with_core_parameters_and_overlay(
+        identity,
+        [("steering_scale", 0.5)],
+        Some(digest_a),
+    );
+    for history in [
+        &mut overlay_a_run1,
+        &mut overlay_a_run2,
+        &mut overlay_b,
+        &mut overlay_a_scaled,
+    ] {
+        history.append(&tokens, &[]).unwrap();
+    }
+
+    assert_eq!(overlay_a_run1.key_at(64), overlay_a_run2.key_at(64));
+    assert_eq!(overlay_a_run1.key_at(128), overlay_a_run2.key_at(128));
+    assert_ne!(overlay_a_run1.key_at(64), base_none.key_at(64));
+    assert_ne!(overlay_a_run1.key_at(64), overlay_b.key_at(64));
+    assert_ne!(overlay_a_run1.key_at(64), overlay_a_scaled.key_at(64));
+}

@@ -334,6 +334,11 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
                 .unwrap_or(1),
         ),
         core_parameters: config.contract.core_parameters.clone(),
+        overlay_selector_parameter: config
+            .contract
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.selector_parameter.clone()),
     }
 }
 

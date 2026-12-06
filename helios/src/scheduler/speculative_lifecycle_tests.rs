@@ -48,8 +48,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
                 PrefixAllocation::Gpu,
             )],
             state_rows_per_request: None,
-            core_parameters: vec![],
-        },
+            core_parameters: vec![], overlay_selector_parameter: None },
     )
     .unwrap();
     scheduler
