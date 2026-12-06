@@ -289,20 +289,20 @@ pub struct PoolHandle {
 }
 
 /// Negotiated packed-envelope capabilities for a lookup or claim transfer.
-/// Multi-process sessions (`ranks.is_some()`, world > 1) stay raw-only on both
-/// the requester and source sides; single-process instances (including
-/// single-host multi-GPU TP>=2) remain packed-capable.
+/// When `source_sid` names a peer instance session, both requester and source must have
+/// negotiated packed envelope support (so raw-only peer sources remain isolated).
 pub(super) fn packed_caps(
     sessions: &HashMap<u64, Session>,
     requester_sid: u64,
-    multi_process: bool,
+    source_sid: Option<u64>,
 ) -> Option<&v2::CodecCaps> {
-    if multi_process {
+    if let Some(src_sid) = source_sid
+        && sessions.get(&src_sid).and_then(|s| s.codec.as_ref()).is_none()
+    {
         return None;
     }
     sessions
         .get(&requester_sid)
-        .filter(|s| s.ranks.is_none())
         .and_then(|s| s.codec.as_ref())
 }
 
@@ -663,16 +663,10 @@ impl Core {
                 _ => return refuse(v2::OpenStatus::InvalidScope, self),
             }
         };
-        // Multi-process sessions use the per-rank assembly pass and stay raw-only;
-        // retain offered_codec for RankAttach and reconnect compatibility checks.
-        let codec = if ranks.is_some() {
-            None
-        } else {
-            offered_codec
-                .as_ref()
-                .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
-                .cloned()
-        };
+        let codec = offered_codec
+            .as_ref()
+            .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
+            .cloned();
         let limits = &self.cfg.limits;
         let shm = peer.shared_memory(self.euid, self.egid);
         // A session without shared memory serves exports over the data channel.

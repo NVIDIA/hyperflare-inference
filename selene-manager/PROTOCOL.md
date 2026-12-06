@@ -504,19 +504,24 @@ instance (quarantining open transfers on that rank while draining submitted copi
 `OpenSession.codec` / `SessionOpened.codec` and `RankAttach.codec` / `RankAttached.codec`
 negotiate revision 4 and up to 64 sorted 32-byte receive-profile digests (absent acknowledgment
 means raw-only). All ranks of a multi-process instance must offer identical capabilities
-(mismatches refuse before superseding the live rank). Packed negotiation and transfers apply
-exclusively to single-process sessions (`rank_secret` empty, process world size 1, including
-single-host `TP >= 2`). Multi-process sessions negotiate raw-only (`codec` absent in replies),
-refuse `PutBegin.packed`, and exclude packed holdings and offers (including all-literal v4
-records) on lookup, claim, and export on both sides while raw v3 records remain claimable.
+(mismatches refuse before superseding the live rank). Packed negotiation and transfers apply to both
+single-process sessions (`rank_secret` empty, process world size 1, including single-host
+`TP >= 2`) and multi-process sessions (`rank_secret` non-empty, world size > 1). Multi-process
+sessions validate identical offered capabilities across `OpenSession`, `RankAttach`, and
+reconnect, negotiate matching `SessionOpened.codec` and `RankAttached.codec`, and support
+world-wide `PutBegin.packed`, packed lookup/claims, and packed peer host-tier exports.
 
-For single-process sessions, holdings may be raw or packed and `PutBegin.packed` supplies
-pre-encoded units (`PutAccept.packed` confirms). Lookup and claim require the receiver to
-advertise every packed profile in the chain; `Record.packed` and `WindowSpec.packed` order units
-by absolute page index and stored rank, then endpoint row ranks, with replica destinations.
-Literals carry XXH3; packets carry profile digest plus stored and original CRC-32/IEEE. Packed
-windows use shared memory, TCP `PACKED_WINDOW` (tag 8), or credited RDMA slots, holding whole
-pages or an indivisible row until fenced. Readers validate manifests against the pinned
+Instance holdings may be raw or packed and `PutBegin.packed` supplies world-wide pre-encoded
+units (`PutAccept.packed` confirms). Lookup and claim require the receiver to advertise every
+packed profile in the chain; `Record.packed` and `WindowSpec.packed` order units by absolute
+page index and stored rank, then endpoint row ranks, with replica destinations. Literals carry
+XXH3; packets carry profile digest plus stored and original CRC-32/IEEE. Unsliced
+single-process inbound packed claims use shared memory, TCP `PACKED_WINDOW` (tag 8), or
+credited RDMA slots (Section 13.5: RDMA carries unsliced claims only), while sliced
+multi-process rank legs (inbound claims, outbound puts, and peer host-tier exports) use shared
+memory or per-rank TCP streams with each rank writing only its own disjoint units
+(`stored_rank == rank`), while GPU-tier exports remain raw; windows hold whole pages or an
+indivisible row until fenced. Readers validate manifests against the pinned
 selection, verify stored CRC before decode, and verify original CRC before publish.
 
 Revision-4 header offsets, protobuf directory layout, and framing live in

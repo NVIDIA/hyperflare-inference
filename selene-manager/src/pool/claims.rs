@@ -885,9 +885,11 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let source_mp = matches!(source, SourceId::Instance(_))
-            && self.sessions[&source_sid].ranks.is_some();
-        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
+        let packed_caps = super::core::packed_caps(
+            &self.sessions,
+            sid,
+            matches!(source, SourceId::Instance(_)).then_some(source_sid),
+        );
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
                 packed_caps,
@@ -1167,11 +1169,7 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = super::core::packed_caps(
-                    &self.sessions,
-                    claim.requester_sid,
-                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
-                );
+                let caps = super::core::packed_caps(&self.sessions, claim.requester_sid, None);
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {
@@ -1423,9 +1421,6 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
-            return bad(self, v2::ClaimReason::CopyError);
-        }
         if !any_packed && claim.retained {
             let Some(raw_total) = pages
                 .checked_mul(claim.page_bytes)
@@ -1445,7 +1440,11 @@ impl Core {
             let Some(session) = self.sessions.get(&claim.requester_sid) else {
                 return bad(self, v2::ClaimReason::RequesterLost);
             };
-            let caps = session.codec.as_ref();
+            let caps = super::core::packed_caps(
+                &self.sessions,
+                claim.requester_sid,
+                Some(claim.source_sid),
+            );
             let Some(descriptor) = self
                 .scopes
                 .get(&session.scope)
@@ -1687,13 +1686,18 @@ impl Core {
                     else {
                         continue;
                     };
+                    let Ok(shape) = shape_for(spec, layout, *rank as usize, true) else {
+                        hub.stop(*transfer);
+                        continue;
+                    };
                     hub.push_grant(
                         *transfer,
                         channel::GrantOut {
-                            shape: shape_for(spec, layout, *rank as usize),
+                            shape,
                             region,
                             offset: spec.offset,
-                            packed: spec.packed.is_some(),
+                            window_len: spec.length,
+                            packed: spec.packed.clone(),
                         },
                     );
                 }
@@ -1746,18 +1750,27 @@ impl Core {
                 self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
                 return Ok(());
             }
-            self.window_parts(
-                ChanOwner::Source(key),
-                m.index,
-                vec![(
-                    0,
-                    SliceSums {
-                        pages: Vec::new(),
-                        row: None,
-                    },
-                )],
-                0,
-            );
+            let parts: Vec<_> = std::iter::once(0usize)
+                .chain(
+                    claim
+                        .mp
+                        .src
+                        .peers
+                        .iter()
+                        .filter(|peer| peer.shared)
+                        .map(|peer| peer.rank as usize),
+                )
+                .map(|rank| {
+                    (
+                        rank,
+                        SliceSums {
+                            pages: Vec::new(),
+                            row: None,
+                        },
+                    )
+                })
+                .collect();
+            self.window_parts(ChanOwner::Source(key), m.index, parts, 0);
             return Ok(());
         }
         if claim.mp.src.layout.world() > 1 && (!m.page_xxh3.is_empty() || m.rank_sums.is_empty()) {
@@ -2637,18 +2650,27 @@ pub(super) fn shape_for(
     spec: &v2::WindowSpec,
     layout: &flare_selene::shared::SliceLayout,
     rank: usize,
-) -> Shape {
-    Shape {
+    outbound: bool,
+) -> flare_selene::Result<Shape> {
+    let length = match &spec.packed {
+        Some(manifest) if layout.world() > 1 => {
+            if outbound {
+                flare_selene::shared::packed::owner_leg_bytes(manifest, Some(rank as u32))?
+            } else {
+                flare_selene::shared::packed::leg_bytes(manifest, Some(rank as u32))?
+            }
+        }
+        Some(_) => spec.length,
+        None => layout.slice_bytes(rank, spec.page_count, spec.row),
+    };
+    Ok(Shape {
         index: spec.index,
         record: spec.record,
         first_page: spec.first_page,
         page_count: spec.page_count,
         row: spec.row,
-        length: spec.packed.as_ref().map_or_else(
-            || layout.slice_bytes(rank, spec.page_count, spec.row),
-            |_| spec.length,
-        ),
-    }
+        length,
+    })
 }
 
 /// Record shapes for the index's view of a chain.

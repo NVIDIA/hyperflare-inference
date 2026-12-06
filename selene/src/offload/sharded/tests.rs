@@ -541,7 +541,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
 }
 
 #[test]
-fn sharded_pool_with_compression_rejected_at_startup() {
+fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected() {
     let local = geometry(64, &[("kv", 4096)], 3 * 4096);
     for compression in [offload::KvCompression::Cpu, offload::KvCompression::Gpu] {
         let options = PrefixCacheOffload {
@@ -552,7 +552,8 @@ fn sharded_pool_with_compression_rejected_at_startup() {
             }),
             ..Default::default()
         };
-        let err = offload::prepare_with_inputs(
+        assert!(options.validate_topology(true).is_ok());
+        let prepared = offload::prepare_with_inputs(
             &options,
             [1; 32],
             vec![local.clone()],
@@ -566,10 +567,18 @@ fn sharded_pool_with_compression_rejected_at_startup() {
             },
             &IdentityRegistrar,
         )
-        .err()
-        .expect("sharded --ranks + --prefix-cache-pool + compression must be rejected");
+        .expect("sharded --rank + --prefix-cache-pool + compression must prepare");
+        assert!(matches!(prepared, offload::Preparation::Store(_)));
+
+        let with_memory = PrefixCacheOffload {
+            memory_bytes: Some(16 << 20),
+            ..options
+        };
+        let err = with_memory
+            .validate_topology(true)
+            .expect_err("multi-host memory tier must still be rejected");
         assert!(
-            err.to_string().contains("multi-host --rank"),
+            err.to_string().contains("--prefix-cache-memory 0"),
             "unexpected error: {err}"
         );
     }

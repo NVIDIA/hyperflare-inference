@@ -1285,6 +1285,7 @@ impl CompositeStore {
     /// does not match an active write or filesystem pressure (`ENOSPC`)
     /// deferred the write without freeing or committing any record.
     fn disk_stored(&mut self, id: JobId, result: Result<u64>, header: Option<Box<Header>>) -> bool {
+        let shard_packed = self.disk.take_shard_packed(id);
         let Some(DiskJob::Write(key)) = self.jobs.get(&id).copied() else {
             return false;
         };
@@ -1325,7 +1326,12 @@ impl CompositeStore {
                 if let Some((_, started)) = outbound.write {
                     self.disk_outbound_rate.observe(bytes, started.elapsed());
                 }
-                match self.disk.commit_record(key, Ok(bytes), header.map(|h| *h)) {
+                match self.disk.commit_record_with_packed(
+                    key,
+                    Ok(bytes),
+                    header.map(|h| *h),
+                    shard_packed,
+                ) {
                     Ok(()) => {
                         let _ = self.memory.mark_durable(&key);
                         self.stats.stored += 1;
