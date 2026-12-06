@@ -257,10 +257,6 @@
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
 
-[ ] Log each Selene manager quarantine event once, as PROTOCOL.md section 7.4
-    specifies; the manager logs only a failed RDMA queue-pair teardown
-    (selene-manager/src/data/channel.rs).
-
 [ ] Cover shared-memory rank agents in the Selene manager restart hold. A rank
     agent is not written to the holders file (selene-manager/src/pool/ranks.rs),
     so a restarted manager does not hold reused regions for an agent that

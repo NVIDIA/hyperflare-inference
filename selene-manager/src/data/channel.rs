@@ -83,7 +83,7 @@ pub struct GrantOut {
     pub packed: bool,
 }
 
-/// What a handler reports. `Closed` is always last.
+/// What a handler reports. `Closed` is always last, unless `Quarantined` withholds it.
 #[derive(Debug)]
 pub enum Event {
     /// A claim's window is in the socket; the window may be released.
@@ -97,6 +97,8 @@ pub enum Event {
     },
     /// The handler ended the transfer on an error.
     Failed { transfer: u64, reason: String },
+    /// The handler could not fence the transfer; sent at most once before returning and withholding `Closed`.
+    Quarantined { transfer: u64, reason: String },
     /// The handler has exited and its connection is closed.
     Closed { transfer: u64 },
 }
@@ -526,8 +528,16 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
         let fenced = tokio::task::spawn_blocking(move || close_rdma(channel)).await;
         if !matches!(fenced, Ok(Ok(()))) {
             let reason = "RDMA teardown failed; transfer quarantined".to_string();
-            eprintln!("warning: {reason}");
-            let _ = inner.events.send(Event::Failed { transfer, reason });
+            if inner
+                .events
+                .send(Event::Quarantined {
+                    transfer,
+                    reason: reason.clone(),
+                })
+                .is_err()
+            {
+                eprintln!("selene: warning: quarantine channel transfer {transfer}: {reason}");
+            }
             // Keep `attached` set and withhold Closed: the store must retain its windows.
             // The failed channel retains the registration and mappings too.
             return;
@@ -1771,7 +1781,7 @@ mod tests {
             let _conn = dial_rdma(&address, &token).await;
             hub.finish(transfer);
             assert!(
-                matches!(next(&mut events).await, Event::Failed { transfer: id, .. } if id == transfer)
+                matches!(next(&mut events).await, Event::Quarantined { transfer: id, .. } if id == transfer)
             );
             assert!(!hub.stop(transfer));
             assert!(events.try_recv().is_err());

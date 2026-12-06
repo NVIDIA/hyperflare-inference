@@ -923,6 +923,9 @@ impl Core {
         if let Some(rec) = self.puts.get_mut(&key) {
             attest(&mut rec.parties, Owner::Proc(agent), state, false);
         }
+        if state == Party::Quarantined {
+            self.log_put_quarantines(key, None);
+        }
         self.puts_settle(key);
     }
 
@@ -1145,6 +1148,8 @@ impl Core {
         );
         if party == Party::Drained {
             rec.phase = PutPhase::Finished;
+        } else if party == Party::Quarantined {
+            self.log_put_quarantines(key, None);
         }
         self.puts_settle(key);
     }
@@ -1526,6 +1531,7 @@ mod tests {
                     source: true,
                     memory: true,
                     state: Party::Quarantined,
+                    quarantine_logged: false,
                 }],
                 refused: false,
                 key: Key::default(),
@@ -1911,6 +1917,7 @@ mod tests {
                     source: true,
                     memory: true,
                     state: Party::Idle,
+                    quarantine_logged: false,
                 }],
                 refused: false,
                 key: child_key,
@@ -2044,5 +2051,174 @@ mod tests {
         );
         drop(core);
         responder.await.unwrap();
+    }
+
+    #[test]
+    fn put_inferred_disconnect_quarantine_and_idle_or_exited_guards() {
+        use super::super::{core::Proc, mp::PutMp};
+        use flare_selene::shared::{Geometry, RankPlanes, SliceLayout};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    1
+                ],
+                page_record_bytes: 4096,
+                row_record_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let link = Link {
+            connection: 1,
+            namespace: [0; 32],
+        };
+        let make_core = || {
+            let (core, _handle, _events) = Core::new(
+                Default::default(),
+                Default::default(),
+                crate::arena::Arena::new(1 << 16).unwrap(),
+                None,
+            );
+            core
+        };
+        let insert_proc = |core: &mut Core, proc_key: ProcKey, exited: bool| {
+            core.procs.insert(
+                proc_key,
+                Proc {
+                    pid: None,
+                    pidfd: None,
+                    exited,
+                    claim_hw: 0,
+                    put_hw: 0,
+                    idle_since: None,
+                    link: None,
+                },
+            );
+        };
+        let make_rec = |core: &Core, with_window: bool, party: Participant| PutRec {
+            phase: PutPhase::Finished,
+            link,
+            transfer: 1,
+            pending_windows: 0,
+            remaining: 0,
+            windows: if with_window {
+                [(
+                    0,
+                    crate::store::WindowHold::new(Arc::new(core.staging.allocate(4096).unwrap())),
+                )]
+                .into()
+            } else {
+                Default::default()
+            },
+            parties: vec![party],
+            refused: false,
+            key: Key::default(),
+            chain_pages: 1,
+            row: false,
+            packed: false,
+            accepted: None,
+            legs: Vec::new(),
+            deferred_commit: None,
+            mp: PutMp {
+                layout: layout.clone(),
+                peers: Vec::new(),
+                windows: BTreeMap::new(),
+                passes: 0,
+                whole: Vec::new(),
+                row: None,
+            },
+        };
+
+        // 1. Inferred disconnect on a Finished put with unreleased window logs once on tick.
+        let mut core = make_core();
+        let proc_key = ([10; 16], [11; 16]);
+        insert_proc(&mut core, proc_key, false);
+        let key = (proc_key.0, proc_key.1, 12);
+        let rec = make_rec(
+            &core,
+            true,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+        assert!(
+            core.quarantine_logs[0]
+                .contains("1 windows, 4096 bytes): process disconnected without fencing"),
+            "unexpected log: {}",
+            core.quarantine_logs[0]
+        );
+        core.puts_settle(key);
+        core.tick();
+        assert_eq!(core.quarantine_logs.len(), 1);
+
+        // 2. Exited process on a Finished put emits zero quarantine logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, true);
+        let rec = make_rec(
+            &core,
+            true,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+
+        // 3. Idle writer (all windows filled / none granted) emits zero quarantine logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, false);
+        let rec = make_rec(
+            &core,
+            false,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Idle,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
+
+        // 4. Finished put with Pending participant but zero retained windows emits zero logs.
+        let mut core = make_core();
+        insert_proc(&mut core, proc_key, false);
+        let rec = make_rec(
+            &core,
+            false,
+            Participant {
+                owner: Owner::Proc(proc_key),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            },
+        );
+        core.puts.insert(key, rec);
+        core.puts_settle(key);
+        core.tick();
+        assert!(core.quarantine_logs.is_empty());
     }
 }
