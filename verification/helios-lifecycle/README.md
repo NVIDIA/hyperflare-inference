@@ -66,11 +66,15 @@ execution. Completion consumes the oldest submission.
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
-identity for every queued reference, retirement through the last-use fence, and
-exclusive feedback-dependent submissions. Submission and generation bounds stop
+identity for every queued reference, retirement through the last-use fence,
+exclusive feedback-dependent submissions, and feedback-barrier enforcement
+whenever a live grammar-constrained slot is queued (`GrammarRequiresFeedbackBarrier`).
+`ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
+has no queued submission, and `Commit` requires `barrier = 1` whenever any
+selected slot has `grammar[s] = 1`. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
-Confirmed drain clears ownership but does not prohibit later admission through
-the scheduler API.
+Confirmed drain clears ownership and grammar flags but does not prohibit later
+admission through the scheduler API.
 
 The Rust test `scheduler::lifecycle_tests::scheduler_matches_lifecycle_model`
 warms two real requests through initialization, prefill, and prompt snapshots.
@@ -87,9 +91,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through a 14-integer
+are connected through a 16-integer
 projection containing submitted/completed fences, slot phases, generations,
-last-use fences, queue fences, participant masks, and feedback barriers.
+last-use fences, queue fences, participant masks, feedback barriers, and
+per-slot grammar-constrained flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 
@@ -349,6 +354,33 @@ aggregate count, error and bytes, followed by rank outstanding counts and active
 rank count. Duplicate in-flight submission and empty polling are checked too.
 CUDA copies, physical slab ownership, worker channel lifetimes, shutdown drain,
 and scheduler cancellation require their separate contracts and execution tests.
+
+## Copy Engine gate
+
+`CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
+with `MaxPeers = 2`, `MaxOffload = 3`, and `MaxStreak = 4`, matching the
+production 2-frame pipelining window and `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`.
+Actions model immediate peer-copy entry, peer waiting, peer wakeup, peer wait
+timeout, peer exit (including bounded offload-wave arming), immediate offload
+entry, offload waiting, offload wakeup, non-blocking `try_enter_offload_batch`
+rejection, and offload exit.
+
+Invariants enforce strict mutual exclusion between active peer-copy graphs and
+active offload Copy Engine batches (`MutualExclusion`), drainability of every
+armed offload fairness wave (`OffloadWaveDrainable`: `turn = OffloadTurn`
+implies `0 < waveRemaining <= offloadWaiting` and `peerActive = 0`, while
+`turn = PeerTurn` implies `waveRemaining = 0`), and deadlock freedom whenever
+either side is waiting (`ProgressAvailable`).
+
+`offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
+bounded reachable state graph through the production `CopyEngineGate` transition
+helpers, `should_yield_to_offload()`, and `try_enter_offload_batch()`, emitting
+a 7-integer projection (`peerActive`, `peerWaiting`, `offloadActive`,
+`offloadWaiting`, saturated `peerStreak`, `turn`, `waveRemaining`) checked
+against `CopyEngineGate.AllowedEdge`. TLA+ mutations in `check.py --mutations`
+verify that removing mutual-exclusion checks, leaving `turn = OffloadTurn`
+after draining the wave, or starving armed offload waves behind waiting peers
+violates `MutualExclusion`, `OffloadWaveDrainable`, and `ProgressAvailable`.
 
 ## Asynchronous extent transfer scheduling
 

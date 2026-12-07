@@ -18,6 +18,7 @@ pub mod rendezvous;
 pub mod roce;
 pub mod roce_fabric;
 mod threaded;
+mod watchdog;
 pub use rank_stream::RankStream;
 pub use ranks::RankPeers;
 mod transport;

@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 
-type Projection = [u64; 14];
+type Projection = [u64; 16];
 type Action = [u64; 3];
 
 const MAX_SUBMISSIONS: u64 = 4;
@@ -228,7 +228,7 @@ impl Fixture {
 
     fn projection(&self) -> Projection {
         let s = &self.scheduler;
-        let mut result = [0; 14];
+        let mut result = [0; 16];
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
@@ -255,6 +255,11 @@ impl Fixture {
                         .map(|retired| retired.through)
                 })
                 .map_or(0, |fence| self.logical_fence(fence));
+            result[14 + index] = u64::from(
+                slot.request
+                    .as_ref()
+                    .is_some_and(|request| request.grammar_constrained),
+            );
         }
         for (index, (fence, submission)) in s.submissions.iter().enumerate() {
             assert!(index < 2);
@@ -455,7 +460,7 @@ impl Fixture {
                     if !request.paused_for_park
                         && request.pending == 0
                         && request.phase == RequestPhase::Decode
-                        && !request.grammar_constrained
+                        && (!request.grammar_constrained || s.completed.0 > self.fence_origin)
                     {
                         actions.push([9, 0, 0]);
                     }
@@ -699,6 +704,8 @@ struct Coverage {
     finished_for_park: bool,
     cancelled_while_paused: bool,
     toggled_grammar: bool,
+    toggled_grammar_off: bool,
+    grammar_feedback_barrier: bool,
     rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
@@ -922,7 +929,12 @@ fn scheduler_matches_lifecycle_model() {
             coverage.paused_for_park |= action[0] == 7;
             coverage.finished_for_park |= action[0] == 8;
             coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
-            coverage.toggled_grammar |= action[0] == 9;
+            coverage.toggled_grammar |= action[0] == 9 && before[14 + action[1] as usize] == 0 && after[14 + action[1] as usize] == 1;
+            coverage.toggled_grammar_off |= action[0] == 9 && before[14 + action[1] as usize] == 1 && after[14 + action[1] as usize] == 0;
+            coverage.grammar_feedback_barrier |= action[0] == 2
+                && action[2] == 1
+                && ((action[1] & 1 != 0 && before[14] == 1)
+                    || (action[1] & 2 != 0 && before[15] == 1));
             edges.insert((before, action, after));
             let mut successor = path.clone();
             successor.push(action);
@@ -957,6 +969,8 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.finished_for_park
             && coverage.cancelled_while_paused
             && coverage.toggled_grammar
+            && coverage.toggled_grammar_off
+            && coverage.grammar_feedback_barrier
             && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
             && coverage.rejected_finish_pending,

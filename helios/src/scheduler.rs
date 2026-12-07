@@ -3235,7 +3235,11 @@ impl RequestScheduler {
             }
         }
         for lane in &step.lanes {
-            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());
+            let release = self.request_mut(lane.request).ok().and_then(|request| {
+                let capture = request.checkpoint_capture.take()?;
+                request.checkpoints.refund_copy(capture.copy_ns);
+                Some(capture)
+            });
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
         self.observe_service(fence, &submission.participants, &useful_tokens, timing);

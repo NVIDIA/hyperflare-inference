@@ -19,7 +19,7 @@ TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -33,7 +33,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20)]
+           "ASYNC_TRANSFER_EDGE ", 20),
+          ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
+           "COPY_ENGINE_GATE_EDGE ", 7)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -348,6 +350,32 @@ def main():
             model_mutations = [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
+                ("Lifecycle",
+                 "       /\\ (\\E s \\in selected : before.grammar[s] = 1) => barrier = 1\n",
+                 "", "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live\n"
+                 "    /\\ ~\\E i \\in 1..Len(before.queue) : slot \\in before.queue[i].members",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live",
+                 "GrammarRequiresFeedbackBarrier"),
+                ("CopyEngineGate",
+                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ FALSE",
+                 "MutualExclusion"),
+                ("CopyEngineGate",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "OffloadWaveDrainable"),
+                ("CopyEngineGate",
+                 "    \\/ /\\ st.peerWaiting > 0\n"
+                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
+                 "    \\/ st.peerWaiting > 0",
+                 "ProgressAvailable"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -653,6 +681,21 @@ def main():
                  "        return Err(invalid(\"rank streams did not drain\"));",
                  "expected preserved drain error"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::checkpoints::tests::unconsumed_checkpoint_capture_refunds_reserved_copy_ns_on_complete",
+                [
+                    ("unconsumed checkpoint capture leaks copy_ns",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
+                     "                let capture = request.checkpoint_capture.take()?;\n"
+                     "                request.checkpoints.refund_copy(capture.copy_ns);\n"
+                     "                Some(capture)\n"
+                     "            });",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());",
+                     "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
