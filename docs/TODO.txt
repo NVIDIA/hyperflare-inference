@@ -1,3 +1,8 @@
+[ ] Verify the Nemotron-3.5-Super-VL-120B-A12B-FLARE repository's gb10 revision
+    provides a multi-host TP2 deployment and run the QUICKSTART.md Orbit example
+    on two DGX Sparks, including saved-group restart. The repository contents
+    and live serving commands have not been validated.
+
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

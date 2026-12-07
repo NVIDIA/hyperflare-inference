@@ -12,6 +12,10 @@ as DGX Spark go further, while keeping generation responsive.
 This is a research prototype, and is made available via open-source to enable
 technical collaboration and collect early feedback.
 
+**Run a prepared model:** follow the [serving quickstart](QUICKSTART.md) for a
+single machine or a cluster managed through Orbit. Serving requires no Python
+or Ignition.
+
 The design rests on a few principles:
 
 - **Embrace the standard PyTorch ecosystem at build time; serve from Rust.**
