@@ -187,12 +187,8 @@ fn select_verified_deployments(
     let mut deployment_tp = Vec::with_capacity(count);
     for index in 0..count {
         let deployment = catalog.deployment_body(index)?;
-        let tp = if deployment.tensor_parallel == 0 {
-            u32::try_from(deployment.ranks.len())
-                .map_err(|_| Failure::from("deployment rank count overflows u32"))?
-        } else {
-            deployment.tensor_parallel
-        };
+        let tp = flare_helios::core::schema::effective_tensor_parallel(&deployment)
+            .ok_or_else(|| Failure::from("deployment has no ranks or overflows u32"))?;
         available.push(tp);
         deployment_tp.push(tp);
         found.entry(tp).or_default().push(index);

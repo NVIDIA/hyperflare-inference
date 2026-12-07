@@ -428,8 +428,8 @@ directory entry in the shared model cache. Listener flags apply only to
 | `--verbose` | Per-phase detail on stderr | off |
 | `--config PATH` | Configuration file | `~/.config/flare/config.toml` |
 | `--image-concurrency N` | Maximum active image requests, 1 through the concurrency limit; vision recipes declaring `VisionParameters` only | The smaller of 4 and `--max-concurrency` |
-| `--no-weights` | Export only when exact stored-data blobs are cached. `export` only. | Off |
-| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts. `export` only. | Off |
+| `--no-weights` | Export only when exact stored-data blobs are cached; rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
+| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts and is rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
 | `--publisher-key PATH` | Public publisher profile authenticating the cached weight source; repeatable. `export` only. | Embedded profiles and the local development profile |
 | `--repo-id NAMESPACE/REPOSITORY` | Hugging Face target printed with the exported entry path. Export validates the identifier; the value is not stored in the entry and does not change its cache location. `export` only. | Recipe `export_repository` when declared; otherwise no target is printed |
 | `--tp N[,N...]` | Comma-separated tensor-parallel sizes exported into one signed core sharing canonical LCM weight shards. `export` only. | Single deployment sized by `--gpus` |
@@ -439,7 +439,9 @@ directory entry in the shared model cache. Listener flags apply only to
 Normal export reuses matching cached weight payloads automatically after hashing
 the live prepared weights. `--no-weights` retains that hashing and rejects cache
 misses. `--reuse-weights` instead takes the prepared weight bytes from the model's
-cached default version. The two flags are mutually exclusive. Weight loading,
+cached default version. The two flags are mutually exclusive, and neither may be
+combined with unified multi-deployment (`--tp` or recipe-declared multi-variant)
+export. Weight loading,
 tuning, compilation, and capture still run; graphs and initial state are exported
 from that preparation.
 

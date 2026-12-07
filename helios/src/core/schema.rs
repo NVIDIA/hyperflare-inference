@@ -417,6 +417,20 @@ pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// Effective tensor-parallel size for one deployment body.
+///
+/// Protobuf permits `tensor_parallel == 0` to mean `ranks.len()`. Returns `None`
+/// when `tensor_parallel == 0` and `ranks` is empty or exceeds `u32::MAX`.
+pub fn effective_tensor_parallel(body: &wire::DeploymentBody) -> Option<u32> {
+    if body.tensor_parallel != 0 {
+        Some(body.tensor_parallel)
+    } else {
+        u32::try_from(body.ranks.len())
+            .ok()
+            .filter(|&ranks| ranks > 0)
+    }
+}
+
 /// Validate one deployment body and extend the catalog with its payloads.
 pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -> Result<u32> {
     bounded_name(&body.deployment_id, 128, "deployment id")?;

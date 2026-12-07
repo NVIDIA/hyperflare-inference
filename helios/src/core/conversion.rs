@@ -4036,11 +4036,8 @@ pub fn assemble_deployments(
             if !deployment_ids.insert(deployment.body.deployment_id.clone()) {
                 return Err(invalid("source cores repeat one deployment id"));
             }
-            let tp = if deployment.body.tensor_parallel == 0 {
-                deployment.ranks.len() as u32
-            } else {
-                deployment.body.tensor_parallel
-            };
+            let tp = schema::effective_tensor_parallel(&deployment.body)
+                .ok_or_else(|| invalid("deployment has no ranks"))?;
             let has_device_pool = deployment.ranks.iter().any(|r| {
                 r.allocations.iter().any(|a| {
                     a.sizing

@@ -703,10 +703,9 @@ fn converted_core_candidate(
         let deployment = core
             .deployment()
             .ok_or_else(|| invalid("converted core lacks a deployment"))?;
-        if deployment.tensor_parallel == 0 {
-            return Err(invalid("converted core has a zero tensor-parallel size"));
-        }
-        sizes.insert(deployment.tensor_parallel);
+        let tp = helios_core::core::schema::effective_tensor_parallel(deployment)
+            .ok_or_else(|| invalid("converted core has a zero tensor-parallel size"))?;
+        sizes.insert(tp);
         let hardware = core.core().hardware_identity.as_str();
         if naming::PLATFORMS.contains(&hardware) {
             if let Some(previous) = platform {
@@ -1566,6 +1565,169 @@ mod tests {
         assert!(!step3.join("weights/shared/group-000.safetensors").exists());
         assert!(!step3.join("weights/shard-00/group-000.safetensors").exists());
         assert!(!step3.join("weights/shard-01/group-000.safetensors").exists());
+    }
+
+    #[test]
+    fn converted_core_candidate_resolves_zero_tensor_parallel() {
+        use helios_core::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::{self, EnvelopeBuilder, Selection, compress, sha256},
+            reader,
+            schema::{self, wire},
+        };
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = helios_core::runtime_core::Publisher {
+            name: "Zero TP Convert Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let (graph_stored, graph_meta) = compress(b"graph-bytes").unwrap();
+        let graph_id = PayloadId::of(&graph_stored);
+        let graph_rel = "deployments/gb202-tp2/graphs.safetensors";
+        let graph_path = scratch.path().join(graph_rel);
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        {
+            let mut out = std::fs::File::create(&graph_path).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    graph_stored.len() as u64,
+                    Source::Bytes(graph_stored.clone()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let make_rank = |rank: u32| {
+            wire::RankBody {
+                rank,
+                deployment_id: "gb202-tp2".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: rank as u64 + 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: graph_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: graph_stored.len() as u64,
+                    }),
+                    decoded_nbytes: 11,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: graph_meta.chunk_sha256.clone(),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![wire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: graph_stored.len() as u64,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let r0 = make_rank(0);
+        let r1 = make_rank(1);
+        let dep = wire::DeploymentBody {
+            deployment_id: "gb202-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 0,
+            contract: Some(Default::default()),
+            ranks: vec![
+                wire::RankCommitment {
+                    rank: 0,
+                    body_digest: sha256(&r0).to_vec(),
+                },
+                wire::RankCommitment {
+                    rank: 1,
+                    body_digest: sha256(&r1).to_vec(),
+                },
+            ],
+            payloads: vec![wire::PayloadDescriptor {
+                id: graph_id.as_bytes().to_vec(),
+                nbytes: graph_stored.len() as u64,
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x88; 32],
+            model_identity: "owner/zero-tp-convert".into(),
+            hardware_identity: "gb202".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "gb202-tp2".into(),
+                body_digest: sha256(&dep).to_vec(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut builder = EnvelopeBuilder::new(core, public_key, [0x88; 32]).unwrap();
+        builder.deployment(0, dep).unwrap();
+        builder.rank(0, 0, r0).unwrap();
+        builder.rank(0, 1, r1).unwrap();
+        let envelope = builder.sign(&key).unwrap();
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![wire::PayloadLocation {
+                payload_id: graph_id.as_bytes().to_vec(),
+                file: graph_rel.into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
+            }],
+            available_deployments: vec!["gb202-tp2".into()],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+        let primary = scratch.path().join("model.safetensors");
+        {
+            let mut out = std::fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let verified = protection::verify_metadata(
+            &metadata,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        let candidate = converted_core_candidate(&[verified], SystemTime::UNIX_EPOCH).unwrap();
+        assert!(candidate.starts_with("gb202-tp2-"), "{candidate}");
     }
 
 }

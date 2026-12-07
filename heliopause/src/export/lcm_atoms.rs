@@ -1741,14 +1741,8 @@ fn assemble_lcm_deployments_with_target(
                     deployment.body.deployment_id
                 )));
             }
-            let tp = if deployment.body.tensor_parallel == 0 {
-                deployment.ranks.len() as u32
-            } else {
-                deployment.body.tensor_parallel
-            };
-            if tp == 0 {
-                return Err(invalid("source deployment has no tensor-parallel size"));
-            }
+            let tp = schema::effective_tensor_parallel(&deployment.body)
+                .ok_or_else(|| invalid("source deployment has no tensor-parallel size"))?;
             let has_device_pool = deployment.ranks.iter().any(|r| {
                 r.allocations.iter().any(|a| {
                     a.sizing
