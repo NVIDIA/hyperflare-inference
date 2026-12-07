@@ -467,6 +467,8 @@ impl Resident {
             }
             Ok(())
         })
+    }
+
     #[cfg(test)]
     pub(super) fn load(file: &File, plane: &Plane) -> Result<Self> {
         Self::load_with_progress(file, plane, ThpAdvice::Default, None)
