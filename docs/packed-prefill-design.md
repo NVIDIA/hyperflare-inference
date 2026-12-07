@@ -43,7 +43,7 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
 | Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs`, `helios/src/scheduler/cache_memory.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, pre-filters unpairable offers (`work + min_partner <= P`) before two-order greedy cohort packing (with `Init`/`Restore` continuation valuation and padding pruning), tracks non-terminal vs. terminal packed steps across checkpoints, and advances a read-only snapshot pool simulation (`SnapshotQuotePool`) across packed lanes for disjoint snapshot reservation and cumulative Anchor waiting. |
 | Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
 | Recipe batch & draft components (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
-| DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
+| DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 128`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
 
 ## 3. Shared Helios Contract
 
@@ -160,18 +160,17 @@ DeepSeek V4.1 recipe integrates with the shared Helios contract as follows:
   - `PreparedCompressor`, `PreparedCompressedMLA` (`mode="extend"`),
     `PreparedMXFP4Indexer` (`mode="prefill"`), `PreparedTableRequests`, and
     `_commit_window` index per-lane rows from `starts.numel()`.
-  - Restricting packed `TerminalPrefill` shapes to `W_req <= 256` and
+  - Restricting packed `TerminalPrefill` shapes to `W_req <= 128` and
     `P <= 2,048` executes all 40 layers directly without `PreparedDecoderSuffix`
     bounded-replay approximation, preserving numerical parity with serial solo
     prefill.
   - Per-layer `window_cache` allocation scales as `(B, (128 + W_req) * 528)`
     bytes (shared across layers via `layer_buffers.fork()`), requiring `2.16 MiB`
     at `B = 16, W_req = 128`.
-  - Enabling `--packed-prefill` prepares up to six text-only `TerminalPrefill`
+  - Enabling `--packed-prefill` prepares up to four text-only `TerminalPrefill`
     shapes filtered to the configured `max_concurrency` and `prefill_chunk_size`:
-    `(B=4, W_req=128, P=512)`, `(4, 256, 1024)`, `(8, 128, 1024)`,
-    `(8, 256, 2048)`, `(16, 128, 1024)`, and `(16, 128, 2048)` (or `(2, 128, 256)`
-    when `max_concurrency` is 2 or 3).
+    `(B=4, W_req=128, P=512)`, `(8, 128, 1024)`, `(16, 128, 1024)`, and
+    `(16, 128, 2048)` (or `(2, 128, 256)` when `max_concurrency` is 2 or 3).
 
 ## 5. Compatibility and Validation
 

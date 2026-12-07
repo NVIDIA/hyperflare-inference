@@ -11027,9 +11027,10 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             let reserved = s.request(h_dec).unwrap().reserved_pages.len();
             let req = s.request_mut(h_dec).unwrap();
             req.phase = RequestPhase::Decode;
-            req.consumed_tokens = 60;
-            req.scheduled_consumed = ((reserved + target_growth - 1) * 64) as u64;
-            req.generated_tokens = 1;
+            let tokens = ((reserved + target_growth - 1) * 64) as u64;
+            req.consumed_tokens = tokens;
+            req.scheduled_consumed = tokens;
+            req.generated_tokens = (tokens - 60) as u32;
         }
         assert_eq!(s.decode_growth_pages(), target_growth);
 
