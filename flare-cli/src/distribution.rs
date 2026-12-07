@@ -598,6 +598,9 @@ fn peer_on(
     if args.roce_proxy && !plan_proxy {
         return Err("rank zero did not select --roce-proxy".into());
     }
+    if args.roce_hairpin && !plan.topology.hairpin {
+        return Err("rank zero did not select --roce-hairpin".into());
+    }
     if args.serving.roce_switch_only && !plan.topology.switch_only {
         return Err("rank zero did not select --roce-switch-only".into());
     }
@@ -607,6 +610,7 @@ fn peer_on(
     args.roce_ring = plan.topology.ring;
     args.roce_chain = plan.topology.chain;
     args.roce_proxy = plan_proxy;
+    args.roce_hairpin = plan.topology.hairpin;
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;

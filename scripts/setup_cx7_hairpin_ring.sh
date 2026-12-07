@@ -56,9 +56,11 @@
 #     tagger, pass `--transit-ethertype 0x88b5` (or `0x88b8`) so this script
 #     matches the tagged Ethertype on transit ingress and restores `0x0800`
 #     before `mirred egress redirect`.
-#   - `--apply` deletes any existing hairpin filters at `pref $PRIO_BASE`
-#     before re-adding them so `mlx5e_hairpin_entry` `refcnt` drops to 0 and
-#     allocates a fresh RQ->SQ pair cleanly after link or port bounces.
+#   - `--apply` checks ownership of `pref $PRIO_BASE` handle 1 before modifying
+#     host state, deletes only its own `flower` handle 1 (`protocol` + `pref` +
+#     `handle 1`) so `mlx5e_hairpin_entry` `refcnt` drops to 0 and allocates a
+#     fresh RQ->SQ pair cleanly after link or port bounces, and preserves any
+#     other handles at the same priority. Conflicting occupants are rejected.
 #   - No PFC or DSCP QoS changes are required: Flare's native RoCE proxy paces
 #     multi-hop pipelined/varlen writes to 128 KiB in-flight per (HCA, peer),
 #     keeping intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
@@ -124,6 +126,13 @@ if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
         echo "error: --transit-ethertype must be a non-0x0800 16-bit hex Ethertype (e.g. 0x88b5), got '$TRANSIT_ETHERTYPE'" >&2
         exit 2
     fi
+    TC_PROTO="${TRANSIT_ETHERTYPE,,}"
+    TC_PROTO_HEX="${TC_PROTO#0x}"
+    TC_PROTO_DEC="$((16#${TC_PROTO_HEX}))"
+else
+    TC_PROTO="ip"
+    TC_PROTO_HEX=""
+    TC_PROTO_DEC=""
 fi
 
 get_var() {
@@ -232,7 +241,7 @@ install_hairpin_rule() {
     local nh_mac="$5"
     local out_mac="$6"
     if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
-        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TRANSIT_ETHERTYPE" pref "$PRIO_BASE" handle 1 \
+        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
             flower skip_sw dst_mac "$in_mac" \
             action pedit ex \
                 munge eth type set 0x0800 \
@@ -240,7 +249,7 @@ install_hairpin_rule() {
                 munge eth src set "$out_mac" \
             pipe action mirred egress redirect dev "$out_dev"
     else
-        run_cmd tc filter replace dev "$in_dev" ingress protocol ip pref "$PRIO_BASE" handle 1 \
+        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
             flower skip_sw ip_proto udp dst_port "$ROCE_UDP_PORT" dst_ip "${dst_ip}/32" \
             action pedit ex \
                 munge eth dst set "$nh_mac" \
@@ -249,54 +258,87 @@ install_hairpin_rule() {
     fi
 }
 
-verify_tc_rule() {
-    local dev="$1"
-    local expected_in_mac="$2"
-    local expected_ip="$3"
-    local out_dev="$4"
-    local expected_dst_mac="$5"
-    local expected_src_mac="$6"
-    local out dst_hex src_hex dst_w0 dst_w1 src_w0 src_w1
-    out=$(tc -s filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
-        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
-        return 1
-    }
-    echo "$out"
-    if [[ -z "$out" ]]; then
-        echo "FAIL: no tc ingress filter on ${dev} at pref ${PRIO_BASE}" >&2
-        return 1
-    fi
-    if ! grep -qw 'skip_sw' <<<"$out"; then
-        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing skip_sw" >&2
-        return 1
-    fi
-    if grep -qw 'not_in_hw' <<<"$out" || ! grep -qw 'in_hw' <<<"$out"; then
-        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} is not offloaded in_hw" >&2
+escape_ere() {
+    printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+
+tc_header_matches_classifier() {
+    local header="$1"
+    if ! grep -qiE '[[:space:]]flower([[:space:]]|$)' <<<"$header"; then
         return 1
     fi
     if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
-        local etype_hex="${TRANSIT_ETHERTYPE#0x}"
-        etype_hex="${etype_hex,,}"
-        if ! grep -qiE "eth_type (0x)?${etype_hex}\\b" <<<"$out"; then
-            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing eth_type ${TRANSIT_ETHERTYPE}" >&2
-            return 1
-        fi
-        if ! grep -qi "dst_mac ${expected_in_mac}" <<<"$out"; then
-            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing dst_mac ${expected_in_mac}" >&2
-            return 1
-        fi
-        if ! grep -qiE 'at eth\+12:[[:space:]]*val 08000000 mask 0000ffff' <<<"$out"; then
-            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing pedit eth type restore to 0x0800 (at eth+12)" >&2
-            return 1
-        fi
+        grep -qiE "[[:space:]]protocol[[:space:]]+((0x)?${TC_PROTO_HEX}|\[${TC_PROTO_DEC}\])([[:space:]]|$)" <<<"$header"
     else
-        if ! grep -qw 'ip_proto udp' <<<"$out" || ! grep -qw "dst_port ${ROCE_UDP_PORT}" <<<"$out" || ! grep -q "dst_ip ${expected_ip}" <<<"$out"; then
-            echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing udp/${ROCE_UDP_PORT} dst_ip ${expected_ip}" >&2
+        grep -qiE '[[:space:]]protocol[[:space:]]+(ip|0x0?800|\[2048\])([[:space:]]|$)' <<<"$header"
+    fi
+}
+
+# Extract only the single filter stanza for handle 0x1 from `tc filter show` output.
+extract_handle1_stanza() {
+    awk '
+        /^filter[[:space:]]/ {
+            in_target = ($0 ~ /[[:space:]]handle[[:space:]]+(0[xX]0*1|1)([[:space:]]|$)/)
+        }
+        in_target { print }
+    '
+}
+
+# Validate one handle 0x1 stanza against the expected hairpin match and actions.
+# When require_in_hw=1 (--verify), also require hardware offload (`in_hw` without `not_in_hw`).
+check_tc_rule_stanza() {
+    local dev="$1"
+    local stanza="$2"
+    local expected_in_mac="$3"
+    local expected_ip="$4"
+    local out_dev="$5"
+    local expected_dst_mac="$6"
+    local expected_src_mac="$7"
+    local require_in_hw="$8"
+    local emit_errors="$9"
+    local header in_mac_re dst_ip_re out_dev_re dst_hex src_hex dst_w0 dst_w1 src_w0 src_w1
+
+    header=$(head -n 1 <<<"$stanza")
+    if ! tc_header_matches_classifier "$header"; then
+        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 has unexpected protocol or classifier: ${header}" >&2
+        return 1
+    fi
+    if ! grep -qw 'skip_sw' <<<"$stanza"; then
+        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing skip_sw" >&2
+        return 1
+    fi
+    if (( require_in_hw )); then
+        if grep -qw 'not_in_hw' <<<"$stanza" || ! grep -qw 'in_hw' <<<"$stanza"; then
+            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 is not offloaded in_hw" >&2
             return 1
         fi
     fi
-    if ! grep -qi "Egress Redirect to device ${out_dev}" <<<"$out"; then
-        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing mirred Egress Redirect to device ${out_dev}" >&2
+    if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
+        in_mac_re=$(escape_ere "$expected_in_mac")
+        if ! grep -qiE "(^|[[:space:]])eth_type[[:space:]]+(0x)?${TC_PROTO_HEX}([[:space:]]|$)" <<<"$stanza"; then
+            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing eth_type ${TRANSIT_ETHERTYPE}" >&2
+            return 1
+        fi
+        if ! grep -qiE "(^|[[:space:]])dst_mac[[:space:]]+${in_mac_re}([[:space:]]|$)" <<<"$stanza"; then
+            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing dst_mac ${expected_in_mac}" >&2
+            return 1
+        fi
+        if ! grep -qiE 'at eth\+12:[[:space:]]*val 08000000 mask 0000ffff' <<<"$stanza"; then
+            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing pedit eth type restore to 0x0800 (at eth+12)" >&2
+            return 1
+        fi
+    else
+        dst_ip_re=$(escape_ere "$expected_ip")
+        if ! grep -qiE '(^|[[:space:]])ip_proto[[:space:]]+udp([[:space:]]|$)' <<<"$stanza" \
+            || ! grep -qiE "(^|[[:space:]])dst_port[[:space:]]+${ROCE_UDP_PORT}([[:space:]]|$)" <<<"$stanza" \
+            || ! grep -qiE "(^|[[:space:]])dst_ip[[:space:]]+${dst_ip_re}(/32)?([[:space:]]|$)" <<<"$stanza"; then
+            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing udp/${ROCE_UDP_PORT} dst_ip ${expected_ip}/32" >&2
+            return 1
+        fi
+    fi
+    out_dev_re=$(escape_ere "$out_dev")
+    if ! grep -qiE "Egress Redirect to device ${out_dev_re}\)" <<<"$stanza"; then
+        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing mirred Egress Redirect to device ${out_dev}" >&2
         return 1
     fi
     # Standard iproute2 renders `pedit ex munge eth dst/src set <mac>` as raw
@@ -309,14 +351,78 @@ verify_tc_rule() {
     dst_w1="${dst_hex:8:4}0000"
     src_w0="0000${src_hex:0:4}"
     src_w1="${src_hex:4:8}"
-    if ! grep -qiE "at eth\+0:[[:space:]]*val ${dst_w0} mask 00000000" <<<"$out" \
-        || ! grep -qiE "at eth\+4:[[:space:]]*val ${dst_w1} mask 0000ffff" <<<"$out" \
-        || ! grep -qiE "at eth\+4:[[:space:]]*val ${src_w0} mask ffff0000" <<<"$out" \
-        || ! grep -qiE "at eth\+8:[[:space:]]*val ${src_w1} mask 00000000" <<<"$out"; then
-        echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} missing pedit eth dst/src MAC rewrites (${expected_dst_mac}, ${expected_src_mac})" >&2
+    if ! grep -qiE "at eth\+0:[[:space:]]*val ${dst_w0} mask 00000000" <<<"$stanza" \
+        || ! grep -qiE "at eth\+4:[[:space:]]*val ${dst_w1} mask 0000ffff" <<<"$stanza" \
+        || ! grep -qiE "at eth\+4:[[:space:]]*val ${src_w0} mask ffff0000" <<<"$stanza" \
+        || ! grep -qiE "at eth\+8:[[:space:]]*val ${src_w1} mask 00000000" <<<"$stanza"; then
+        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing pedit eth dst/src MAC rewrites (${expected_dst_mac}, ${expected_src_mac})" >&2
         return 1
     fi
     return 0
+}
+
+# Preflight ownership check before mutating host state on --apply or --teardown.
+# Prints "absent" when handle 0x1 is free (preserving any other flower handles
+# at pref $PRIO_BASE), prints "owned" when handle 0x1 is this helper's rule,
+# and fails non-zero when a foreign classifier or conflicting handle 0x1 occupies
+# pref $PRIO_BASE.
+inspect_hairpin_slot() {
+    local dev="$1"
+    local expected_in_mac="$2"
+    local expected_ip="$3"
+    local out_dev="$4"
+    local expected_dst_mac="$5"
+    local expected_src_mac="$6"
+    local out header stanza
+
+    out=$(tc filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+        return 1
+    }
+    if [[ -z "$out" ]]; then
+        printf 'absent'
+        return 0
+    fi
+    while IFS= read -r header; do
+        [[ "$header" =~ ^filter[[:space:]] ]] || continue
+        if ! tc_header_matches_classifier "$header"; then
+            echo "FAIL: conflicting tc ingress classifier on ${dev} at pref ${PRIO_BASE} (expected protocol ${TC_PROTO} flower): ${header}" >&2
+            return 1
+        fi
+    done <<<"$out"
+
+    stanza=$(extract_handle1_stanza <<<"$out")
+    if [[ -z "$stanza" ]]; then
+        printf 'absent'
+        return 0
+    fi
+    if check_tc_rule_stanza "$dev" "$stanza" "$expected_in_mac" "$expected_ip" "$out_dev" "$expected_dst_mac" "$expected_src_mac" 0 0; then
+        printf 'owned'
+        return 0
+    fi
+    echo "FAIL: conflicting tc ingress filter already occupies ${dev} pref ${PRIO_BASE} handle 0x1; refusing to modify or delete it (choose an unused PRIO_BASE)" >&2
+    return 1
+}
+
+verify_tc_rule() {
+    local dev="$1"
+    local expected_in_mac="$2"
+    local expected_ip="$3"
+    local out_dev="$4"
+    local expected_dst_mac="$5"
+    local expected_src_mac="$6"
+    local out stanza
+    out=$(tc -s filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+        return 1
+    }
+    stanza=$(extract_handle1_stanza <<<"$out")
+    if [[ -z "$stanza" ]]; then
+        echo "FAIL: no tc ingress filter on ${dev} at pref ${PRIO_BASE} handle 0x1" >&2
+        return 1
+    fi
+    echo "$stanza"
+    check_tc_rule_stanza "$dev" "$stanza" "$expected_in_mac" "$expected_ip" "$out_dev" "$expected_dst_mac" "$expected_src_mac" 1 1
 }
 
 verify_route_and_neigh() {
@@ -373,8 +479,14 @@ case "$MODE" in
         ;;
     teardown)
         echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
-        run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
-        run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
+        ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
+        cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
+        if [[ "$ccw_slot" == "owned" ]]; then
+            run_cmd tc filter del dev "$TR_CCW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+        fi
+        if [[ "$cw_slot" == "owned" ]]; then
+            run_cmd tc filter del dev "$TR_CW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+        fi
         run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
         run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
         run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
@@ -382,6 +494,12 @@ case "$MODE" in
         ;;
     dry-run|apply)
         echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
+        ccw_slot="owned"
+        cw_slot="owned"
+        if [[ "$MODE" == "apply" ]]; then
+            ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
+            cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
+        fi
         echo "# Endpoint routes to opposite rank $OPP_PEER:"
         echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
         echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
@@ -394,10 +512,15 @@ case "$MODE" in
         run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
         run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
 
-        # Delete existing hairpin priorities down to refcnt = 0 before re-adding so a
-        # port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ.
-        run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
-        run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
+        # Delete only our owned flower handle 1 down to refcnt = 0 before re-adding so a
+        # port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ, without touching
+        # any other handle sharing pref $PRIO_BASE.
+        if [[ "$ccw_slot" == "owned" ]]; then
+            run_cmd tc filter del dev "$TR_CCW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+        fi
+        if [[ "$cw_slot" == "owned" ]]; then
+            run_cmd tc filter del dev "$TR_CW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+        fi
 
         # Transit CCW -> CW and CW -> CCW
         install_hairpin_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC"

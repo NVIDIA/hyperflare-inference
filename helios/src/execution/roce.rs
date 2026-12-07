@@ -186,6 +186,13 @@ impl RoceTransport {
                 spec.world
             )));
         }
+        if topology.hairpin_transit.len() != spec.world {
+            return Err(failure(format!(
+                "RoCE topology has {} hairpin-transit flags for {} ranks",
+                topology.hairpin_transit.len(),
+                spec.world
+            )));
+        }
         if topology.gid_indices.len() != topology.hcas.len() {
             return Err(failure(format!(
                 "RoCE topology has {} GID indices for {} HCAs",
@@ -237,7 +244,7 @@ impl RoceTransport {
         let enabled = match topology.shape {
             Shape::Mesh => 0,
             Shape::HairpinRing | Shape::HairpinChain => {
-                let transit = hairpin_transit_mask(topology.shape, spec.rank, spec.world);
+                let transit = hairpin_transit_mask(topology, spec.rank);
                 unsafe { roce_set_hairpin_peers(context, transit.as_ptr(), transit.len() as c_int) }
             }
             Shape::Ring => unsafe { roce_enable_ring(context) },
@@ -374,14 +381,15 @@ fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
     Ok(())
 }
 
-fn hairpin_transit_mask(shape: Shape, rank: usize, world: usize) -> Vec<u8> {
-    let direct_shape = match shape {
-        Shape::HairpinRing => Shape::Ring,
-        Shape::HairpinChain => Shape::Chain,
-        _ => return vec![0; world],
-    };
-    (0..world)
-        .map(|peer| u8::from(peer != rank && !direct_shape.linked(rank, peer, world)))
+fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
+    if !topology.shape.is_hairpin() {
+        return vec![0; topology.hairpin_transit.len()];
+    }
+    topology
+        .hairpin_transit
+        .iter()
+        .enumerate()
+        .map(|(peer, &transit)| u8::from(peer != rank && transit))
         .collect()
 }
 
@@ -424,6 +432,7 @@ mod tests {
             rails: 2,
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
             direct: vec![false; 4],
+            hairpin_transit: vec![false; 4],
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
@@ -491,7 +500,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..12 {
+        for case in 0..13 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -512,6 +521,9 @@ mod tests {
                 }
                 11 => {
                     topology.direct.pop();
+                }
+                12 => {
+                    topology.hairpin_transit.pop();
                 }
                 _ => unreachable!(),
             }
@@ -630,23 +642,104 @@ mod tests {
 
     #[test]
     fn hairpin_transit_mask_paces_only_multihop_peers_and_rejects_null_context() {
-        // 4-rank ring from rank 1: ranks 0 and 2 are 1-hop direct, rank 3 is 2-hop diagonal.
-        assert_eq!(
-            hairpin_transit_mask(Shape::HairpinRing, 1, 4),
-            vec![0, 0, 0, 1]
-        );
-        // 2-rank ring has only a 1-hop neighbor and needs no multi-hop pacing.
-        assert_eq!(hairpin_transit_mask(Shape::HairpinRing, 0, 2), vec![0, 0]);
-        // 4-rank open chain from rank 0: rank 1 is 1-hop direct, ranks 2 and 3 are multi-hop.
-        assert_eq!(
-            hairpin_transit_mask(Shape::HairpinChain, 0, 4),
-            vec![0, 0, 1, 1]
-        );
-        // 4-rank open chain from interior rank 1: ranks 0 and 2 are 1-hop, rank 3 is 2-hop.
-        assert_eq!(
-            hairpin_transit_mask(Shape::HairpinChain, 1, 4),
-            vec![0, 0, 0, 1]
-        );
+        use super::super::roce_fabric::{Endpoint, Fabric, Links};
+
+        let endpoint = |name: &str, address: &str| {
+            let (ip, prefix) = address.split_once('/').unwrap();
+            Endpoint {
+                name: name.into(),
+                ipv4: Some((ip.parse().unwrap(), prefix.parse().unwrap())),
+                ..Default::default()
+            }
+        };
+        let topology_for =
+            |endpoints: &[Vec<Endpoint>], rank: usize, shape: Shape, links: Links| {
+                let fabric = Fabric {
+                    gid_indices: vec![3; endpoints[rank].len()],
+                    traffic_class: 0,
+                    endpoints: endpoints[rank].clone(),
+                };
+                fabric.topology(endpoints, rank, shape, links).unwrap()
+            };
+
+        // 4-rank cabled physical ring from rank 1: ranks 0 and 2 are 1-hop direct, rank 3 is 2-hop.
+        let ring4: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let prev = (rank + 3) % 4;
+                vec![
+                    endpoint("cw0", &format!("10.{}.0.1/30", rank + 1)),
+                    endpoint("cw1", &format!("10.{}.1.1/30", rank + 1)),
+                    endpoint("ccw0", &format!("10.{}.0.2/30", prev + 1)),
+                    endpoint("ccw1", &format!("10.{}.1.2/30", prev + 1)),
+                ]
+            })
+            .collect();
+        let topo = topology_for(&ring4, 1, Shape::HairpinRing, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 1), vec![0, 0, 0, 1]);
+
+        // 2-rank cabled ring has only a 1-hop neighbor and needs no multi-hop pacing.
+        let ring2 = vec![
+            vec![
+                endpoint("d0", "10.1.0.1/30"),
+                endpoint("d1", "10.1.1.1/30"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.2/30"),
+                endpoint("d1", "10.1.1.2/30"),
+            ],
+        ];
+        let topo = topology_for(&ring2, 0, Shape::HairpinRing, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 0), vec![0, 0]);
+
+        // 4-rank cabled open chain: rank 0 paces peers 2 and 3; rank 1 paces peer 3 only.
+        let chain4 = vec![
+            vec![
+                endpoint("r0", "10.1.0.1/30"),
+                endpoint("r1", "10.1.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.1.0.2/30"),
+                endpoint("l1", "10.1.1.2/30"),
+                endpoint("r0", "10.2.0.1/30"),
+                endpoint("r1", "10.2.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.2.0.2/30"),
+                endpoint("l1", "10.2.1.2/30"),
+                endpoint("r0", "10.3.0.1/30"),
+                endpoint("r1", "10.3.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.3.0.2/30"),
+                endpoint("l1", "10.3.1.2/30"),
+            ],
+        ];
+        let topo = topology_for(&chain4, 0, Shape::HairpinChain, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 0), vec![0, 0, 1, 1]);
+        let topo = topology_for(&chain4, 1, Shape::HairpinChain, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 1), vec![0, 0, 0, 1]);
+
+        // Ordinary 4-rank switch-only layout: every peer routes end to end on shared subnets, so
+        // no peer is marked as hairpin transit and no 2-segment pacing window is imposed.
+        let switched4: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                vec![
+                    endpoint("f0", &format!("10.1.0.{}/24", rank + 1)),
+                    endpoint("f1", &format!("10.2.0.{}/24", rank + 1)),
+                ]
+            })
+            .collect();
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            for links in [Links::All, Links::Shared] {
+                let topo = topology_for(&switched4, 0, shape, links);
+                assert_eq!(
+                    hairpin_transit_mask(&topo, 0),
+                    vec![0, 0, 0, 0],
+                    "{shape:?} {links:?}"
+                );
+            }
+        }
+
         let mask = [0u8, 0, 0, 1];
         // SAFETY: NULL context is rejected immediately before dereferencing either pointer.
         assert_eq!(

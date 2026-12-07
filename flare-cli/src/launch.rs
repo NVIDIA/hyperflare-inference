@@ -62,6 +62,7 @@ impl Peers {
             )
             .into());
         }
+        validate_launch_roce_world(args, world)?;
         let client = Client::open(args.agents_file.as_deref(), args.controller_key.as_deref())?;
         let nodes = client.peers(&args.hosts)?;
         let mut sessions = Vec::new();
@@ -268,5 +269,57 @@ fn output(session: &mut Session, rank: usize, name: &str) -> Result<(), String> 
             (frame::ERROR, message) => return Err(String::from_utf8_lossy(&message).into_owned()),
             (tag, _) => return Err(format!("unexpected agent frame {tag}")),
         }
+    }
+}
+
+fn validate_launch_roce_world(args: &Run, world: usize) -> Result<(), Failure> {
+    if !args.stage_only {
+        Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+            .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse_run(args: &[&str]) -> Run {
+        match crate::cli::Cli::try_parse_from(args).unwrap().command {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manual_hosts_rejects_six_rank_hairpin_serving_but_allows_proxy_and_stage_only() {
+        let ring6 = parse_run(&["flare", "run", "m.safetensors", "--roce-ring"]);
+        let err = validate_launch_roce_world(&ring6, 6).unwrap_err().to_string();
+        assert!(err.contains("at most 4 ranks"), "{err}");
+        assert!(validate_launch_roce_world(&ring6, 4).is_ok());
+
+        let chain6 = parse_run(&["flare", "run", "m.safetensors", "--roce-chain"]);
+        let err = validate_launch_roce_world(&chain6, 6).unwrap_err().to_string();
+        assert!(err.contains("at most 4 ranks"), "{err}");
+
+        let ring_proxy = parse_run(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--roce-ring",
+            "--roce-proxy",
+        ]);
+        assert!(validate_launch_roce_world(&ring_proxy, 6).is_ok());
+
+        let ring_stage = parse_run(&[
+            "flare",
+            "run",
+            "m.safetensors",
+            "--roce-ring",
+            "--stage-only",
+        ]);
+        assert!(validate_launch_roce_world(&ring_stage, 6).is_ok());
     }
 }

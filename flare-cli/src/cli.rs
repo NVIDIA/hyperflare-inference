@@ -549,6 +549,7 @@ impl OrbitPush {
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
+            roce_hairpin: false,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -753,6 +754,7 @@ impl OrbitRun {
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
+            roce_hairpin: false,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -846,9 +848,21 @@ pub struct Run {
     #[arg(
         long,
         requires = "roce_topology",
+        conflicts_with = "roce_hairpin",
         help_heading = "Multi-host options"
     )]
     pub roce_proxy: bool,
+
+    /// Explicitly select ConnectX-7 NIC hardware hairpin for --roce-ring or --roce-chain (the
+    /// default when --roce-proxy is omitted; passed by Orbit agents so pre-hairpin executables
+    /// reject hardware-hairpin grants rather than silently running CPU relay).
+    #[arg(
+        long,
+        requires = "roce_topology",
+        conflicts_with = "roce_proxy",
+        help_heading = "Multi-host options"
+    )]
+    pub roce_hairpin: bool,
 
     /// Rank zero's rendezvous address: where rank zero listens, or on a peer, where it joins rank zero.
     #[arg(long, value_name = "HOST:PORT", help_heading = "Multi-host options")]
@@ -2015,6 +2029,36 @@ mod tests {
                 "m.safetensors",
                 "--roce-chain",
                 "--roce-ring",
+            ])
+            .is_err()
+        );
+        let ring_hairpin = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-ring",
+            "--roce-hairpin",
+        ]);
+        assert!(ring_hairpin.roce_ring && ring_hairpin.roce_hairpin && !ring_hairpin.roce_proxy);
+        assert_eq!(ring_hairpin.rank_options(), vec!["--roce-ring"]);
+        let chain_hairpin = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--roce-chain",
+            "--roce-hairpin",
+        ]);
+        assert!(chain_hairpin.roce_chain && chain_hairpin.roce_hairpin && !chain_hairpin.roce_proxy);
+        assert_eq!(chain_hairpin.rank_options(), vec!["--roce-chain"]);
+        assert!(Cli::try_parse_from(["flare", "run", "m.safetensors", "--roce-hairpin"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "m.safetensors",
+                "--roce-ring",
+                "--roce-hairpin",
+                "--roce-proxy",
             ])
             .is_err()
         );

@@ -838,11 +838,15 @@ A peer that omits the field exchanges DOWNLOAD as one request and one reply,
 with no progress frames.
 
 HELLO's optional `roce_hairpin` flag advertises that an agent reads
-`Grant.roce_hairpin` and passes `--roce-proxy` when launching a ring or chain
+`Grant.roce_hairpin`, passes `--roce-hairpin` when launching a hardware-hairpin
+ring or chain grant, and passes `--roce-proxy` when launching a ring or chain
 grant with `roce_hairpin == false`. Both `flare orbit run` and
-`flare run --hosts` reject `--roce-ring` and `--roce-chain` launches against
-protocol-7 agents that omit `roce_hairpin`, preventing mixed-version launches
-from silently flipping between hardware hairpin and host CPU proxy modes.
+`flare run --hosts` reject `--roce-ring` and `--roce-chain` rank launches
+against protocol-7 agents that omit `roce_hairpin`, and the explicit
+`--roce-hairpin` argument causes pre-hairpin executables supplied via
+`--executable` to reject hardware-hairpin grants rather than silently running
+CPU relay. TCP-only `flare orbit push` does not launch ranks and does not
+require `Hello.roce_hairpin`.
 
 ## Limitations
 

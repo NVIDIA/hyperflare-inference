@@ -316,6 +316,22 @@ impl Shape {
         matches!(self, Shape::Ring | Shape::Chain)
     }
 
+    /// Validate that `world` ranks can serve under this RoCE shape.
+    pub fn validate_serving_world(self, world: usize) -> Result<()> {
+        if self == Shape::Mesh {
+            return Ok(());
+        }
+        if !(2..=16).contains(&world) {
+            return Err(failure("experimental RoCE ring requires 2..16 ranks"));
+        }
+        if self.is_hairpin() && world > 4 {
+            return Err(failure(
+                "hardware-hairpin RoCE ring/chain supports at most 4 ranks with current per-peer pacing; use --roce-proxy for 5..16 ranks",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether `rank` holds a direct queue pair to `peer` among `world` ranks; a rank never links
     /// to itself.
     pub fn linked(self, rank: usize, peer: usize, world: usize) -> bool {
@@ -367,6 +383,10 @@ pub struct Topology {
     /// devices that are LLDP neighbors, or, with three or more ranks, a subnet held by fewer ranks
     /// than the world. It does not verify that the cable carries traffic.
     pub direct: Vec<bool>,
+    /// Per peer, whether traffic rides intermediate NIC hardware hairpin transit (as opposed to a
+    /// direct neighbor cable or an end-to-end switched subnet). Only true for non-neighbor peers
+    /// under `Shape::HairpinRing` or `Shape::HairpinChain` that lack a direct end-to-end route.
+    pub hairpin_transit: Vec<bool>,
     pub shape: Shape,
     pub links: Links,
 }
@@ -1075,17 +1095,48 @@ fn hairpin_equal_arc_pair(
     })
 }
 
-/// Plan direct all-to-all routes for a hardware-hairpin ring: direct neighbors use their physical
-/// ring links, while non-neighbors pair each rank's arc-entry device with the peer's arc-exit
-/// device so intermediate ConnectX-7 NICs hairpin the transit RoCEv2 packets in hardware.
+/// Try to route `(rank, peer)` directly end to end over a shared switched subnet (or direct link)
+/// without stitching intermediate hairpin hops. Returns `Some(pairs)` when `planner.peer` finds a
+/// complete `rails`-wide verified matching (or index pairing applies), so both endpoints of every
+/// rail share a subnet and both ranks agree symmetrically.
+fn direct_end_to_end_pair(
+    planner: &Planner<'_>,
+    rank: usize,
+    peer: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let pairs = planner.peer(rank, peer).ok()?;
+    if planner.index_pairing
+        || pairs.iter().all(|&(l, r)| {
+            same_link(
+                &planner.endpoints[rank][l as usize],
+                &planner.endpoints[peer][r as usize],
+            )
+        })
+    {
+        Some(pairs)
+    } else {
+        None
+    }
+}
+
+/// Plan direct all-to-all routes and per-peer hardware-hairpin transit flags for a hardware-hairpin
+/// ring: switch-only or directly reachable non-neighbor pairs are planned end to end without
+/// hairpin transit; remaining non-neighbors pair each rank's arc-entry device with the peer's
+/// arc-exit device so intermediate ConnectX-7 NICs hairpin transit RoCEv2 packets in hardware.
 fn plan_hairpin_ring_routes(
     endpoints: &[Vec<Endpoint>],
     rank: usize,
     rails: usize,
     links: Links,
-) -> Result<Vec<Vec<(u32, u32)>>> {
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
     let world = endpoints.len();
     let planner = Planner::new(endpoints, rails, links)?;
+    if links == Links::Shared {
+        let routes = (0..world)
+            .map(|peer| planner.peer(rank, peer))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((routes, vec![false; world]));
+    }
     let cw_edges: Vec<Vec<(u32, u32)>> = (0..world)
         .map(|r| planner.peer(r, (r + 1) % world))
         .collect::<Result<Vec<_>>>()?;
@@ -1102,6 +1153,7 @@ fn plan_hairpin_ring_routes(
         })
         .collect();
     let mut routes = Vec::with_capacity(world);
+    let mut transit = vec![false; world];
     for peer in 0..world {
         if peer == rank {
             routes.push(Vec::new());
@@ -1113,19 +1165,24 @@ fn plan_hairpin_ring_routes(
             routes.push(cw_edges[rank].clone());
         } else if dist_ccw == 1 {
             routes.push(cw_edges[peer].iter().map(|&(l, r)| (r, l)).collect());
+        } else if let Some(direct) = direct_end_to_end_pair(&planner, rank, peer) {
+            routes.push(direct);
         } else if dist_cw < dist_ccw {
+            transit[peer] = true;
             routes.push(
                 (0..rails)
                     .map(|h| (cw_out[rank][h], ccw_out[peer][h]))
                     .collect(),
             );
         } else if dist_ccw < dist_cw {
+            transit[peer] = true;
             routes.push(
                 (0..rails)
                     .map(|h| (ccw_out[rank][h], cw_out[peer][h]))
                     .collect(),
             );
         } else {
+            transit[peer] = true;
             let (a, b) = if rank < peer {
                 (rank, peer)
             } else {
@@ -1142,21 +1199,28 @@ fn plan_hairpin_ring_routes(
             routes.push(pairs);
         }
     }
-    Ok(routes)
+    Ok((routes, transit))
 }
 
-/// Plan direct all-to-all routes for a hardware-hairpin open chain (`0 - 1 - ... - (N-1)` with no
-/// closing link between rank 0 and rank `N-1`): adjacent neighbors use their physical chain cables,
-/// while non-neighbors pair each rank's chain-facing exit device with the peer's facing entry
-/// device so intermediate ConnectX-7 NICs hairpin transit RoCEv2 packets in hardware.
+/// Plan direct all-to-all routes and per-peer hardware-hairpin transit flags for a hardware-hairpin
+/// open chain (`0 - 1 - ... - (N-1)` with no closing link between rank 0 and rank `N-1`):
+/// switch-only or directly reachable non-neighbor pairs are planned end to end without hairpin
+/// transit; remaining non-neighbors pair each rank's chain-facing exit device with the peer's
+/// facing entry device so intermediate ConnectX-7 NICs hairpin transit RoCEv2 packets in hardware.
 fn plan_hairpin_chain_routes(
     endpoints: &[Vec<Endpoint>],
     rank: usize,
     rails: usize,
     links: Links,
-) -> Result<Vec<Vec<(u32, u32)>>> {
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
     let world = endpoints.len();
     let planner = Planner::new(endpoints, rails, links)?;
+    if links == Links::Shared {
+        let routes = (0..world)
+            .map(|peer| planner.peer(rank, peer))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((routes, vec![false; world]));
+    }
     let edges: Vec<Vec<(u32, u32)>> = (0..world - 1)
         .map(|r| planner.peer(r, r + 1))
         .collect::<Result<Vec<_>>>()?;
@@ -1169,6 +1233,7 @@ fn plan_hairpin_chain_routes(
         .map(|edge| edge.iter().map(|&(_, r)| r).collect())
         .collect();
     let mut routes = Vec::with_capacity(world);
+    let mut transit = vec![false; world];
     for peer in 0..world {
         if peer == rank {
             routes.push(Vec::new());
@@ -1176,13 +1241,17 @@ fn plan_hairpin_chain_routes(
             routes.push(edges[rank].clone());
         } else if rank == peer + 1 {
             routes.push(edges[peer].iter().map(|&(l, r)| (r, l)).collect());
+        } else if let Some(direct) = direct_end_to_end_pair(&planner, rank, peer) {
+            routes.push(direct);
         } else if peer > rank {
+            transit[peer] = true;
             routes.push(
                 (0..rails)
                     .map(|h| (right_out[rank][h], left_out[peer - 1][h]))
                     .collect(),
             );
         } else {
+            transit[peer] = true;
             routes.push(
                 (0..rails)
                     .map(|h| (left_out[rank - 1][h], right_out[peer][h]))
@@ -1190,13 +1259,49 @@ fn plan_hairpin_chain_routes(
             );
         }
     }
-    Ok(routes)
+    Ok((routes, transit))
+}
+
+fn plan_shape_routes_with_transit(
+    endpoints: &[Vec<Endpoint>],
+    rank: usize,
+    rails: usize,
+    shape: Shape,
+    links: Links,
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
+    if shape == Shape::Mesh {
+        let routes = plan_routes(endpoints, rank, rails, links)?;
+        return Ok((routes, vec![false; endpoints.len()]));
+    }
+    shape.validate_serving_world(endpoints.len())?;
+    if rank >= endpoints.len() {
+        return Err(failure("experimental RoCE ring requires 2..16 ranks"));
+    }
+    if shape == Shape::HairpinRing {
+        return plan_hairpin_ring_routes(endpoints, rank, rails, links);
+    }
+    if shape == Shape::HairpinChain {
+        return plan_hairpin_chain_routes(endpoints, rank, rails, links);
+    }
+    let world = endpoints.len();
+    let planner = Planner::new(endpoints, rails, links)?;
+    let routes = (0..world)
+        .map(|peer| {
+            if peer != rank && shape.linked(rank, peer, world) {
+                planner.peer(rank, peer)
+            } else {
+                Ok(Vec::new())
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((routes, vec![false; world]))
 }
 
 /// The routes of `shape` for `rank`: a mesh routes to every rank; a CPU-proxy ring or chain routes
 /// only to the ranks `shape` links, and the native proxy forwards writes to the others; a hairpin
-/// ring or hairpin chain routes every rank directly using neighbor links for adjacent ranks and
-/// arc/chain entry-exit device pairs for non-neighbors forwarded by ConnectX-7 hardware hairpin.
+/// ring or hairpin chain routes every rank directly using neighbor links for adjacent ranks,
+/// end-to-end direct or switched links when available, and arc/chain entry-exit device pairs for
+/// non-neighbors forwarded by ConnectX-7 hardware hairpin.
 /// The same plan works over a switch while keeping unlinked QPs unconnected in proxy ring/chain
 /// mode. Routes are planned over every rank's endpoints, so both ends of an edge see the same
 /// subnet breadths and index-pairing validity.
@@ -1207,34 +1312,7 @@ pub fn plan_shape_routes(
     shape: Shape,
     links: Links,
 ) -> Result<Vec<Vec<(u32, u32)>>> {
-    if shape == Shape::Mesh {
-        return plan_routes(endpoints, rank, rails, links);
-    }
-    if !(2..=16).contains(&endpoints.len()) || rank >= endpoints.len() {
-        return Err(failure("experimental RoCE ring requires 2..16 ranks"));
-    }
-    if shape.is_hairpin() && endpoints.len() > 4 {
-        return Err(failure(
-            "hardware-hairpin RoCE ring/chain supports at most 4 ranks with current per-peer pacing; use --roce-proxy for 5..16 ranks",
-        ));
-    }
-    if shape == Shape::HairpinRing {
-        return plan_hairpin_ring_routes(endpoints, rank, rails, links);
-    }
-    if shape == Shape::HairpinChain {
-        return plan_hairpin_chain_routes(endpoints, rank, rails, links);
-    }
-    let world = endpoints.len();
-    let planner = Planner::new(endpoints, rails, links)?;
-    (0..world)
-        .map(|peer| {
-            if peer != rank && shape.linked(rank, peer, world) {
-                planner.peer(rank, peer)
-            } else {
-                Ok(Vec::new())
-            }
-        })
-        .collect()
+    plan_shape_routes_with_transit(endpoints, rank, rails, shape, links).map(|(routes, _)| routes)
 }
 
 impl Fabric {
@@ -1271,13 +1349,15 @@ impl Fabric {
             )));
         }
         let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
-        let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
+        let (routes, hairpin_transit) =
+            plan_shape_routes_with_transit(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
             gid_indices: self.gid_indices.clone(),
             traffic_class: self.traffic_class,
             rails,
             direct: direct_peers(endpoints, rank, &routes),
+            hairpin_transit,
             routes,
             shape,
             links,
@@ -2514,6 +2594,10 @@ mod tests {
                 }
                 let is_neighbor = peer == (rank + 1) % 4 || peer == (rank + 3) % 4;
                 assert_eq!(topo.direct[peer], is_neighbor, "rank {rank} to {peer}");
+                assert_eq!(
+                    topo.hairpin_transit[peer], !is_neighbor,
+                    "rank {rank} to {peer}"
+                );
                 let local_devs: Vec<&Endpoint> = topo.routes[peer]
                     .iter()
                     .map(|&(l, _)| &endpoints[rank][l as usize])
@@ -2555,11 +2639,29 @@ mod tests {
                     .collect();
                 assert_both_ends_agree(&plans, &format!("hairpin world={world} switched={switched}"));
                 for rank in 0..world {
+                    let fabric = Fabric {
+                        gid_indices: vec![3; endpoints[rank].len()],
+                        traffic_class: 0,
+                        endpoints: endpoints[rank].clone(),
+                    };
+                    let topo = fabric
+                        .topology(&endpoints, rank, Shape::HairpinRing, Links::All)
+                        .unwrap();
                     assert!(plans[rank][rank].is_empty());
+                    assert!(!topo.hairpin_transit[rank]);
                     for peer in (0..world).filter(|&p| p != rank) {
                         assert_eq!(plans[rank][peer].len(), 2);
                         assert_ne!(plans[rank][peer][0].0, plans[rank][peer][1].0);
                         assert_ne!(plans[rank][peer][0].1, plans[rank][peer][1].1);
+                        if switched {
+                            assert!(!topo.hairpin_transit[peer]);
+                            for &(l, r) in &plans[rank][peer] {
+                                assert!(
+                                    same_link(&endpoints[rank][l as usize], &endpoints[peer][r as usize]),
+                                    "switched world={world} rank={rank} peer={peer}: rail ({l},{r}) crossed subnets"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2760,6 +2862,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(topo.direct[peer], peer.abs_diff(rank) == 1);
+                assert_eq!(topo.hairpin_transit[peer], peer.abs_diff(rank) > 1);
                 let local_devs: Vec<&Endpoint> = topo.routes[peer]
                     .iter()
                     .map(|&(l, _)| &endpoints[rank][l as usize])
@@ -2799,5 +2902,73 @@ mod tests {
         }
         assert!(Shape::from_persisted(true, true, false).is_err());
         assert!(Shape::from_persisted(false, false, true).is_err());
+    }
+
+    #[test]
+    fn switched_hairpin_ring_and_chain_plan_end_to_end_matching_subnets_without_transit() {
+        // Four ranks on three isolated switched subnets A < B < C, no LLDP neighbors, no port
+        // tie-breaker. On rank 0, A and B share a PCIe link; on ranks 1..3, B and C share a PCIe
+        // link. Neighbor scoring picks A/C for edge 0-1 and A/B for edge 1-2, so stitching
+        // neighbor slots would pair rank 0's C with rank 2's B. End-to-end pair planning must
+        // select A/A and C/C for (0, 2) and clear hairpin_transit for every switched pair.
+        let endpoints: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let (link_a, link_b, link_c) = if rank == 0 {
+                    ("pcie0", "pcie0", "pcie1")
+                } else {
+                    ("pcie0", "pcie1", "pcie1")
+                };
+                vec![
+                    Endpoint {
+                        link: Some(link_a.into()),
+                        ..endpoint("a", &format!("10.1.0.{}/24", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some(link_b.into()),
+                        ..endpoint("b", &format!("10.2.0.{}/24", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some(link_c.into()),
+                        ..endpoint("c", &format!("10.3.0.{}/24", rank + 1))
+                    },
+                ]
+            })
+            .collect();
+
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            for links in [Links::All, Links::Shared] {
+                let plans: Vec<_> = (0..4)
+                    .map(|rank| plan_shape_routes(&endpoints, rank, 2, shape, links).unwrap())
+                    .collect();
+                assert_both_ends_agree(&plans, &format!("{shape:?} {links:?}"));
+                assert_eq!(plans[0][2], vec![(0, 0), (2, 2)], "{shape:?} {links:?}");
+                assert_eq!(plans[2][0], vec![(0, 0), (2, 2)], "{shape:?} {links:?}");
+                for rank in 0..4 {
+                    let fabric = Fabric {
+                        gid_indices: vec![3; endpoints[rank].len()],
+                        traffic_class: 0,
+                        endpoints: endpoints[rank].clone(),
+                    };
+                    let topo = fabric.topology(&endpoints, rank, shape, links).unwrap();
+                    assert_eq!(
+                        topo.hairpin_transit,
+                        vec![false; 4],
+                        "{shape:?} {links:?} rank {rank}"
+                    );
+                    for peer in (0..4).filter(|&p| p != rank) {
+                        assert_eq!(topo.routes[peer].len(), 2);
+                        for &(l, r) in &topo.routes[peer] {
+                            assert!(
+                                same_link(
+                                    &endpoints[rank][l as usize],
+                                    &endpoints[peer][r as usize]
+                                ),
+                                "{shape:?} {links:?} rank {rank} -> {peer}: ({l}, {r}) crossed subnets"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

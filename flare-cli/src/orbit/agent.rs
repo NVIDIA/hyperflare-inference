@@ -62,10 +62,10 @@ pub struct Hello {
     /// behavior instead of receiving frames they do not expect.
     #[serde(default)]
     pub download_progress: bool,
-    /// The sender understands `Grant.roce_hairpin` and emits `--roce-proxy` when launching a
-    /// ring or chain grant with `roce_hairpin == false`. Omitted by pre-hairpin protocol-7
-    /// agents so controllers reject ring/chain launches rather than silently inverting transport
-    /// modes.
+    /// The sender understands `Grant.roce_hairpin` and emits `--roce-hairpin` for hairpin ring/chain
+    /// grants and `--roce-proxy` for CPU-proxy ring/chain grants. Omitted by pre-hairpin protocol-7
+    /// agents so controllers reject ring/chain rank launches rather than silently inverting
+    /// transport modes.
     #[serde(default)]
     pub roce_hairpin: bool,
 }
@@ -2272,7 +2272,11 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             skip_next = false;
             continue;
         }
-        if arg == "--roce-ring" || arg == "--roce-chain" || arg == "--roce-proxy" {
+        if arg == "--roce-ring"
+            || arg == "--roce-chain"
+            || arg == "--roce-proxy"
+            || arg == "--roce-hairpin"
+        {
             continue;
         }
         if strip_tp {
@@ -2298,8 +2302,12 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     if grant.roce_chain {
         command.arg("--roce-chain");
     }
-    if (grant.roce_ring || grant.roce_chain) && !grant.roce_hairpin {
-        command.arg("--roce-proxy");
+    if grant.roce_ring || grant.roce_chain {
+        if grant.roce_hairpin {
+            command.arg("--roce-hairpin");
+        } else {
+            command.arg("--roce-proxy");
+        }
     }
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
@@ -4856,6 +4864,92 @@ pub mod tests {
         );
         assert!(!joined.contains("--roce-ring"), "{joined}");
         assert_eq!(joined.matches("--roce-chain").count(), 1, "{joined}");
+        assert_eq!(joined.matches("--roce-proxy").count(), 1, "{joined}");
+        assert!(!joined.contains("--roce-hairpin"), "{joined}");
+    }
+
+    #[test]
+    fn hairpin_grant_passes_explicit_roce_hairpin_so_pre_hairpin_executable_fails() {
+        let harness = harness(49);
+        assert!(harness.agent.hello().unwrap().roce_hairpin);
+        let mut session = pair_accept_first(&harness);
+        // Simulate a pre-hairpin protocol-7 executable uploaded via --executable: accepts bare
+        // --roce-ring/--roce-chain (interpreting them as CPU relay) but rejects --roce-hairpin
+        // and --roce-proxy as unknown CLI flags.
+        let pre_hairpin_bin = b"#!/bin/sh
+for arg in \"$@\"; do
+  case \"$arg\" in
+    --roce-hairpin|--roce-proxy)
+      echo \"error: unexpected argument '$arg' found\" >&2
+      exit 2
+      ;;
+  esac
+done
+echo \"legacy-cpu-relay: $*\"
+exit 0
+";
+        let bin_name = cache::binary_name(pre_hairpin_bin);
+        put(&mut session, "binary", &bin_name, pre_hairpin_bin, None);
+        let core_bytes = b"core";
+        let core_name = format!("exp-{}/model.safetensors", core_bytes.len());
+        put(&mut session, "core", &core_name, core_bytes, None);
+
+        for (roce_ring, roce_chain) in [(true, false), (false, true)] {
+            let grant = Signed::sign(
+                &harness.controller,
+                &Grant {
+                    group: format!("hairpin-{roce_ring}-{roce_chain}"),
+                    name: "hairpin".into(),
+                    core: Core {
+                        export: "exp".into(),
+                        length: core_bytes.len() as u64,
+                        files: vec!["model.safetensors".into()],
+                        source: None,
+                        envelope_digest: [0u8; 32],
+                        tensor_parallel: None,
+                        deployment_id: None,
+                    },
+                    members: vec![
+                        Member {
+                            rank: 0,
+                            name: "n0".into(),
+                            public_key: harness.agent.key.public().to_hex(),
+                            address: harness.address.clone(),
+                            gpus: vec![],
+                        },
+                        Member {
+                            rank: 1,
+                            name: "n1".into(),
+                            public_key: "11".repeat(32),
+                            address: "127.0.0.1:29901".into(),
+                            gpus: vec![],
+                        },
+                    ],
+                    rendezvous: "127.0.0.1:29800".into(),
+                    serving: vec![],
+                    rank_zero: vec![],
+                    roce_ring,
+                    roce_chain,
+                    roce_hairpin: true,
+                    transfer_fabric: None,
+                    single_host: false,
+                    issued: now(),
+                    expires: now() + 60,
+                },
+            )
+            .unwrap();
+            let mut run_sess = connect(&harness, &harness.controller);
+            run_sess
+                .request(frame::RUN, &run_request(&grant, 0, &bin_name))
+                .unwrap();
+            let (lines, exit) = collect(&mut run_sess);
+            assert_eq!(exit, 2, "pre-hairpin executable must reject --roce-hairpin: {lines:?}");
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains("unexpected argument '--roce-hairpin'"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]
