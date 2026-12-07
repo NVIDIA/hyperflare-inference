@@ -1522,7 +1522,6 @@ impl RequestScheduler {
                 following,
                 width,
                 non_terminal,
-                horizon,
                 values,
                 age_price,
                 &mut prefill_plans,
@@ -1904,13 +1903,11 @@ impl RequestScheduler {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn packed_prefill_offers(
         &self,
         kind: GraphKind,
         width: usize,
         non_terminal: bool,
-        horizon: u64,
         values: &[LaneValue; REQUEST_LANES],
         age_price: f64,
         prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
@@ -1963,7 +1960,7 @@ impl RequestScheduler {
             {
                 continue;
             }
-            let val = self.lane_value_for_tokens(request, kind, work, horizon, values[slot]);
+            let val = self.prefill_lane_value(request, kind, work, values[slot]);
             offers[count] = (slot, work, val, promoted);
             count += 1;
         }
@@ -2018,7 +2015,6 @@ impl RequestScheduler {
                 kind,
                 width,
                 non_terminal,
-                duration_ns,
                 values,
                 age_price,
                 prefill_plans,

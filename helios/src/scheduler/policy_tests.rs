@@ -10000,6 +10000,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         draft_pages_per_request: 0,
         completion_inputs: vec![],
         speculative_allocations: vec![],
+        core_parameters: vec![],
         state_rows_per_request: Some(1),
     };
     let mut graphs = vec![];

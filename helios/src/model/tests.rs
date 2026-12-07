@@ -2852,7 +2852,7 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
                 vision_token_indices: vec![-1; len],
                 ..Default::default()
             },
-            grammar_mask: None,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
