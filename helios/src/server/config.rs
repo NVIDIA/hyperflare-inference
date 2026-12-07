@@ -17,18 +17,29 @@ use crate::{
 };
 use serde_json::Value;
 
+#[derive(PartialEq, Eq)]
+struct FrontendCacheKey {
+    assets: Option<Value>,
+    frontend: Option<Value>,
+    template_defaults: Option<Value>,
+    contract_frontend: Option<Value>,
+}
+
 pub(crate) struct PreloadedFrontend {
-    key: serde_json::Value,
+    key: FrontendCacheKey,
     frontend: Frontend,
 }
 
-fn frontend_cache_key(object: &serde_json::Map<String, Value>) -> Value {
-    serde_json::json!({
-        "assets": object.get("assets"),
-        "frontend": object.get("frontend"),
-        "template_defaults": object.get("template_defaults"),
-        "contract_frontend": object.get("model_contract").and_then(|c| c.get("frontend")),
-    })
+fn frontend_cache_key(object: &serde_json::Map<String, Value>) -> FrontendCacheKey {
+    FrontendCacheKey {
+        assets: object.get("assets").cloned(),
+        frontend: object.get("frontend").cloned(),
+        template_defaults: object.get("template_defaults").cloned(),
+        contract_frontend: object
+            .get("model_contract")
+            .and_then(|c| c.get("frontend"))
+            .cloned(),
+    }
 }
 
 fn load_frontend_inner(
@@ -972,5 +983,27 @@ mod tests {
                 .contains("invalid prepared frontend settings"),
             "{error}"
         );
+
+        // Preloading a config that omits `template_defaults` must not cause a cache hit when a
+        // subsequent load passes an explicit `"template_defaults": null`.
+        let mut omitted = declared;
+        omitted.as_object_mut().unwrap().remove("template_defaults");
+        let preloaded = preload_frontend(&omitted).unwrap();
+        let mut with_null = omitted;
+        with_null["template_defaults"] = Value::Null;
+        let uncached_err = Bootstrap::load(&with_null.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        let cached_err =
+            Bootstrap::load_with_preloaded(&with_null.to_string(), &manifest, Some(preloaded))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(
+            uncached_err.contains("template_defaults must be an object"),
+            "{uncached_err}"
+        );
+        assert_eq!(cached_err, uncached_err);
     }
 }

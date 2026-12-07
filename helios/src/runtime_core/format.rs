@@ -93,13 +93,13 @@ impl Core {
         total
     }
 
-    /// Total source bytes read from storage by `strided_initializers` that populate allocations in
-    /// `memory`.
+    /// Preliminary source-byte estimate for `strided_initializers` that populate allocations in
+    /// `memory`, used to size I/O plans and detect non-empty tiers before chunk collection.
     ///
     /// Single-tier initializers count their full record span (`record_count * record_stride`);
     /// mixed-tier initializers count only the bytes of fields targeting `memory` so each tier's
-    /// I/O plan and progress total match its field-level slices without double-counting the other
-    /// tier.
+    /// sizing estimate stays bounded to its own fields. Exact progress totals and summaries come
+    /// from the planned chunks rather than this estimate.
     pub(super) fn strided_read_bytes_for(&self, memory: Memory) -> u64 {
         let mut total = 0u64;
         for strided in &self.strided_initializers {

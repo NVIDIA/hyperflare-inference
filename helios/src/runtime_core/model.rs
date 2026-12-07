@@ -807,17 +807,19 @@ impl NativeModel {
             preloaded_frontend: None,
         };
         #[cfg(feature = "server")]
-        let frontend_preload = model
-            .cluster
-            .is_none()
-            .then(|| {
-                let snapshot = model.server_config.clone();
-                thread::Builder::new()
-                    .name("flare-frontend-preload".into())
-                    .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                    .ok()
-            })
-            .flatten();
+        let frontend_preload = FrontendPreloadGuard::new(
+            model
+                .cluster
+                .is_none()
+                .then(|| {
+                    let snapshot = model.server_config.clone();
+                    thread::Builder::new()
+                        .name("flare-frontend-preload".into())
+                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                        .ok()
+                })
+                .flatten(),
+        );
         unsafe {
             let phase = progress.phase(
                 if devices.len() == 1 {
@@ -955,8 +957,9 @@ impl NativeModel {
                 host_payload_bytes = host_payload_bytes
                     .saturating_add(core.strided_read_bytes_for(Memory::MappedHost));
             }
-            let payload_bytes = device_payload_bytes + host_payload_bytes;
-            let overlap_host_alloc = host_bytes > 0 && device_payload_bytes > 0;
+            let overlap_host_alloc = host_bytes > 0
+                && device_payload_bytes > 0
+                && model.ranks.iter().any(|rank| !rank.host_vmm);
             // Reservations cover all ranks and must exist before parallel mapping.
             if overlap_host_alloc {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes));
@@ -986,7 +989,18 @@ impl NativeModel {
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
             }
-            let load_phase = progress.phase("Load weights", Some(payload_bytes));
+            let device_plans: Vec<super::payload::DeviceLoadPlan> = model
+                .ranks
+                .iter()
+                .zip(&cores)
+                .map(|(rank, core)| rank.collect_device_payload_plan(&files, core, devices.len()))
+                .collect::<Result<Vec<_>>>()?;
+            let device_planned_bytes: u64 = device_plans
+                .iter()
+                .map(super::payload::DeviceLoadPlan::planned_bytes)
+                .sum();
+            let mut actual_payload_bytes = device_planned_bytes.saturating_add(host_payload_bytes);
+            let load_phase = progress.phase("Load weights", Some(actual_payload_bytes));
             load_phase.advance_bytes(0);
             let mut pending_registrations: Vec<super::PendingHostRegistration> = (0..devices.len())
                 .map(|_| super::PendingHostRegistration::default())
@@ -997,12 +1011,14 @@ impl NativeModel {
                         .map(|_| Option::<super::PendingHostRegistration>::None)
                         .collect::<Vec<_>>(),
                 );
+                let device_plans_ref = &device_plans;
                 model.parallel(&cores, &files, |rank, core, path| {
                     let pending = rank.load_device_overlapping_mapped_host(
-                        path,
+                        path.path(),
                         core,
                         &load_phase,
                         devices.len(),
+                        &device_plans_ref[rank.rank],
                     )?;
                     collected.lock().unwrap()[rank.rank] = Some(pending);
                     Ok(())
@@ -1013,10 +1029,15 @@ impl NativeModel {
                     .into_iter()
                     .map(|p| p.unwrap_or_default())
                     .collect();
-            } else if device_payload_bytes > 0 {
+            } else if device_planned_bytes > 0 {
+                let device_plans_ref = &device_plans;
                 model.parallel(&cores, &files, |rank, core, path| {
-                    let peer_tables =
-                        rank.load_device_payload(path, core, &load_phase, devices.len())?;
+                    let peer_tables = rank.load_device_plan(
+                        path.path(),
+                        core,
+                        &load_phase,
+                        &device_plans_ref[rank.rank],
+                    )?;
                     rank.record_peer_tables(peer_tables);
                     Ok(())
                 })?;
@@ -1191,7 +1212,7 @@ impl NativeModel {
                             .then(|| super::payload::RegistrationGate::new(pending.chunk_ends()))
                     })
                     .collect();
-                let rank_chunks: Vec<(Vec<super::payload::Chunk>, usize)> = model
+                let rank_host_plans: Vec<super::payload::HostLoadPlan> = model
                     .ranks
                     .iter()
                     .zip(&cores)
@@ -1206,6 +1227,13 @@ impl NativeModel {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let host_planned_bytes: u64 = rank_host_plans
+                    .iter()
+                    .map(super::payload::HostLoadPlan::planned_bytes)
+                    .sum();
+                actual_payload_bytes = device_planned_bytes.saturating_add(host_planned_bytes);
+                load_phase.set_total(Some(actual_payload_bytes));
+                load_phase.advance_bytes(0);
                 let rank_peer_intervals: Vec<Vec<(u64, u64)>> = model
                     .ranks
                     .iter()
@@ -1226,10 +1254,8 @@ impl NativeModel {
                         .name("flare-host-payload".into())
                         .spawn_scoped(scope, move || {
                             thread::scope(|inner| -> Result<Vec<Vec<usize>>> {
-                                let mut workers = Vec::with_capacity(rank_chunks.len());
-                                for (rank_idx, (chunks, readers)) in
-                                    rank_chunks.iter().enumerate()
-                                {
+                                let mut workers = Vec::with_capacity(rank_host_plans.len());
+                                for (rank_idx, plan) in rank_host_plans.iter().enumerate() {
                                     let path = payload_path.as_path();
                                     let gate = gates_ref[rank_idx].as_ref();
                                     let peer_intervals = peer_intervals_ref[rank_idx].as_slice();
@@ -1239,10 +1265,11 @@ impl NativeModel {
                                             .name(format!("flare-host-rank-{rank_idx}"))
                                             .spawn_scoped(inner, move || {
                                                 super::payload::load_mapped_host_chunks(
-                                                    chunks,
+                                                    &plan.chunks,
                                                     path,
                                                     load_phase_ref,
-                                                    *readers,
+                                                    plan.readers,
+                                                    plan.scratch_slots,
                                                     cancel_ref,
                                                     gate,
                                                     peer_intervals,
@@ -1331,8 +1358,14 @@ impl NativeModel {
                     };
                     (host_load_result, runtime_result)
                 });
-                let host_flagged = host_load_result?;
-                let maybe_caps = runtime_result?;
+                let (host_flagged, maybe_caps, load_phase) = settle_overlap_results(
+                    host_load_result,
+                    runtime_result,
+                    load_phase,
+                    actual_payload_bytes,
+                    progress,
+                    &bg_observation,
+                )?;
                 for ((rank, core), flagged) in model
                     .ranks
                     .iter_mut()
@@ -1351,7 +1384,7 @@ impl NativeModel {
                 Files::release_page_cache(&files);
                 load_phase.finish(format!(
                     "{:.1} GiB",
-                    payload_bytes as f64 / (1u64 << 30) as f64
+                    actual_payload_bytes as f64 / (1u64 << 30) as f64
                 ));
                 if let Some(caps) = maybe_caps {
                     progress.replay_completed(&bg_observation.completed_phases());
@@ -1379,7 +1412,7 @@ impl NativeModel {
                 Files::release_page_cache(&files);
                 load_phase.finish(format!(
                     "{:.1} GiB",
-                    payload_bytes as f64 / (1u64 << 30) as f64
+                    actual_payload_bytes as f64 / (1u64 << 30) as f64
                 ));
                 prepare_runtime(&mut model, &mut cores, progress)?
             };
@@ -1392,8 +1425,8 @@ impl NativeModel {
             )?;
         }
         #[cfg(feature = "server")]
-        if let Some(handle) = frontend_preload {
-            model.preloaded_frontend = handle.join().ok().flatten();
+        {
+            model.preloaded_frontend = frontend_preload.join();
         }
         Ok(model)
     }
@@ -1402,6 +1435,69 @@ impl NativeModel {
     pub(crate) fn take_preloaded_frontend(&mut self) -> Option<crate::server::PreloadedFrontend> {
         self.preloaded_frontend.take()
     }
+}
+
+/// Ensures the background frontend preload thread always joins before pinned core file descriptors
+/// drop on any error return or unwind.
+#[cfg(feature = "server")]
+struct FrontendPreloadGuard<T>(Option<thread::JoinHandle<Option<T>>>);
+
+#[cfg(feature = "server")]
+impl<T> FrontendPreloadGuard<T> {
+    fn new(handle: Option<thread::JoinHandle<Option<T>>>) -> Self {
+        Self(handle)
+    }
+
+    fn join(mut self) -> Option<T> {
+        self.0.take().and_then(|handle| handle.join().ok().flatten())
+    }
+}
+
+#[cfg(feature = "server")]
+impl<T> Drop for FrontendPreloadGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Reconcile overlapped host-weight loading and background runtime preparation so a preparation
+/// failure after successful reads surfaces the failed preparation stage as the final observer
+/// update instead of letting the `Load weights` phase drop as failed.
+fn settle_overlap_results<T, U>(
+    host_load_result: Result<T>,
+    runtime_result: Result<U>,
+    load_phase: crate::startup::Phase,
+    actual_payload_bytes: u64,
+    progress: &StartupProgress,
+    bg_observation: &crate::startup::StartupObservation,
+) -> Result<(T, U, crate::startup::Phase)> {
+    let host_flagged = host_load_result?;
+    match runtime_result {
+        Ok(value) => Ok((host_flagged, value, load_phase)),
+        Err(runtime_error) => {
+            if let Some(failed) = bg_observation
+                .snapshot()
+                .filter(|snap| snap.status == crate::startup::StartupStatus::Failed)
+            {
+                if load_phase.completed() >= actual_payload_bytes {
+                    load_phase.finish(format!(
+                        "{:.1} GiB",
+                        actual_payload_bytes as f64 / (1u64 << 30) as f64
+                    ));
+                } else {
+                    drop(load_phase);
+                }
+                progress.replay_completed(&bg_observation.completed_phases());
+                progress.replay_failed(&failed);
+            }
+            Err(runtime_error)
+        }
+    }
+}
+
+impl NativeModel {
 
     /// Initialize and start any declared `Execution.async_transfers` channels across local ranks
     /// so startup tuning graphs observe populated pool geometry and live copy channels.
@@ -2678,5 +2774,93 @@ mod identity_tests {
             &[0],
         );
         assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn frontend_preload_guard_joins_before_descriptor_owner_drops_on_error() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let worker_finished = Arc::new(AtomicBool::new(false));
+        let owner_saw_worker_finished = Arc::new(AtomicBool::new(false));
+
+        struct DescriptorOwner {
+            worker_finished: Arc<AtomicBool>,
+            saw_finished: Arc<AtomicBool>,
+        }
+        impl Drop for DescriptorOwner {
+            fn drop(&mut self) {
+                self.saw_finished
+                    .store(self.worker_finished.load(Ordering::Acquire), Ordering::Release);
+            }
+        }
+
+        let result = (|| -> Result<()> {
+            let _owner = DescriptorOwner {
+                worker_finished: worker_finished.clone(),
+                saw_finished: owner_saw_worker_finished.clone(),
+            };
+            let flag = worker_finished.clone();
+            let _preload = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(20));
+                flag.store(true, Ordering::Release);
+                Some(())
+            })));
+            Err(invalid("simulated GPU initialization failure"))
+        })();
+
+        assert!(result.is_err());
+        assert!(worker_finished.load(Ordering::Acquire));
+        assert!(
+            owner_saw_worker_finished.load(Ordering::Acquire),
+            "frontend preload worker must join before pinned descriptor owner drops"
+        );
+    }
+
+    #[test]
+    fn overlap_preparation_failure_preserves_failed_stage_as_final_observer_snapshot() {
+        use crate::startup::{StartupStage, StartupStatus};
+
+        let (progress, observation) = StartupProgress::observed();
+        let payload_bytes = 64u64 << 20;
+        let load_phase = progress.phase("Load weights", Some(payload_bytes));
+        load_phase.advance_bytes(payload_bytes);
+
+        let (bg_progress, bg_observation) = StartupProgress::observed();
+        {
+            let kernels = bg_progress.phase("Prepare kernels", Some(4));
+            kernels.advance(4);
+            kernels.finish("4 kernels");
+            let _exec = bg_progress.phase("Prepare execution", Some(10));
+            // Drop `_exec` unfinished to simulate graph preparation failure after kernels succeeded.
+        }
+
+        let err = settle_overlap_results::<(), ()>(
+            Ok(()),
+            Err(invalid("simulated graph preparation failure")),
+            load_phase,
+            payload_bytes,
+            &progress,
+            &bg_observation,
+        )
+        .err()
+        .expect("expected preparation failure");
+        assert!(err.to_string().contains("graph preparation failure"), "{err}");
+
+        let completed: Vec<StartupStage> = observation
+            .completed_phases()
+            .into_iter()
+            .map(|snap| snap.stage)
+            .collect();
+        assert_eq!(
+            completed,
+            vec![StartupStage::LoadWeights, StartupStage::PrepareKernels]
+        );
+        let final_snap = observation.snapshot().unwrap();
+        assert_eq!(final_snap.stage, StartupStage::PrepareExecution);
+        assert_eq!(final_snap.status, StartupStatus::Failed);
     }
 }

@@ -1045,18 +1045,19 @@ impl NativeResources {
     /// Map and pre-fault fixed `MappedHost` VMAs (without CUDA context locks) while concurrently
     /// streaming `Device` payload bytes into GPU memory. Returns the `512 MiB` registration chunks
     /// queued for `cuMemHostRegister_v2` during host payload loading.
-    unsafe fn load_device_overlapping_mapped_host<F: payload::Files>(
+    unsafe fn load_device_overlapping_mapped_host(
         &mut self,
-        files: &F,
+        path: &Path,
         core: &Core,
         phase: &Phase,
         ranks: usize,
+        device_plan: &payload::DeviceLoadPlan,
     ) -> Result<PendingHostRegistration> {
         if self.host_vmm {
             let silent = StartupProgress::silent().phase("Allocate model memory", None);
             unsafe {
                 self.allocate_mapped_host_vmm(core, &silent)?;
-                let peer_tables = self.load_device_payload(files, core, phase, ranks)?;
+                let peer_tables = self.load_device_plan(path, core, phase, device_plan)?;
                 self.peer_table_allocations.extend(peer_tables);
             }
             return Ok(PendingHostRegistration::default());
@@ -1081,7 +1082,7 @@ impl NativeResources {
                             cancel_ref,
                         )
                     });
-                let device_result = unsafe { self.load_device_payload(files, core, phase, ranks) };
+                let device_result = unsafe { self.load_device_plan(path, core, phase, device_plan) };
                 if device_result.is_err() {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -1231,18 +1232,27 @@ impl NativeResources {
         self.peer_table_allocations.extend(tables);
     }
 
-    unsafe fn load_device_payload<F: payload::Files>(
+    fn collect_device_payload_plan<F: payload::Files>(
         &self,
         files: &F,
         core: &Core,
-        phase: &Phase,
         ranks: usize,
+    ) -> Result<payload::DeviceLoadPlan> {
+        payload::collect_device_chunks(self, files, core, ranks)
+    }
+
+    unsafe fn load_device_plan(
+        &self,
+        path: &Path,
+        core: &Core,
+        phase: &Phase,
+        device_plan: &payload::DeviceLoadPlan,
     ) -> Result<HashSet<String>> {
         let peer_intervals = peer_address_intervals(&self.allocations);
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
-            payload::load_device(self, files, core, phase, ranks, &peer_intervals)
+            payload::load_device_plan(self, path, core, phase, device_plan, &peer_intervals)
         }
     }
 
@@ -3089,6 +3099,37 @@ struct MappedHostAllocation {
     storages: Vec<(String, Storage)>,
 }
 
+#[cfg(unix)]
+struct MappedHostGuard {
+    outcome: MappedHostAllocation,
+}
+
+#[cfg(unix)]
+impl MappedHostGuard {
+    fn new() -> Self {
+        Self {
+            outcome: MappedHostAllocation::default(),
+        }
+    }
+
+    fn into_inner(mut self) -> MappedHostAllocation {
+        std::mem::take(&mut self.outcome)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedHostGuard {
+    fn drop(&mut self) {
+        for (addr, bytes) in self.outcome.mappings.drain(..).rev() {
+            // SAFETY: Every entry was mapped in `prepare_mapped_host_vmas_with_spawner` and has
+            // not been transferred to `NativeResources::host_mmap_spans`.
+            unsafe {
+                libc::munmap(addr as Handle, bytes);
+            }
+        }
+    }
+}
+
 /// Map, hint THP, and parallel-pre-fault coalesced fixed `MappedHost` VMAs without touching any
 /// CUDA context or driver locks, returning `512 MiB` registration chunks for subsequent GPU pinning.
 #[cfg(unix)]
@@ -3100,11 +3141,51 @@ unsafe fn prepare_mapped_host_vmas(
     ranks: usize,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(MappedHostAllocation, PendingHostRegistration)> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    unsafe {
+        prepare_mapped_host_vmas_with_spawner(
+            integrated,
+            peer_readers,
+            existing_allocations,
+            core,
+            ranks,
+            cancel,
+            #[cfg(target_os = "linux")]
+            crate::os::thp_prefault_is_nonblocking(),
+            |scope, worker_idx, work| {
+                std::thread::Builder::new()
+                    .name(format!("flare-prefault-{worker_idx}"))
+                    .spawn_scoped(scope, work)
+                    .map(|_| ())
+            },
+        )
+    }
+}
 
-    let mut outcome = MappedHostAllocation::default();
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_mapped_host_vmas_with_spawner<F>(
+    integrated: bool,
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    ranks: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")] prefault_enabled: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    spawn_worker: F,
+) -> Result<(MappedHostAllocation, PendingHostRegistration)>
+where
+    F: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<()>,
+{
+    use std::sync::atomic::Ordering;
+
     let mut pending = PendingHostRegistration::default();
-    // SAFETY: Any partial mappings are unmapped before returning on error or cancellation.
+    // SAFETY: Any partial mappings are owned by `MappedHostGuard` and unmapped on error,
+    // cancellation, or unwind until `guard.into_inner()` transfers them to the caller.
     unsafe {
         // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
         // transparent huge pages can span layer boundaries without losing alignment edges.
@@ -3130,7 +3211,7 @@ unsafe fn prepare_mapped_host_vmas(
             })
             .collect();
         if spans.is_empty() {
-            return Ok((outcome, pending));
+            return Ok((MappedHostAllocation::default(), pending));
         }
         spans.sort_unstable_by_key(|&(addr, _, _)| addr);
         let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
@@ -3147,15 +3228,10 @@ unsafe fn prepare_mapped_host_vmas(
                 merged.push((addr, nbytes, flags));
             }
         }
-        let cleanup = |outcome: &mut MappedHostAllocation| {
-            for (addr, bytes) in outcome.mappings.drain(..).rev() {
-                libc::munmap(addr as Handle, bytes);
-            }
-        };
+        let mut guard = MappedHostGuard::new();
         let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
         for (span_addr, span_bytes, flags) in merged {
             if cancel.load(Ordering::Relaxed) {
-                cleanup(&mut outcome);
                 return Ok((
                     MappedHostAllocation::default(),
                     PendingHostRegistration::default(),
@@ -3171,12 +3247,11 @@ unsafe fn prepare_mapped_host_vmas(
             );
             if mapped != span_addr as Handle {
                 let error = std::io::Error::last_os_error();
-                cleanup(&mut outcome);
                 return Err(invalid(format!(
                     "host address collision at {span_addr:#x}: {error}"
                 )));
             }
-            outcome.mappings.push((span_addr, span_bytes));
+            guard.outcome.mappings.push((span_addr, span_bytes));
             #[cfg(target_os = "linux")]
             {
                 // Advise transparent huge pages only when Linux THP defrag is non-blocking
@@ -3187,7 +3262,7 @@ unsafe fn prepare_mapped_host_vmas(
             mapped_spans.push((span_addr, span_bytes, flags));
         }
         #[cfg(target_os = "linux")]
-        if crate::os::thp_prefault_is_nonblocking() {
+        if prefault_enabled {
             // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
             // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
             // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
@@ -3209,44 +3284,8 @@ unsafe fn prepare_mapped_host_vmas(
             );
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
             let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
-            let fault_slice = |start: usize, end: usize| {
-                let mut cur = start;
-                while cur < end {
-                    std::ptr::write_volatile(cur as *mut u8, 0);
-                    cur = match cur.checked_add(PREFAULT_STRIDE) {
-                        Some(next) => next,
-                        None => break,
-                    };
-                }
-            };
-            if workers <= 1 {
-                for &(start, end) in &slices {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    fault_slice(start, end);
-                }
-            } else {
-                let cursor = AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let slices = &slices;
-                        let cursor = &cursor;
-                        scope.spawn(move || loop {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(start, end)) = slices.get(idx) else {
-                                break;
-                            };
-                            fault_slice(start, end);
-                        });
-                    }
-                });
-            }
+            prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
             if cancel.load(Ordering::Relaxed) {
-                cleanup(&mut outcome);
                 return Ok((
                     MappedHostAllocation::default(),
                     PendingHostRegistration::default(),
@@ -3258,7 +3297,6 @@ unsafe fn prepare_mapped_host_vmas(
             // swapped-out page turns each GPU access during replay into a fault.
             if integrated && libc::mlock(span_addr as Handle, span_bytes) != 0 {
                 let error = std::io::Error::last_os_error();
-                cleanup(&mut outcome);
                 return Err(invalid(format!(
                     "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
                 )));
@@ -3287,7 +3325,7 @@ unsafe fn prepare_mapped_host_vmas(
             {
                 std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes);
             }
-            outcome.storages.push((
+            guard.outcome.storages.push((
                 allocation.name.clone(),
                 Storage {
                     base: 0,
@@ -3299,8 +3337,82 @@ unsafe fn prepare_mapped_host_vmas(
                 },
             ));
         }
+        let outcome = guard.into_inner();
+        Ok((outcome, pending))
     }
-    Ok((outcome, pending))
+}
+
+#[cfg(any(target_os = "linux", test))]
+unsafe fn prefault_mapped_slices<F>(
+    slices: &[(usize, usize)],
+    workers: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut spawn_worker: F,
+) -> Result<()>
+where
+    F: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<()>,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let fault_slice = |start: usize, end: usize| {
+        let mut cur = start;
+        while cur < end {
+            // SAFETY: Caller guarantees `start..end` is live writable anonymous memory
+            // for the duration of `prefault_mapped_slices`.
+            unsafe {
+                std::ptr::write_volatile(cur as *mut u8, 0);
+            }
+            cur = match cur.checked_add(PREFAULT_STRIDE) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    };
+    if workers <= 1 {
+        for &(start, end) in slices {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            fault_slice(start, end);
+        }
+        return Ok(());
+    }
+    let cursor = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut spawn_err: Option<std::io::Error> = None;
+        for worker_idx in 0..workers {
+            let cursor = &cursor;
+            let stop = &stop;
+            let work: Box<dyn FnOnce() + Send + '_> = Box::new(move || loop {
+                if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&(start, end)) = slices.get(idx) else {
+                    break;
+                };
+                fault_slice(start, end);
+            });
+            if let Err(error) = spawn_worker(scope, worker_idx, work) {
+                stop.store(true, Ordering::Relaxed);
+                spawn_err = Some(error);
+                break;
+            }
+        }
+        // `thread::scope` joins every already-spawned worker before returning so the caller's
+        // VMA cleanup guard can safely `munmap` if spawning failed.
+        match spawn_err {
+            Some(error) => Err(invalid(format!(
+                "spawn mapped host pre-fault worker: {error}"
+            ))),
+            None => Ok(()),
+        }
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3420,5 +3532,120 @@ mod startup_overlap_tests {
             !gate_unwind.wait_for(0, &cancel),
             "gate must be closed even on unwind"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_worker_spawn_failure_releases_fixed_vmas_for_retry() {
+        use super::format::{Allocation, Context, Graph};
+
+        // Reserve a free 2 MiB-aligned virtual address range spanning 2 slices (> PREFAULT_SLICE)
+        // so `prepare_mapped_host_vmas_with_spawner` spawns >= 2 pre-fault workers, then release
+        // it so the address is unoccupied for `MAP_FIXED_NOREPLACE`.
+        let span_bytes = 2 * PREFAULT_SLICE; // 64 MiB -> 2 pre-fault slices
+        let probe = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span_bytes + PREFAULT_STRIDE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let aligned_addr = ((probe as usize) + PREFAULT_STRIDE - 1) & !(PREFAULT_STRIDE - 1);
+        unsafe {
+            libc::munmap(probe, span_bytes + PREFAULT_STRIDE);
+        }
+
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![Allocation {
+                name: "host_fixed".into(),
+                nbytes: span_bytes,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(aligned_addr as u64),
+                memory: Memory::MappedHost,
+                sizing: None,
+            }],
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let peer_readers = HashMap::new();
+        let existing = HashMap::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let err = unsafe {
+            prepare_mapped_host_vmas_with_spawner(
+                false,
+                &peer_readers,
+                &existing,
+                &core,
+                1,
+                &cancel,
+                true,
+                |scope, idx, work| {
+                    if idx == 1 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                    }
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, work)
+                        .map(|_| ())
+                },
+            )
+        }
+        .err()
+        .expect("worker spawn failure must return an error");
+        assert!(
+            err.to_string().contains("spawn mapped host pre-fault worker"),
+            "unexpected error: {err}"
+        );
+
+        // Retry acquiring the exact same fixed address through the production VMA preparer must
+        // succeed without EEXIST, proving the failed run unmapped its VMA.
+        let (mapped, pending) = unsafe {
+            prepare_mapped_host_vmas_with_spawner(
+                false,
+                &peer_readers,
+                &existing,
+                &core,
+                1,
+                &cancel,
+                true,
+                |scope, idx, work| {
+                    std::thread::Builder::new()
+                        .name(format!("flare-prefault-retry-{idx}"))
+                        .spawn_scoped(scope, work)
+                        .map(|_| ())
+                },
+            )
+        }
+        .expect("fixed VMA must be released after pre-fault worker spawn failure");
+        assert_eq!(mapped.mappings, vec![(aligned_addr as u64, span_bytes)]);
+        assert!(!pending.chunks.is_empty());
+        // Release the retry mapping via the same owning guard.
+        drop(MappedHostGuard { outcome: mapped });
     }
 }

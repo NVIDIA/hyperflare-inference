@@ -202,6 +202,32 @@ impl StartupProgress {
         }
     }
 
+    /// Replay a failed phase from a background overlapped worker onto this progress sink.
+    pub(crate) fn replay_failed(&self, snapshot: &StartupSnapshot) {
+        let state = State {
+            stage: snapshot.stage,
+            label: snapshot.label.clone(),
+            detail: if snapshot.detail.is_empty() {
+                "overlapped".to_owned()
+            } else {
+                format!("{} · overlapped", snapshot.detail)
+            },
+            started: Instant::now(),
+            elapsed: Some(snapshot.elapsed),
+            completed: snapshot.completed,
+            total: snapshot.total,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Failed);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Failed);
+        }
+    }
+
     /// Whether phases write anything at all.
     pub fn is_enabled(&self) -> bool {
         self.enabled
@@ -343,6 +369,10 @@ impl Phase {
         state.total = total;
         drop(state);
         self.publish(StartupStatus::Running);
+    }
+
+    pub(crate) fn completed(&self) -> u64 {
+        self.state.lock().unwrap().completed
     }
 
     pub fn detail(&self, detail: impl Into<String>) {
