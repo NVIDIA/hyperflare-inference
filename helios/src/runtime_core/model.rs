@@ -1308,7 +1308,9 @@ impl NativeModel {
                                 cancel_ref,
                             )
                         })?;
-                        if has_peer_allocations {
+                        if has_peer_allocations
+                            || cancel_ref.load(std::sync::atomic::Ordering::Acquire)
+                        {
                             Ok(None)
                         } else {
                             prepare_runtime(&mut model, &mut cores, &bg_progress).map(Some)

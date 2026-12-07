@@ -155,6 +155,7 @@ struct IoPlan {
     chunk_bytes: usize,
     readers: usize,
     slots: usize,
+    per_rank_budget: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -230,8 +231,8 @@ fn choose_io_plan(
     let total_budget = available_host_ram
         .map(|ram| ((ram / 200) as usize).clamp(MIN_STAGING_BYTES, MAX_STAGING_BYTES))
         .unwrap_or(MAX_STAGING_BYTES);
+    let per_rank_budget = total_budget / ranks;
     if needs_staging {
-        let per_rank_budget = total_budget / ranks;
         let max_chunk_two_slots = (per_rank_budget / 2).saturating_sub(2 * BLOCK) & !(BLOCK - 1);
         let max_chunk_one_slot = per_rank_budget.saturating_sub(2 * BLOCK) & !(BLOCK - 1);
         let max_chunk = if max_chunk_two_slots >= BLOCK {
@@ -251,7 +252,6 @@ fn choose_io_plan(
     let slots = if !needs_staging {
         0
     } else {
-        let per_rank_budget = total_budget / ranks;
         let staging_slot_bytes = chunk_bytes.saturating_add(2 * BLOCK);
         let budget_slots = (per_rank_budget / staging_slot_bytes).max(1);
         readers.saturating_mul(2).min(budget_slots)
@@ -261,7 +261,13 @@ fn choose_io_plan(
         chunk_bytes,
         readers,
         slots,
+        per_rank_budget,
     }
+}
+
+fn device_staging_slots(plan: IoPlan, chunk_count: usize, chunk_size: usize) -> usize {
+    let budget_slots = (plan.per_rank_budget / chunk_size.max(1)).max(1);
+    plan.slots.min(budget_slots).min(chunk_count).max(1)
 }
 
 struct AlignedBuffer {
@@ -720,6 +726,7 @@ fn collect_tier_chunks_for_addresses<F: Files>(
     }
     for strided in &core.strided_initializers {
         let mut resolved_fields = Vec::new();
+        let mut has_other_tier = false;
         for field in &strided.fields {
             let alloc_index = core
                 .allocations
@@ -728,6 +735,7 @@ fn collect_tier_chunks_for_addresses<F: Files>(
                 .ok_or_else(|| invalid("strided initializer names an absent allocation"))?;
             let allocation = &core.allocations[alloc_index];
             if allocation.memory != memory_filter {
+                has_other_tier = true;
                 continue;
             }
             let destination_base = alloc_address(&field.allocation)
@@ -754,7 +762,11 @@ fn collect_tier_chunks_for_addresses<F: Files>(
         let base_offset = base
             .checked_add(strided.offset)
             .ok_or_else(|| invalid("strided initializer source offset overflow"))?;
-        if strided.record_stride <= MAX_STRIDED_WHOLE_RECORD {
+        let whole_record_limit = chunk_bytes.min(MAX_STRIDED_WHOLE_RECORD);
+        if !has_other_tier
+            && strided.record_stride > 0
+            && strided.record_stride <= whole_record_limit
+        {
             let records_per_chunk = (chunk_bytes / strided.record_stride).max(1);
             for first_record in (0..strided.record_count).step_by(records_per_chunk) {
                 let count = records_per_chunk.min(strided.record_count - first_record);
@@ -784,7 +796,9 @@ fn collect_tier_chunks_for_addresses<F: Files>(
                 });
             }
         } else {
-            // Strip-mine records wider than `MAX_STRIDED_WHOLE_RECORD` so staging memory stays bounded.
+            // Mixed-tier records or records wider than the chunk budget fall back to field-level
+            // strip-mining so each tier reads only its own fields and staging buffers stay within
+            // the I/O plan's chunk bound.
             for record in 0..strided.record_count {
                 let record_file_offset = base_offset
                     .checked_add((record as u64) * (strided.record_stride as u64))
@@ -1003,7 +1017,7 @@ pub(super) fn collect_mapped_host_chunks<F: Files>(
         // Stable sort by registration chunk index so O_DIRECT readers stream chunks in the
         // exact order cuMemHostRegister_v2 publishes them, while preserving sequential file
         // order within each registration chunk.
-        chunks.sort_by_key(|chunk| chunk.required_gate_index(gate));
+        chunks.sort_by_cached_key(|chunk| chunk.required_gate_index(gate));
     }
     Ok((chunks, plan.readers))
 }
@@ -1263,13 +1277,13 @@ pub(super) unsafe fn load_device<F: Files>(
     let peer_flagged: Vec<AtomicBool> = (0..core.allocations.len())
         .map(|_| AtomicBool::new(false))
         .collect();
-    let count = plan.slots.min(chunks.len()).max(1);
-    let readers = plan.readers.min(count).max(1);
     let chunk_size = chunks
         .iter()
         .map(|chunk| chunk.read_range().2)
         .max()
         .unwrap();
+    let count = device_staging_slots(plan, chunks.len(), chunk_size);
+    let readers = plan.readers.min(count).max(1);
     // SAFETY: The owning context is current throughout loading and cleanup.
     let staging = unsafe { Staging::new(&owner.driver, count, chunk_size)? };
     let buffers: Vec<_> = staging
@@ -3532,5 +3546,417 @@ mod tests {
             gate.close();
             waiter.join().unwrap();
         });
+    }
+
+    struct TestSingleFile {
+        path: std::path::PathBuf,
+        payload: PayloadFile,
+    }
+
+    impl Files for TestSingleFile {
+        fn span<'a>(&self, core: &'a Core, key: &str) -> Result<&'a wire::Span> {
+            core.resources
+                .get(key)
+                .ok_or_else(|| invalid(format!("missing resource {key}")))
+        }
+        fn source(&self, span: &wire::Span) -> Result<(&PayloadFile, u64)> {
+            Ok((&self.payload, self.payload.start + span.offset))
+        }
+        fn read(&self, _core: &Core, _key: &str) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn records<'a>(&'a self, _core: &Core, _key: &str) -> Result<RecordReader<'a>> {
+            unreachable!()
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+        fn source_index(&self, _span: &wire::Span) -> Result<usize> {
+            Ok(0)
+        }
+        fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
+            Ok(self.path.clone())
+        }
+        fn release_page_cache(&self) {}
+        fn retained_files(&self) -> Result<Vec<Arc<File>>> {
+            Ok(vec![])
+        }
+        fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn validate(&self, _core: &Core) -> Result<()> {
+            Ok(())
+        }
+        fn resource_reader<'a>(
+            &'a self,
+            _core: &Core,
+            _key: &str,
+        ) -> Result<Box<dyn std::io::Read + 'a>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn mixed_tier_strided_initializer_avoids_duplicate_reads_and_double_counting() {
+        use super::super::format::{Allocation, Context, Graph, StridedField, StridedInitializer};
+        use std::collections::HashMap;
+
+        // Mixed-tier strided records: 5 records x 44 KiB = 32 KiB dev0 + 8 KiB dev1 + 2 KiB host +
+        // 2 KiB padding. Plus a single-tier device strided initializer (3 records x 16 KiB).
+        let mixed_stride = 44 * 1024usize;
+        let mixed_count = 5usize;
+        let f0_len = 32 * 1024usize;
+        let f1_len = 8 * 1024usize;
+        let f2_len = 2 * 1024usize;
+        let single_stride = 16 * 1024usize;
+        let single_count = 3usize;
+        let single_field_len = 12 * 1024usize;
+
+        let mixed_offset = 4096usize;
+        let single_offset = mixed_offset + mixed_stride * mixed_count;
+        let total_len = single_offset + single_stride * single_count;
+
+        let mut blob = vec![0xEEu8; total_len];
+        for r in 0..mixed_count {
+            let base = mixed_offset + r * mixed_stride;
+            for i in 0..f2_len {
+                blob[base + f0_len + f1_len + i] = ((r * 71 + i * 7 + 3) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-mixed-strided-cpu-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &blob).unwrap();
+        let pinned = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let files = TestSingleFile {
+            path: path.clone(),
+            payload: PayloadFile::new(pinned, 0, total_len as u64),
+        };
+
+        let mut resources = HashMap::new();
+        resources.insert(
+            "strided/mixed".into(),
+            wire::Span {
+                filename: String::new(),
+                offset: mixed_offset as u64,
+                nbytes: (mixed_stride * mixed_count) as u64,
+            },
+        );
+        resources.insert(
+            "strided/dev_only".into(),
+            wire::Span {
+                filename: String::new(),
+                offset: single_offset as u64,
+                nbytes: (single_stride * single_count) as u64,
+            },
+        );
+
+        let core = Core {
+            resources,
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![
+                Allocation {
+                    name: "w0".into(),
+                    nbytes: mixed_count * f0_len,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "w1".into(),
+                    nbytes: mixed_count * f1_len + single_count * single_field_len,
+                    alignment: 256,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: None,
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "h2".into(),
+                    nbytes: (mixed_count * f2_len).next_multiple_of(BLOCK),
+                    alignment: BLOCK,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1000_0000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+            ],
+            strided_initializers: vec![
+                StridedInitializer {
+                    resource: "strided/mixed".into(),
+                    offset: 0,
+                    record_stride: mixed_stride,
+                    record_count: mixed_count,
+                    fields: vec![
+                        StridedField {
+                            allocation: "w0".into(),
+                            destination_offset: 0,
+                            destination_stride: f0_len,
+                            source_offset: 0,
+                            nbytes: f0_len,
+                            inner_count: 1,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
+                        },
+                        StridedField {
+                            allocation: "w1".into(),
+                            destination_offset: 0,
+                            destination_stride: f1_len,
+                            source_offset: f0_len,
+                            nbytes: f1_len,
+                            inner_count: 1,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
+                        },
+                        StridedField {
+                            allocation: "h2".into(),
+                            destination_offset: 0,
+                            destination_stride: f2_len,
+                            source_offset: f0_len + f1_len,
+                            nbytes: f2_len,
+                            inner_count: 1,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
+                        },
+                    ],
+                },
+                StridedInitializer {
+                    resource: "strided/dev_only".into(),
+                    offset: 0,
+                    record_stride: single_stride,
+                    record_count: single_count,
+                    fields: vec![StridedField {
+                        allocation: "w1".into(),
+                        destination_offset: mixed_count * f1_len,
+                        destination_stride: single_field_len,
+                        source_offset: 0,
+                        nbytes: single_field_len,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    }],
+                },
+            ],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        core.validate().unwrap();
+
+        let expected_dev_bytes =
+            (mixed_count * (f0_len + f1_len) + single_count * single_stride) as u64;
+        let expected_host_bytes = (mixed_count * f2_len) as u64;
+        assert_eq!(core.strided_read_bytes_for(Memory::Device), expected_dev_bytes);
+        assert_eq!(
+            core.strided_read_bytes_for(Memory::MappedHost),
+            expected_host_bytes
+        );
+
+        let mut host_buf = AlignedBuffer::new((mixed_count * f2_len).next_multiple_of(BLOCK)).unwrap();
+        host_buf.as_mut_slice().fill(0x5a);
+        let addresses = |name: &str| match name {
+            "w0" => 0x0800_0000_0000,
+            "w1" => 0x0800_1000_0000,
+            "h2" => host_buf.address as u64,
+            other => panic!("unexpected allocation {other}"),
+        };
+
+        let dev_chunks =
+            collect_tier_chunks_for_addresses(addresses, &files, &core, 1 << 20, Memory::Device)
+                .unwrap();
+        let host_chunks = collect_tier_chunks_for_addresses(
+            addresses,
+            &files,
+            &core,
+            1 << 20,
+            Memory::MappedHost,
+        )
+        .unwrap();
+
+        let dev_total: u64 = dev_chunks.iter().map(|c| c.nbytes as u64).sum();
+        let host_total: u64 = host_chunks.iter().map(|c| c.nbytes as u64).sum();
+        assert_eq!(dev_total, expected_dev_bytes);
+        assert_eq!(host_total, expected_host_bytes);
+
+        // Device and MappedHost chunk source spans must be strictly disjoint (no duplicate reads).
+        for d in &dev_chunks {
+            let d_start = d.file_offset;
+            let d_end = d_start + d.nbytes as u64;
+            for h in &host_chunks {
+                let h_start = h.file_offset;
+                let h_end = h_start + h.nbytes as u64;
+                assert!(
+                    d_end <= h_start || h_end <= d_start,
+                    "overlapping read between device [{d_start}..{d_end}) and host [{h_start}..{h_end})"
+                );
+            }
+        }
+
+        // Verify the MappedHost chunks scatter the exact host field bytes into host_buf.
+        let phase = StartupProgress::silent().phase("Load weights", Some(expected_host_bytes));
+        let cancel = AtomicBool::new(false);
+        let flagged = unsafe {
+            load_mapped_host_chunks(
+                &host_chunks,
+                Path::new("fixture"),
+                &phase,
+                2,
+                &cancel,
+                None,
+                &[],
+                core.allocations.len(),
+            )
+        }
+        .unwrap();
+        assert!(flagged.is_empty());
+        for r in 0..mixed_count {
+            let src_start = mixed_offset + r * mixed_stride + f0_len + f1_len;
+            let dst_start = r * f2_len;
+            assert_eq!(
+                &host_buf.as_mut_slice()[dst_start..dst_start + f2_len],
+                &blob[src_start..src_start + f2_len]
+            );
+        }
+    }
+
+    #[test]
+    fn device_strided_initializer_wider_than_chunk_bytes_stays_within_staging_budget() {
+        use super::super::format::{Allocation, Context, Graph, StridedField, StridedInitializer};
+        use std::collections::HashMap;
+
+        let stride = MAX_STRIDED_WHOLE_RECORD; // 16 MiB (> 1..8 MiB plan.chunk_bytes)
+        let record_count = 4usize;
+        let path = std::env::temp_dir().join(format!(
+            "helios-wide-strided-cpu-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, [0u8; BLOCK]).unwrap();
+        let pinned = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let files = TestSingleFile {
+            path,
+            payload: PayloadFile::new(pinned, 0, (stride * record_count) as u64),
+        };
+
+        let mut resources = HashMap::new();
+        resources.insert(
+            "strided/wide".into(),
+            wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: (stride * record_count) as u64,
+            },
+        );
+        let core = Core {
+            resources,
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![Allocation {
+                name: "w".into(),
+                nbytes: stride * record_count,
+                alignment: 256,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+            }],
+            strided_initializers: vec![StridedInitializer {
+                resource: "strided/wide".into(),
+                offset: 0,
+                record_stride: stride,
+                record_count,
+                fields: vec![StridedField {
+                    allocation: "w".into(),
+                    destination_offset: 0,
+                    destination_stride: stride,
+                    source_offset: 0,
+                    nbytes: stride,
+                    inner_count: 1,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                }],
+            }],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        core.validate().unwrap();
+
+        let payload_bytes = core.strided_read_bytes_for(Memory::Device);
+        for (ranks, ram) in [
+            (4usize, Some(128u64 << 30)),
+            (8usize, Some(512u64 << 30)),
+            (4usize, Some(16u64 << 30)),
+            (1usize, Some(1u64 << 30)),
+        ] {
+            let plan = choose_io_plan(ranks, 64, 1 << 20, ram, payload_bytes, true);
+            assert!(stride > plan.chunk_bytes);
+            let chunks = collect_tier_chunks_for_addresses(
+                |_| 0x0800_0000_0000,
+                &files,
+                &core,
+                plan.chunk_bytes,
+                Memory::Device,
+            )
+            .unwrap();
+            let chunk_size = chunks.iter().map(|c| c.read_range().2).max().unwrap();
+            let count = device_staging_slots(plan, chunks.len(), chunk_size);
+            let expected_budget = ram
+                .map(|r| ((r / 200) as usize).clamp(MIN_STAGING_BYTES, MAX_STAGING_BYTES))
+                .unwrap_or(MAX_STAGING_BYTES);
+            let total_staging = ranks * count * chunk_size;
+            assert!(
+                total_staging <= expected_budget && total_staging <= MAX_STAGING_BYTES,
+                "ranks={ranks} ram={ram:?} plan={plan:?} chunk_size={chunk_size} count={count} total={total_staging} budget={expected_budget}"
+            );
+        }
+
+        // Defense-in-depth: device_staging_slots also clamps slots against per_rank_budget
+        // if chunk_size ever exceeds plan.chunk_bytes.
+        let tp4 = choose_io_plan(4, 32, 1 << 20, Some(128 << 30), 64 << 30, true);
+        assert_eq!(device_staging_slots(tp4, 32, 16 << 20), 2);
     }
 }

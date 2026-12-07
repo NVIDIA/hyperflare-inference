@@ -551,8 +551,14 @@ and signals, and drives Helios's loading stages. See
 ## 6. Tensor-parallel ranks as threads
 
 Single-host tensor-parallel serving runs one CUDA execution thread per rank in
-a single Rust process with shared pointers, per-stage concurrent loading within
-the 16 MiB staging bound, and a 120-second collective deadline. See
+a single Rust process with shared pointers, concurrent cross-rank loading
+(overlapping mapped-host VMA setup with device weight uploads, and overlapping
+chunked host registration and runtime setup with mapped-host reads when
+permitted by the core's memory layout, joining rank threads at each barrier and
+before relocations, async-transfer setup, or graph execution) within the
+process-wide `16–128 MiB` device pinned staging cap
+(`min(128 MiB, max(16 MiB, MemAvailable / 200))` divided across ranks), and a
+120-second collective deadline. See
 [tensor-parallel ranks in one process](same-process-tp.md) for peer-access
 grants, `cuMemSetAccess` diagnostics, coordination, and failure/shutdown rules.
 

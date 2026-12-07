@@ -95,20 +95,43 @@ impl Core {
 
     /// Total source bytes read from storage by `strided_initializers` that populate allocations in
     /// `memory`.
+    ///
+    /// Single-tier initializers count their full record span (`record_count * record_stride`);
+    /// mixed-tier initializers count only the bytes of fields targeting `memory` so each tier's
+    /// I/O plan and progress total match its field-level slices without double-counting the other
+    /// tier.
     pub(super) fn strided_read_bytes_for(&self, memory: Memory) -> u64 {
         let mut total = 0u64;
         for strided in &self.strided_initializers {
-            let matches_tier = strided.fields.iter().any(|field| {
-                self.allocations
+            let mut matching_field_bytes = 0u64;
+            let mut has_match = false;
+            let mut has_other = false;
+            for field in &strided.fields {
+                match self
+                    .allocations
                     .iter()
                     .find(|a| a.name == field.allocation)
-                    .is_some_and(|a| a.memory == memory)
-            });
-            if matches_tier {
-                let bytes =
-                    (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
-                total = total.saturating_add(bytes);
+                    .map(|a| a.memory)
+                {
+                    Some(m) if m == memory => {
+                        has_match = true;
+                        matching_field_bytes = matching_field_bytes.saturating_add(
+                            (field.inner_count.max(1) as u64).saturating_mul(field.nbytes as u64),
+                        );
+                    }
+                    Some(_) => has_other = true,
+                    None => {}
+                }
             }
+            if !has_match {
+                continue;
+            }
+            let bytes = if has_other {
+                (strided.record_count as u64).saturating_mul(matching_field_bytes)
+            } else {
+                (strided.record_count as u64).saturating_mul(strided.record_stride as u64)
+            };
+            total = total.saturating_add(bytes);
         }
         total
     }
