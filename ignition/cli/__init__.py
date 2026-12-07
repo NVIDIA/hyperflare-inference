@@ -81,7 +81,7 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
 
 
 def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> argparse.ArgumentParser:
-    from . import bench, publishing, serve
+    from . import bench, publishing, rebuild, serve
     from .help import catalog_epilog
 
     recipes = tuple(recipes)
@@ -213,6 +213,42 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                             help="trusted public publisher profiles; repeatable")
     converting.add_argument("--form", choices=("directory", "packed"), default="directory",
                             help="payload container form: a directory of companions or one packed .safetensors file (default: directory)")
+    rebuilding = command("rebuild", rebuild.rebuild, "validate a prepared-weight catalog and rebuild graphs from a signed core")
+    rebuilding.add_argument("core", type=Path, help="existing signed payload core file, directory, or cache entry")
+    rebuilding.add_argument("--output", type=Path, help="standalone destination directory (default: shared model cache entry)")
+    rebuilding.add_argument("--gpus", metavar="LIST",
+                            help="GPU indices relative to CUDA_VISIBLE_DEVICES when set, otherwise NVML indices")
+    rebuilding.add_argument("--tensor-parallel", type=int, metavar="N",
+                            help="select deployment tensor-parallel size from a multi-deployment core")
+    rebuilding.add_argument("--architecture", metavar="MAJOR.MINOR",
+                            help="select deployment SM architecture from a multi-deployment core (for example 12.0)")
+    rebuilding.add_argument("--deployment", metavar="ID_OR_INDEX",
+                            help="select deployment id or zero-based index from a multi-deployment core")
+    rebuilding.add_argument("--publisher-key", "--publisher-keys", dest="publisher_keys",
+                            action="append", type=Path, default=[],
+                            help="public publisher profile authenticating the source core; repeatable")
+    rebuilding.add_argument("--development-publisher", type=Path,
+                            help="source development public profile (default: beside config)")
+    rebuilding.add_argument("--checkpoint", type=Path,
+                            help="optional local checkpoint directory supplying unavailable inputs")
+    rebuilding.add_argument("--validate-only", action="store_true",
+                            help="verify signatures, payloads, prepared-weight catalogs, and compatibility without GPUs")
+    rebuilding.add_argument("--json", action="store_true",
+                            help="emit validation or rebuild summary as JSON")
+    rebuilding.add_argument("--verbose", action="store_true", help="per-phase detail on stderr")
+    rebuilding.add_argument("--official-source", metavar="URL",
+                            help="published checkpoint repository URL")
+    rebuilding.add_argument("--tuning-gpus", metavar="LIST",
+                            help="local GPUs for kernel tuning during rebuild")
+    rebuild_params = RecipeParameters() if recipe is None else recipe.parameters
+    rebuild_ctx = ParameterContext(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        root=rebuild_params,
+        defaults=rebuild_params,
+        command="rebuild",
+    )
+    rebuild_params.add_arguments(rebuilding, rebuild_ctx, include_multi_host=False)
     return parser
 
 
@@ -327,6 +363,48 @@ def _match_offline(model: str, recipes: Sequence):
     return None
 
 
+def _parse_with_recipe_parser(
+    tokens,
+    *,
+    command: str,
+    recipes,
+    prog: str,
+    recipe,
+    checkpoint,
+    include_multi_host: bool,
+    recipe_arities: dict[str, int] | None = None,
+    raise_on_unknown: bool = False,
+):
+    """Parse `tokens` with `recipe`-scoped dynamic parameters and attach CLI metadata."""
+    from ignition.parameters import EXPLICIT_FLAGS_ATTR
+
+    dynamic_root = _parser(recipes=recipes, prog=prog, recipe=recipe, checkpoint=checkpoint)
+    dynamic_sub = _subcommand_parser(dynamic_root, command)
+    dynamic_arities = _parser_option_arities(dynamic_sub)
+    args, unknown = dynamic_root.parse_known_args(list(tokens))
+    if unknown:
+        if recipe_arities is None:
+            recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=include_multi_host)
+        known_other_flags = (set(recipe_arities) | set(known_core_abi_flags())) - set(dynamic_arities)
+        for token in unknown:
+            flag = token.partition("=")[0]
+            if flag in known_other_flags:
+                raise UsageError(f"{flag} is not supported by {checkpoint.alias}")
+        message = (
+            f"unrecognized arguments for recipe {recipe.name!r}: {' '.join(unknown)}"
+            if raise_on_unknown
+            else f"unrecognized arguments: {' '.join(unknown)}"
+        )
+        if raise_on_unknown:
+            raise UsageError(message)
+        dynamic_sub.error(message)
+    if not isinstance(getattr(args, EXPLICIT_FLAGS_ATTR, None), dict):
+        setattr(args, EXPLICIT_FLAGS_ATTR, {})
+    args._raw_argv = tuple(tokens)
+    args._option_arities = dict(dynamic_arities)
+    return args
+
+
 def parse_args(argv=None, *, recipes=(), prog="ignition"):
     """Parse `ignition` CLI arguments with dynamic recipe-parameter registration and help."""
     from ignition.registry import resolve
@@ -334,7 +412,7 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
 
     tokens = list(sys.argv[1:] if argv is None else argv)
     recipes = tuple(recipes)
-    if not tokens or tokens[0] not in _PREPARATION_COMMANDS:
+    if not tokens or (tokens[0] not in _PREPARATION_COMMANDS and tokens[0] != "rebuild"):
         return _parser(recipes=recipes, prog=prog).parse_args(tokens)
 
     command = tokens[0]
@@ -347,9 +425,13 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
     recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=include_multi_host)
     combined_arities = {**recipe_arities, **base_arities}
 
-    wants_help, config_path, raw_model = _prescan(rest, combined_arities)
+    wants_help, config_path, raw_target = _prescan(rest, combined_arities)
     if wants_help:
-        matched = _match_offline(raw_model, recipes) if raw_model is not None else None
+        matched = (
+            _match_offline(raw_target, recipes)
+            if command != "rebuild" and raw_target is not None
+            else None
+        )
         if matched is not None:
             recipe, checkpoint = matched
             dynamic_root = _parser(recipes=recipes, prog=prog, recipe=recipe, checkpoint=checkpoint)
@@ -359,8 +441,23 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
         bare_sub.print_help()
         bare_sub.exit(0)
 
+    if command == "rebuild":
+        if raw_target is None:
+            bare_sub.error("the following arguments are required: core")
+        args, unknown = bare_root.parse_known_args(tokens)
+        args.core = Path(raw_target)
+        if unknown:
+            if not recipes:
+                bare_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
+            args._extra_tokens = tuple(unknown)
+        else:
+            args._extra_tokens = ()
+        args._raw_argv = tuple(tokens)
+        args._option_arities = dict(base_arities)
+        return args
+
     configuration = Configuration.load(config_path)
-    model_name = raw_model if raw_model is not None else configuration.model
+    model_name = raw_target if raw_target is not None else configuration.model
     if model_name is None:
         return bare_root.parse_args(tokens)
 
@@ -370,19 +467,16 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
     else:
         resolved = resolve(model_name, configuration.directory("hub_cache"), recipes=recipes)
         recipe, checkpoint = resolved.recipe, resolved.checkpoint
-    dynamic_root = _parser(recipes=recipes, prog=prog, recipe=recipe, checkpoint=checkpoint)
-    dynamic_sub = _subcommand_parser(dynamic_root, command)
-    args, unknown = dynamic_root.parse_known_args(tokens)
-    if unknown:
-        known_other_flags = (set(recipe_arities) | set(known_core_abi_flags())) - set(_parser_option_arities(dynamic_sub))
-        for token in unknown:
-            flag = token.partition("=")[0]
-            if flag in known_other_flags:
-                raise UsageError(f"{flag} is not supported by {checkpoint.alias}")
-        dynamic_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
-    args._raw_argv = tuple(tokens)
-    args._option_arities = dict(_parser_option_arities(dynamic_sub))
-    return args
+    return _parse_with_recipe_parser(
+        tokens,
+        command=command,
+        recipes=recipes,
+        prog=prog,
+        recipe=recipe,
+        checkpoint=checkpoint,
+        include_multi_host=include_multi_host,
+        recipe_arities=recipe_arities,
+    )
 
 
 def main(argv=None, *, recipes=(), prog="ignition", source_roots=()) -> int:

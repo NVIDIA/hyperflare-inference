@@ -20,6 +20,7 @@ pub(crate) mod recorder;
 pub(crate) mod source_identity;
 pub(crate) mod weight_payload;
 pub(crate) mod weight_reuse;
+pub(crate) mod weight_import;
 #[cfg(unix)]
 pub(crate) mod transfer;
 

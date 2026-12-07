@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 import re
@@ -1498,8 +1500,10 @@ class RecipeParameters(ParameterGroup):
         resolved = replace(self, **updates) if updates else self
         if no_mtp:
             resolved = resolved.without_speculation()
-        for _, subgroup in resolved._subgroups():
-            resolved = subgroup.adjust_resolved(resolved, sub_ctx)
+        deferred = _DEFER_ADJUST_RESOLVED.get()
+        if deferred is None or (deferred is not _DEFER_ALL and self is not deferred):
+            for _, subgroup in resolved._subgroups():
+                resolved = subgroup.adjust_resolved(resolved, sub_ctx)
         return resolved
 
     def without_speculation(self) -> RecipeParameters:
@@ -1731,6 +1735,24 @@ class UnifiedExportPlanEntry:
     strip_flags: tuple[str, ...] = ()
     extra_args: tuple[str, ...] = ()
     optional_on_capacity_error: bool = False
+
+
+_DEFER_ALL = object()
+_DEFER_ADJUST_RESOLVED: ContextVar[object | None] = ContextVar("_DEFER_ADJUST_RESOLVED", default=None)
+
+
+@contextmanager
+def defer_adjust_resolved(target: RecipeParameters | None = None):
+    """Temporarily defer `RecipeParameters.resolve()` subgroup `adjust_resolved` hooks.
+
+    When `target` is supplied, deferral applies only to `target.resolve(...)`, so
+    unrelated nested `RecipeParameters.resolve()` calls still execute their hooks.
+    """
+    token = _DEFER_ADJUST_RESOLVED.set(_DEFER_ALL if target is None else target)
+    try:
+        yield
+    finally:
+        _DEFER_ADJUST_RESOLVED.reset(token)
 
 
 def known_core_abi_flags() -> frozenset[str]:

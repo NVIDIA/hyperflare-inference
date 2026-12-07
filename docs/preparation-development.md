@@ -275,3 +275,45 @@ aggregate draft rows, inactive lanes, alternating variants in the shared CUDA
 graph pool, and chunked prefill through >= 4,096 tokens. See
 [speculative execution](mtp-design.md) and
 [GPU performance work](performance-work.md).
+
+## Prepared-weight catalog import and core rebuild
+
+Recipes opt into core-based graph rebuild (`ignition rebuild CORE`) by setting
+the optional `Recipe.rebuild` callable in `ignition/declaration.py`:
+
+```python
+def rebuild(
+    prepared_core: PreparedCoreSource,
+    plan: Plan,
+    *,
+    compile_forwards: bool,
+    kernel_cache: Path | None,
+    progress,
+    retain_graphs: bool = True,
+    core_storage: CoreStorage | None = None,
+    snapshot: Path | None = None,
+) -> PreparedModel: ...
+```
+
+- `prepared_core` is an authenticated `PreparedCoreSource` opened through
+  `heliopause/src/export/weight_import.rs` after Ed25519 signature verification
+  and SHA-256 verification of every required payload.
+- The recipe constructs a `PreparedWeightImporter` declaring expected views,
+  allowlisted opaque `layout_type` identifiers (never dynamically imported),
+  and a `supply_unavailable` callback for any entries recorded in
+  `catalog.unavailable` (returning a supplied value or the `IGNORE_UNAVAILABLE`
+  sentinel for intentionally unused entries; returning `None` fails closed),
+  then calls `prepared_core.validate_for_recipe(...)`.
+- Materialize weights via `prepared_core.load_rank_tensors(rank, ..., device=...)`
+  or `prepared_core.load_tensor(rank, name, device=...)`; raw backing bytes are
+  transferred before applying `as_strided` so padded and broadcast strides are
+  preserved, exact aliased views in `load_rank_tensors` share one backing
+  storage, and `max_total_bytes` counts unique materialized backing bytes.
+- `ignition rebuild` enforces trust-class non-escalation (refusing to rebuild a
+  development-signed core directly with a production key), preserves
+  authenticated source license and checkpoint provenance metadata, and seeds
+  unpassed `TARGET_WEIGHT` and `DRAFT_WEIGHT` options from the signed
+  `PreparationManifest` while still rejecting explicit conflicting overrides.
+- Without a `Recipe.rebuild` handler, `ignition rebuild CORE --validate-only`
+  verifies signatures, payload digests, catalog structure, and weight-scope
+  compatibility on CPU and reports any unresolved `unavailable` entries.

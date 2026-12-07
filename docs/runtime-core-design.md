@@ -222,8 +222,18 @@ After reachability pruning, retained recipe weight views serialize into
 `BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
 (stored inline or as a single zstd level-3 frame checked against decoded-size
 bounds before single-catalog decompression); meta tensors, discarded storage,
-and disposable scratch are marked unavailable. Designed, not implemented: a
-recipe importer and core rebuild command consuming those catalogs. `flare
+and disposable scratch are marked unavailable. `ignition/preparation/weight_import.py` (`PreparedCoreSource`,
+`PreparedWeightImporter`, `WeightExpectation`) backed by
+`heliopause/src/export/weight_import.rs` (`export_open_prepared_weights`)
+authenticates a signed payload core, verifies SHA-256 digests of every required
+payload, validates each rank's `PreparedWeightCatalog` and `PreparationManifest`
+weight-scope compatibility, requires recipe importers to supply or explicitly
+ignore `unavailable` inputs, and materializes strided tensor views and Engram
+planes. `ignition rebuild CORE --validate-only` validates catalogs on CPU;
+`ignition rebuild CORE` dispatches to optional `Recipe.rebuild` (see
+[CLI design](cli-design.md#ignition-rebuild) and
+[preparation development](preparation-development.md#prepared-weight-catalog-import-and-core-rebuild);
+external model recipes do not yet declare `Recipe.rebuild`). `flare
 inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full

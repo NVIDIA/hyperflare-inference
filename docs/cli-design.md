@@ -33,7 +33,7 @@ This repository installs recipe-free `ignition` and console script
 `ignition-core` (`python -m ignition`); `ignition` with bundled official
 recipes comes from [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
 Subcommands (`ignition/cli/__init__.py`): `export`, `debug-serve`, `bench`,
-`join`, `convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
+`join`, `rebuild`, `convert`, `edit`, `keygen`, `key-password`, `sign`, `relocate-weights`. `MODEL`
 is a recipe alias, Hub ID (`org/name[@revision]`), or local checkpoint
 directory; when omitted, `export`, `debug-serve`, and `bench` all call
 `resolve_model()` (`defaults.model`, else `UsageError`; `bench` has no
@@ -567,3 +567,15 @@ no files outside `blobs/`, `refs/`, and `snapshots/`. `gc --downloads` never
 removes `.flare-hub-staging-*` directories (unverified legacy staging lacking
 an operation lease). On platforms without inode identity, `retained_bytes`
 double-counts hardlinks and blob cleanup defers to explicit `gc --downloads`.
+
+### `ignition rebuild`
+
+`ignition rebuild CORE [--validate-only] [--output PATH] [--deployment SELECTOR] [--tensor-parallel N] [--architecture MAJOR.MINOR] [--checkpoint PATH] [flags]`
+authenticates a signed payload core carrying `PreparationManifest` (or legacy
+`RebuildManifest`) metadata and per-rank `PreparedWeightCatalog`, validates
+SHA-256 digests and recipe weight-scope compatibility via
+`helios_core::runtime_core::compatible_for_weight_reuse`, and either exits on
+CPU (`--validate-only`, `--json`) or dispatches to an opted-in recipe's
+`Recipe.rebuild(prepared_core, plan, ...)` hook (external model recipes do not
+yet declare `Recipe.rebuild`, so without `--validate-only` `ignition rebuild`
+fails closed until a recipe opts in).
