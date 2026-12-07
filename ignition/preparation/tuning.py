@@ -2,7 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Declare operators, prepare one kernel batch, then bind serving storage."""
+"""Declare operators, prepare one kernel batch, then bind serving storage.
+
+Importing this module applies `ignition.runtime_patches` and binds
+`TRITON_LIBDEVICE_PATH` from the active `CUDA_HOME` so every Triton compile in
+the process uses the CUDA toolkit's libdevice identity. Callers configuring
+`[paths] cuda` must invoke `ignition.cli.environment.apply()` before importing
+this module.
+"""
 
 from __future__ import annotations
 

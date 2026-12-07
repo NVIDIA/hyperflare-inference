@@ -112,7 +112,12 @@ already source-patched installs) while leaving dependency and wheel-cache files
 untouched. Spawned ranks, tuning replicas, b12x compiler workers, and Inductor
 sidecar/job/spawned workers install required fixes; Inductor subprocess
 `PYTHONPATH` puts `sys.path` ahead of `torch_package_root` so workspace and
-venv packages are not shadowed. Patch sources hash into Ignition forward cache
+venv packages are not shadowed. Importing `ignition.preparation.tuning` also
+invokes `ignition.runtime_patches.apply()` and binds `TRITON_LIBDEVICE_PATH`
+from the active `CUDA_HOME` so Triton kernels compiled before session creation
+share the CUDA toolkit's libdevice identity; callers configuring `[paths] cuda`
+must invoke `ignition.cli.environment.apply()` before importing
+`ignition.preparation.tuning`. Patch sources hash into Ignition forward cache
 keys and `torch.compiler.config.cache_key_tag`; exported cores execute natively
 without these patches.
 
