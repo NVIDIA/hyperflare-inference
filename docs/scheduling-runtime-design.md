@@ -723,7 +723,18 @@ skipped after the split has already executed. A row guarded for the later anchor
 protects it from earlier
 optional captures; mandatory execution
 may revoke an unused guard. Armed destinations and in-flight copies retain their
-rows through GPU completion and cancellation. The alias-aware global allocator
+rows through GPU completion and cancellation. When a packed prefill step
+contains multiple prefill lanes, checkpoint planning (`plan_checkpoints`)
+advances a read-only snapshot pool simulation (`SnapshotQuotePool`) across those
+lanes in order—mirroring the Anchor cut, planned Endpoint/guard, and fallback
+Anchor-guard reservations applied by `commit_checkpoint_plans`—so each lane
+quotes disjoint snapshot destinations with preceding lanes' simulated victim
+evictions and aliased backing-page changes already reflected. If an unguarded
+`Anchor` cut fails to quote while earlier submissions remain in flight,
+Anchor-wait gating (`checkpoint_anchor_waiting`) tests pending resources against
+the net free snapshots already claimed by preceding lanes in the step plus one
+(`wait_snapshots`), delaying submission until retiring snapshots satisfy the
+cumulative demand instead of skipping Anchor capture. The alias-aware global allocator
 orders probationary (un-reused) victims ahead of reuse-protected victims and
 uses demand recency, checkpoint role, and endpoint length within each tier
 (with continuation inheritance and sticky turnover demotion specified in

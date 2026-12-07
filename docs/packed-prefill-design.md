@@ -40,10 +40,10 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
 |---|---|---|
 | Helios manifest & catalog | `helios/src/execution/manifest.rs`, `helios/src/model/catalog.rs`, `helios/src/runtime_core/selection.rs` | Accepts `GraphKind::Prefill` and `GraphKind::TerminalPrefill` with `B >= 2`, `1 <= W_req <= P`, 64-aligned `P` (`max(64, B) <= P <= B * W_req`, `P <= prefill_chunk_size`, `draft_tokens == 0`), keeping `ScoredPrefill` and `B == 1` prefill unchanged and dropping `B >= 2` graphs when `--max-concurrency 1`. |
 | Helios input packing | `helios/src/model/packing.rs` | Rejects vision bindings (`ImageFeatureSlot`, `ImageFeatureIndex`, `ImageLeftContext`, `ImageRightContext`) on `B >= 2` prefill graphs, sizes `InputIndexing::PackedToken` inputs to `P`, enforces `lane.tokens <= W_req` and `sum(lane.tokens) <= P`, and packs per-lane `QueryLength` and `SampleEnabled`. |
-| Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, packs two or more text-only prefill lanes greedily by marginal value rate (with `Init`/`Restore` continuation valuation and padding pruning), and tracks non-terminal vs. terminal packed steps across checkpoints. |
+| Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs`, `helios/src/scheduler/cache_memory.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, pre-filters unpairable offers (`work + min_partner <= P`) before two-order greedy cohort packing (with `Init`/`Restore` continuation valuation and padding pruning), tracks non-terminal vs. terminal packed steps across checkpoints, and advances a read-only snapshot pool simulation (`SnapshotQuotePool`) across packed lanes for disjoint snapshot reservation and cumulative Anchor waiting. |
 | Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
-| Recipe batch & draft components | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
-| DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes#153`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
+| Recipe batch & draft components (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/components/paged_batch.py`, `hyperflare_recipes/components/dspark.py` | `PreparedBatch` and `RotaryBatch` validate and pack `B >= 2` text-only prefill rows (`0 < lengths[i] <= W_req`, `sum(lengths) <= P`) with per-row rotary offset commits; `PreparedFeedbackCapture` and `PreparedContext` retain all `P` rows when `rows > 1`. |
+| DeepSeek V4.1 recipe (`local-inference-lab/hyperflare-recipes`) | `hyperflare_recipes/recipes/deepseek41/{recipe,bootstrap,decoder}.py` | Adds `--packed-prefill` / `--no-packed-prefill` preparing compact text-only `terminal_prefill` shapes (`W_req <= 256`, `P <= 2048`), executing all 40 layers without `PreparedDecoderSuffix` truncation and sizing DMA/RoCE gather buffers accordingly. |
 
 ## 3. Shared Helios Contract
 
@@ -97,9 +97,23 @@ change.
   packed prefill shapes `(kind, B, W_req, P)` discovered directly from the
   loaded `ExecutionManifest`.
 - When two or more admitted text-prefill requests are runnable (no unresolved
-  vision prerequisite and no prompt-logprobs requirement), the policy constructs
-  packed cohorts greedily by marginal value rate subject to `lane_work_i <= W_req`
-  and `sum(lane_work_i) <= P`.
+  vision prerequisite and no prompt-logprobs requirement), cohort selection
+  (`select_packed_prefill_cohort` in `helios/src/scheduler/policy.rs` and
+  `_select_packed_prefill_lanes` in `scripts/scheduling_sim/scheduler.py`)
+  runs an `O(N)` pairable-partner pre-filter before greedy packing. Each offer
+  with work `w <= W_req` is retained only when `w + min_partner <= P`, where
+  `min_partner` is the smallest work among all other offers (or among
+  non-promoted ready offers when continuation valuation limits promoted lanes
+  to one). Filtering out unpairable offers prevents a high-value offer whose
+  work leaves no room for any partner (such as `w == P`) from claiming the
+  first or seeded slot and blocking valid cohorts. If fewer than two pairable
+  offers remain, the candidate shape is skipped.
+- Over the pairable set, cohort selection evaluates two greedy passes—by total
+  lane value and by value density (`value / work`)—respecting `batch_capacity`
+  (`B`), `lane_work_i <= W_req`, `sum(lane_work_i) <= P`, and any continuation
+  promoted-lane cap (seeding the highest-ranked pairable promoted lane first
+  during `Init`/`Restore` continuation valuation), and selects the higher-value
+  cohort of at least two lanes.
 - Packed prefill candidates compete on the same age-priced value-rate objective
   against solo `Prefill(1, C)`, `Decode`/`Speculative`, and `Mixed` candidates.
   Single long prompts continue selecting solo `B == 1` prefill chunks, while
@@ -108,8 +122,26 @@ change.
 - KV page reservation, continuation state-row reservation, prefix-cache lookup,
   preemption, and partial cancellation apply identically across every
   participating lane and every supported cache scheme.
+- For steps with multiple prefill lanes, checkpoint planning
+  (`plan_checkpoints` in `helios/src/scheduler/checkpoints.rs`) evaluates lanes
+  sequentially against a read-only snapshot pool simulation
+  (`SnapshotQuotePool` in `helios/src/scheduler/cache_memory.rs`). Each lane
+  quotes disjoint snapshot destinations against the post-reservation pool state
+  (accounting for simulated victim evictions and aliased backing pages) left by
+  preceding lanes, mirroring the Anchor cut, planned Endpoint/guard, and
+  fallback Anchor-guard reservations applied by `commit_checkpoint_plans`. When
+  a lane lands on an unguarded `Anchor` cut and its quote fails while earlier
+  submissions remain in flight, `checkpoint_anchor_waiting` checks pending
+  resources against the net free snapshots already claimed by preceding lanes in
+  the step plus one (`wait_snapshots`), delaying submission until retiring
+  snapshots satisfy the cumulative demand rather than dropping the Anchor
+  capture.
 
-## 4. Recipe Integration (DeepSeek V4.1)
+## 4. External Recipe Integration (DeepSeek V4.1)
+
+Model recipes and reusable b12x model components live in
+`local-inference-lab/hyperflare-recipes` rather than this repository. The
+DeepSeek V4.1 recipe integrates with the shared Helios contract as follows:
 
 - **Shared batch and draft components (`hyperflare_recipes/components/`):**
   - `PreparedBatch` (`paged_batch.py`) supports `mode == "prefill"` with
