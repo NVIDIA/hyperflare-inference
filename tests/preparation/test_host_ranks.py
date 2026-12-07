@@ -34,24 +34,42 @@ def join(address, rank, world=2, *, identity="same", boot=None, results=None):
             results.append(error)
 
 
-@pytest.mark.parametrize("world", [3, 4, 6])
+@pytest.mark.parametrize("world", [2, 3, 4, 6, 8, 16])
 def test_admits_every_peer_rank_with_its_executor_connection(world):
     owner, address = rendezvous(world)
     results = []
     peers = [threading.Thread(target=join, args=(address, rank, world), kwargs={"results": results})
              for rank in reversed(range(1, world))]
-    for peer in peers:
-        peer.start()
-    topologies = owner.accept(timeout=10)
-    for peer in peers:
-        peer.join()
-    expected = ("zero", *(f"peer{rank}" for rank in range(1, world)))
-    assert tuple(item["boot_id"] for item in topologies) == expected
-    assert owner.hosts == expected
-    assert all(isinstance(result, tuple) for result in results)
-    group = host_ranks.HostRankGroup.__new__(host_ranks.HostRankGroup)
-    group.rendezvous = owner
-    assert len(group.connections) == len(group.controls) == world - 1
+    try:
+        for peer in peers:
+            peer.start()
+        topologies = owner.accept(timeout=10)
+        for peer in peers:
+            peer.join()
+        expected = ("zero", *(f"peer{rank}" for rank in range(1, world)))
+        assert tuple(item["boot_id"] for item in topologies) == expected
+        assert owner.hosts == expected
+        assert len(results) == world - 1
+        assert all(isinstance(result, tuple) for result in results)
+        group = host_ranks.HostRankGroup.__new__(host_ranks.HostRankGroup)
+        group.rendezvous = owner
+        assert len(group.connections) == len(group.controls) == world - 1
+    finally:
+        owner.listener.close()
+        for peer in owner.peers.values():
+            for sock in (peer.control, peer.executor):
+                if sock is not None:
+                    sock.close()
+        for result in results:
+            if isinstance(result, tuple):
+                result[0].close()
+                result[1].close()
+
+
+@pytest.mark.parametrize("world", [0, 1, -2, 17, True, False, 8.0, "8", None])
+def test_rejects_invalid_world_sizes(world):
+    with pytest.raises(ValueError, match="between 2 and 16 ranks"):
+        HostRendezvous("127.0.0.1:0", world, identity="same", topology=topology("zero"))
 
 
 @pytest.mark.parametrize("arguments, reason", [

@@ -602,9 +602,9 @@ not retry it automatically.
 ## Experimental rings
 
 `--roce-ring` connects neighbors in selected rank order and uses native CPU relays
-for other destinations. Transport supports 2 through 16 ranks, subject to each
-recipe's supported sizes; the multi-host preparation rendezvous admits two,
-three, or four ranks. `--roce-chain` uses the same relays over a chain with
+for other destinations. Transport and the multi-host preparation rendezvous
+support 2 through 16 ranks, subject to each recipe's supported sizes.
+`--roce-chain` uses the same relays over a chain with
 open ends. Qualified: GLM-5.3 Flash TP4 on four DGX Sparks cabled as a physical
 ring. Not qualified: other recipes, other rank counts, `--roce-chain`, and
 x86_64 hosts. See [RoCE ring transport](roce-ring.md#validation-and-limits).
