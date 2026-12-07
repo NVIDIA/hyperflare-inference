@@ -10507,6 +10507,40 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
         );
         assert_eq!(after.lanes.len(), 2);
         assert!(after.lanes.iter().all(|l| l.tokens == 200));
+
+        // Release snapshots and verify committing + completing the packed Message cut arms
+        // disjoint captures and anchor guards on every lane with zero storage skips.
+        for snapshot in held {
+            s.release_snapshot(snapshot);
+        }
+        let packed_cut = s.plan().unwrap();
+        assert_eq!(packed_cut.kind, GraphKind::TerminalPrefill);
+        assert_eq!(
+            (packed_cut.batch_capacity, packed_cut.token_capacity, packed_cut.packed_token_capacity),
+            (2, 128, 256)
+        );
+        assert!(packed_cut.lanes.iter().all(|l| l.tokens == 100));
+
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&packed_cut, fence).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+        let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 anchor guard reserved");
+        let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 anchor guard reserved");
+        assert_eq!(c0.role, crate::cache::RetentionRole::Message);
+        assert_eq!(c1.role, crate::cache::RetentionRole::Message);
+        let reserved: std::collections::BTreeSet<_> = [c0.snapshot, c1.snapshot, g0, g1].into();
+        assert_eq!(reserved.len(), 4, "all packed capture and guard snapshots must be disjoint");
+
+        let mut recs = completion_records(&s, &packed_cut, fence, 42);
+        for handle in [h0, h1] {
+            recs[handle.slot as usize].generated_tokens = 0;
+            recs[handle.slot as usize].token_id = -1;
+        }
+        s.complete(fence, &recs, gpu_time(2 * MS)).unwrap();
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Snapshot);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Snapshot);
     }
 
     // Case B: When snapshot exhaustion expands each lane past what any packed shape's
@@ -10559,5 +10593,251 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
         assert_eq!(after.packed_token_capacity, 0);
         assert_eq!(after.lanes.len(), 1);
         assert_eq!(after.lanes[0].tokens, 200);
+    }
+}
+
+#[test]
+fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
+    let set_packed_cost =
+        |s: &mut RequestScheduler, kind: GraphKind, batch: usize, width: usize, packed: usize, ns: u64| {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, ns);
+        };
+    let build_scheduler = |snapshots: u32| {
+        let mut s = super::tests::scheduler(4, 512, snapshots);
+        let terminal_caps = [64usize, 128, 256, 512];
+        s.prefill_graphs(&terminal_caps).unwrap();
+        s.terminal_prefill_graphs(&terminal_caps).unwrap();
+        s.packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 2, 128, 256)])
+            .unwrap();
+        let mut graphs = super::tests::duration_graphs(4);
+        for cap in terminal_caps {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: format!("tp-1-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 20 * MS,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        graphs.push(crate::execution::GraphDescriptor {
+            name: "tp-2-128-256".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 2,
+            token_capacity: 128,
+            prefill_capacity: 0,
+            packed_token_capacity: 256,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+        s.measured_graph_durations(&graphs).unwrap();
+        throughput_only(&mut s);
+        s.policy.checkpoint_extra_work_fraction = 0.5;
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, MS);
+        for cap in terminal_caps {
+            let solo_ns = cap as u64 * 100_000;
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, solo_ns);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, solo_ns);
+        }
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 128, 256, 2 * MS);
+        s
+    };
+
+    // Case 1: Multi-lane Endpoint captures (anchor=100 < prompt_tokens=200) arm disjoint
+    // snapshots on both lanes with zero storage skips.
+    {
+        let mut s = build_scheduler(16);
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (3000..3200).collect();
+        spec1.message_boundaries = vec![100];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        // Step 1 hits the Anchor cut at token 100 on both lanes.
+        let anchor_step = s.plan().unwrap();
+        assert_eq!(anchor_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(anchor_step.batch_capacity, 2);
+        assert!(anchor_step.lanes.iter().all(|l| l.tokens == 100));
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&anchor_step, f1).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let mut recs = completion_records(&s, &anchor_step, f1, 11);
+        for handle in [h0, h1] {
+            recs[handle.slot as usize].generated_tokens = 0;
+            recs[handle.slot as usize].token_id = -1;
+        }
+        s.complete(f1, &recs, gpu_time(2 * MS)).unwrap();
+        for handle in [h0, h1] {
+            assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+        }
+        // Drain Snapshot copies (batched or solo) so both lanes return to Prefill at position 100.
+        while s.request(h0).unwrap().phase == RequestPhase::Snapshot
+            || s.request(h1).unwrap().phase == RequestPhase::Snapshot
+        {
+            let snap_plan = s.plan().unwrap();
+            assert_eq!(snap_plan.kind, GraphKind::Snapshot);
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&snap_plan, f).unwrap();
+            let recs = completion_records(&s, &snap_plan, f, 12);
+            s.complete(f, &recs, gpu_time(MS / 10)).unwrap();
+        }
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Prefill);
+
+        // Step 2 finishes tokens 100..200 and hits the Endpoint cut on both lanes.
+        let endpoint_step = s.plan().unwrap();
+        assert_eq!(endpoint_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(endpoint_step.batch_capacity, 2);
+        assert!(endpoint_step.lanes.iter().all(|l| l.tokens == 100));
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&endpoint_step, f2).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 endpoint capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 endpoint capture armed");
+        assert_eq!(c0.role, crate::cache::RetentionRole::Endpoint);
+        assert_eq!(c1.role, crate::cache::RetentionRole::Endpoint);
+        assert_ne!(c0.snapshot, c1.snapshot);
+
+        let recs = completion_records(&s, &endpoint_step, f2, 13);
+        s.complete(f2, &recs, gpu_time(2 * MS)).unwrap();
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Snapshot);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Snapshot);
+    }
+
+    // Case 2: Under 1 free snapshot across two Anchor lanes, plan_checkpoints quotes
+    // cumulatively so checkpoint_anchor_waiting waits iff a 2nd snapshot is retiring.
+    {
+        let mut s = build_scheduler(2);
+        let mut spec0 = super::tests::spec(100, 16);
+        spec0.message_boundaries = vec![100];
+        let mut spec1 = super::tests::spec(100, 16);
+        spec1.prompt = (4000..4100).collect();
+        spec1.message_boundaries = vec![100];
+        let mut spec_dec = super::tests::spec(64, 16);
+        spec_dec.prompt = (5000..5064).collect();
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        let h_dec = s.admit(spec_dec).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        initialize(&mut s, h_dec);
+        // Move h_dec to Decode so we can hold an active in-flight submission.
+        {
+            let req = s.request_mut(h_dec).unwrap();
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = 64;
+            req.scheduled_consumed = 64;
+            req.generated_tokens = 1;
+        }
+
+        // Build the packed Anchor step before placing a Decode submission in flight.
+        let packed_step = s.plan().unwrap().step;
+        assert_eq!(packed_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(packed_step.lanes.len(), 2);
+
+        // Hold one of the two snapshots so only 1 free snapshot remains.
+        let held_snap = s.reserve_snapshot(0).unwrap();
+        assert_eq!(s.free_snapshot_count(), 1);
+
+        // Submit a Decode step on h_dec so `submissions` is non-empty.
+        let decode_plan = s.phase_plan(GraphKind::Decode, Some(h_dec));
+        let f_dec = Fence(s.submitted.0 + 1);
+        s.commit(&decode_plan, f_dec).unwrap();
+
+        // With only a retiring KV page (0 retiring snapshots), waiting cannot unlock a
+        // 2nd snapshot for lane 1, so checkpoint_anchor_waiting must stay false.
+        let held_page = s.free_pages.pop_first().unwrap();
+        s.retired.push(RetiredRequest {
+            image_slot: None,
+            pages: vec![held_page],
+            snapshots: [None; 5],
+            slot: 3,
+            through: f_dec,
+        });
+        let plans_page_only = s.plan_checkpoints(&packed_step);
+        assert_eq!(plans_page_only.len(), 2);
+        assert!(
+            !s.checkpoint_anchor_waiting(&plans_page_only),
+            "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"
+        );
+
+        // Once the held snapshot is retiring at f_dec, checkpoint_anchor_waiting must wait
+        // instead of double-counting the single free snapshot across both Anchor lanes.
+        s.retired[0].snapshots[0] = Some(held_snap);
+        let plans_waiting = s.plan_checkpoints(&packed_step);
+        assert!(
+            s.checkpoint_anchor_waiting(&plans_waiting),
+            "2 Anchor lanes with 1 free + 1 retiring snapshot must wait for retirement"
+        );
+
+        // Completing the in-flight Decode retires `held_snap`; both Anchor lanes now quote
+        // disjoint snapshots and commit with zero storage skips.
+        let dec_recs = completion_records(&s, &decode_plan, f_dec, 99);
+        s.complete(f_dec, &dec_recs, gpu_time(MS)).unwrap();
+        assert_eq!(s.free_snapshot_count(), 2);
+        let final_plan = s.plan().unwrap();
+        assert_eq!(final_plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(final_plan.lanes.len(), 2);
+        let f_pack = Fence(s.submitted.0 + 1);
+        s.commit(&final_plan, f_pack).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 anchor armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 anchor armed");
+        assert_ne!(c0.snapshot, c1.snapshot);
+    }
+
+    // Case 3: External snapshot reservation between plan() and commit() still triggers
+    // stale-quote rejection on lane 0 while rescuing its anchor guard.
+    {
+        let mut s = build_scheduler(16);
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (6000..6200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.lanes.len(), 2);
+        let _external = s.reserve_snapshot(0).unwrap();
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert!(
+            s.request(h0).unwrap().checkpoint_capture.is_none(),
+            "stale Message quote on lane 0 must be rejected after external reservation"
+        );
+        assert!(s.request(h0).unwrap().anchor_guard.is_some());
+        assert_eq!(s.stats().checkpoint_skip_storage, 1);
     }
 }
