@@ -613,7 +613,6 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
-        let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
         let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
@@ -866,46 +865,42 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let embedding_table_resident_scales = options.embedding_resident_scales(
-                has_scale_planes,
-                model.ranks.iter().any(|rank| rank.integrated),
-            );
-            let resident_bytes = engram
+            let engram_weight_bytes = engram
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
-                .flat_map(|table| {
-                    std::iter::once((false, &table.planes.weights))
-                        .chain(table.planes.scales.as_ref().map(|plane| (true, plane)))
-                })
-                .filter(|(is_scale, _)| ram || (embedding_table_resident_scales && *is_scale))
-                .try_fold(0u64, |bytes, (_, plane)| {
+                .try_fold(0u64, |bytes, table| {
+                    bytes
+                        .checked_add(table.planes.weights.resident_bytes()? as u64)
+                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+                })?;
+            let engram_scale_bytes = engram
+                .iter()
+                .flat_map(|(index, _)| &index.tables)
+                .filter_map(|table| table.planes.scales.as_ref())
+                .try_fold(0u64, |bytes, plane| {
                     bytes
                         .checked_add(plane.resident_bytes()? as u64)
                         .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
                 })?;
-            let embedding_table_cache_bytes = options.embedding_cache_bytes(
+            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
+                total
+                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+            })?;
+            let engram_plan = super::memory::plan_engram_host_memory(
                 !engram.is_empty(),
+                has_scale_planes,
+                engram_weight_bytes,
+                engram_scale_bytes,
+                staging_bytes,
+                engram_prefetch_queue_bytes,
                 model.ranks.iter().any(|rank| rank.integrated),
-            );
-            let embedding_table_prefetch = options.embedding_prefetch(embedding_table_cache_bytes);
-            let prefetch_queue_bytes = if embedding_table_prefetch {
-                engram.iter().try_fold(0u64, |total, (index, _)| {
-                    total
-                        .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-                        .ok_or_else(|| {
-                            invalid("embedding prefetch queue exceeds the memory budget")
-                        })
-                })?
-            } else {
-                0
-            };
-            let embedding_host_bytes = resident_bytes
-                .checked_add(staging_bytes)
-                .and_then(|bytes| bytes.checked_add(embedding_table_cache_bytes))
-                .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
-                .ok_or_else(|| {
-                    invalid("embedding tables, staging, and row cache exceed the memory budget")
-                })?;
+                options,
+            )?;
+            let embedding_table_resident_scales = engram_plan.resident_scales;
+            let embedding_table_cache_bytes = engram_plan.cache_bytes;
+            let embedding_table_prefetch = engram_plan.prefetch_enabled;
+            let embedding_host_bytes = engram_plan.total_bytes;
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model

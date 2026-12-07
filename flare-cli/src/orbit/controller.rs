@@ -787,9 +787,9 @@ impl Controller {
                 && arg != "--roce-proxy"
                 && arg != "--roce-hairpin"
         });
-        // Keep only the last `--tensor-parallel` so CLI overrides replace a saved group's value
-        // rather than appending into clap's `Vec<u32>`, and feed it to `resolve_core` when the
-        // command line omitted it.
+        // Keep only the last `--tensor-parallel`, `--deployment`, and mutually exclusive
+        // verification-budget flag so CLI overrides replace saved group values cleanly before
+        // parsing merged serving options into `run_args` for selection and placement planning.
         if let Some(last_tp) = deduplicate_tensor_parallel(&mut serving)
             && options.run_args.serving.hub.tensor_parallel.is_empty()
         {
@@ -801,12 +801,23 @@ impl Controller {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
         }
+        deduplicate_option(&mut serving, "--deployment");
+        deduplicate_option_pair(
+            &mut serving,
+            "--mtp-verification-token-budget",
+            "--mtp-max-verification-token-budget",
+        );
         let verify_weights = options.verify_weights
             || options.run_args.serving.verify_weights
             || serving.iter().any(|arg| arg == "--verify-weights");
         if verify_weights && !serving.iter().any(|a| a == "--verify-weights") {
             serving.push("--verify-weights".into());
         }
+        // Apply host `[memory] reserve` into launch-time serving options before deployment
+        // selection and placement planning while keeping `serving` free of config-derived limits
+        // so `--persistent` never persists them into `GroupSpec.serving`.
+        let launch_serving = apply_config_memory_limit(serving.clone(), options.config_memory_limit);
+        merge_launch_serving_into_run_args(&mut options.run_args, &launch_serving)?;
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
         // Validate any saved GroupSpec combination before applying CLI overrides.
@@ -1042,7 +1053,6 @@ impl Controller {
             );
         }
         let members: Vec<Node> = placements.iter().map(|p| nodes[p.node].clone()).collect();
-        let launch_serving = apply_config_memory_limit(serving, options.config_memory_limit);
         let launch = self.launch(
             &label,
             &members,
@@ -1321,7 +1331,10 @@ impl Controller {
                     format!("cannot access core {reference}: {e}; a node-held core is NODE:/ABSOLUTE/PATH with NODE an orbit node")
                 })?;
                 run_args.serving.verify_weights = verify_weights;
-                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let dep_id = match run_args.deployment.clone() {
+                    Some(id) => Some(id),
+                    None => select_pool_deployment(&primary, run_args, pool)?,
+                };
                 let (authorized, publisher) =
                     verify(&primary, run_args, origin, false, dep_id.as_deref())?;
                 describe(
@@ -1344,7 +1357,10 @@ impl Controller {
                     .mirror_core(&node, &path, &mirror.0)
                     .map_err(|e| at(&node.name, e))?;
                 run_args.serving.verify_weights = false;
-                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let dep_id = match run_args.deployment.clone() {
+                    Some(id) => Some(id),
+                    None => select_pool_deployment(&primary, run_args, pool)?,
+                };
                 let (authorized, publisher) =
                     verify(&primary, run_args, origin, true, dep_id.as_deref())?;
                 describe(
@@ -2277,14 +2293,15 @@ fn apply_config_memory_limit(
     serving
 }
 
-/// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
-fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
+/// Retain only the final occurrence of a value-taking `--flag` in `args` and return its value.
+fn deduplicate_option(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
     let mut last: Option<String> = None;
     let mut cleaned = Vec::with_capacity(args.len());
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--tensor-parallel" {
+        if arg == flag {
             if let Some(value) = args.get(index + 1) {
                 last = Some(value.clone());
                 index += 2;
@@ -2293,7 +2310,7 @@ fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
             index += 1;
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--tensor-parallel=") {
+        if let Some(value) = arg.strip_prefix(&prefix) {
             last = Some(value.to_owned());
             index += 1;
             continue;
@@ -2302,10 +2319,90 @@ fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
         index += 1;
     }
     if let Some(value) = &last {
-        cleaned.extend(["--tensor-parallel".into(), value.clone()]);
+        cleaned.extend([flag.to_owned(), value.clone()]);
     }
     *args = cleaned;
     last
+}
+
+/// Retain only the final occurrence across two mutually exclusive value-taking flags so a CLI
+/// override cleanly replaces a saved group option before clap re-parses the merged argv.
+fn deduplicate_option_pair(args: &mut Vec<String>, first: &str, second: &str) {
+    let first_prefix = format!("{first}=");
+    let second_prefix = format!("{second}=");
+    let mut last: Option<(&str, String)> = None;
+    let mut cleaned = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == first || arg == second {
+            let chosen = if arg == first { first } else { second };
+            if let Some(value) = args.get(index + 1) {
+                last = Some((chosen, value.clone()));
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(&first_prefix) {
+            last = Some((first, value.to_owned()));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(&second_prefix) {
+            last = Some((second, value.to_owned()));
+            index += 1;
+            continue;
+        }
+        cleaned.push(arg.clone());
+        index += 1;
+    }
+    if let Some((flag, value)) = last {
+        cleaned.extend([flag.to_owned(), value]);
+    }
+    *args = cleaned;
+}
+
+/// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
+fn deduplicate_tensor_parallel(args: &mut Vec<String>) -> Option<String> {
+    deduplicate_option(args, "--tensor-parallel")
+}
+
+/// Parse merged launch-time serving argv (`spec.serving` + CLI overrides + `[memory] reserve`)
+/// into `run_args.serving` so deployment selection and placement planning evaluate the exact
+/// `LoadOptions`, `--tensor-parallel`, and `--deployment` values that ranks will launch with.
+fn merge_launch_serving_into_run_args(
+    run_args: &mut crate::cli::Run,
+    launch_serving: &[String],
+) -> Result<(), Failure> {
+    use clap::Parser;
+    let mut argv = Vec::with_capacity(launch_serving.len() + 3);
+    argv.push("flare".to_owned());
+    argv.push("run".to_owned());
+    argv.push("core".to_owned());
+    argv.extend(launch_serving.iter().cloned());
+    let parsed = crate::cli::Cli::try_parse_from(argv)
+        .map_err(|err| Failure::from(format!("invalid merged serving options: {err}")))?;
+    let crate::cli::Command::Run(mut parsed_run) = parsed.command else {
+        unreachable!("parsed `flare run` subcommand");
+    };
+    parsed_run.serving.publisher_keys = run_args.serving.publisher_keys.clone();
+    parsed_run.serving.dangerously_approve_key = run_args.serving.dangerously_approve_key.clone();
+    parsed_run.serving.dangerously_accept_publisher =
+        run_args.serving.dangerously_accept_publisher.clone();
+    parsed_run.serving.trust_store = run_args.serving.trust_store.clone();
+    parsed_run.serving.gpus = run_args.serving.gpus.clone();
+    let merged_tp = parsed_run.serving.hub.tensor_parallel;
+    parsed_run.serving.hub = run_args.serving.hub.clone();
+    if !merged_tp.is_empty() {
+        parsed_run.serving.hub.tensor_parallel = merged_tp;
+    }
+    if parsed_run.serving.deployment.is_none() {
+        parsed_run.serving.deployment = run_args.serving.deployment.clone();
+    }
+    run_args.serving = parsed_run.serving;
+    Ok(())
 }
 
 /// Store `size` bytes read from `source` as a complete cache entry on the node.
@@ -2908,12 +3005,25 @@ fn plan_deployment_on_pool(
             .iter()
             .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes))
     };
+    let single_host_engram_share = if integrated_pool && !multi_host {
+        cand.engram_host_bytes(None, true, options)
+            .map_err(|err| Failure::from(err.to_string()))?
+            / (local_ranks as u64)
+    } else {
+        0
+    };
     let mut rank_bytes = Vec::with_capacity(cand.ranks.len());
     for r in &cand.ranks {
         let mapped = if multi_host {
             r.fixed_mapped_host_bytes
         } else {
             host_mapped_total
+        };
+        let engram_share = if integrated_pool && multi_host {
+            cand.engram_host_bytes(Some(r.rank), true, options)
+                .map_err(|err| Failure::from(err.to_string()))?
+        } else {
+            single_host_engram_share
         };
         let need = cand
             .min_rank_device_bytes(
@@ -2925,7 +3035,7 @@ fn plan_deployment_on_pool(
                 runtime_core::MemorySnapshot::default(),
             )
             .map_err(|err| Failure::from(err.to_string()))?;
-        rank_bytes.push(need);
+        rank_bytes.push(need.saturating_add(engram_share));
     }
     let reserve_bytes = match options.memory_limit {
         None => cand.serving_headroom_bytes(),
@@ -2971,7 +3081,7 @@ fn plan_deployment_on_pool(
 }
 
 /// Place a resolved core on `(names, statuses)` using full pre-context feasibility verification
-/// for payload cores and raw `CoreNeeds` placement for legacy cores.
+/// for payload cores and memory-limit-adjusted `CoreNeeds` placement for legacy cores.
 #[allow(clippy::too_many_arguments)]
 fn plan_resolved_core(
     resolved: &ResolvedCore,
@@ -2983,8 +3093,8 @@ fn plan_resolved_core(
     rank_directories: Vec<String>,
     source_node: Option<String>,
 ) -> Result<Vec<plan::Placement>, Failure> {
+    let adjusted_statuses = apply_memory_limit_to_statuses(statuses, options.memory_limit);
     if let Some(cap) = &resolved.capabilities {
-        let adjusted_statuses = apply_memory_limit_to_statuses(statuses, options.memory_limit);
         return plan_deployment_on_pool(
             cap,
             names,
@@ -2997,16 +3107,21 @@ fn plan_resolved_core(
             source_node,
         );
     }
+    let reserve_bytes = match options.memory_limit {
+        None => resolved.needs.reserve_bytes,
+        Some(MemoryLimit::Reserve(reserve)) => reserve,
+        Some(_) => 0,
+    };
     let needs = plan::Needs {
         revision: resolved.needs.revision.clone(),
         multi_host: resolved.needs.multi_host,
         rank_bytes: resolved.needs.rank_bytes.clone(),
-        reserve_bytes: resolved.needs.reserve_bytes,
+        reserve_bytes,
         complete_directory,
         rank_directories,
         source_node,
     };
-    plan::plan(&needs, names, statuses, constraints)
+    plan::plan(&needs, names, &adjusted_statuses, constraints)
 }
 
 fn choose_pool_deployment(
@@ -5417,6 +5532,89 @@ mod tests {
         assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn test_deployment_capabilities(
+        index: usize,
+        id: &str,
+        hardware_identity: &str,
+        architecture: [i32; 2],
+        tensor_parallel: u32,
+        cluster_world: Option<u32>,
+        fixed_device_bytes: u64,
+        fixed_mapped_host_bytes: u64,
+        pooled: bool,
+        has_decode_graph: bool,
+        kv_unit_bytes: u64,
+        state_row_unit_bytes: u64,
+    ) -> runtime_core::DeploymentCapabilities {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+        let ranks = (0..tensor_parallel)
+            .map(|rank| runtime_core::RankMemoryProfile {
+                rank,
+                fixed_device_bytes,
+                fixed_mapped_host_bytes,
+                uses_tma: false,
+                device_pools: if pooled {
+                    vec![runtime_core::DevicePoolBounds {
+                        min_bytes: 338 * MIB_U64,
+                        max_bytes: 64 * GIB_U64,
+                        alignment: 2 * MIB_U64,
+                    }]
+                } else {
+                    vec![]
+                },
+                kv_planes: vec![runtime_core::KvPlaneBounds {
+                    name: "kv".into(),
+                    unit_bytes: kv_unit_bytes,
+                    alignment: 2 * MIB_U64,
+                    maximum: 65536,
+                }],
+                state_row_name: "state_pool".into(),
+                state_row_unit_bytes,
+                state_row_alignment: 2 * MIB_U64,
+                state_row_maximum: 256,
+                codec_fields: vec![],
+                async_channels: if pooled {
+                    vec![(4096, 64 * GIB_U64)]
+                } else {
+                    vec![]
+                },
+                has_external_extents: pooled,
+                engram: runtime_core::EngramRankBytes::default(),
+            })
+            .collect();
+        runtime_core::DeploymentCapabilities {
+            index,
+            deployment_id: id.into(),
+            hardware_identity: hardware_identity.into(),
+            architecture,
+            tensor_parallel,
+            cluster_world,
+            has_device_pool: pooled,
+            has_async_transfers: pooled,
+            has_external_extents: pooled,
+            has_mapped_host_weights: fixed_mapped_host_bytes >= GIB_U64,
+            max_active: 16,
+            speculative_widths: vec![1, 6],
+            max_draft_tokens: 5,
+            has_decode_graph,
+            spec_state_rows_per_request: 1,
+            plain_state_rows_per_request: 1,
+            spec_draft_page_offset: 0,
+            plain_draft_page_offset: 0,
+            max_sequence_tokens: 262_144,
+            page_tokens: 64,
+            reserve_bytes: 2 * GIB_U64,
+            engram: runtime_core::EngramMemoryProfile::default(),
+            input_window_bytes: 0,
+            source_window_bytes: 0,
+            has_codec_layout: false,
+            has_gpu_codec_module: false,
+            ranks,
+        }
+    }
+
     #[test]
     fn choose_pool_deployment_checks_draft_depth_decode_sizing_and_failures() {
         const GIB_U64: u64 = 1 << 30;
@@ -5427,53 +5625,20 @@ mod tests {
                         pooled: bool,
                         has_decode: bool|
          -> runtime_core::DeploymentCapabilities {
-            runtime_core::DeploymentCapabilities {
-                index: 0,
-                deployment_id: id.into(),
-                hardware_identity: "gb202".into(),
-                architecture: [12, 0],
-                tensor_parallel: 1,
-                cluster_world: None,
-                has_device_pool: pooled,
-                has_async_transfers: pooled,
-                has_external_extents: pooled,
-                has_mapped_host_weights: false,
-                max_active: 16,
-                speculative_widths: vec![1, 6],
-                max_draft_tokens: 5,
-                has_decode_graph: has_decode,
-                spec_state_rows_per_request: 1,
-                plain_state_rows_per_request: 1,
-                max_sequence_tokens: 262_144,
-                page_tokens: 64,
-                reserve_bytes: 2 * GIB_U64,
-                ranks: vec![runtime_core::RankMemoryProfile {
-                    rank: 0,
-                    fixed_device_bytes: fixed_gib * GIB_U64,
-                    fixed_mapped_host_bytes: 64 * MIB_U64,
-                    device_pools: if pooled {
-                        vec![runtime_core::DevicePoolBounds {
-                            min_bytes: 338 * MIB_U64,
-                            max_bytes: 64 * GIB_U64,
-                            alignment: 2 * MIB_U64,
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    kv_page_unit_bytes: 128 * 1024,
-                    kv_page_alignment: 2 * MIB_U64,
-                    kv_page_maximum: 65536,
-                    state_row_unit_bytes: 128 * MIB_U64,
-                    state_row_alignment: 2 * MIB_U64,
-                    state_row_maximum: 256,
-                    async_channels: if pooled {
-                        vec![(4096, 64 * GIB_U64)]
-                    } else {
-                        vec![]
-                    },
-                    has_external_extents: pooled,
-                }],
-            }
+            test_deployment_capabilities(
+                0,
+                id,
+                "gb202",
+                [12, 0],
+                1,
+                None,
+                fixed_gib * GIB_U64,
+                64 * MIB_U64,
+                pooled,
+                has_decode,
+                128 * 1024,
+                128 * MIB_U64,
+            )
         };
 
         let make_pool = |free_gib: u64, total_gib: u64| -> (Vec<Node>, Vec<NodeStatus>) {
@@ -5626,54 +5791,20 @@ mod tests {
                               mapped_gib: u64,
                               pooled: bool|
          -> runtime_core::DeploymentCapabilities {
-            let make_rank = |rank: u32| runtime_core::RankMemoryProfile {
-                rank,
-                fixed_device_bytes: fixed_gib * GIB_U64,
-                fixed_mapped_host_bytes: mapped_gib * GIB_U64,
-                device_pools: if pooled {
-                    vec![runtime_core::DevicePoolBounds {
-                        min_bytes: 338 * MIB_U64,
-                        max_bytes: 64 * GIB_U64,
-                        alignment: 2 * MIB_U64,
-                    }]
-                } else {
-                    vec![]
-                },
-                kv_page_unit_bytes: 64 * 1024,
-                kv_page_alignment: 2 * MIB_U64,
-                kv_page_maximum: 65536,
-                state_row_unit_bytes: 4 * MIB_U64,
-                state_row_alignment: 2 * MIB_U64,
-                state_row_maximum: 256,
-                async_channels: if pooled {
-                    vec![(4096, 64 * GIB_U64)]
-                } else {
-                    vec![]
-                },
-                has_external_extents: pooled,
-            };
-            runtime_core::DeploymentCapabilities {
-                index: usize::from(pooled),
-                deployment_id: id.into(),
-                hardware_identity: "gb10".into(),
-                architecture: [12, 1],
-                tensor_parallel: 2,
-                cluster_world: Some(2),
-                has_device_pool: pooled,
-                has_async_transfers: pooled,
-                has_external_extents: pooled,
-                has_mapped_host_weights: mapped_gib > 0,
-                max_active: 16,
-                speculative_widths: vec![1, 6],
-                max_draft_tokens: 5,
-                has_decode_graph: true,
-                spec_state_rows_per_request: 1,
-                plain_state_rows_per_request: 1,
-                max_sequence_tokens: 262_144,
-                page_tokens: 64,
-                reserve_bytes: 2 * GIB_U64,
-                ranks: vec![make_rank(0), make_rank(1)],
-            }
+            test_deployment_capabilities(
+                usize::from(pooled),
+                id,
+                "gb10",
+                [12, 1],
+                2,
+                Some(2),
+                fixed_gib * GIB_U64,
+                mapped_gib * GIB_U64,
+                pooled,
+                true,
+                64 * 1024,
+                4 * MIB_U64,
+            )
         };
 
         let make_spark_pool = |free_gib: u64, integrated: Option<bool>| {
@@ -5784,58 +5915,34 @@ mod tests {
         );
 
         // Discrete GPU host-RAM check: mapped-host resident needs 250 GiB RAM.
-        let mut mapped_disc = runtime_core::DeploymentCapabilities {
-            index: 0,
-            deployment_id: "gb202-tp1-mapped".into(),
-            hardware_identity: "gb202".into(),
-            architecture: [12, 0],
-            tensor_parallel: 1,
-            cluster_world: None,
-            has_device_pool: false,
-            has_async_transfers: false,
-            has_external_extents: false,
-            has_mapped_host_weights: true,
-            max_active: 16,
-            speculative_widths: vec![1, 6],
-            max_draft_tokens: 5,
-            has_decode_graph: true,
-            spec_state_rows_per_request: 1,
-            plain_state_rows_per_request: 1,
-            max_sequence_tokens: 262_144,
-            page_tokens: 64,
-            reserve_bytes: 2 * GIB_U64,
-            ranks: vec![runtime_core::RankMemoryProfile {
-                rank: 0,
-                fixed_device_bytes: 20 * GIB_U64,
-                fixed_mapped_host_bytes: 250 * GIB_U64,
-                device_pools: vec![],
-                kv_page_unit_bytes: 64 * 1024,
-                kv_page_alignment: 2 * MIB_U64,
-                kv_page_maximum: 65536,
-                state_row_unit_bytes: 4 * MIB_U64,
-                state_row_alignment: 2 * MIB_U64,
-                state_row_maximum: 256,
-                async_channels: vec![],
-                has_external_extents: false,
-            }],
-        };
-        let mut pooled_disc = mapped_disc.clone();
-        pooled_disc.index = 1;
-        pooled_disc.deployment_id = "gb202-tp1-pooled".into();
-        pooled_disc.has_device_pool = true;
-        pooled_disc.has_async_transfers = true;
-        pooled_disc.has_external_extents = true;
-        pooled_disc.has_mapped_host_weights = false;
-        pooled_disc.ranks[0].fixed_device_bytes = 6 * GIB_U64;
-        pooled_disc.ranks[0].fixed_mapped_host_bytes = 64 * MIB_U64;
-        pooled_disc.ranks[0].device_pools = vec![runtime_core::DevicePoolBounds {
-            min_bytes: 338 * MIB_U64,
-            max_bytes: 64 * GIB_U64,
-            alignment: 2 * MIB_U64,
-        }];
-        pooled_disc.ranks[0].async_channels = vec![(4096, 64 * GIB_U64)];
-        pooled_disc.ranks[0].has_external_extents = true;
-        mapped_disc.ranks[0].has_external_extents = false;
+        let mapped_disc = test_deployment_capabilities(
+            0,
+            "gb202-tp1-mapped",
+            "gb202",
+            [12, 0],
+            1,
+            None,
+            20 * GIB_U64,
+            250 * GIB_U64,
+            false,
+            true,
+            64 * 1024,
+            4 * MIB_U64,
+        );
+        let pooled_disc = test_deployment_capabilities(
+            1,
+            "gb202-tp1-pooled",
+            "gb202",
+            [12, 0],
+            1,
+            None,
+            6 * GIB_U64,
+            64 * MIB_U64,
+            true,
+            true,
+            64 * 1024,
+            4 * MIB_U64,
+        );
 
         let disc_nodes = vec![
             Node {
@@ -6802,5 +6909,604 @@ mod tests {
         }
         // Confirm orbit.toml still has no saved groups.
         assert!(Orbit::load(&orbit_path).unwrap().group.is_empty());
+    }
+
+    #[test]
+    fn merged_saved_serving_and_config_reserve_normalize_before_selection_and_planning() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let parse_orbit_run = |args: &[&str], config_toml: &str| -> (crate::cli::OrbitRun, Vec<String>) {
+            let cfg = crate::config::Configuration::parse(config_toml).unwrap();
+            let matches = crate::cli::Cli::command()
+                .try_get_matches_from(args)
+                .unwrap();
+            let mut parsed = crate::cli::Cli::from_arg_matches(&matches).unwrap();
+            cfg.apply(&mut parsed, &matches, Path::new("/home/test-user"))
+                .unwrap();
+            let crate::cli::Command::Orbit(orbit) = parsed.command else {
+                panic!("expected orbit");
+            };
+            let crate::cli::OrbitCommand::Run(run) = orbit.command else {
+                panic!("expected orbit run");
+            };
+            let run_matches = matches
+                .subcommand_matches("orbit")
+                .unwrap()
+                .subcommand_matches("run")
+                .unwrap();
+            let cli_serving = run.rank_options(run_matches);
+            (*run, cli_serving)
+        };
+
+        // Saved group specifies memory/pool/KV/concurrency/prefix-cache/Engram/deployment/budget flags.
+        let saved_serving: Vec<String> = vec![
+            "--memory-limit=32G".into(),
+            "--pool-vram=16G".into(),
+            "--pool-ram=48G".into(),
+            "--kv-cache-limit".into(),
+            "concurrency".into(),
+            "--max-concurrency".into(),
+            "8".into(),
+            "--prefix-cache-memory".into(),
+            "16G".into(),
+            "--embedding-table-storage".into(),
+            "ram".into(),
+            "--deployment".into(),
+            "dep-saved".into(),
+            "--mtp-verification-token-budget".into(),
+            "32".into(),
+        ];
+
+        // CLI restarts the saved group, overriding `--deployment` and verification budget mode,
+        // while inheriting the saved memory/pool/KV/concurrency/prefix-cache/Engram flags.
+        let (orbit_run, cli_serving) = parse_orbit_run(
+            &[
+                "flare",
+                "orbit",
+                "run",
+                "--name",
+                "saved-group",
+                "--deployment",
+                "dep-override",
+                "--mtp-max-verification-token-budget",
+                "64",
+            ],
+            "[memory]\nreserve = '20 GiB'\n",
+        );
+        let mut serving = saved_serving;
+        serving.extend(cli_serving);
+        deduplicate_option(&mut serving, "--deployment");
+        deduplicate_option_pair(
+            &mut serving,
+            "--mtp-verification-token-budget",
+            "--mtp-max-verification-token-budget",
+        );
+        let launch_serving = apply_config_memory_limit(serving.clone(), orbit_run.config_memory_limit);
+        let mut run_args = orbit_run.run_args();
+        run_args.serving.publisher_keys = vec![PathBuf::from("/tmp/pub.json")];
+        run_args.serving.trust_store = Some(PathBuf::from("/tmp/trust.toml"));
+        merge_launch_serving_into_run_args(&mut run_args, &launch_serving).unwrap();
+
+        let opts = run_args.load_options();
+        assert_eq!(opts.memory_limit, Some(MemoryLimit::Bytes(32 << 30)));
+        assert_eq!(
+            opts.pool_vram_limit,
+            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(16 << 30)))
+        );
+        assert_eq!(
+            opts.pool_ram_limit,
+            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(48 << 30)))
+        );
+        assert_eq!(opts.kv_cache_limit, runtime_core::KvCacheLimit::Concurrency);
+        assert_eq!(opts.max_concurrency, Some(8));
+        assert_eq!(opts.prefix_cache.memory_bytes, Some(16 << 30));
+        assert_eq!(
+            opts.embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
+        assert_eq!(opts.mtp_verification_token_budget, None);
+        assert_eq!(opts.mtp_max_verification_token_budget, Some(64));
+        assert_eq!(run_args.deployment.as_deref(), Some("dep-override"));
+        assert_eq!(
+            run_args.serving.publisher_keys,
+            vec![PathBuf::from("/tmp/pub.json")]
+        );
+        assert_eq!(
+            run_args.serving.trust_store,
+            Some(PathBuf::from("/tmp/trust.toml"))
+        );
+
+        // When neither saved group nor CLI specifies `--memory-limit`, `[memory] reserve` enters
+        // `launch_serving` and `run_args.load_options()` for deployment selection while staying
+        // absent from `serving` (for GroupSpec persistence).
+        let (reserve_run, cli_serving) = parse_orbit_run(
+            &["flare", "orbit", "run", "model.safetensors"],
+            "[memory]\nreserve = '24 GiB'\n",
+        );
+        let launch_serving =
+            apply_config_memory_limit(cli_serving.clone(), reserve_run.config_memory_limit);
+        assert!(
+            !cli_serving
+                .iter()
+                .any(|a| a.starts_with("--memory-limit")),
+            "GroupSpec.serving must stay free of config_memory_limit"
+        );
+        let mut reserve_args = reserve_run.run_args();
+        merge_launch_serving_into_run_args(&mut reserve_args, &launch_serving).unwrap();
+        assert_eq!(
+            reserve_args.load_options().memory_limit,
+            Some(MemoryLimit::Reserve(24 << 30))
+        );
+    }
+
+    #[test]
+    fn plan_resolved_core_enforces_memory_limit_and_integrated_reserve_on_legacy_cores() {
+        const GIB_U64: u64 = 1 << 30;
+        let resolved = ResolvedCore {
+            export: "legacy-exp".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: Some(1),
+            deployment_id: None,
+            files: vec![CoreEntry {
+                name: "model.safetensors".into(),
+                size: 1024,
+            }],
+            ranks: vec![vec![]],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller {
+                primary: PathBuf::from("/tmp/model.safetensors"),
+            },
+            needs: CoreNeeds {
+                revision: "gb10".into(),
+                multi_host: false,
+                rank_bytes: vec![100 * GIB_U64],
+                reserve_bytes: 2 * GIB_U64,
+                requires_closed_ring_proxy: false,
+            },
+            capabilities: None,
+        };
+        let names = vec!["spark0".to_owned()];
+        let spark_statuses = vec![NodeStatus {
+            fingerprint: "fp0".into(),
+            free_bytes: 500 * GIB_U64,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![],
+            gpus: vec![GpuStatus {
+                index: 0,
+                uuid: "GPU-00000000-0000-0000-0000-000000000000".into(),
+                name: "NVIDIA GB10".into(),
+                revision: "gb10".into(),
+                memory_total: 128 * GIB_U64,
+                // 105 GiB raw free covers 100 GiB + 2 GiB reserve = 102 GiB,
+                // but after integrated host reserve (~8.4 GiB) only ~96.6 GiB remains.
+                memory_free: 105 * GIB_U64,
+                integrated: Some(true),
+                group: None,
+            }],
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: Some(128 * GIB_U64),
+            host_memory_free: Some(105 * GIB_U64),
+        }];
+        let constraints = plan::Constraints {
+            nodes: vec![],
+            gpus: vec![],
+        };
+
+        // Default (no --memory-limit): integrated host reserve (~8.4 GiB) makes 105 GiB insufficient.
+        assert!(
+            plan_resolved_core(
+                &resolved,
+                &names,
+                &spark_statuses,
+                &constraints,
+                &runtime_core::LoadOptions::default(),
+                String::new(),
+                vec![String::new()],
+                None,
+            )
+            .is_err(),
+            "legacy core must enforce integrated host reserve when no --memory-limit is set"
+        );
+
+        // Explicit occupied limit `--memory-limit 104G` drops implicit host reserve and fits 100 GiB.
+        assert!(
+            plan_resolved_core(
+                &resolved,
+                &names,
+                &spark_statuses,
+                &constraints,
+                &runtime_core::LoadOptions {
+                    memory_limit: Some(MemoryLimit::Bytes(104 * GIB_U64)),
+                    ..Default::default()
+                },
+                String::new(),
+                vec![String::new()],
+                None,
+            )
+            .is_ok()
+        );
+
+        // Explicit occupied limit `--memory-limit 90G` caps free memory below 100 GiB -> rejects.
+        assert!(
+            plan_resolved_core(
+                &resolved,
+                &names,
+                &spark_statuses,
+                &constraints,
+                &runtime_core::LoadOptions {
+                    memory_limit: Some(MemoryLimit::Bytes(90 * GIB_U64)),
+                    ..Default::default()
+                },
+                String::new(),
+                vec![String::new()],
+                None,
+            )
+            .is_err(),
+            "legacy core must enforce explicit --memory-limit cap"
+        );
+
+        // Explicit reserve `--memory-limit -10G` overrides `resolved.needs.reserve_bytes` (2 GiB -> 10 GiB),
+        // requiring 100 + 10 = 110 GiB > 105 GiB -> rejects.
+        assert!(
+            plan_resolved_core(
+                &resolved,
+                &names,
+                &spark_statuses,
+                &constraints,
+                &runtime_core::LoadOptions {
+                    memory_limit: Some(MemoryLimit::Reserve(10 * GIB_U64)),
+                    ..Default::default()
+                },
+                String::new(),
+                vec![String::new()],
+                None,
+            )
+            .is_err(),
+            "legacy core must honor explicit MemoryLimit::Reserve override"
+        );
+    }
+
+    #[test]
+    fn resolve_core_with_pool_honors_explicit_deployment_and_merged_saved_options() {
+        use clap::Parser as _;
+        use flare_helios::core::{export as publish, schema::wire};
+        use flare_helios::runtime_core::wire as rwire;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[23u8; 32]).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Multi".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let profile_path = temp.path().join("pub.json");
+        fs::write(&profile_path, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+        let trust_store = temp.path().join("trust.toml");
+
+        let graph_path = temp.path().join("graph.bin");
+        fs::write(&graph_path, b"graph-bytes").unwrap();
+        let contract = rwire::ServingContract {
+            model_id: "owner/multi-dep-orbit".into(),
+            identity: "multi-dep-orbit-gb202".into(),
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 64,
+            pages: 1024,
+            state_rows: 16,
+            page_tokens: 64,
+            max_active: Some(16),
+            reserve_bytes: Some(2 * GIB_U64),
+            model_contract: Some(rwire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![rwire::GraphContract {
+                    graph: "decode".into(),
+                    kind: rwire::GraphOperation::Decode as i32,
+                    state_rows_per_request: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let make_dep = |id: &str, fixed_gib: u64, pooled: bool| -> publish::PublishDeployment {
+            let mut allocations = vec![
+                wire::Allocation {
+                    name: "weights".into(),
+                    nbytes: fixed_gib * GIB_U64,
+                    alignment: 2 * MIB_U64,
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                wire::Allocation {
+                    name: "state_pool".into(),
+                    nbytes: 0,
+                    alignment: 2 * MIB_U64,
+                    address: Some(0x2000_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: Some(rwire::Sizing {
+                        capacity: rwire::Capacity::StateRows as i32,
+                        unit_bytes: 4 * MIB_U64,
+                        minimum: 0,
+                        maximum: 256,
+                    }),
+                    ..Default::default()
+                },
+                wire::Allocation {
+                    name: "kv".into(),
+                    nbytes: 0,
+                    alignment: 2 * MIB_U64,
+                    address: Some(0x3000_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: Some(rwire::Sizing {
+                        capacity: rwire::Capacity::KvPages as i32,
+                        unit_bytes: 64 * 1024,
+                        minimum: 0,
+                        maximum: 65_536,
+                    }),
+                    ..Default::default()
+                },
+            ];
+            let mut async_transfers = Vec::new();
+            if pooled {
+                allocations.push(wire::Allocation {
+                    name: "expert_pool".into(),
+                    nbytes: 0,
+                    alignment: 2 * MIB_U64,
+                    address: Some(0x4000_0000_0000),
+                    memory: rwire::Memory::Device as i32,
+                    sizing: Some(rwire::Sizing {
+                        capacity: rwire::Capacity::DevicePool as i32,
+                        unit_bytes: 2 * MIB_U64,
+                        minimum: 169,
+                        maximum: 32_768,
+                    }),
+                    ..Default::default()
+                });
+                allocations.push(wire::Allocation {
+                    name: "async_ctrl".into(),
+                    nbytes: 64 * 1024,
+                    alignment: 4096,
+                    address: Some(0x5000_0000_0000),
+                    memory: rwire::Memory::MappedHost as i32,
+                    ..Default::default()
+                });
+                async_transfers.push(rwire::AsyncTransfer {
+                    name: "experts".into(),
+                    device_pool: "expert_pool".into(),
+                    control: Some(rwire::Reference {
+                        allocation: "async_ctrl".into(),
+                        offset: 0,
+                    }),
+                    control_bytes: 64 * 1024,
+                    ring_capacity: 64,
+                    alignment: 4096,
+                    max_host_pool_bytes: 64 * GIB_U64,
+                    ..Default::default()
+                });
+            }
+            publish::PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(contract.clone()),
+                    ..Default::default()
+                },
+                ranks: vec![publish::PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: id.into(),
+                        context: Some(Default::default()),
+                        allocations,
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        execution: Some(rwire::Execution {
+                            max_active: 16,
+                            graphs: vec![rwire::ExecutionGraph {
+                                name: "decode".into(),
+                                kind: "decode".into(),
+                                batch_capacity: 16,
+                                token_capacity: 1,
+                                ..Default::default()
+                            }],
+                            async_transfers,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    resources: vec![publish::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path.clone(),
+                        nbytes: 11,
+                    }],
+                    payloads: vec![],
+                }],
+                payloads: vec![],
+            }
+        };
+
+        let core_dir = temp.path().join("multi-core");
+        fs::create_dir_all(&core_dir).unwrap();
+        let request = publish::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/multi-dep-orbit".into(),
+                hardware_identity: "gb202".into(),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                frontend: Some(rwire::FrontendSettings::default()),
+                sampling_defaults: Some(rwire::DefaultSamplingParameters::default()),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![
+                make_dep("gb202-tp1-pooled", 6, true),
+                make_dep("gb202-tp1-fixed", 60, false),
+            ],
+            core_id: [0x55; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+        let primary = core_dir.join("model.safetensors");
+
+        let orbit_path = temp.path().join("orbit.toml");
+        Orbit::default().save(&orbit_path).unwrap();
+        let key_path = temp.path().join("controller.key");
+        let controller = Controller::open(Some(&orbit_path), Some(&key_path)).unwrap();
+
+        let nodes = vec![Node {
+            name: "node0".into(),
+            fingerprint: "fp0".into(),
+            public_key: String::new(),
+            address: "127.0.0.1:9000".into(),
+        }];
+        let statuses = vec![NodeStatus {
+            fingerprint: "fp0".into(),
+            free_bytes: 500 * GIB_U64,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![],
+            gpus: vec![GpuStatus {
+                index: 0,
+                uuid: "GPU-00000000-0000-0000-0000-000000000000".into(),
+                name: "RTX PRO 6000".into(),
+                revision: "gb202".into(),
+                memory_total: 96 * GIB_U64,
+                memory_free: 94 * GIB_U64,
+                integrated: Some(false),
+                group: None,
+            }],
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: Some(256 * GIB_U64),
+            host_memory_free: Some(200 * GIB_U64),
+        }];
+        let pool_ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &[],
+            gpus: &[],
+        };
+
+        let make_run_args = || {
+            match crate::cli::Cli::try_parse_from([
+                "flare",
+                "run",
+                primary.to_str().unwrap(),
+                "--publisher-keys",
+                profile_path.to_str().unwrap(),
+                "--trust-store",
+                trust_store.to_str().unwrap(),
+                "--dangerously-approve-key",
+                &publisher.fingerprint(),
+                "--dangerously-accept-publisher",
+                &publisher.namespace,
+                "--offline",
+            ])
+            .unwrap()
+            .command
+            {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        // 1. Default on 96 GiB GPU -> selects resident.
+        let mut default_args = make_run_args();
+        let resolved_default = controller
+            .resolve_core_with_pool(
+                primary.to_str().unwrap(),
+                &mut default_args,
+                false,
+                None,
+                Some(&pool_ctx),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_default.deployment_id.as_deref(),
+            Some("gb202-tp1-fixed")
+        );
+
+        // 2. Explicit `--deployment gb202-tp1-pooled` on 96 GiB GPU -> pins pooled.
+        let mut explicit_args = make_run_args();
+        merge_launch_serving_into_run_args(
+            &mut explicit_args,
+            &["--deployment".into(), "gb202-tp1-pooled".into()],
+        )
+        .unwrap();
+        let resolved_explicit = controller
+            .resolve_core_with_pool(
+                primary.to_str().unwrap(),
+                &mut explicit_args,
+                false,
+                None,
+                Some(&pool_ctx),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_explicit.deployment_id.as_deref(),
+            Some("gb202-tp1-pooled")
+        );
+
+        // 3. Saved `spec.serving` with `--memory-limit=32G` normalized before selection -> picks pooled.
+        let mut saved_args = make_run_args();
+        merge_launch_serving_into_run_args(&mut saved_args, &["--memory-limit=32G".into()])
+            .unwrap();
+        let resolved_saved = controller
+            .resolve_core_with_pool(
+                primary.to_str().unwrap(),
+                &mut saved_args,
+                false,
+                None,
+                Some(&pool_ctx),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_saved.deployment_id.as_deref(),
+            Some("gb202-tp1-pooled")
+        );
+
+        // 4. Inherited `[memory] reserve = 40 GiB` applied before selection -> 94 - 40 = 54 < 60 GiB -> picks pooled.
+        let mut reserve_args = make_run_args();
+        let launch_serving =
+            apply_config_memory_limit(Vec::new(), Some(MemoryLimit::Reserve(40 * GIB_U64)));
+        merge_launch_serving_into_run_args(&mut reserve_args, &launch_serving).unwrap();
+        let resolved_reserve = controller
+            .resolve_core_with_pool(
+                primary.to_str().unwrap(),
+                &mut reserve_args,
+                false,
+                None,
+                Some(&pool_ctx),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_reserve.deployment_id.as_deref(),
+            Some("gb202-tp1-pooled")
+        );
     }
 }

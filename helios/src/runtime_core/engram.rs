@@ -150,6 +150,35 @@ fn single_plane_geometry(
     Ok((embedding_width, 0, row_bytes, None))
 }
 
+/// Row byte widths `(weight_row_bytes, scale_row_bytes)` for a payload or legacy Engram table
+/// encoding, matching [`decode`]. Legacy pre-encoding tables (`Unspecified`) use `Fp8E4m3E8m0`.
+pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u64, Option<u64>)> {
+    let resolved = if encoding == wire::engram_table::Encoding::Unspecified as i32 {
+        wire::engram_table::Encoding::Fp8E4m3E8m0
+    } else {
+        wire::engram_table::Encoding::try_from(encoding)
+            .map_err(|_| invalid("unknown n-gram encoding"))?
+    };
+    match resolved {
+        wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
+        wire::engram_table::Encoding::Nvfp4E4m3Global
+            if embedding_width > 0 && embedding_width % 16 == 0 =>
+        {
+            Ok((u64::from(embedding_width / 2), Some(u64::from(embedding_width / 16))))
+        }
+        wire::engram_table::Encoding::Bf16 if embedding_width > 0 => {
+            let row_bytes = u64::from(embedding_width)
+                .checked_mul(2)
+                .ok_or_else(|| invalid("BF16 embedding row width overflow"))?;
+            Ok((row_bytes, None))
+        }
+        wire::engram_table::Encoding::Fp8E4m3Global if embedding_width > 0 => {
+            Ok((u64::from(embedding_width), None))
+        }
+        _ => Err(invalid("invalid n-gram encoding or embedding width")),
+    }
+}
+
 pub(super) fn decode<F: super::payload::Files>(
     value: wire::Engram,
     archive: &F,

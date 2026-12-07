@@ -327,7 +327,7 @@ pub struct Inspect {
     pub tensor_parallel: Option<u32>,
 
     /// Select a specific deployment ID from a multi-deployment payload core.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = deployment_id)]
     pub deployment: Option<String>,
 
     /// Additional publisher verification profiles (JSON).
@@ -1074,6 +1074,15 @@ pub struct ServingOptions {
     #[command(flatten)]
     pub hub: HubOptions,
 
+    /// Select one authenticated deployment ID from a multi-deployment payload core.
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = deployment_id,
+        help_heading = "Serving options"
+    )]
+    pub deployment: Option<String>,
+
     /// GPUs in rank order, relative to CUDA_VISIBLE_DEVICES when set.
     /// Omitted: the first N visible GPUs, where N is the core's local rank count.
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
@@ -1270,6 +1279,14 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn deployment_id(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("deployment ID must not be empty".into())
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 fn scheduler_coefficient(value: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
@@ -1363,6 +1380,9 @@ impl ServingOptions {
                     .collect::<Vec<_>>()
                     .join(","),
             ]);
+        }
+        if let Some(id) = &self.deployment {
+            options.extend(["--deployment".into(), id.clone()]);
         }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
@@ -3090,5 +3110,97 @@ mod cache_cli_tests {
         };
         assert_eq!(parsed.rank, Some(0));
         assert_eq!(parsed.hub.rank, None);
+    }
+
+    #[test]
+    fn deployment_flag_parses_and_forwards_in_rank_options() {
+        use clap::{CommandFactory, FromArgMatches};
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--deployment",
+            "gb202-tp1-pooled",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.deployment.as_deref(), Some("gb202-tp1-pooled"));
+        assert_eq!(
+            run.rank_options(),
+            vec!["--deployment", "gb202-tp1-pooled"]
+        );
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--deployment",
+                "gb10-tp2-fixed",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(run.serving.deployment.as_deref(), Some("gb10-tp2-fixed"));
+        assert_eq!(
+            run.rank_options(run_matches),
+            vec!["--deployment", "gb10-tp2-fixed"]
+        );
+        assert_eq!(run.run_args().deployment.as_deref(), Some("gb10-tp2-fixed"));
+
+        let push_cli = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "push",
+            "model.safetensors",
+            "--to",
+            "node0",
+            "--deployment",
+            "gb10-tp1-pooled",
+        ])
+        .unwrap();
+        let Command::Orbit(orbit) = push_cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Push(push) = orbit.command else {
+            panic!("expected orbit push");
+        };
+        assert_eq!(push.run_args().deployment.as_deref(), Some("gb10-tp1-pooled"));
+
+        assert!(
+            Cli::try_parse_from(["flare", "run", "model.safetensors", "--deployment", ""]).is_err(),
+            "empty --deployment ID must be rejected on run"
+        );
+        assert!(
+            Cli::try_parse_from(["flare", "inspect", "model.safetensors", "--deployment", ""])
+                .is_err(),
+            "empty --deployment ID must be rejected on inspect"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "inspect",
+                "model.safetensors",
+                "--deployment",
+                "   ",
+            ])
+            .is_err(),
+            "blank --deployment ID must be rejected on inspect"
+        );
     }
 }
