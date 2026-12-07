@@ -52,12 +52,23 @@ pub struct KvPlaneBounds {
     pub maximum: u64,
 }
 
+/// Negotiated `[rows, pages]` cache capacities and per-rank `memory_capacity`
+/// binding addresses resolved during cache allocation. Callers publish these
+/// bytes only after all payload readers have joined and payload relocations
+/// have completed so a payload-backed binding cannot be overwritten by a late read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingCapacityPublication {
+    pub targets: Vec<u64>,
+    pub values: [u64; 2],
+}
+
 /// Host memory budgets planned during cache sizing so post-sizing setup stages
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
     pub max_sequence_pages: NonZeroU64,
     pub async_transfer_host_caps: Vec<u64>,
+    pub capacity_publication: PendingCapacityPublication,
 }
 
 /// Per-host `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
@@ -2034,7 +2045,7 @@ impl NativeModel {
         if let Some(warning) = meminfo_warning {
             eprintln!("{warning}");
         }
-        unsafe {
+        let capacity_publication = unsafe {
             self.allocate_cache_capacity(
                 cores,
                 progress,
@@ -2045,12 +2056,13 @@ impl NativeModel {
                 pages,
                 execution,
                 &limiting,
-            )?;
-        }
+            )?
+        };
         Ok(PlannedHostBudgets {
             offload_host: planned_offload_host,
             max_sequence_pages,
             async_transfer_host_caps,
+            capacity_publication,
         })
     }
 
@@ -2066,7 +2078,7 @@ impl NativeModel {
         pages: u64,
         execution: u64,
         limiting: &str,
-    ) -> Result<()> {
+    ) -> Result<PendingCapacityPublication> {
         let snapshots = rows - execution;
         // Scheduler page ids count the model contract's tokens per page, which
         // exceeds the physical page when pages are sharded across ranks.
@@ -2187,35 +2199,28 @@ impl NativeModel {
                 rank.allocate_shared_cache(core, geometry, layout)?;
             }
         }
-        // Publish capacities only after every rank has mapped and granted its cache.
+        // Record cache geometry and resolve each rank's `memory_capacity` target;
+        // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after
+        // payload readers have joined and relocations have completed.
+        let mut capacity_targets = Vec::with_capacity(self.ranks.len());
         for ((rank, core), geometry) in self.ranks.iter_mut().zip(cores.iter_mut()).zip(geometry) {
-            unsafe {
-                rank.driver.check(
-                    "cuCtxSetCurrent",
-                    (rank.driver.context_set)(rank.context),
-                )?;
-                rank.cache = Some(geometry);
-                let binding = core
-                    .execution
-                    .as_ref()
-                    .unwrap()
-                    .buffers
-                    .iter()
-                    .find(|b| b.name == "memory_capacity")
-                    .filter(|b| b.dtype == "int64" && b.shape == [2] && b.nbytes == 16)
-                    .ok_or_else(|| invalid("model lacks runtime memory capacity binding"))?;
-                let reference = binding
-                    .reference
-                    .as_ref()
-                    .ok_or_else(|| invalid("memory capacity lacks a storage reference"))?;
-                let address = rank.allocations[&reference.allocation].address + reference.offset;
-                let values = [rows, pages];
-                rank.driver.check(
-                    "cuMemcpyHtoD_v2",
-                    (rank.driver.upload)(address, values.as_ptr().cast(), 16),
-                )?;
-                rank.execution = core.execution.clone();
-            }
+            rank.cache = Some(geometry);
+            let binding = core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .find(|b| b.name == "memory_capacity")
+                .filter(|b| b.dtype == "int64" && b.shape == [2] && b.nbytes == 16)
+                .ok_or_else(|| invalid("model lacks runtime memory capacity binding"))?;
+            let reference = binding
+                .reference
+                .as_ref()
+                .ok_or_else(|| invalid("memory capacity lacks a storage reference"))?;
+            let address = rank.allocations[&reference.allocation].address + reference.offset;
+            capacity_targets.push(address);
+            rank.execution = core.execution.clone();
         }
         for core in cores {
             for allocation in &mut core.allocations {
@@ -2230,6 +2235,30 @@ impl NativeModel {
             gpu_bytes as f64 / (1u64 << 30) as f64,
             pages * logical_page_tokens,
         ));
+        Ok(PendingCapacityPublication {
+            targets: capacity_targets,
+            values: [rows, pages],
+        })
+    }
+
+    /// Publish negotiated `[rows, pages]` capacities into every rank's `memory_capacity`
+    /// binding after all payload readers have joined and payload relocations have completed.
+    pub(super) unsafe fn publish_cache_capacities(
+        &self,
+        publication: &PendingCapacityPublication,
+    ) -> Result<()> {
+        for (rank, &address) in self.ranks.iter().zip(&publication.targets) {
+            unsafe {
+                rank.driver.check(
+                    "cuCtxSetCurrent",
+                    (rank.driver.context_set)(rank.context),
+                )?;
+                rank.driver.check(
+                    "cuMemcpyHtoD_v2",
+                    (rank.driver.upload)(address, publication.values.as_ptr().cast(), 16),
+                )?;
+            }
+        }
         Ok(())
     }
 }

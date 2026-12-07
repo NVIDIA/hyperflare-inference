@@ -1042,10 +1042,10 @@ impl NativeModel {
                     Ok(())
                 })?;
             }
-            let mut prepare_runtime = |model: &mut Self,
-                                       cores: &mut [Core],
-                                       stage_progress: &StartupProgress|
-             -> Result<Vec<u64>> {
+            let mut prepare_execution = |model: &mut Self,
+                                         cores: &mut [Core],
+                                         stage_progress: &StartupProgress|
+             -> Result<()> {
                 let kernels = cores
                     .iter()
                     .map(|p| p.functions.len() as u64)
@@ -1180,6 +1180,12 @@ impl NativeModel {
                         )
                     });
                 }
+                Ok(())
+            };
+            let mut prepare_caches = |model: &mut Self,
+                                      cores: &mut [Core],
+                                      stage_progress: &StartupProgress|
+             -> Result<PreparedRuntime> {
                 Files::release_page_cache(&files);
                 let planned = model.allocate_caches(
                     cores,
@@ -1197,14 +1203,21 @@ impl NativeModel {
                     planned.offload_host,
                     planned.max_sequence_pages,
                 )?;
-                Ok(planned.async_transfer_host_caps)
+                Ok(PreparedRuntime {
+                    async_transfer_host_caps: planned.async_transfer_host_caps,
+                    capacity_publication: planned.capacity_publication,
+                })
             };
-            let async_transfer_host_caps = if host_payload_bytes > 0 {
+            let prepared = if host_payload_bytes > 0 {
                 // MappedHost weight loading makes zero CUDA calls and writes only into
                 // registered 512 MiB windows as `cuMemHostRegister_v2` races ahead of
-                // NVMe O_DIRECT. Once registration completes, kernel, graph, cache, and
-                // host prefix cache setup finishes before NVMe I/O ends (unless `Memory::Peer`
-                // allocations require host-payload peer-table scanning before graph preparation).
+                // NVMe O_DIRECT. Once registration completes, kernel, graph, and embedding
+                // setup finishes before NVMe I/O ends (unless `Memory::Peer` allocations
+                // require host-payload peer-table scanning before graph preparation). Cache
+                // sizing and host prefix-cache setup also overlap unless an integrated GPU
+                // requires host bounce scratch that would shrink sampled `/proc/meminfo` RAM.
+                // Negotiated `memory_capacity` counts publish only after host readers join
+                // and relocations complete so late host writes cannot overwrite them.
                 let gates: Vec<Option<super::payload::RegistrationGate>> = pending_registrations
                     .iter()
                     .map(|pending| {
@@ -1234,6 +1247,9 @@ impl NativeModel {
                 actual_payload_bytes = device_planned_bytes.saturating_add(host_planned_bytes);
                 load_phase.set_total(Some(actual_payload_bytes));
                 load_phase.advance_bytes(0);
+                let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+                let overlap_cache_sizing =
+                    can_overlap_cache_sizing(any_integrated, &rank_host_plans);
                 let rank_peer_intervals: Vec<Vec<(u64, u64)>> = model
                     .ranks
                     .iter()
@@ -1241,90 +1257,95 @@ impl NativeModel {
                     .collect();
                 let rank_alloc_counts: Vec<usize> =
                     cores.iter().map(|core| core.allocations.len()).collect();
-                let (bg_progress, bg_observation) = StartupProgress::observed();
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let payload_path = files.path().to_path_buf();
-                let (host_load_result, runtime_result) = thread::scope(|scope| {
-                    let load_phase_ref = &load_phase;
-                    let cancel_ref = &cancel;
-                    let gates_ref = &gates;
-                    let peer_intervals_ref = &rank_peer_intervals;
-                    let alloc_counts_ref = &rank_alloc_counts;
-                    let host_loader = thread::Builder::new()
-                        .name("flare-host-payload".into())
-                        .spawn_scoped(scope, move || {
-                            thread::scope(|inner| -> Result<Vec<Vec<usize>>> {
-                                let mut workers = Vec::with_capacity(rank_host_plans.len());
-                                for (rank_idx, plan) in rank_host_plans.iter().enumerate() {
-                                    let path = payload_path.as_path();
-                                    let gate = gates_ref[rank_idx].as_ref();
-                                    let peer_intervals = peer_intervals_ref[rank_idx].as_slice();
-                                    let alloc_count = alloc_counts_ref[rank_idx];
-                                    workers.push(
-                                        thread::Builder::new()
-                                            .name(format!("flare-host-rank-{rank_idx}"))
-                                            .spawn_scoped(inner, move || {
-                                                super::payload::load_mapped_host_chunks(
-                                                    &plan.chunks,
-                                                    path,
-                                                    load_phase_ref,
-                                                    plan.readers,
-                                                    plan.scratch_slots,
-                                                    cancel_ref,
-                                                    gate,
-                                                    peer_intervals,
-                                                    alloc_count,
-                                                )
-                                            })
-                                            .map_err(|e| e.to_string())?,
-                                    );
-                                }
-                                let mut first_err = None;
-                                let mut flagged_per_rank = Vec::with_capacity(workers.len());
-                                for worker in workers {
-                                    match worker.join() {
-                                        Ok(Ok(flagged)) => flagged_per_rank.push(flagged),
-                                        Ok(Err(error)) => {
-                                            cancel_ref.store(
-                                                true,
-                                                std::sync::atomic::Ordering::Release,
-                                            );
-                                            for gate in gates_ref.iter().flatten() {
-                                                gate.close();
-                                            }
-                                            if first_err.is_none() {
-                                                first_err = Some(error);
-                                            }
+                let pending_slots = std::sync::Mutex::new(
+                    pending_registrations
+                        .into_iter()
+                        .map(Some)
+                        .collect::<Vec<_>>(),
+                );
+                let cancel_ref = &cancel;
+                let gates_ref = &gates;
+                let peer_intervals_ref = &rank_peer_intervals;
+                let alloc_counts_ref = &rank_alloc_counts;
+                let mut runtime_state = (&mut model, &mut cores);
+                run_overlapped_host_startup(
+                    &mut runtime_state,
+                    has_peer_allocations,
+                    overlap_cache_sizing,
+                    cancel_ref,
+                    || {
+                        for gate in gates_ref.iter().flatten() {
+                            gate.close();
+                        }
+                    },
+                    load_phase,
+                    actual_payload_bytes,
+                    progress,
+                    move |load_phase_ref| {
+                        thread::scope(|inner| -> Result<Vec<Vec<usize>>> {
+                            let mut workers = Vec::with_capacity(rank_host_plans.len());
+                            for (rank_idx, plan) in rank_host_plans.iter().enumerate() {
+                                let path = payload_path.as_path();
+                                let gate = gates_ref[rank_idx].as_ref();
+                                let peer_intervals = peer_intervals_ref[rank_idx].as_slice();
+                                let alloc_count = alloc_counts_ref[rank_idx];
+                                workers.push(
+                                    thread::Builder::new()
+                                        .name(format!("flare-host-rank-{rank_idx}"))
+                                        .spawn_scoped(inner, move || {
+                                            super::payload::load_mapped_host_chunks(
+                                                &plan.chunks,
+                                                path,
+                                                load_phase_ref,
+                                                plan.readers,
+                                                plan.scratch_slots,
+                                                cancel_ref,
+                                                gate,
+                                                peer_intervals,
+                                                alloc_count,
+                                            )
+                                        })
+                                        .map_err(|e| e.to_string())?,
+                                );
+                            }
+                            let mut first_err = None;
+                            let mut flagged_per_rank = Vec::with_capacity(workers.len());
+                            for worker in workers {
+                                match worker.join() {
+                                    Ok(Ok(flagged)) => flagged_per_rank.push(flagged),
+                                    Ok(Err(error)) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        for gate in gates_ref.iter().flatten() {
+                                            gate.close();
                                         }
-                                        Err(_) => {
-                                            cancel_ref.store(
-                                                true,
-                                                std::sync::atomic::Ordering::Release,
-                                            );
-                                            for gate in gates_ref.iter().flatten() {
-                                                gate.close();
-                                            }
-                                            if first_err.is_none() {
-                                                first_err =
-                                                    Some(invalid("host payload loader panicked"));
-                                            }
+                                        if first_err.is_none() {
+                                            first_err = Some(error);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        for gate in gates_ref.iter().flatten() {
+                                            gate.close();
+                                        }
+                                        if first_err.is_none() {
+                                            first_err =
+                                                Some(invalid("host payload loader panicked"));
                                         }
                                     }
                                 }
-                                if let Some(error) = first_err {
-                                    return Err(error);
-                                }
-                                Ok(flagged_per_rank)
-                            })
-                        });
-                    let runtime_result = (|| -> Result<Option<Vec<u64>>> {
-                        let pending_slots = std::sync::Mutex::new(
-                            pending_registrations
-                                .into_iter()
-                                .map(Some)
-                                .collect::<Vec<_>>(),
-                        );
-                        model.parallel(&cores, &files, |rank, core, _| {
+                            }
+                            if let Some(error) = first_err {
+                                return Err(error);
+                            }
+                            Ok(flagged_per_rank)
+                        })
+                    },
+                    |(model, cores)| {
+                        model.parallel(cores, &files, |rank, core, _| {
                             let pending = pending_slots.lock().unwrap()[rank.rank]
                                 .take()
                                 .unwrap_or_default();
@@ -1334,64 +1355,35 @@ impl NativeModel {
                                 gates_ref[rank.rank].as_ref(),
                                 cancel_ref,
                             )
-                        })?;
-                        if has_peer_allocations
-                            || cancel_ref.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                    },
+                    |(model, cores), stage_progress| {
+                        prepare_execution(model, cores, stage_progress)
+                    },
+                    |(model, cores), stage_progress| prepare_caches(model, cores, stage_progress),
+                    |(model, cores), host_flagged| {
+                        for ((rank, core), flagged) in model
+                            .ranks
+                            .iter_mut()
+                            .zip(cores.iter())
+                            .zip(host_flagged)
                         {
-                            Ok(None)
-                        } else {
-                            prepare_runtime(&mut model, &mut cores, &bg_progress).map(Some)
+                            rank.record_peer_tables(
+                                flagged
+                                    .into_iter()
+                                    .map(|idx| core.allocations[idx].name.clone()),
+                            );
                         }
-                    })();
-                    if runtime_result.is_err() {
-                        cancel.store(true, std::sync::atomic::Ordering::Release);
-                        for gate in gates_ref.iter().flatten() {
-                            gate.close();
-                        }
-                    }
-                    let host_load_result = match host_loader {
-                        Ok(handle) => match handle.join() {
-                            Ok(result) => result,
-                            Err(_) => Err(invalid("host payload coordinator panicked")),
-                        },
-                        Err(error) => Err(error.to_string().into()),
-                    };
-                    (host_load_result, runtime_result)
-                });
-                let (host_flagged, maybe_caps, load_phase) = settle_overlap_results(
-                    host_load_result,
-                    runtime_result,
-                    load_phase,
-                    actual_payload_bytes,
-                    progress,
-                    &bg_observation,
-                )?;
-                for ((rank, core), flagged) in model
-                    .ranks
-                    .iter_mut()
-                    .zip(&cores)
-                    .zip(host_flagged)
-                {
-                    rank.record_peer_tables(
-                        flagged
-                            .into_iter()
-                            .map(|idx| core.allocations[idx].name.clone()),
-                    );
-                }
-                model.parallel(&cores, &files, |rank, core, _| {
-                    rank.apply_payload_relocations(core)
-                })?;
-                Files::release_page_cache(&files);
-                load_phase.finish(format!(
-                    "{:.1} GiB",
-                    actual_payload_bytes as f64 / (1u64 << 30) as f64
-                ));
-                if let Some(caps) = maybe_caps {
-                    progress.replay_completed(&bg_observation.completed_phases());
-                    caps
-                } else {
-                    prepare_runtime(&mut model, &mut cores, progress)?
-                }
+                        model.parallel(cores, &files, |rank, core, _| {
+                            rank.apply_payload_relocations(core)
+                        })?;
+                        Files::release_page_cache(&files);
+                        Ok(())
+                    },
+                    |(model, _), prepared| {
+                        model.publish_cache_capacities(&prepared.capacity_publication)
+                    },
+                )?
             } else {
                 let cancel = std::sync::atomic::AtomicBool::new(false);
                 let pending_slots = std::sync::Mutex::new(
@@ -1414,12 +1406,15 @@ impl NativeModel {
                     "{:.1} GiB",
                     actual_payload_bytes as f64 / (1u64 << 30) as f64
                 ));
-                prepare_runtime(&mut model, &mut cores, progress)?
+                prepare_execution(&mut model, &mut cores, progress)?;
+                let prepared = prepare_caches(&mut model, &mut cores, progress)?;
+                model.publish_cache_capacities(&prepared.capacity_publication)?;
+                prepared
             };
             model.prepare_async_transfers(
                 &files,
                 &cores,
-                &async_transfer_host_caps,
+                &prepared.async_transfer_host_caps,
                 options.pool_ram_limit.is_none(),
                 progress,
             )?;
@@ -1460,6 +1455,113 @@ impl<T> Drop for FrontendPreloadGuard<T> {
             let _ = handle.join();
         }
     }
+}
+
+struct PreparedRuntime {
+    async_transfer_host_caps: Vec<u64>,
+    capacity_publication: super::memory::PendingCapacityPublication,
+}
+
+enum OverlapPrepared<C> {
+    Deferred,
+    ExecutionOnly,
+    Complete(C),
+}
+
+/// On integrated GPUs, Linux cache sizing samples `/proc/meminfo` and charges
+/// any drop against the KV cache budget. Defer cache sizing until host readers
+/// join and release their bounce mappings whenever any rank requires scratch.
+fn can_overlap_cache_sizing(
+    any_integrated: bool,
+    host_plans: &[super::payload::HostLoadPlan],
+) -> bool {
+    !(any_integrated && host_plans.iter().any(|plan| plan.scratch_slots > 0))
+}
+
+/// Overlap host-weight loading with registration and eligible runtime setup,
+/// then join host readers and run post-load finalization (peer table recording,
+/// relocations, page-cache release, and any deferred execution or cache stages)
+/// before publishing negotiated cache capacities into `memory_capacity`.
+#[allow(clippy::too_many_arguments)]
+fn run_overlapped_host_startup<S, H, C>(
+    state: &mut S,
+    has_peer_allocations: bool,
+    overlap_cache_sizing: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_cancel: impl Fn(),
+    load_phase: crate::startup::Phase,
+    actual_payload_bytes: u64,
+    progress: &StartupProgress,
+    run_host_loader: impl FnOnce(&crate::startup::Phase) -> Result<H> + Send,
+    register_host: impl FnOnce(&mut S) -> Result<()>,
+    mut prepare_execution: impl FnMut(&mut S, &StartupProgress) -> Result<()>,
+    mut prepare_caches: impl FnMut(&mut S, &StartupProgress) -> Result<C>,
+    on_host_loaded: impl FnOnce(&mut S, H) -> Result<()>,
+    publish_capacities: impl FnOnce(&S, &C) -> Result<()>,
+) -> Result<C>
+where
+    H: Send,
+{
+    let (bg_progress, bg_observation) = StartupProgress::observed();
+    let (host_load_result, runtime_result) = thread::scope(|scope| {
+        let load_phase_ref = &load_phase;
+        let host_loader = thread::Builder::new()
+            .name("flare-host-payload".into())
+            .spawn_scoped(scope, move || run_host_loader(load_phase_ref));
+        let runtime_result = (|| -> Result<OverlapPrepared<C>> {
+            register_host(state)?;
+            if has_peer_allocations || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(OverlapPrepared::Deferred);
+            }
+            prepare_execution(state, &bg_progress)?;
+            if overlap_cache_sizing && !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                prepare_caches(state, &bg_progress).map(OverlapPrepared::Complete)
+            } else {
+                Ok(OverlapPrepared::ExecutionOnly)
+            }
+        })();
+        if runtime_result.is_err() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            on_cancel();
+        }
+        let host_load_result = match host_loader {
+            Ok(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(invalid("host payload coordinator panicked")),
+            },
+            Err(error) => Err(error.to_string().into()),
+        };
+        (host_load_result, runtime_result)
+    });
+    let (host_output, overlap_state, load_phase) = settle_overlap_results(
+        host_load_result,
+        runtime_result,
+        load_phase,
+        actual_payload_bytes,
+        progress,
+        &bg_observation,
+    )?;
+    on_host_loaded(state, host_output)?;
+    load_phase.finish(format!(
+        "{:.1} GiB",
+        actual_payload_bytes as f64 / (1u64 << 30) as f64
+    ));
+    let prepared = match overlap_state {
+        OverlapPrepared::Complete(prepared) => {
+            progress.replay_completed(&bg_observation.completed_phases());
+            prepared
+        }
+        OverlapPrepared::ExecutionOnly => {
+            progress.replay_completed(&bg_observation.completed_phases());
+            prepare_caches(state, progress)?
+        }
+        OverlapPrepared::Deferred => {
+            prepare_execution(state, progress)?;
+            prepare_caches(state, progress)?
+        }
+    };
+    publish_capacities(state, &prepared)?;
+    Ok(prepared)
 }
 
 /// Reconcile overlapped host-weight loading and background runtime preparation so a preparation
@@ -2862,5 +2964,310 @@ mod identity_tests {
         let final_snap = observation.snapshot().unwrap();
         assert_eq!(final_snap.stage, StartupStage::PrepareExecution);
         assert_eq!(final_snap.status, StartupStatus::Failed);
+    }
+
+    #[test]
+    fn overlapped_startup_publishes_cache_capacities_after_late_host_payload_read() {
+        use std::io::Write as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        const BLOCK: usize = 4096;
+        let captured_counts: [u64; 2] = [17, 29];
+        let negotiated_counts: [u64; 2] = [128, 4096];
+        let binding_offset = 64usize;
+
+        let mut page = vec![0xA5u8; BLOCK];
+        page[binding_offset..binding_offset + 8]
+            .copy_from_slice(&captured_counts[0].to_le_bytes());
+        page[binding_offset + 8..binding_offset + 16]
+            .copy_from_slice(&captured_counts[1].to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!(
+            "helios-capacity-publish-order-{}.bin",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&page).unwrap();
+            f.sync_all().unwrap();
+        }
+        let pinned = Arc::new(std::fs::File::open(&path).unwrap());
+
+        let dst = crate::os::allocate_aligned(BLOCK).unwrap();
+        unsafe { std::ptr::write_bytes(dst as *mut u8, 0, BLOCK) };
+        let binding_addr = dst as u64 + binding_offset as u64;
+
+        let chunks = vec![super::super::payload::test_mapped_host_chunk(
+            pinned,
+            0,
+            dst as u64,
+            BLOCK,
+        )];
+        let gate = super::super::payload::RegistrationGate::new(vec![dst as u64 + BLOCK as u64]);
+        let cancel = AtomicBool::new(false);
+        let read_saw_captured_after_join = AtomicBool::new(false);
+
+        let (progress, _) = StartupProgress::observed();
+        let load_phase = progress.phase("Load weights", Some(BLOCK as u64));
+        let mut state = ();
+
+        let publication = run_overlapped_host_startup(
+            &mut state,
+            false,
+            true,
+            &cancel,
+            || gate.close(),
+            load_phase,
+            BLOCK as u64,
+            &progress,
+            |phase| unsafe {
+                super::super::payload::load_mapped_host_chunks(
+                    &chunks,
+                    &path,
+                    phase,
+                    1,
+                    0,
+                    &cancel,
+                    Some(&gate),
+                    &[],
+                    1,
+                )
+            },
+            |_| Ok(()),
+            |_, _| Ok(()),
+            |_, _| {
+                // Release the host reader only after cache setup produces the pending
+                // publication, forcing the payload-backed binding page read to finish last.
+                let pending = super::super::memory::PendingCapacityPublication {
+                    targets: vec![binding_addr],
+                    values: negotiated_counts,
+                };
+                gate.advance();
+                Ok(pending)
+            },
+            |_, _| {
+                let mut observed = [0u64; 2];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        binding_addr as *const u8,
+                        observed.as_mut_ptr().cast::<u8>(),
+                        16,
+                    );
+                }
+                assert_eq!(
+                    observed, captured_counts,
+                    "host payload read should have written captured counts before publication"
+                );
+                read_saw_captured_after_join.store(true, Ordering::Release);
+                Ok(())
+            },
+            |_, pending| {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pending.values.as_ptr().cast::<u8>(),
+                        pending.targets[0] as *mut u8,
+                        16,
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(publication.values, negotiated_counts);
+        assert!(read_saw_captured_after_join.load(Ordering::Acquire));
+
+        let mut final_counts = [0u64; 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                binding_addr as *const u8,
+                final_counts.as_mut_ptr().cast::<u8>(),
+                16,
+            );
+            crate::os::free_aligned(dst, BLOCK);
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            final_counts, negotiated_counts,
+            "negotiated counts must survive a payload-backed binding whose host read finishes last"
+        );
+    }
+
+    #[test]
+    fn integrated_scratch_host_load_matches_drained_cache_page_count() {
+        use std::io::Write as _;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use crate::startup::StartupStage;
+
+        const BLOCK: usize = 4096;
+        let scratch_footprint = 64u64 << 20;
+        let page_bytes = 2u64 << 20;
+        let total_ram = 1024u64 << 20;
+        let base_free = 512u64 << 20;
+        let fixed_model = 256u64 << 20;
+        let initial_free = base_free + fixed_model;
+        let limit = Some(crate::runtime_core::MemoryLimit::Bytes(512u64 << 20));
+        let headroom = 64u64 << 20;
+
+        let negotiated_pages = |reader_active: bool| -> u64 {
+            let observed_free = if reader_active {
+                base_free.saturating_sub(scratch_footprint)
+            } else {
+                base_free
+            };
+            let memory = super::super::memory::MemorySnapshot {
+                free: observed_free,
+                total: total_ram,
+            };
+            let loaded = fixed_model.max(initial_free.saturating_sub(memory.free));
+            let budget =
+                super::super::memory::limited_budget(memory, loaded, limit, headroom, true, 0)
+                    .unwrap();
+            budget / page_bytes
+        };
+
+        let drained_pages = negotiated_pages(false);
+        let active_pages = negotiated_pages(true);
+        assert!(
+            active_pages < drained_pages,
+            "active scratch ({active_pages}) must reduce negotiated pages vs drained ({drained_pages})"
+        );
+
+        let direct_only_plan = super::super::payload::HostLoadPlan {
+            chunks: Vec::new(),
+            readers: 4,
+            scratch_slots: 0,
+        };
+        let scratch_plan = super::super::payload::HostLoadPlan {
+            chunks: Vec::new(),
+            readers: 4,
+            scratch_slots: 1,
+        };
+        assert!(can_overlap_cache_sizing(false, std::slice::from_ref(&scratch_plan)));
+        assert!(can_overlap_cache_sizing(true, std::slice::from_ref(&direct_only_plan)));
+        assert!(!can_overlap_cache_sizing(true, std::slice::from_ref(&scratch_plan)));
+
+        let path = std::env::temp_dir().join(format!(
+            "helios-integrated-scratch-sizing-{}.bin",
+            std::process::id()
+        ));
+        let blob: Vec<u8> = (0..2 * BLOCK).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&blob).unwrap();
+            f.sync_all().unwrap();
+        }
+        let pinned = Arc::new(std::fs::File::open(&path).unwrap());
+
+        let dst = crate::os::allocate_aligned(2 * BLOCK).unwrap();
+        unsafe { std::ptr::write_bytes(dst as *mut u8, 0, 2 * BLOCK) };
+        // Non-BLOCK-aligned file/destination pair forces the BouncePool scratch path.
+        let chunks = vec![super::super::payload::test_mapped_host_chunk(
+            pinned,
+            137,
+            dst as u64 + 19,
+            BLOCK + 25,
+        )];
+        let gate = super::super::payload::RegistrationGate::new(vec![dst as u64 + 2 * BLOCK as u64]);
+        let cancel = AtomicBool::new(false);
+        let reader_active = AtomicBool::new(false);
+        let exec_saw_reader_active = AtomicBool::new(false);
+        let cache_saw_reader_active = AtomicBool::new(true);
+
+        let (progress, observation) = StartupProgress::observed();
+        let load_phase = progress.phase("Load weights", Some((BLOCK + 25) as u64));
+        let mut state = ();
+
+        let overlap_cache_sizing =
+            can_overlap_cache_sizing(true, std::slice::from_ref(&scratch_plan));
+        let pages = run_overlapped_host_startup(
+            &mut state,
+            false,
+            overlap_cache_sizing,
+            &cancel,
+            || gate.close(),
+            load_phase,
+            (BLOCK + 25) as u64,
+            &progress,
+            |phase| {
+                reader_active.store(true, Ordering::Release);
+                let result = unsafe {
+                    super::super::payload::load_mapped_host_chunks(
+                        &chunks,
+                        &path,
+                        phase,
+                        1,
+                        1,
+                        &cancel,
+                        Some(&gate),
+                        &[],
+                        1,
+                    )
+                };
+                // BouncePool has now dropped and released its scratch mapping.
+                reader_active.store(false, Ordering::Release);
+                result
+            },
+            |_| Ok(()),
+            |_, stage_progress| {
+                while !reader_active.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                exec_saw_reader_active.store(true, Ordering::Release);
+                stage_progress.phase("Prepare kernels", None).finish("1 kernel");
+                stage_progress
+                    .phase("Prepare execution", None)
+                    .finish("concurrency 1");
+                // Unblock the host reader after execution prep so it drains before cache sizing.
+                gate.advance();
+                Ok(())
+            },
+            |_, stage_progress| {
+                let active = reader_active.load(Ordering::Acquire);
+                cache_saw_reader_active.store(active, Ordering::Release);
+                stage_progress.phase("Plan cache", None).finish("planned");
+                Ok(negotiated_pages(active))
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+        unsafe { crate::os::free_aligned(dst, 2 * BLOCK) };
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            exec_saw_reader_active.load(Ordering::Acquire),
+            "execution setup should still overlap with active host reader"
+        );
+        assert!(
+            !cache_saw_reader_active.load(Ordering::Acquire),
+            "integrated cache sizing must wait until scratch-using host reader has drained"
+        );
+        assert_eq!(
+            pages, drained_pages,
+            "integrated startup with scratch host reader must negotiate the same page count as drained"
+        );
+
+        let stages: Vec<StartupStage> = observation
+            .completed_phases()
+            .into_iter()
+            .map(|snap| snap.stage)
+            .collect();
+        assert_eq!(
+            stages,
+            vec![
+                StartupStage::LoadWeights,
+                StartupStage::PrepareKernels,
+                StartupStage::PrepareExecution,
+                StartupStage::PlanCache,
+            ]
+        );
     }
 }

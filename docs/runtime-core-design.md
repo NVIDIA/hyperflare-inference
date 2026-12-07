@@ -531,11 +531,14 @@ pre-faulting run only when Linux transparent huge page policy is non-blocking
 (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
 coordinated through `RegistrationGate` so `MappedHost` readers stream into each
 chunk as soon as it is registered. Once registration completes, kernel loading,
-graph preparation, embedding-table setup, cache allocation, and host
-prefix-cache setup overlap with remaining `MappedHost` reads (except when
-`Memory::Peer` allocations require host-payload peer-table scanning before
-graph preparation). Readers join and uploads drain before relocations,
-async-transfer setup, or graph execution. On single-process non-clustered
+graph preparation, and embedding-table setup overlap with remaining
+`MappedHost` reads (except when `Memory::Peer` allocations require host-payload
+peer-table scanning before graph preparation). Cache allocation and host
+prefix-cache setup also overlap unless an integrated GPU requires host bounce
+scratch, in which case cache sizing waits for host readers to join and release
+bounce mappings before sampling system RAM. Readers join and uploads drain
+before relocations, negotiated `memory_capacity` publication, async-transfer
+setup, or graph execution. On single-process non-clustered
 loads, frontend tokenizer and chat-template loading also runs on a background
 CPU thread and is reused at session start. Loader tests verify via
 `/proc/self/maps` that the serving process embeds no Python runtime.
