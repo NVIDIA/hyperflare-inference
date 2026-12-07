@@ -23,6 +23,7 @@
 # Example (rank 1 forwarding 0 <-> 2 on Rail 0, and sending to rank 3):
 #   ./scripts/setup_cx7_hairpin_ring.sh \
 #     --config /path/to/ring4.env --rank 1 [--transit-ethertype 0x88b5] \
+#     [--state-file /run/flare-cx7-hairpin-rank1.state] \
 #     [--apply|--verify|--teardown]
 #
 # Config file format (sourced shell variables for ranks 0..3, rails 0..1):
@@ -56,11 +57,13 @@
 #     tagger, pass `--transit-ethertype 0x88b5` (or `0x88b8`) so this script
 #     matches the tagged Ethertype on transit ingress and restores `0x0800`
 #     before `mirred egress redirect`.
-#   - `--apply` checks ownership of `pref $PRIO_BASE` handle 1 before modifying
-#     host state, deletes only its own `flower` handle 1 (`protocol` + `pref` +
-#     `handle 1`) so `mlx5e_hairpin_entry` `refcnt` drops to 0 and allocates a
-#     fresh RQ->SQ pair cleanly after link or port bounces, and preserves any
-#     other handles at the same priority. Conflicting occupants are rejected.
+#   - `--apply` checks ownership of chain 0 `pref $PRIO_BASE` handle 1 plus the
+#     opposite-rank host routes and permanent neighbors before modifying host
+#     state, deletes only its own chain 0 `flower` handle 1 (`chain 0` +
+#     `protocol` + `pref` + `handle 1`) so `mlx5e_hairpin_entry` `refcnt` drops
+#     to 0 and allocates a fresh RQ->SQ pair cleanly after link or port bounces,
+#     and preserves any other handles, chains, or pre-existing routes/neighbors.
+#     Conflicting occupants are rejected before any host mutation.
 #   - No PFC or DSCP QoS changes are required: Flare's native RoCE proxy paces
 #     multi-hop pipelined/varlen writes to 128 KiB in-flight per (HCA, peer),
 #     keeping intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
@@ -72,6 +75,7 @@ CONFIG=""
 RANK=""
 PRIO_BASE=""
 TRANSIT_ETHERTYPE_CLI=""
+STATE_FILE_CLI=""
 
 usage() {
     awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { sub(/^# ?/, ""); print }' "$0"
@@ -90,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --config)            CONFIG="${2:?missing path}"; shift 2 ;;
         --rank)              RANK="${2:?missing rank}"; shift 2 ;;
         --transit-ethertype) TRANSIT_ETHERTYPE_CLI="${2:?missing hex ethertype}"; shift 2 ;;
+        --state-file)        STATE_FILE_CLI="${2:?missing state file path}"; shift 2 ;;
         --apply)             set_mode "apply"; shift ;;
         --verify)            set_mode "verify"; shift ;;
         --teardown)          set_mode "teardown"; shift ;;
@@ -120,6 +125,7 @@ GID_INDEX="${GID_INDEX:-3}"
 ROCE_UDP_PORT="${ROCE_UDP_PORT:-4791}"
 PRIO_BASE="${PRIO_BASE:-100}"
 TRANSIT_ETHERTYPE="${TRANSIT_ETHERTYPE_CLI:-${TRANSIT_ETHERTYPE:-}}"
+STATE_FILE="${STATE_FILE_CLI:-${STATE_FILE:-/run/flare-cx7-hairpin-rank${RANK}.state}}"
 
 if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
     if ! [[ "$TRANSIT_ETHERTYPE" =~ ^0x[0-9a-fA-F]{4}$ ]] || [[ "${TRANSIT_ETHERTYPE,,}" == "0x0800" ]]; then
@@ -241,7 +247,7 @@ install_hairpin_rule() {
     local nh_mac="$5"
     local out_mac="$6"
     if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
-        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
+        run_cmd tc filter replace dev "$in_dev" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
             flower skip_sw dst_mac "$in_mac" \
             action pedit ex \
                 munge eth type set 0x0800 \
@@ -249,7 +255,7 @@ install_hairpin_rule() {
                 munge eth src set "$out_mac" \
             pipe action mirred egress redirect dev "$out_dev"
     else
-        run_cmd tc filter replace dev "$in_dev" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
+        run_cmd tc filter replace dev "$in_dev" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 \
             flower skip_sw ip_proto udp dst_port "$ROCE_UDP_PORT" dst_ip "${dst_ip}/32" \
             action pedit ex \
                 munge eth dst set "$nh_mac" \
@@ -264,6 +270,9 @@ escape_ere() {
 
 tc_header_matches_classifier() {
     local header="$1"
+    if ! grep -qiE '[[:space:]]chain[[:space:]]+0([[:space:]]|$)' <<<"$header"; then
+        return 1
+    fi
     if ! grep -qiE '[[:space:]]flower([[:space:]]|$)' <<<"$header"; then
         return 1
     fi
@@ -274,13 +283,24 @@ tc_header_matches_classifier() {
     fi
 }
 
-# Extract only the single filter stanza for handle 0x1 from `tc filter show` output.
+# Extract the unique chain 0 handle 0x1 filter stanza from `tc filter show` output.
+# Exits non-zero if more than one matching stanza appears.
 extract_handle1_stanza() {
     awk '
         /^filter[[:space:]]/ {
-            in_target = ($0 ~ /[[:space:]]handle[[:space:]]+(0[xX]0*1|1)([[:space:]]|$)/)
+            is_match = ($0 ~ /[[:space:]]chain[[:space:]]+0([[:space:]]|$)/ \
+                        && $0 ~ /[[:space:]]handle[[:space:]]+(0[xX]0*1|1)([[:space:]]|$)/)
+            if (is_match) {
+                matches++
+            }
+            in_target = is_match
         }
         in_target { print }
+        END {
+            if (matches > 1) {
+                exit 3
+            }
+        }
     '
 }
 
@@ -362,10 +382,10 @@ check_tc_rule_stanza() {
 }
 
 # Preflight ownership check before mutating host state on --apply or --teardown.
-# Prints "absent" when handle 0x1 is free (preserving any other flower handles
-# at pref $PRIO_BASE), prints "owned" when handle 0x1 is this helper's rule,
-# and fails non-zero when a foreign classifier or conflicting handle 0x1 occupies
-# pref $PRIO_BASE.
+# Prints "absent" when chain 0 handle 0x1 is free (preserving any other flower
+# handles at pref $PRIO_BASE and any other chains), prints "owned" when chain 0
+# handle 0x1 is this helper's rule, and fails non-zero when a foreign classifier
+# or conflicting chain 0 handle 0x1 occupies pref $PRIO_BASE.
 inspect_hairpin_slot() {
     local dev="$1"
     local expected_in_mac="$2"
@@ -375,8 +395,8 @@ inspect_hairpin_slot() {
     local expected_src_mac="$6"
     local out header stanza
 
-    out=$(tc filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
-        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+    out=$(tc filter show dev "$dev" ingress chain 0 pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} chain 0 pref ${PRIO_BASE}: ${out}" >&2
         return 1
     }
     if [[ -z "$out" ]]; then
@@ -386,12 +406,15 @@ inspect_hairpin_slot() {
     while IFS= read -r header; do
         [[ "$header" =~ ^filter[[:space:]] ]] || continue
         if ! tc_header_matches_classifier "$header"; then
-            echo "FAIL: conflicting tc ingress classifier on ${dev} at pref ${PRIO_BASE} (expected protocol ${TC_PROTO} flower): ${header}" >&2
+            echo "FAIL: conflicting tc ingress classifier on ${dev} at chain 0 pref ${PRIO_BASE} (expected protocol ${TC_PROTO} flower chain 0): ${header}" >&2
             return 1
         fi
     done <<<"$out"
 
-    stanza=$(extract_handle1_stanza <<<"$out")
+    if ! stanza=$(extract_handle1_stanza <<<"$out"); then
+        echo "FAIL: multiple tc ingress chain 0 handle 0x1 filters found on ${dev} pref ${PRIO_BASE}; refusing to modify or delete" >&2
+        return 1
+    fi
     if [[ -z "$stanza" ]]; then
         printf 'absent'
         return 0
@@ -400,8 +423,114 @@ inspect_hairpin_slot() {
         printf 'owned'
         return 0
     fi
-    echo "FAIL: conflicting tc ingress filter already occupies ${dev} pref ${PRIO_BASE} handle 0x1; refusing to modify or delete it (choose an unused PRIO_BASE)" >&2
+    echo "FAIL: conflicting tc ingress filter already occupies ${dev} chain 0 pref ${PRIO_BASE} handle 0x1; refusing to modify or delete it (choose an unused PRIO_BASE)" >&2
     return 1
+}
+
+# Preflight route check for one opposite-rank /32 destination.
+# Prints "absent" if no /32 route exists, "matches" if an identical direct
+# device route exists, and fails non-zero if a conflicting route exists.
+inspect_route_slot() {
+    local dst_ip="$1"
+    local loc_dev="$2"
+    local out dst_re dev_re line_count
+
+    out=$(ip route show exact "${dst_ip}/32" 2>&1) || {
+        echo "FAIL: ip route show exact ${dst_ip}/32 failed: ${out}" >&2
+        return 1
+    }
+    if [[ -z "$out" ]]; then
+        printf 'absent'
+        return 0
+    fi
+    line_count=$(awk 'NF { c++ } END { print c + 0 }' <<<"$out")
+    dst_re=$(escape_ere "$dst_ip")
+    dev_re=$(escape_ere "$loc_dev")
+    if (( line_count == 1 )) \
+        && grep -qE "^${dst_re}(/32)?[[:space:]]+dev[[:space:]]+${dev_re}([[:space:]]|$)" <<<"$out" \
+        && ! grep -qw 'via' <<<"$out"; then
+        printf 'matches'
+        return 0
+    fi
+    echo "FAIL: conflicting route already exists for ${dst_ip}/32 (expected direct dev ${loc_dev}): ${out}" >&2
+    return 1
+}
+
+# Preflight neighbor check for one opposite-rank destination on loc_dev.
+# Prints "absent", "dynamic" (non-permanent entry safe to replace), or
+# "matches_permanent" (permanent entry with the expected MAC). Fails non-zero
+# if a pre-existing permanent neighbor has a different MAC or multiple entries exist.
+inspect_neigh_slot() {
+    local dst_ip="$1"
+    local loc_dev="$2"
+    local nh_mac="$3"
+    local out mac_re line_count
+
+    out=$(ip neigh show to "$dst_ip" dev "$loc_dev" 2>&1) || {
+        echo "FAIL: ip neigh show for ${dst_ip} on ${loc_dev} failed: ${out}" >&2
+        return 1
+    }
+    if [[ -z "$out" ]]; then
+        printf 'absent'
+        return 0
+    fi
+    line_count=$(awk 'NF { c++ } END { print c + 0 }' <<<"$out")
+    if (( line_count != 1 )); then
+        echo "FAIL: conflicting neighbor entries already exist for ${dst_ip} on ${loc_dev}: ${out}" >&2
+        return 1
+    fi
+    mac_re=$(escape_ere "$nh_mac")
+    if grep -qw 'PERMANENT' <<<"$out"; then
+        if grep -qiE "(^|[[:space:]])lladdr[[:space:]]+${mac_re}([[:space:]]|$)" <<<"$out"; then
+            printf 'matches_permanent'
+            return 0
+        fi
+        echo "FAIL: conflicting PERMANENT neighbor already exists for ${dst_ip} on ${loc_dev} (expected lladdr ${nh_mac}): ${out}" >&2
+        return 1
+    fi
+    printf 'dynamic'
+    return 0
+}
+
+HAS_OWNERSHIP_STATE=0
+OWNED_R0_ROUTE=0
+OWNED_R0_NEIGH=0
+OWNED_R1_ROUTE=0
+OWNED_R1_NEIGH=0
+
+load_ownership_state() {
+    HAS_OWNERSHIP_STATE=0
+    OWNED_R0_ROUTE=0
+    OWNED_R0_NEIGH=0
+    OWNED_R1_ROUTE=0
+    OWNED_R1_NEIGH=0
+    if [[ ! -f "$STATE_FILE" ]]; then
+        return 0
+    fi
+    HAS_OWNERSHIP_STATE=1
+    local key val
+    while IFS='=' read -r key val; do
+        case "$key" in
+            OWNED_R0_ROUTE) OWNED_R0_ROUTE="${val:-0}" ;;
+            OWNED_R0_NEIGH) OWNED_R0_NEIGH="${val:-0}" ;;
+            OWNED_R1_ROUTE) OWNED_R1_ROUTE="${val:-0}" ;;
+            OWNED_R1_NEIGH) OWNED_R1_NEIGH="${val:-0}" ;;
+        esac
+    done <"$STATE_FILE"
+}
+
+save_ownership_state() {
+    local state_dir tmp_file
+    state_dir=$(dirname "$STATE_FILE")
+    mkdir -p "$state_dir"
+    tmp_file="${STATE_FILE}.tmp.$$"
+    cat >"$tmp_file" <<EOF
+OWNED_R0_ROUTE=${OWNED_R0_ROUTE}
+OWNED_R0_NEIGH=${OWNED_R0_NEIGH}
+OWNED_R1_ROUTE=${OWNED_R1_ROUTE}
+OWNED_R1_NEIGH=${OWNED_R1_NEIGH}
+EOF
+    mv -f "$tmp_file" "$STATE_FILE"
 }
 
 verify_tc_rule() {
@@ -412,13 +541,16 @@ verify_tc_rule() {
     local expected_dst_mac="$5"
     local expected_src_mac="$6"
     local out stanza
-    out=$(tc -s filter show dev "$dev" ingress pref "$PRIO_BASE" 2>&1) || {
-        echo "FAIL: tc filter show failed on ${dev} pref ${PRIO_BASE}: ${out}" >&2
+    out=$(tc -s filter show dev "$dev" ingress chain 0 pref "$PRIO_BASE" 2>&1) || {
+        echo "FAIL: tc filter show failed on ${dev} chain 0 pref ${PRIO_BASE}: ${out}" >&2
         return 1
     }
-    stanza=$(extract_handle1_stanza <<<"$out")
+    if ! stanza=$(extract_handle1_stanza <<<"$out"); then
+        echo "FAIL: multiple tc ingress chain 0 handle 0x1 filters on ${dev} at pref ${PRIO_BASE}" >&2
+        return 1
+    fi
     if [[ -z "$stanza" ]]; then
-        echo "FAIL: no tc ingress filter on ${dev} at pref ${PRIO_BASE} handle 0x1" >&2
+        echo "FAIL: no tc ingress filter on ${dev} at chain 0 pref ${PRIO_BASE} handle 0x1" >&2
         return 1
     fi
     echo "$stanza"
@@ -481,45 +613,105 @@ case "$MODE" in
         echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
         ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
         cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
+        load_ownership_state
+        r0_route="untracked"
+        r0_neigh="untracked"
+        r1_route="untracked"
+        r1_neigh="untracked"
+        if (( OWNED_R0_ROUTE )); then
+            r0_route=$(inspect_route_slot "$R0_DST_IP" "$R0_LOC_DEV")
+        fi
+        if (( OWNED_R0_NEIGH )); then
+            r0_neigh=$(inspect_neigh_slot "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC")
+        fi
+        if (( OWNED_R1_ROUTE )); then
+            r1_route=$(inspect_route_slot "$R1_DST_IP" "$R1_LOC_DEV")
+        fi
+        if (( OWNED_R1_NEIGH )); then
+            r1_neigh=$(inspect_neigh_slot "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC")
+        fi
         if [[ "$ccw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CCW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            run_cmd tc filter del dev "$TR_CCW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
         fi
         if [[ "$cw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            run_cmd tc filter del dev "$TR_CW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
         fi
-        run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
-        run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
-        run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
-        run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
+        if [[ "$r0_route" == "matches" ]]; then
+            run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
+        fi
+        if [[ "$r0_neigh" == "matches_permanent" ]]; then
+            run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
+        fi
+        if [[ "$r1_route" == "matches" ]]; then
+            run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
+        fi
+        if [[ "$r1_neigh" == "matches_permanent" ]]; then
+            run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
+        fi
+        if (( HAS_OWNERSHIP_STATE )); then
+            rm -f "$STATE_FILE"
+        fi
         ;;
     dry-run|apply)
         echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
         ccw_slot="owned"
         cw_slot="owned"
+        r0_route="absent"
+        r0_neigh="absent"
+        r1_route="absent"
+        r1_neigh="absent"
         if [[ "$MODE" == "apply" ]]; then
             ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
             cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
+            r0_route=$(inspect_route_slot "$R0_DST_IP" "$R0_LOC_DEV")
+            r0_neigh=$(inspect_neigh_slot "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC")
+            r1_route=$(inspect_route_slot "$R1_DST_IP" "$R1_LOC_DEV")
+            r1_neigh=$(inspect_neigh_slot "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC")
+            load_ownership_state
+            if [[ "$r0_route" == "absent" ]]; then
+                OWNED_R0_ROUTE=1
+            fi
+            if [[ "$r0_neigh" == "absent" || "$r0_neigh" == "dynamic" ]]; then
+                OWNED_R0_NEIGH=1
+            fi
+            if [[ "$r1_route" == "absent" ]]; then
+                OWNED_R1_ROUTE=1
+            fi
+            if [[ "$r1_neigh" == "absent" || "$r1_neigh" == "dynamic" ]]; then
+                OWNED_R1_NEIGH=1
+            fi
         fi
         echo "# Endpoint routes to opposite rank $OPP_PEER:"
         echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
         echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
-        run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
-        run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
-        run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
-        run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
+        if [[ "$r0_route" != "matches" ]]; then
+            run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
+        fi
+        if [[ "$r0_neigh" != "matches_permanent" ]]; then
+            run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
+        fi
+        if [[ "$r1_route" != "matches" ]]; then
+            run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
+        fi
+        if [[ "$r1_neigh" != "matches_permanent" ]]; then
+            run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
+        fi
+        if [[ "$MODE" == "apply" ]]; then
+            save_ownership_state
+        fi
 
         echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"
         run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
         run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
 
-        # Delete only our owned flower handle 1 down to refcnt = 0 before re-adding so a
+        # Delete only our owned chain 0 flower handle 1 down to refcnt = 0 before re-adding so a
         # port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ, without touching
-        # any other handle sharing pref $PRIO_BASE.
+        # any other handle or chain sharing pref $PRIO_BASE.
         if [[ "$ccw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CCW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            run_cmd tc filter del dev "$TR_CCW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
         fi
         if [[ "$cw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CW_DEV" ingress protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            run_cmd tc filter del dev "$TR_CW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
         fi
 
         # Transit CCW -> CW and CW -> CCW

@@ -56,6 +56,39 @@ pub struct RoceSpec {
     /// Per-rank capacity of the variable-length all-gather area (0 without one).
     pub varlen_bytes: u64,
     pub ctrl_offset: u64,
+    /// True when any captured graph in this rank launches a closed-ring 1-hop collective kernel
+    /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
+    /// (`--roce-ring --roce-proxy`).
+    pub requires_closed_ring_proxy: bool,
+}
+
+/// Returns true when a captured CUDA function symbol is a RoCEnante closed-ring 1-hop
+/// collective kernel (`RoceRing2AllReduceLaunch` for `KIND_RING2_STEP1/2`, or
+/// `_RoceRingScatterGatherLaunch` for `KIND_RING_RS/AG/RSAG`).
+fn is_closed_ring_collective_symbol(symbol: &str) -> bool {
+    symbol.contains("RoceRing2AllReduceLaunch") || symbol.contains("RoceRingScatterGatherLaunch")
+}
+
+pub(super) fn core_uses_closed_ring_collectives(core: &super::format::Core) -> bool {
+    let referenced: HashSet<usize> = core
+        .graphs
+        .iter()
+        .flat_map(|graph| graph.functions.iter().copied())
+        .collect();
+    core.functions
+        .iter()
+        .any(|f| referenced.contains(&f.id) && is_closed_ring_collective_symbol(&f.symbol))
+}
+
+fn bundle_uses_closed_ring_collectives(bundle: &protobuf::wire::BundleIndex) -> bool {
+    bundle.graphs.iter().any(|graph| {
+        graph.functions.iter().any(|&id| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|idx| bundle.functions.get(idx))
+                .is_some_and(|f| is_closed_ring_collective_symbol(&f.symbol))
+        })
+    })
 }
 
 fn roce_spec(
@@ -74,6 +107,7 @@ fn roce_spec(
         pipe_bytes: wire.pipe_bytes,
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
+        requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
@@ -217,6 +251,19 @@ pub fn core_cluster(core: &AuthorizedCore) -> Option<(usize, String)> {
         AuthorizedKind::Payload(payload) => {
             payload.cluster().map(|c| (c.world as usize, c.export_id))
         }
+    }
+}
+
+/// Whether any captured graph in the authorized core invokes a closed-ring 1-hop RoCE
+/// collective kernel (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires
+/// `--roce-ring --roce-proxy` (`Shape::Ring`).
+pub fn core_requires_closed_ring_proxy(core: &AuthorizedCore) -> bool {
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => index
+            .ranks
+            .iter()
+            .any(bundle_uses_closed_ring_collectives),
+        AuthorizedKind::Payload(payload) => payload.requires_closed_ring_proxy(),
     }
 }
 
@@ -2228,5 +2275,114 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+    }
+
+    #[test]
+    fn roce_spec_detects_closed_ring_collectives_from_captured_graphs_at_same_abi() {
+        use super::super::format::{Allocation, Function, Graph};
+
+        let make_core = |symbols: &[&str], graph_funcs: &[usize]| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 1],
+            allocations: vec![
+                Allocation {
+                    name: "host-0".into(),
+                    nbytes: 65536,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "device-0".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x2000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+            ],
+            modules: vec![],
+            functions: symbols
+                .iter()
+                .enumerate()
+                .map(|(id, sym)| Function {
+                    id,
+                    module: "m0".into(),
+                    symbol: (*sym).into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect(),
+            graphs: vec![Graph {
+                name: "decode_1".into(),
+                flags: 0,
+                resource: "g0".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: graph_funcs.to_vec(),
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let wire = || protobuf::wire::RoceTransport {
+            proxy_abi: 14,
+            world: 4,
+            rank: 0,
+            region_address: 0x1000_0000,
+            region_bytes: 65536,
+            counters_address: 0x2000_0000,
+            counters_bytes: 4096,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            ctrl_offset: 4096,
+            varlen_bytes: 4096,
+        };
+
+        let ring2_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring2_core).unwrap().requires_closed_ring_proxy);
+
+        let ring_sg_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring_scatter_gather_cute_RoceRingScatterGatherLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring_sg_core).unwrap().requires_closed_ring_proxy);
+
+        let mesh_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_twoshot_cute_RoceTwoshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_scatter_gather_cute_RoceScatterGatherLaunch_object_at__0",
+            ],
+            &[0, 1, 2],
+        );
+        assert!(!roce_spec(wire(), &mesh_core).unwrap().requires_closed_ring_proxy);
+
+        // An unreferenced closed-ring function not invoked by any captured graph does not trigger.
+        let unreferenced_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0",
+            ],
+            &[0],
+        );
+        assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
     }
 }

@@ -112,8 +112,9 @@ def mac_pedit_lines(dst_mac, src_mac, eth_type_restore):
 def render_entry(pref, entry):
     proto_str = render_proto(entry["proto"])
     kind = entry["kind"]
+    chain = entry.get("chain", 0)
     handle = entry["handle"]
-    lines = [f"filter protocol {proto_str} pref {pref} {kind} chain 0 handle {handle}"]
+    lines = [f"filter protocol {proto_str} pref {pref} {kind} chain {chain} handle {handle}"]
     if "raw_body" in entry:
         lines.extend(entry["raw_body"])
         return "\n".join(lines)
@@ -176,26 +177,40 @@ def main(argv):
     if obj == "filter" and action == "show":
         dev = rest[rest.index("dev") + 1]
         pref = rest[rest.index("pref") + 1]
+        req_chain = int(rest[rest.index("chain") + 1]) if "chain" in rest else None
         entries = state["filters"].get(dev, {}).get(pref, [])
+        if req_chain is not None:
+            entries = [e for e in entries if e.get("chain", 0) == req_chain]
         if not entries:
             return
-        first = entries[0]
-        print(
-            f"filter protocol {render_proto(first['proto'])} pref {pref} {first['kind']} chain 0"
-        )
+        by_chain = {}
         for entry in entries:
-            print(render_entry(pref, entry))
+            by_chain.setdefault(entry.get("chain", 0), []).append(entry)
+        for chain_id in sorted(by_chain):
+            chain_entries = by_chain[chain_id]
+            first = chain_entries[0]
+            print(
+                f"filter protocol {render_proto(first['proto'])} pref {pref} {first['kind']} chain {chain_id}"
+            )
+            for entry in chain_entries:
+                print(render_entry(pref, entry))
         return
 
     if obj == "filter" and action == "del":
         dev = rest[rest.index("dev") + 1]
         pref = rest[rest.index("pref") + 1]
+        # Linux cls_api.c defaults unspecified chain on del to chain 0.
+        chain = int(rest[rest.index("chain") + 1]) if "chain" in rest else 0
         state["mutations"].append(["tc", *argv])
         dev_filters = state["filters"].get(dev, {})
         entries = dev_filters.get(pref, [])
         if "handle" not in rest:
-            # Linux cls_api.c removes the entire classifier (all handles) when handle is omitted.
-            dev_filters.pop(pref, None)
+            # Linux cls_api.c removes all handles in the addressed chain when handle is omitted.
+            remaining = [e for e in entries if e.get("chain", 0) != chain]
+            if remaining:
+                dev_filters[pref] = remaining
+            else:
+                dev_filters.pop(pref, None)
             save_state(state)
             return
         proto = norm_proto(rest[rest.index("protocol") + 1]) if "protocol" in rest else None
@@ -205,7 +220,8 @@ def main(argv):
             e
             for e in entries
             if not (
-                e["handle"] == handle
+                e.get("chain", 0) == chain
+                and e["handle"] == handle
                 and (proto is None or e["proto"] == proto)
                 and (kind is None or e["kind"] == kind)
             )
@@ -222,12 +238,14 @@ def main(argv):
 
     if obj == "filter" and action == "replace":
         dev = rest[rest.index("dev") + 1]
+        chain = int(rest[rest.index("chain") + 1]) if "chain" in rest else 0
         proto = norm_proto(rest[rest.index("protocol") + 1])
         pref = rest[rest.index("pref") + 1]
         handle = norm_handle(rest[rest.index("handle") + 1])
         kind_idx = rest.index("flower")
         tail = rest[kind_idx + 1 :]
         entry = {
+            "chain": chain,
             "proto": proto,
             "kind": "flower",
             "handle": handle,
@@ -266,12 +284,15 @@ def main(argv):
                 i += 1
         dev_filters = state["filters"].setdefault(dev, {})
         entries = dev_filters.setdefault(pref, [])
-        if entries and (entries[0]["proto"] != proto or entries[0]["kind"] != "flower"):
+        same_chain = [e for e in entries if e.get("chain", 0) == chain]
+        if same_chain and (same_chain[0]["proto"] != proto or same_chain[0]["kind"] != "flower"):
             print("RTNETLINK answers: File exists", file=sys.stderr)
             sys.exit(2)
-        entries[:] = [e for e in entries if e["handle"] != handle]
+        entries[:] = [
+            e for e in entries if not (e.get("chain", 0) == chain and e["handle"] == handle)
+        ]
         entries.append(entry)
-        entries.sort(key=lambda e: int(e["handle"], 16))
+        entries.sort(key=lambda e: (e.get("chain", 0), int(e["handle"], 16)))
         state["mutations"].append(["tc", *argv])
         save_state(state)
         return
@@ -325,20 +346,33 @@ def main(argv):
         save_state(state)
         return
 
+    if obj == "route" and action == "show":
+        dst = rest[rest.index("exact") + 1].removesuffix("/32") if "exact" in rest else rest[0].removesuffix("/32")
+        route = state["routes"].get(dst)
+        if isinstance(route, str):
+            print(f"{dst} dev {route} scope link")
+        elif isinstance(route, dict):
+            via = f"via {route['via']} " if route.get("via") else ""
+            print(f"{dst} {via}dev {route['dev']} scope link")
+        return
+
     if obj == "route" and action == "get":
         dst = rest[0]
-        dev = state["routes"].get(dst)
+        route = state["routes"].get(dst)
+        dev = route["dev"] if isinstance(route, dict) else route
         if not dev:
             print(f"RTNETLINK answers: Network is unreachable ({dst})", file=sys.stderr)
             sys.exit(2)
-        print(f"{dst} dev {dev} src 10.0.0.1 uid 0")
+        via = f"via {route['via']} " if isinstance(route, dict) and route.get("via") else ""
+        print(f"{dst} {via}dev {dev} src 10.0.0.1 uid 0")
         return
 
     if obj == "neigh" and action == "replace":
         dst = rest[0]
         lladdr = rest[rest.index("lladdr") + 1]
         dev = rest[rest.index("dev") + 1]
-        state["neighs"][f"{dev}:{dst}"] = lladdr
+        nud = rest[rest.index("nud") + 1].upper() if "nud" in rest else "PERMANENT"
+        state["neighs"][f"{dev}:{dst}"] = {"lladdr": lladdr, "nud": nud}
         state["mutations"].append(["ip", *argv])
         save_state(state)
         return
@@ -354,9 +388,12 @@ def main(argv):
     if obj == "neigh" and action == "show":
         dst = rest[rest.index("to") + 1]
         dev = rest[rest.index("dev") + 1]
-        lladdr = state["neighs"].get(f"{dev}:{dst}")
-        if lladdr:
-            print(f"{dst} lladdr {lladdr} PERMANENT")
+        rec = state["neighs"].get(f"{dev}:{dst}")
+        if isinstance(rec, str):
+            print(f"{dst} lladdr {rec} PERMANENT")
+        elif isinstance(rec, dict):
+            nud = rec.get("nud", "PERMANENT")
+            print(f"{dst} lladdr {rec['lladdr']} {nud}")
         return
 
     print(f"unsupported mock ip invocation: {argv}", file=sys.stderr)
@@ -378,13 +415,24 @@ def _make_harness(tmp_path: Path):
     config = tmp_path / "ring4.env"
     _write_ring4_config(config)
     state_path = tmp_path / "state.json"
+    ownership_path = tmp_path / "hairpin.state"
 
     def run_helper(*extra_args: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["PATH"] = f"{bin_dir}:{env['PATH']}"
         env["MOCK_NET_STATE"] = str(state_path)
         return subprocess.run(
-            ["bash", str(SCRIPT), "--config", str(config), "--rank", "1", *extra_args],
+            [
+                "bash",
+                str(SCRIPT),
+                "--config",
+                str(config),
+                "--rank",
+                "1",
+                "--state-file",
+                str(ownership_path),
+                *extra_args,
+            ],
             env=env,
             capture_output=True,
             text=True,
@@ -551,3 +599,162 @@ def test_verify_rejects_address_prefix_collision_broad_prefix_and_split_handles(
     res = run_helper("--verify")
     assert res.returncode != 0
     assert "handle 0x1" in res.stderr
+
+
+def test_identical_handle_in_other_chain_cannot_authorize_or_be_deleted(tmp_path: Path) -> None:
+    run_helper, read_state, write_state = _make_harness(tmp_path)
+    # Apply once to obtain the exact valid hairpin rule objects for both devices.
+    assert run_helper("--apply").returncode == 0
+    applied = read_state()
+    valid_ccw_in_chain1 = json.loads(json.dumps(applied["filters"]["enp1s0f1np1"]["100"][0]))
+    valid_ccw_in_chain1["chain"] = 1
+    valid_cw_in_chain1 = json.loads(json.dumps(applied["filters"]["enp1s0f0np0"]["100"][0]))
+    valid_cw_in_chain1["chain"] = 1
+
+    # Place a foreign flower handle 0x1 in chain 0 alongside a hairpin-matching handle 0x1
+    # in chain 1 at the same priority. Neither --apply, --teardown, nor --verify may treat
+    # chain 1's rule as authorizing chain 0.
+    foreign_chain0 = {
+        "chain": 0,
+        "proto": "ip",
+        "kind": "flower",
+        "handle": "0x1",
+        "raw_body": [
+            "  eth_type ipv4",
+            "  ip_proto udp",
+            "  dst_ip 10.50.0.1",
+            "  dst_port 4791",
+            "  skip_sw",
+            "  in_hw in_hw_count 1",
+        ],
+    }
+    mixed_chains = {
+        "qdiscs": {"enp1s0f1np1": "clsact", "enp1s0f0np0": "clsact"},
+        "filters": {
+            "enp1s0f1np1": {"100": [foreign_chain0, valid_ccw_in_chain1]},
+            "enp1s0f0np0": {"100": [valid_cw_in_chain1]},
+        },
+        "routes": applied["routes"],
+        "neighs": applied["neighs"],
+        "mutations": [],
+    }
+    write_state(mixed_chains)
+    for mode in ("--apply", "--teardown"):
+        res = run_helper(mode)
+        assert res.returncode != 0, f"{mode} unexpectedly succeeded: {res.stdout}"
+        assert "conflicting tc ingress filter" in res.stderr
+        assert read_state() == mixed_chains
+
+    res = run_helper("--verify")
+    assert res.returncode != 0
+
+    # When chain 0 is empty and chain 1 carries handle 0x1 at the same priority, --apply
+    # installs into chain 0 without disturbing chain 1, --verify passes, and --teardown
+    # removes only chain 0 while leaving chain 1 intact.
+    chain1_only = {
+        "qdiscs": {"enp1s0f1np1": "clsact", "enp1s0f0np0": "clsact"},
+        "filters": {
+            "enp1s0f1np1": {"100": [valid_ccw_in_chain1]},
+            "enp1s0f0np0": {"100": [valid_cw_in_chain1]},
+        },
+        "routes": {},
+        "neighs": {},
+        "mutations": [],
+    }
+    write_state(chain1_only)
+    assert run_helper("--verify").returncode != 0
+    res = run_helper("--apply")
+    assert res.returncode == 0, res.stderr
+    assert run_helper("--verify").returncode == 0
+    state = read_state()
+    assert [(e["chain"], e["handle"]) for e in state["filters"]["enp1s0f1np1"]["100"]] == [
+        (0, "0x1"),
+        (1, "0x1"),
+    ]
+    res = run_helper("--teardown")
+    assert res.returncode == 0, res.stderr
+    state = read_state()
+    assert state["filters"]["enp1s0f1np1"]["100"] == [valid_ccw_in_chain1]
+    assert state["filters"]["enp1s0f0np0"]["100"] == [valid_cw_in_chain1]
+
+
+def test_preserves_preexisting_routes_and_neighbors_and_rejects_mac_conflict(
+    tmp_path: Path,
+) -> None:
+    run_helper, read_state, write_state = _make_harness(tmp_path)
+    # For rank 1, opposite rank is 3:
+    #   R0: 10.3.0.2 via enp1s0f0np0 lladdr aa:bb:cc:dd:02:03
+    #   R1: 10.4.1.1 via enP2p1s0f1np1 lladdr aa:bb:cc:dd:00:02
+    # 1. Pre-existing permanent neighbor with a different MAC: --apply must fail before any
+    #    mutation, and --teardown before --apply must leave it untouched.
+    conflicting_neigh = {
+        "qdiscs": {},
+        "filters": {},
+        "routes": {"10.3.0.2": "enp1s0f0np0"},
+        "neighs": {
+            "enp1s0f0np0:10.3.0.2": {"lladdr": "de:ad:be:ef:00:99", "nud": "PERMANENT"},
+        },
+        "mutations": [],
+    }
+    write_state(conflicting_neigh)
+    res = run_helper("--teardown")
+    assert res.returncode == 0, res.stderr
+    assert read_state() == conflicting_neigh
+
+    res = run_helper("--apply")
+    assert res.returncode != 0
+    assert "conflicting PERMANENT neighbor" in res.stderr
+    assert read_state() == conflicting_neigh
+
+    # 2. Pre-existing conflicting route (via gateway) must also be rejected before any mutation.
+    conflicting_route = {
+        "qdiscs": {},
+        "filters": {},
+        "routes": {"10.3.0.2": {"dev": "enp1s0f0np0", "via": "10.2.0.254"}},
+        "neighs": {},
+        "mutations": [],
+    }
+    write_state(conflicting_route)
+    res = run_helper("--apply")
+    assert res.returncode != 0
+    assert "conflicting route" in res.stderr
+    assert read_state() == conflicting_route
+
+    # 3. Pre-existing matching route + permanent neighbor on Rail 0 alongside a dynamic STALE
+    #    neighbor on Rail 1:
+    #    - --teardown before --apply must preserve all pre-existing entries with zero mutations;
+    #    - --apply must keep Rail 0 as pre-existing (unowned), replace Rail 1's dynamic entry
+    #      and create Rail 1's route as owned;
+    #    - re-running --apply must preserve ownership;
+    #    - --teardown must remove only helper-owned Rail 1 route/neighbor and tc filters,
+    #      preserving the pre-existing Rail 0 route and permanent neighbor.
+    preexisting = {
+        "qdiscs": {},
+        "filters": {},
+        "routes": {"10.3.0.2": "enp1s0f0np0"},
+        "neighs": {
+            "enp1s0f0np0:10.3.0.2": {"lladdr": "aa:bb:cc:dd:02:03", "nud": "PERMANENT"},
+            "enP2p1s0f1np1:10.4.1.1": {"lladdr": "11:22:33:44:55:66", "nud": "STALE"},
+        },
+        "mutations": [],
+    }
+    write_state(preexisting)
+    res = run_helper("--teardown")
+    assert res.returncode == 0, res.stderr
+    assert read_state() == preexisting
+
+    res = run_helper("--apply")
+    assert res.returncode == 0, res.stderr
+    assert run_helper("--verify").returncode == 0
+    # Re-apply (e.g. after port bounce) must preserve the initial ownership record.
+    res = run_helper("--apply")
+    assert res.returncode == 0, res.stderr
+
+    res = run_helper("--teardown")
+    assert res.returncode == 0, res.stderr
+    state = read_state()
+    assert all(not prefs for prefs in state["filters"].values())
+    assert state["routes"] == {"10.3.0.2": "enp1s0f0np0"}
+    assert state["neighs"] == {
+        "enp1s0f0np0:10.3.0.2": {"lladdr": "aa:bb:cc:dd:02:03", "nud": "PERMANENT"}
+    }

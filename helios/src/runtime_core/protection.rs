@@ -2925,6 +2925,11 @@ impl PayloadAuthorizedCore {
             })
             .collect()
     }
+    pub(super) fn requires_closed_ring_proxy(&self) -> bool {
+        self.cores
+            .iter()
+            .any(super::model::core_uses_closed_ring_collectives)
+    }
 }
 
 /// An accepted payload core ready to load one adapted rank.

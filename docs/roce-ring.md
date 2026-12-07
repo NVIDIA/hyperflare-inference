@@ -276,8 +276,10 @@ re-export or changes to captured addresses. Cores prepared with
 collectives (`KIND_RING2_STEP1`, `KIND_RING2_STEP2`, `KIND_RING_RS`,
 `KIND_RING_AG`, `KIND_RING_RSAG`) require `--roce-proxy` (`Shape::Ring`): the
 pinned FlashInfer proxy (`helios/native/roce_proxy.c`) gates those operations on
-`c->ring != NULL`, which hardware hairpin leaves unset, so running such a core
-without `--roce-proxy` fails on the first closed-ring collective. Preparation
+`c->ring != NULL && !c->ring_open`, which hardware hairpin leaves unset, so
+Helios and `flare` reject launching such a core under any non-`Shape::Ring`
+shape before replay and direct the operator to relaunch with
+`--roce-ring --roce-proxy`. Preparation
 on a physical ring also needs `--roce-ring`, because non-neighbor direct routes
 are unavailable during warmup and capture. A chain (`--roce-chain`) uses the
 neighbor transport for collectives, and its checkpoint loading and preparation
@@ -457,22 +459,25 @@ without NIC hardware hairpin configured.
   hairpin RQ SRAM budget.
 - Direct physical neighbors use their point-to-point cable links, matching
   `--roce-proxy`.
-- Multi-hop transit peers (where `peer != rank` and the peer is not a 1-hop
-  neighbor in `Shape::Ring` / `Shape::Chain`) are marked at startup via
-  `roce_set_hairpin_peers`. `KIND_ONESHOT` collectives (`post_op`, up to the
-  core's `slot_bytes`, at least `2 MiB` from Ignition) and 4-byte credits
-  currently run unpaced at wire speed; multi-hop one-shot payloads larger than
-  ConnectX-7's `512 KiB` per-rail hairpin RQ SRAM (`> 512 KiB` on 1 rail or
-  `> 1 MiB` on 2 rails) require `--roce-proxy` until large one-shot pacing lands
-  in FlashInfer. Multi-MB pipelined (`run_pipe_op`) and variable-length
-  (`run_varlen_op`) collectives post 1-hop neighbors first, then interleave
-  multi-hop writes across rails in `<= 64 KiB` signaled segments capped at
-  `128 KiB` in flight per `(HCA, peer)` across all lanes (with the 4-byte
-  readiness `seq` flag chained inline onto each rail's final segment). Keeping
-  per-`(HCA, peer)` transit occupancy strictly below ConnectX-7's `512 KiB`
-  internal hairpin RQ SRAM at `world <= 4` eliminates `rx_out_of_buffer` drops
-  during multi-MB 2:1 incast on stock `mode legacy` with factory Global
-  Pause—requiring no PFC, DSCP, `switchdev`, or host CPU relay buffers.
+- Peers whose planned route crosses intermediate NIC hardware hairpinning
+  (`topology.hairpin_transit[peer] == true`, i.e., non-neighbor peers that lack
+  verified direct or switched end-to-end rails) are marked at startup via
+  `roce_set_hairpin_peers`; non-neighbor peers with verified switched end-to-end
+  rails have `hairpin_transit[peer] == false` and run unpaced. `KIND_ONESHOT`
+  collectives (`post_op`, up to the core's `slot_bytes`, at least `2 MiB` from
+  Ignition) and 4-byte credits currently run unpaced at wire speed; multi-hop
+  one-shot payloads larger than ConnectX-7's `512 KiB` per-rail hairpin RQ SRAM
+  (`> 512 KiB` on 1 rail or `> 1 MiB` on 2 rails) require `--roce-proxy` until
+  large one-shot pacing lands in FlashInfer. Multi-MB pipelined (`run_pipe_op`)
+  and variable-length (`run_varlen_op`) collectives post unpaced peers first,
+  then interleave hairpin-transit writes across rails in `<= 64 KiB` signaled
+  segments capped at `128 KiB` in flight per `(HCA, peer)` across all lanes
+  (with the 4-byte readiness `seq` flag chained inline onto each rail's final
+  segment). Keeping per-`(HCA, peer)` transit occupancy strictly below
+  ConnectX-7's `512 KiB` internal hairpin RQ SRAM at `world <= 4` eliminates
+  `rx_out_of_buffer` drops during multi-MB 2:1 incast on stock `mode legacy`
+  with factory Global Pause—requiring no PFC, DSCP, `switchdev`, or host CPU
+  relay buffers.
 - In a ring (`Shape::HairpinRing`), non-neighbor peers pair each rank's
   arc-entry device with the peer's arc-exit device along the shorter arc around
   the cycle. On equal-length arcs (diagonals `0 <-> 2` and `1 <-> 3` in a

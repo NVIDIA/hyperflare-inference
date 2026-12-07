@@ -81,8 +81,8 @@ pub use archive::{
 };
 pub use limits::{KvCacheLimit, MemoryLimit, PoolMemoryLimit};
 pub use model::{
-    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster, rank_needs,
-    rank_ranges, reserve_bytes,
+    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
+    core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
 pub use selection::LoadOptions;
 

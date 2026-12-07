@@ -332,6 +332,19 @@ impl Shape {
         Ok(())
     }
 
+    /// Validate that a core's captured RoCE collectives can replay under this shape.
+    /// Closed-ring 1-hop kernels (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require
+    /// `Shape::Ring` (`c->ring != NULL && !c->ring_open` in `roce_proxy.c`).
+    pub fn validate_serving_collectives(self, requires_closed_ring_proxy: bool) -> Result<()> {
+        if requires_closed_ring_proxy && self != Shape::Ring {
+            return Err(failure(format!(
+                "core contains closed-ring 1-hop RoCE collective kernels that cannot replay with {}; relaunch with --roce-ring --roce-proxy",
+                self.name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether `rank` holds a direct queue pair to `peer` among `world` ranks; a rank never links
     /// to itself.
     pub fn linked(self, rank: usize, peer: usize, world: usize) -> bool {

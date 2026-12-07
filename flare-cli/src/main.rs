@@ -245,8 +245,19 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
-        if flare_helios::runtime_core::core_cluster(&authorized).is_some() && !args.stage_only {
+        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
+            && !args.stage_only
+        {
             cluster::require_transport()?;
+            let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+            shape
+                .validate_serving_world(world)
+                .map_err(|e| e.to_string())?;
+            shape
+                .validate_serving_collectives(
+                    flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
+                )
+                .map_err(|e| e.to_string())?;
         }
         if !args.hosts.is_empty() {
             launched = Some(

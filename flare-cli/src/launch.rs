@@ -62,7 +62,7 @@ impl Peers {
             )
             .into());
         }
-        validate_launch_roce_world(args, world)?;
+        validate_launch_roce(args, core, world)?;
         let client = Client::open(args.agents_file.as_deref(), args.controller_key.as_deref())?;
         let nodes = client.peers(&args.hosts)?;
         let mut sessions = Vec::new();
@@ -76,7 +76,7 @@ impl Peers {
         for (index, node) in nodes.iter().enumerate() {
             let (mut session, hello) = client.node_session(node)?;
             hello.installed_executable()?;
-            if args.roce_ring || args.roce_chain {
+            if !args.stage_only && (args.roce_ring || args.roce_chain) {
                 hello.require_roce_hairpin()?;
             }
             let status: Value =
@@ -272,10 +272,14 @@ fn output(session: &mut Session, rank: usize, name: &str) -> Result<(), String> 
     }
 }
 
-fn validate_launch_roce_world(args: &Run, world: usize) -> Result<(), Failure> {
+fn validate_launch_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Result<(), Failure> {
     if !args.stage_only {
-        Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+        let shape = Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+        shape
             .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+        shape
+            .validate_serving_collectives(runtime_core::core_requires_closed_ring_proxy(core))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -291,6 +295,15 @@ mod tests {
             crate::cli::Command::Run(run) => *run,
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    fn validate_launch_roce_world(args: &Run, world: usize) -> Result<(), Failure> {
+        if !args.stage_only {
+            Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+                .validate_serving_world(world)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -321,5 +334,167 @@ mod tests {
             "--stage-only",
         ]);
         assert!(validate_launch_roce_world(&ring_stage, 6).is_ok());
+    }
+
+    #[test]
+    fn manual_hosts_stage_only_allows_legacy_v7_agent_without_hairpin_bit() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{Hello, exchange_hello},
+            identity::Key,
+            store::{Node, Orbit},
+        };
+        use std::{
+            collections::BTreeMap,
+            net::TcpListener,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let (core_dir, authorized, publisher) =
+            crate::distribution::cache_tests::fixture_authorized(temp.path(), "manual-stage", 2);
+        let primary = core_dir.join("model.safetensors");
+
+        let controller_key_path = temp.path().join("controller.key");
+        let _controller_key = Key::load_or_create(&controller_key_path).unwrap();
+        let agent_key = Key::from_seed(&[52; 32]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let recorded_grants: Arc<Mutex<Vec<Grant>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_thread = recorded_grants.clone();
+        let agent_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                if stop_thread.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
+                let key = Key::from_seed(&[52; 32]).unwrap();
+                let grants = recorded_thread.clone();
+                workers.push(thread::spawn(move || {
+                    let Ok(mut session) = Session::accept(stream, &key) else {
+                        return;
+                    };
+                    let hello = Hello {
+                        version: PROTOCOL_VERSION,
+                        kind: "node".into(),
+                        name: "legacy-peer".into(),
+                        public_key: key.public().to_hex(),
+                        controllers_revision: 1,
+                        free_bytes: 1 << 40,
+                        executable: Some("/bin/true".into()),
+                        download_progress: true,
+                        roce_hairpin: false,
+                    };
+                    if exchange_hello(&mut session, &hello).is_err() {
+                        return;
+                    }
+                    while let Ok((tag, payload)) = session.read_frame() {
+                        match tag {
+                            frame::STATUS => {
+                                let status = serde_json::to_vec(
+                                    &json!({"gpus": [{"index": 0, "uuid": "GPU-0", "group": null}]}),
+                                )
+                                .unwrap();
+                                let _ = session.write_frame(frame::OK, &status);
+                            }
+                            frame::RUN => {
+                                let body: Value = serde_json::from_slice(&payload).unwrap();
+                                let signed: Signed =
+                                    serde_json::from_value(body["grant"].clone()).unwrap();
+                                let grant: Grant = serde_json::from_str(&signed.body).unwrap();
+                                grants.lock().unwrap().push(grant);
+                                let _ = session.write_frame(frame::OK, b"{}");
+                                let _ = session.write_frame(frame::EXIT, &0i32.to_le_bytes());
+                                break;
+                            }
+                            frame::STOP => {
+                                let _ = session.write_frame(frame::OK, b"{}");
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: None,
+            node: vec![Node {
+                name: "legacy-peer".into(),
+                fingerprint: agent_key.public().fingerprint(),
+                public_key: agent_key.public().to_hex(),
+                address: address.clone(),
+            }],
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        orbit.save(&orbit_path).unwrap();
+
+        let make_args = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare".to_owned(),
+                "run".to_owned(),
+                primary.display().to_string(),
+                "--hosts".to_owned(),
+                "legacy-peer".to_owned(),
+                "--agents-file".to_owned(),
+                orbit_path.display().to_string(),
+                "--controller-key".to_owned(),
+                controller_key_path.display().to_string(),
+                "--gpus".to_owned(),
+                "0".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            match crate::cli::Cli::try_parse_from(&argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        // TCP-only staging (`--stage-only`) succeeds against a protocol-7 agent omitting
+        // `roce_hairpin`, preserving `--roce-ring` / `--roce-chain` for the TCP transfer.
+        for (flag, expect_ring, expect_chain) in [
+            ("--roce-ring", true, false),
+            ("--roce-chain", false, true),
+        ] {
+            let mut args = make_args(&[flag, "--stage-only"]);
+            let peers = Peers::start(&mut args, &authorized, &publisher, &core_dir)
+                .unwrap_or_else(|e| panic!("{flag} --stage-only must succeed on legacy agent: {e}"));
+            peers.finish().unwrap();
+            let grants = recorded_grants.lock().unwrap();
+            let grant = grants.last().unwrap();
+            assert_eq!(grant.roce_ring, expect_ring);
+            assert_eq!(grant.roce_chain, expect_chain);
+            assert!(grant.serving.iter().any(|arg| arg == "--stage-only"));
+        }
+
+        // Serving (without `--stage-only`) still rejects the agent lacking `roce_hairpin` at HELLO.
+        for extra in [&["--roce-ring"][..], &["--roce-ring", "--roce-proxy"][..]] {
+            let mut args = make_args(extra);
+            let err = Peers::start(&mut args, &authorized, &publisher, &core_dir)
+                .err()
+                .expect("serving must reject agent without roce_hairpin")
+                .to_string();
+            assert!(
+                err.contains("hairpin") || err.contains("update"),
+                "{extra:?}: {err}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(&address);
+        agent_thread.join().unwrap();
     }
 }

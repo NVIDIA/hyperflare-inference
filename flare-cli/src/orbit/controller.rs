@@ -247,6 +247,7 @@ fn validate_roce_group(
     roce_chain: bool,
     roce_proxy: bool,
     stage_only: bool,
+    requires_closed_ring_proxy: bool,
 ) -> Result<(), Failure> {
     validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
     if roce_ring || roce_chain {
@@ -255,11 +256,15 @@ fn validate_roce_group(
                 "--roce-ring and --roce-chain require a multi-host core with 2..16 ranks".into(),
             );
         }
-        if !stage_only {
-            crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy)
-                .validate_serving_world(world)
-                .map_err(|e| e.to_string())?;
-        }
+    }
+    if !stage_only && multi_host {
+        let shape = crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy);
+        shape
+            .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+        shape
+            .validate_serving_collectives(requires_closed_ring_proxy)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -311,6 +316,9 @@ pub struct CoreNeeds {
     pub rank_bytes: Vec<u64>,
     /// Bytes the serving contract reserves on every GPU beyond the allocations.
     pub reserve_bytes: u64,
+    /// True when any captured graph invokes closed-ring 1-hop RoCE collectives requiring
+    /// `--roce-ring --roce-proxy` (`Shape::Ring`).
+    pub requires_closed_ring_proxy: bool,
 }
 
 /// A verified core and what each member reads of it: one member per host of a multi-host
@@ -938,6 +946,7 @@ impl Controller {
             roce_chain,
             roce_proxy,
             false,
+            resolved.needs.requires_closed_ring_proxy,
         )?;
         if repository {
             statuses = all(parallel(&nodes, |_, node| self.query_status(node, None)))?;
@@ -1437,6 +1446,7 @@ impl Controller {
             options.roce_chain,
             options.roce_proxy,
             options.stage_only,
+            core.needs.requires_closed_ring_proxy,
         )?;
         // Parallel streams require the signed fabric plan. A transfer from a source outside the
         // fabric membership, such as rank zero reading its own node-held core, uses one
@@ -3170,6 +3180,7 @@ fn describe(
         multi_host: cluster.is_some(),
         rank_bytes: rank_needs.iter().map(|r| r.device_bytes).collect(),
         reserve_bytes: runtime_core::reserve_bytes(authorized),
+        requires_closed_ring_proxy: runtime_core::core_requires_closed_ring_proxy(authorized),
     };
     let (world, export) = match cluster {
         Some((world, export)) => (world, export),
@@ -3755,6 +3766,7 @@ mod tests {
                 multi_host: true,
                 rank_bytes: vec![1 << 30, 1 << 30],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -4756,6 +4768,7 @@ mod tests {
                 multi_host: false,
                 rank_bytes: vec![1 << 30],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -5970,6 +5983,7 @@ mod tests {
                 multi_host: false,
                 rank_bytes: vec![20 * GIB_U64],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: Some(mapped_disc.clone()),
         };
@@ -6456,6 +6470,7 @@ mod tests {
                 multi_host: true,
                 rank_bytes: vec![1 << 20, 1 << 20],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -6636,6 +6651,7 @@ mod tests {
                 multi_host: true,
                 rank_bytes: vec![1 << 20, 1 << 20],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -6684,14 +6700,22 @@ mod tests {
         // Shared serving rank-count validation rejects 6-rank hairpin before transfer/persistence,
         // while retaining 6-rank CPU relay and 6-rank TCP-only staging.
         for (ring, chain) in [(true, false), (false, true)] {
-            let err = validate_roce_group(true, 6, ring, chain, false, false)
+            let err = validate_roce_group(true, 6, ring, chain, false, false, false)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("at most 4 ranks"), "{err}");
-            assert!(validate_roce_group(true, 4, ring, chain, false, false).is_ok());
-            assert!(validate_roce_group(true, 6, ring, chain, true, false).is_ok());
-            assert!(validate_roce_group(true, 6, ring, chain, false, true).is_ok());
+            assert!(validate_roce_group(true, 4, ring, chain, false, false, false).is_ok());
+            assert!(validate_roce_group(true, 6, ring, chain, true, false, false).is_ok());
+            assert!(validate_roce_group(true, 6, ring, chain, false, true, false).is_ok());
         }
+        // Closed-ring 1-hop collective cores require `--roce-ring --roce-proxy` for serving,
+        // while still allowing TCP-only staging.
+        let closed_ring_err = validate_roce_group(true, 4, true, false, false, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(closed_ring_err.contains("--roce-ring --roce-proxy"), "{closed_ring_err}");
+        assert!(validate_roce_group(true, 4, true, false, true, false, true).is_ok());
+        assert!(validate_roce_group(true, 4, true, false, false, true, true).is_ok());
 
         // Controller::launch must reject a 6-rank hairpin serving launch before connecting to any
         // node or uploading core files.
@@ -6746,6 +6770,7 @@ mod tests {
                 multi_host: true,
                 rank_bytes: vec![1 << 20; 6],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };

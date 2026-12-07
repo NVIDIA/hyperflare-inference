@@ -229,6 +229,23 @@ fn negotiate_cluster_deployment(
     Ok((reopened, Some(chosen)))
 }
 
+fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Result<(), Failure> {
+    if !args.stage_only {
+        let shape = crate::cluster::Shape::from_flags(
+            args.roce_ring,
+            args.roce_chain,
+            args.roce_proxy,
+        );
+        shape
+            .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+        shape
+            .validate_serving_collectives(runtime_core::core_requires_closed_ring_proxy(core))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Join serving ranks using a complete source or independently staged local cores.
 pub fn root(
     core: AuthorizedCore,
@@ -238,6 +255,12 @@ pub fn root(
     progress: &StartupProgress,
     local_capability: runtime_core::RankCapability,
 ) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (world, _) =
+        runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
+    if !(2..=16).contains(&world) {
+        return Err("distribution requires 2..16 ranks".into());
+    }
+    validate_serving_roce(args, &core, world)?;
     let address = args
         .rendezvous
         .as_deref()
@@ -271,6 +294,7 @@ fn root_on(
     if !(2..=16).contains(&world) {
         return Err("distribution requires 2..16 ranks".into());
     }
+    validate_serving_roce(args, &core, world)?;
     listener.set_nonblocking(true)?;
     let (network, local) = network;
     let primary_name = primary
@@ -2185,10 +2209,85 @@ mod tests {
             assert_eq!(out, expected, "fail_on_call={fail_on_call}");
         }
     }
+
+    #[test]
+    fn manual_rendezvous_rejects_oversized_hairpin_before_waiting_for_peers() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (files, _, plan) = cache_tests::fixture_tps(temp.path(), "ring6-rendezvous", &[2, 6]);
+        let core_dir = files
+            .iter()
+            .find(|path| path.ends_with("model.safetensors"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        let primary = core_dir.join("model.safetensors");
+        let open_authorized = || {
+            runtime_core::VerifiedCore::open_tensor_parallel(
+                core_dir,
+                std::slice::from_ref(&plan.publisher),
+                6,
+                Some(1),
+            )
+            .unwrap()
+            .authorize(&plan.publisher.namespace, true)
+            .unwrap()
+        };
+        let parse_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model.safetensors",
+                "--rank",
+                "0",
+                "--rendezvous",
+                "127.0.0.1:0",
+            ];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+        let progress = StartupProgress::silent();
+
+        // Hardware-hairpin ring and chain on 6 ranks must fail immediately before binding or
+        // waiting for peers.
+        for flag in ["--roce-ring", "--roce-chain"] {
+            let args = parse_run(&[flag]);
+            let err = root(
+                open_authorized(),
+                &plan.publisher,
+                &primary,
+                &args,
+                &progress,
+                runtime_core::RankCapability::default(),
+            )
+            .err()
+            .expect("6-rank manual rendezvous hairpin must fail before waiting")
+            .to_string();
+            assert!(err.contains("at most 4 ranks"), "{flag}: {err}");
+        }
+
+        // Retain the CPU-proxy range (2..=16) and TCP-only staging exemption on 6 ranks.
+        let authorized = open_authorized();
+        for extra in [
+            &["--roce-ring", "--roce-proxy"][..],
+            &["--roce-chain", "--roce-proxy"][..],
+            &["--roce-ring", "--stage-only"][..],
+            &["--roce-chain", "--stage-only"][..],
+        ] {
+            let args = parse_run(extra);
+            assert!(
+                validate_serving_roce(&args, &authorized, 6).is_ok(),
+                "expected {extra:?} to be admitted on 6 ranks"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
-mod cache_tests;
+pub(crate) mod cache_tests;
 
 #[cfg(test)]
 mod prestaged_tests;
