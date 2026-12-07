@@ -57,7 +57,7 @@ peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
 to all ranks and rank-0 flags (`--host`, `--port`, `--served-model-name`,
 `--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
 `--scheduler-terminal-age-price`, `--scheduler-checkpoint-extra-work-fraction`,
-`--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
+`--api-key-file` read on rank 0, and `--enable-per-request-metrics`) to rank 0. `--transfer-streams N` (`1..=64`,
 default `8` or saved group value) sets parallel fabric TCP streams per
 destination file on `orbit push`/`orbit run` (`flare-cli/src/orbit/controller.rs`
 also forwards it to serving ranks) and per peer on `flare run` / multi-host
@@ -223,6 +223,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   unbracketed IPv6 (`::1`). Non-loopback listeners advertise
   `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server] advertise =
   false` ([mDNS advertisement](api.md#mdns-advertisement)).
+- **Per-request metrics.** `--enable-per-request-metrics` (enable-only; defaults
+  to `[server] per_request_metrics`, read on rank zero's node under
+  `flare orbit run`, otherwise `false`) adds vLLM's per-request `metrics` timing
+  object to OpenAI Chat, Completions, and Responses output
+  ([per-request metrics](api.md#per-request-metrics)).
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
@@ -377,7 +382,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget`, `per_request_metrics` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`) |

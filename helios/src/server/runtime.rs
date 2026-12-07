@@ -5817,6 +5817,8 @@ mod tests {
             reason: "length",
             stop_sequence: None,
             termination: crate::output::Termination::OutputLimit,
+            arrival_ns: 0,
+            times: Default::default(),
         };
         let completed_req = || super::super::metrics::CompletedRequest {
             prompt_tokens: 12,

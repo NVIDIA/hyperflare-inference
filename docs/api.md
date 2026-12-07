@@ -565,7 +565,7 @@ string, which the worker matches, does not change how they are measured:
 
 | Field | Definition |
 | --- | --- |
-| `queue_time_ms` | Model-queue arrival to the first model step that includes the request |
+| `queue_time_ms` | Queue interval defined for `flare_request_queue_seconds` under [Health and metrics](#health-and-metrics) (including pre-token requeue resets and post-token preservation) |
 | `time_to_first_token_ms` | That first scheduled step to the completion of the step that committed the first generated token |
 | `time_to_first_content_token_ms` | Always null: Flare does not report when answer text first appeared, as vLLM permits for a value it cannot provide |
 | `generation_time_ms` | First to last committed generated token |
@@ -600,8 +600,8 @@ A Chat request that sets `return_token_timestamps: true`, which requires
 `return_token_ids: true`, receives the host instant of each generated token in
 `choices[0].token_timestamps_ns`, aligned with `choices[0].token_ids`, and a
 top-level `performance` object of request instants on the same process-local
-origin; the [prepared model contract](../helios/model-contract.md#token-and-timing-observation)
-defines both.
+origin (including `first_scheduled_ns`, which resets on pre-token requeue and is
+preserved across post-token preemption or requeue).
 
 ## Raw completions
 
