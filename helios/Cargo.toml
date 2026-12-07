@@ -82,6 +82,11 @@ name = "template"
 harness = false
 required-features = ["frontend"]
 
+[[bench]]
+name = "push_segment"
+harness = false
+required-features = ["frontend"]
+
 [[bin]]
 name = "test_fixed_runtime_core"
 path = "tests/tools/test_fixed_runtime_core.rs"

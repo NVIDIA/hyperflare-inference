@@ -292,12 +292,6 @@
     inaccessible in this test environment. Close when Muse Spark has a
     generation-prompt case and a continued-message case.
 
-[ ] Measure the latency and peak host memory of the extra encoding pass over a
-    prompt region that spells a control, on a GB10 (DGX Spark) host. Close when
-    a committed harness measures both against the headroom described at
-    Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
-    or reduced.
-
 [ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
     and read its pre-tokenizer for prefix-prepending Metaspace (see the test
     header). Close when Muse Spark passes and does not use prefix-prepending
