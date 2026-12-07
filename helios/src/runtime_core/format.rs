@@ -237,6 +237,14 @@ pub(super) struct Attribute {
     pub value: Blob,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CooperativeGridPolicy {
+    #[default]
+    Unspecified,
+    ClampLargestAxis,
+    Fixed,
+}
+
 #[derive(Debug)]
 pub(super) enum Node {
     Kernel {
@@ -246,6 +254,7 @@ pub(super) enum Node {
         shared: u32,
         arguments: Vec<Blob>,
         attributes: Vec<Attribute>,
+        cooperative_grid_policy: CooperativeGridPolicy,
     },
     Memset {
         destination: Reference,
@@ -284,6 +293,9 @@ pub(super) struct Graph {
     pub min_compute_sms: u32,
     pub max_cluster_size: u32,
 }
+
+/// `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`: nonzero `u32` enables cooperative grid launch.
+pub(super) const CU_LAUNCH_ATTRIBUTE_COOPERATIVE: i32 = 2;
 
 /// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`: 3D CTA cluster dimensions `(x, y, z)` in `u32` words.
 pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
@@ -724,6 +736,7 @@ impl Core {
                 block,
                 arguments,
                 attributes,
+                cooperative_grid_policy,
                 ..
             } => {
                 let f = self
@@ -746,6 +759,7 @@ impl Core {
                     self.validate_relocations(a.data.len(), &a.relocations)?;
                 }
                 let mut ids = HashSet::new();
+                let mut is_cooperative = false;
                 for a in attributes {
                     if ![1, 2, 4, 5, 8, 9, 10, 11, 14].contains(&a.id)
                         || a.value.data.len() != 64
@@ -754,6 +768,18 @@ impl Core {
                         return Err(invalid("unsupported or duplicate kernel-node attribute"));
                     }
                     self.validate_relocations(64, &a.value.relocations)?;
+                    if a.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                        && u32::from_ne_bytes(a.value.data[0..4].try_into().unwrap()) != 0
+                    {
+                        is_cooperative = true;
+                    }
+                }
+                if *cooperative_grid_policy != CooperativeGridPolicy::Unspecified
+                    && !is_cooperative
+                {
+                    return Err(invalid(
+                        "cooperative_grid_policy requires a cooperative kernel launch attribute",
+                    ));
                 }
             }
             Node::Memset {

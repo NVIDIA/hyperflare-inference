@@ -700,11 +700,14 @@ Green Context streams through `cuMemcpyAsync` inside `Stream::copy_batch` to
 avoid R580 driver faults on `cuMemcpyBatchAsync_v2` against `cuMemMap` VMM
 ranges. All modules, kernels, graph executables, and host prefix-store GPU codec
 modules are loaded, instantiated under their partition's green context (clamping
-cooperative grids to that partition's SM count and validating each graph's
+cooperative grids with `CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that
+partition's SM count while failing load on `FIXED` cooperative kernels whose
+captured grids exceed resident CTA capacity, and validating each graph's
 `min_compute_sms`, `max_cluster_size`, and per-node
-`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes against the partition's SM
-count and driver-reported co-scheduled alignment), and uploaded on their
-partition's non-blocking stream before any persistent worker starts;
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes against the active
+partition or physical device SM count and, when partitioned, driver-reported
+co-scheduled alignment), and uploaded on their partition's non-blocking stream
+before any persistent worker starts;
 `ModelRuntime` opens the host prefix store before constructing `RankExecutor` so
 `cuModuleLoadData` for embedded GPU codec kernels finishes before any worker
 graph launches. When a persistent worker is declared, the executor launches the
@@ -1085,16 +1088,32 @@ Cubins are mapped from their file spans while loading; no anonymous copy of
 the full kernel catalog is required. Frontend assets are read from their own
 file spans. The index and loader metadata are released after startup.
 
-Cooperative kernels use resident worker grids and must tolerate a reduction in
-their largest grid dimension, whether X, Y, or Z. If restoring the cooperative
-launch attribute returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`, the loader
-queries the kernel's maximum active blocks per SM for its captured block
-dimensions and dynamic shared memory.
-It multiplies that occupancy by the target device's SM count, reduces the largest
-grid dimension to fit while preserving the other two, and retries the attribute
-once. A grid that cannot fit by reducing one dimension rejects loading. Fitting
-cooperative grids and ordinary launches retain their captured dimensions without
-occupancy queries.
+Each graph's declared `min_compute_sms` and `max_cluster_size` bounds and
+per-node `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes are validated
+against the active compute partition's SM count when a Green Context partition
+is active, and against the physical device's SM count otherwise; graphs whose
+declared bounds exceed the physical device's SM count fail loading during
+initialization before memory allocation.
+
+Each cooperative kernel node (`CU_LAUNCH_ATTRIBUTE_COOPERATIVE`) carries an
+optional `CooperativeGridPolicy` (`UNSPECIFIED`, `CLAMP_LARGEST_AXIS`, or
+`FIXED`). Kernels marked `FIXED` (such as Inductor cooperative reductions
+launched through `ignition.runtime_patches.static_triton`, which bake `RSPLIT`
+as a compile-time constant and record occupancy-derived `min_compute_sms`)
+require exact captured grid dimensions and fail loading whenever resident CTA
+capacity (`blocks_per_sm * available_sms`) under a Green Context partition is
+smaller than the captured grid or when restoring the cooperative launch
+attribute returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`. Cooperative kernels marked
+`CLAMP_LARGEST_AXIS`, as well as cores exported without a per-node policy
+(`UNSPECIFIED`), must tolerate a reduction in their largest grid dimension,
+whether X, Y, or Z. When such a kernel exceeds resident CTA capacity under a
+Green Context partition or returns `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE`,
+the loader queries the kernel's maximum active blocks per SM for its captured
+block dimensions and dynamic shared memory, multiplies that occupancy by the
+active partition or device SM count, reduces the largest grid dimension to fit
+while preserving the other two, and retries the attribute once. A grid that
+cannot fit by reducing one dimension rejects loading. Fitting cooperative grids
+and ordinary launches retain their captured dimensions.
 
 The loader releases clean core file pages before CUDA context creation and
 after payload loading. On integrated GPUs, distribution and verification can fill

@@ -104,6 +104,19 @@ pub(crate) struct Kernel {
     pub arguments: Vec<Argument>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CooperativeGridPolicyInput {
+    ClampLargestAxis,
+    Fixed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct CooperativeGridPolicyBinding {
+    pub function: usize,
+    pub policy: CooperativeGridPolicyInput,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct GraphHandle {
     pub name: String,
@@ -117,6 +130,8 @@ pub(crate) struct GraphHandle {
     pub recorded: usize,
     #[serde(default)]
     pub min_compute_sms: u32,
+    #[serde(default)]
+    pub cooperative_grid_policies: Vec<CooperativeGridPolicyBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

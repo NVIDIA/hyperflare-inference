@@ -122,11 +122,15 @@ with GPU compression, or 3-way `(worker, codec, compute)` when both are enabled.
 The compute partition preserves driver-reported co-scheduled SM alignment and
 satisfies the maximum `min_compute_sms` and `max_cluster_size` declared across
 non-worker graphs in the rank bundle (`0` means unspecified for backward
-compatibility with older cores). Helios applies the core's recorded CUDA context limits and cache
+compatibility with older cores). Both bounds and per-node cluster dimensions are
+also enforced against the physical device's SM count when no green context
+partition is active. Helios applies the core's recorded CUDA context limits and cache
 configuration to the primary context and every active green context, loads all
 modules, and instantiates and uploads every graph executable under its
 partition's green context and non-blocking stream—clamping cooperative launch
-grids to that partition's SM count and validating kernel cluster dimensions
+grids with `CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM
+count, rejecting fixed-grid (`COOPERATIVE_GRID_POLICY_FIXED`) cooperative
+kernels that exceed resident CTA capacity, and validating kernel cluster dimensions
 against the partition's SM count and co-scheduled alignment—before any
 persistent worker starts. Serving and copy streams open on the compute green
 context obtained through `cuCtxFromGreenCtx`, GPU KV-codec streams open on the

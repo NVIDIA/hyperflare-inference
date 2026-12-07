@@ -99,7 +99,10 @@ use driver::{
     AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
     MemsetParams, TensorMap,
 };
-use format::{Blob, Core, Memory, Node, Reference, Relocation, RelocationKind, invalid};
+use format::{
+    Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
+    Relocation, RelocationKind, invalid,
+};
 
 struct Storage {
     base: u64,
@@ -337,6 +340,43 @@ fn node_peer_usage(
     }
 }
 
+unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
+    let mut raw_device_sms = 0;
+    unsafe {
+        driver.check(
+            "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+            (driver.device_attribute)(&mut raw_device_sms, 16, device),
+        )?;
+    }
+    u32::try_from(raw_device_sms)
+        .ok()
+        .filter(|&sms| sms > 0)
+        .ok_or_else(|| invalid("device reported non-positive SM count"))
+}
+
+fn validate_graph_sm_bounds(
+    graph_name: &str,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    avail_sms: u32,
+    is_partition: bool,
+    codec_hint: &str,
+) -> Result<()> {
+    let scope = if is_partition { "partition" } else { "device" };
+    let hint = if is_partition { codec_hint } else { "" };
+    if min_compute_sms > avail_sms {
+        return Err(invalid(format!(
+            "graph {graph_name} requires at least {min_compute_sms} compute SMs, but {scope} has {avail_sms} SMs{hint}",
+        )));
+    }
+    if max_cluster_size > avail_sms {
+        return Err(invalid(format!(
+            "graph {graph_name} declares cluster size {max_cluster_size}, exceeding {scope} SM count {avail_sms}{hint}",
+        )));
+    }
+    Ok(())
+}
+
 fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]> {
     let axis = (0..3).max_by_key(|&axis| grid[axis]).unwrap();
     let plane = u64::from(grid[(axis + 1) % 3]) * u64::from(grid[(axis + 2) % 3]);
@@ -348,6 +388,37 @@ fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]>
     }
     grid[axis] = u64::from(grid[axis]).min(max_workers) as u32;
     Ok(grid)
+}
+
+fn plan_cooperative_grid(
+    grid: [u32; 3],
+    capacity: u64,
+    policy: CooperativeGridPolicy,
+    launch_too_large: bool,
+    graph_name: &str,
+    symbol: &str,
+    blocks_per_sm: i32,
+    avail_sms: u32,
+    codec_hint: &str,
+) -> Result<Option<[u32; 3]>> {
+    let total_ctas = u64::from(grid[0])
+        .checked_mul(u64::from(grid[1]))
+        .and_then(|xy| xy.checked_mul(u64::from(grid[2])))
+        .ok_or_else(|| invalid("cooperative kernel grid size overflow"))?;
+    if !launch_too_large && total_ctas <= capacity {
+        return Ok(None);
+    }
+    if policy == CooperativeGridPolicy::Fixed {
+        if total_ctas > capacity {
+            return Err(invalid(format!(
+                "graph {graph_name} fixed-grid cooperative kernel {symbol} requires grid {grid:?} ({total_ctas} CTAs), exceeding resident capacity {capacity} ({blocks_per_sm} blocks/SM * {avail_sms} SMs){codec_hint}",
+            )));
+        }
+        return Err(invalid(format!(
+            "graph {graph_name} fixed-grid cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (estimated resident capacity {capacity} = {blocks_per_sm} blocks/SM * {avail_sms} SMs){codec_hint}",
+        )));
+    }
+    clamp_cooperative_grid(grid, capacity).map(Some)
 }
 
 /// An accepted core from either on-disk format, ready for a loader entry point.
@@ -406,7 +477,11 @@ impl NativeResources {
     /// # Safety
     /// The core must be trusted. Its kernels and declared bindings must obey
     /// CUDA's memory and execution contracts, including any mapped host access.
-    /// Cooperative kernels must tolerate fewer worker CTAs in the largest grid dimension.
+    /// Cooperative kernels declaring `COOPERATIVE_GRID_POLICY_FIXED` require
+    /// exact captured grids and fail loading when resident capacity is exceeded;
+    /// kernels with `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` or
+    /// `COOPERATIVE_GRID_POLICY_UNSPECIFIED` must tolerate fewer worker CTAs
+    /// in the largest grid dimension.
     /// This method makes the owner's context current on the calling thread.
     pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
         authorized.require_loadable()?;
@@ -567,6 +642,17 @@ impl NativeResources {
                 if value != expected {
                     return Err(invalid("core GPU architecture does not match device"));
                 }
+            }
+            let device_sms = device_sm_count(&driver, device)?;
+            for graph in &core.graphs {
+                validate_graph_sm_bounds(
+                    &graph.name,
+                    graph.min_compute_sms,
+                    graph.max_cluster_size,
+                    device_sms,
+                    false,
+                    "",
+                )?;
             }
             let mut integrated = 0;
             driver.check(
@@ -1193,6 +1279,12 @@ impl NativeResources {
                 .iter()
                 .map(|entry| (entry.id, entry.module.as_str()))
                 .collect();
+            let function_symbols: HashMap<usize, &str> = core
+                .functions
+                .iter()
+                .map(|entry| (entry.id, entry.symbol.as_str()))
+                .collect();
+            let device_sms = device_sm_count(&driver, self.device)?;
             let worker_graph_name = core
                 .execution
                 .as_ref()
@@ -1228,20 +1320,20 @@ impl NativeResources {
                 } else {
                     ""
                 };
-                if let Some(avail_sms) = partition_sms {
-                    if graph.min_compute_sms > avail_sms {
-                        return Err(invalid(format!(
-                            "graph {} requires at least {} compute SMs, but partition has {avail_sms} SMs{codec_hint}",
-                            graph.name, graph.min_compute_sms
-                        )));
-                    }
-                    if graph.max_cluster_size > avail_sms {
-                        return Err(invalid(format!(
-                            "graph {} declares cluster size {}, exceeding partition SM count {avail_sms}{codec_hint}",
-                            graph.name, graph.max_cluster_size
-                        )));
-                    }
-                }
+                let avail_sms = partition_sms.unwrap_or(device_sms);
+                let (scope, effective_hint) = if partition_sms.is_some() {
+                    ("partition", codec_hint)
+                } else {
+                    ("device", "")
+                };
+                validate_graph_sm_bounds(
+                    &graph.name,
+                    graph.min_compute_sms,
+                    graph.max_cluster_size,
+                    avail_sms,
+                    partition_sms.is_some(),
+                    effective_hint,
+                )?;
                 if let Some(alignment) = compute_coscheduled
                     && graph.max_cluster_size > alignment
                 {
@@ -1288,6 +1380,7 @@ impl NativeResources {
                             shared,
                             arguments,
                             attributes,
+                            cooperative_grid_policy,
                         } => {
                             let function_handle = self.functions[function];
                             let allowance =
@@ -1325,11 +1418,9 @@ impl NativeResources {
                             let status =
                                 (driver.graph_kernel)(&mut result, handle, null(), 0, &params);
                             if status != 0 {
-                                let symbol = core
-                                    .functions
-                                    .iter()
-                                    .find(|entry| entry.id == *function)
-                                    .map(|entry| entry.symbol.as_str())
+                                let symbol = function_symbols
+                                    .get(function)
+                                    .copied()
                                     .unwrap_or("unknown");
                                 driver.check(
                                     &format!(
@@ -1351,11 +1442,9 @@ impl NativeResources {
                                     // Per-node check also covers legacy cores whose manifest leaves max_cluster_size at 0.
                                     let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
                                     if cluster_size > 0 {
-                                        if let Some(avail_sms) = partition_sms
-                                            && cluster_size > avail_sms
-                                        {
+                                        if cluster_size > avail_sms {
                                             return Err(invalid(format!(
-                                                "graph {} kernel cluster size {cluster_size} exceeds partition SM count {avail_sms}{codec_hint}",
+                                                "graph {} kernel cluster size {cluster_size} exceeds {scope} SM count {avail_sms}{effective_hint}",
                                                 graph.name
                                             )));
                                         }
@@ -1374,20 +1463,33 @@ impl NativeResources {
                                     attribute.id,
                                     value.as_ptr().cast(),
                                 );
-                                if attribute.id == 2
+                                if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
                                     && value[0] as u32 != 0
                                     && (status == 720 || (status == 0 && partition_sms.is_some()))
                                 {
-                                    self.clamp_cooperative_launch(&mut params, partition_sms)?;
-                                    driver.check(
-                                        "cuGraphKernelNodeSetParams_v2",
-                                        (driver.graph_kernel_params)(result, &params),
-                                    )?;
-                                    status = (driver.graph_attribute)(
-                                        result,
-                                        attribute.id,
-                                        value.as_ptr().cast(),
-                                    );
+                                    let symbol = function_symbols
+                                        .get(function)
+                                        .copied()
+                                        .unwrap_or("unknown");
+                                    if self.resolve_cooperative_launch(
+                                        &mut params,
+                                        avail_sms,
+                                        *cooperative_grid_policy,
+                                        status == 720,
+                                        &graph.name,
+                                        symbol,
+                                        effective_hint,
+                                    )? {
+                                        driver.check(
+                                            "cuGraphKernelNodeSetParams_v2",
+                                            (driver.graph_kernel_params)(result, &params),
+                                        )?;
+                                        status = (driver.graph_attribute)(
+                                            result,
+                                            attribute.id,
+                                            value.as_ptr().cast(),
+                                        );
+                                    }
                                 }
                                 driver.check("cuGraphKernelNodeSetAttribute", status)?;
                             }
@@ -1737,17 +1839,22 @@ impl NativeResources {
         }
     }
 
-    unsafe fn clamp_cooperative_launch(
+    unsafe fn resolve_cooperative_launch(
         &self,
         params: &mut KernelParams,
-        partition_sms: Option<u32>,
-    ) -> Result<()> {
+        avail_sms: u32,
+        policy: CooperativeGridPolicy,
+        launch_too_large: bool,
+        graph_name: &str,
+        symbol: &str,
+        codec_hint: &str,
+    ) -> Result<bool> {
         let threads = params
             .block
             .iter()
             .try_fold(1i32, |n, &dim| n.checked_mul(i32::try_from(dim).ok()?))
             .ok_or_else(|| invalid("cooperative kernel block size overflow"))?;
-        let (mut blocks_per_sm, mut sms) = (0, 0);
+        let mut blocks_per_sm = 0;
         unsafe {
             self.driver.check(
                 "cuOccupancyMaxActiveBlocksPerMultiprocessor",
@@ -1758,24 +1865,28 @@ impl NativeResources {
                     params.shared as usize,
                 ),
             )?;
-            if let Some(partition_sms) = partition_sms {
-                sms = i32::try_from(partition_sms)
-                    .map_err(|_| invalid("partition SM count exceeds CUDA attribute range"))?;
-            } else if let Some(partition) = self.green_partition.as_ref() {
-                sms = partition.compute_sm_count as i32;
-            } else {
-                self.driver.check(
-                    "cuDeviceGetAttribute",
-                    (self.driver.device_attribute)(&mut sms, 16, self.device),
-                )?;
-            }
         }
-        if blocks_per_sm <= 0 || sms <= 0 {
+        if blocks_per_sm <= 0 || avail_sms == 0 {
             return Err(invalid("cooperative kernel has no resident CTA capacity"));
         }
-        let capacity = blocks_per_sm as u64 * sms as u64;
-        params.grid = clamp_cooperative_grid(params.grid, capacity)?;
-        Ok(())
+        let capacity = blocks_per_sm as u64 * u64::from(avail_sms);
+        match plan_cooperative_grid(
+            params.grid,
+            capacity,
+            policy,
+            launch_too_large,
+            graph_name,
+            symbol,
+            blocks_per_sm,
+            avail_sms,
+            codec_hint,
+        )? {
+            Some(clamped) => {
+                params.grid = clamped;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub fn graph_names(&self) -> &[String] {
@@ -2560,6 +2671,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2584,6 +2696,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2621,6 +2734,7 @@ mod peer_usage_tests {
                     }],
                 },
             }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2645,6 +2759,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2669,6 +2784,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
