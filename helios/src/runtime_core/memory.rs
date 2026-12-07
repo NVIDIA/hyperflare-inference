@@ -968,6 +968,8 @@ pub(super) fn plan_prefix_cache_overhead(
     minimum_pages: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
 ) -> Result<PrefixCachePlan> {
+    cfg.validate_compression()
+        .map_err(|error| invalid(error.to_string()))?;
     let capture = cfg.pool_only() && shard.is_none();
     let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
     let codec_profile = if compression_requested {

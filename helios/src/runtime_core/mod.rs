@@ -16,8 +16,8 @@ pub mod address_space;
 mod deployment_select;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
-    Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile, SelectedDeployment,
-    select_cluster_deployment,
+    EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
+    SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
 pub use device_memory::DeviceCapability;

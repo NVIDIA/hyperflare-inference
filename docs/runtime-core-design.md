@@ -755,7 +755,7 @@ with `(draft_page_offset + 1) * active` minimum pages for `context` and
 (`plan_engram_host_memory`), prefix-cache offload and vision input-window
 overhead (`plan_prefix_cache_overhead`), sequential `DEVICE_POOL` floor checks,
 and a 3688 MiB SM120 TMA driver reserve above the 512 MiB base pre-context
-allowance on SM120 ranks that declare TMA tensor-map descriptors or kernels. Multi-host serving distribution negotiates
+allowance on SM120 ranks that reference TMA tensor-map relocations or >=128-byte kernel parameters. Multi-host serving distribution negotiates
 across every participating rank's probed GPU capability and host RAM through
 `deployment_select::select_cluster_deployment` before starting core transfer or sending
 rank plans (unless `--deployment ID` pins the deployment), reopening rank zero's authorized deployment when cluster-wide feasibility
@@ -1231,7 +1231,8 @@ restored image.
 - The sm_120 TMA tile path links against driver-provided code and reserves
   about 3.6 GiB of device memory per context when loaded. Pre-context
   deployment selection reserves 3688 MiB beyond the 512 MiB base pre-context
-  allowance on SM120 ranks that declare TMA descriptors or kernels; post-context
+  allowance on SM120 ranks that reference TMA tensor-map relocations or
+  >=128-byte kernel parameters; post-context
   cache sizing measures the actual driver memory drop after context creation.
 - Logical-resource cores written from allocator segments pack weights in
   address order, so a change in allocation order or size renames later blobs of

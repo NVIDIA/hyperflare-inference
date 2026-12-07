@@ -5532,6 +5532,89 @@ mod tests {
         assert_eq!(calls.load(Ordering::Acquire), 1);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn test_deployment_capabilities(
+        index: usize,
+        id: &str,
+        hardware_identity: &str,
+        architecture: [i32; 2],
+        tensor_parallel: u32,
+        cluster_world: Option<u32>,
+        fixed_device_bytes: u64,
+        fixed_mapped_host_bytes: u64,
+        pooled: bool,
+        has_decode_graph: bool,
+        kv_unit_bytes: u64,
+        state_row_unit_bytes: u64,
+    ) -> runtime_core::DeploymentCapabilities {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+        let ranks = (0..tensor_parallel)
+            .map(|rank| runtime_core::RankMemoryProfile {
+                rank,
+                fixed_device_bytes,
+                fixed_mapped_host_bytes,
+                uses_tma: false,
+                device_pools: if pooled {
+                    vec![runtime_core::DevicePoolBounds {
+                        min_bytes: 338 * MIB_U64,
+                        max_bytes: 64 * GIB_U64,
+                        alignment: 2 * MIB_U64,
+                    }]
+                } else {
+                    vec![]
+                },
+                kv_planes: vec![runtime_core::KvPlaneBounds {
+                    name: "kv".into(),
+                    unit_bytes: kv_unit_bytes,
+                    alignment: 2 * MIB_U64,
+                    maximum: 65536,
+                }],
+                state_row_name: "state_pool".into(),
+                state_row_unit_bytes,
+                state_row_alignment: 2 * MIB_U64,
+                state_row_maximum: 256,
+                codec_fields: vec![],
+                async_channels: if pooled {
+                    vec![(4096, 64 * GIB_U64)]
+                } else {
+                    vec![]
+                },
+                has_external_extents: pooled,
+                engram: runtime_core::EngramRankBytes::default(),
+            })
+            .collect();
+        runtime_core::DeploymentCapabilities {
+            index,
+            deployment_id: id.into(),
+            hardware_identity: hardware_identity.into(),
+            architecture,
+            tensor_parallel,
+            cluster_world,
+            has_device_pool: pooled,
+            has_async_transfers: pooled,
+            has_external_extents: pooled,
+            has_mapped_host_weights: fixed_mapped_host_bytes >= GIB_U64,
+            max_active: 16,
+            speculative_widths: vec![1, 6],
+            max_draft_tokens: 5,
+            has_decode_graph,
+            spec_state_rows_per_request: 1,
+            plain_state_rows_per_request: 1,
+            spec_draft_page_offset: 0,
+            plain_draft_page_offset: 0,
+            max_sequence_tokens: 262_144,
+            page_tokens: 64,
+            reserve_bytes: 2 * GIB_U64,
+            engram: runtime_core::EngramMemoryProfile::default(),
+            input_window_bytes: 0,
+            source_window_bytes: 0,
+            has_codec_layout: false,
+            has_gpu_codec_module: false,
+            ranks,
+        }
+    }
+
     #[test]
     fn choose_pool_deployment_checks_draft_depth_decode_sizing_and_failures() {
         const GIB_U64: u64 = 1 << 30;
@@ -5542,70 +5625,20 @@ mod tests {
                         pooled: bool,
                         has_decode: bool|
          -> runtime_core::DeploymentCapabilities {
-            runtime_core::DeploymentCapabilities {
-                index: 0,
-                deployment_id: id.into(),
-                hardware_identity: "gb202".into(),
-                architecture: [12, 0],
-                tensor_parallel: 1,
-                cluster_world: None,
-                has_device_pool: pooled,
-                has_async_transfers: pooled,
-                has_external_extents: pooled,
-                has_mapped_host_weights: false,
-                max_active: 16,
-                speculative_widths: vec![1, 6],
-                max_draft_tokens: 5,
-                has_decode_graph: has_decode,
-                spec_state_rows_per_request: 1,
-                plain_state_rows_per_request: 1,
-                spec_draft_page_offset: 0,
-                plain_draft_page_offset: 0,
-                max_sequence_tokens: 262_144,
-                page_tokens: 64,
-                reserve_bytes: 2 * GIB_U64,
-                engram: runtime_core::EngramMemoryProfile::default(),
-                input_window_bytes: 0,
-                source_window_bytes: 0,
-                has_codec_layout: false,
-                has_gpu_codec_module: false,
-                ranks: vec![runtime_core::RankMemoryProfile {
-                    rank: 0,
-                    fixed_device_bytes: fixed_gib * GIB_U64,
-                    fixed_mapped_host_bytes: 64 * MIB_U64,
-                    uses_tma: false,
-                    device_pools: if pooled {
-                        vec![runtime_core::DevicePoolBounds {
-                            min_bytes: 338 * MIB_U64,
-                            max_bytes: 64 * GIB_U64,
-                            alignment: 2 * MIB_U64,
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    kv_planes: vec![runtime_core::KvPlaneBounds {
-                        name: "kv".into(),
-                        unit_bytes: 128 * 1024,
-                        alignment: 2 * MIB_U64,
-                        maximum: 65536,
-                    }],
-                    state_row_name: "state_pool".into(),
-                    state_row_unit_bytes: 128 * MIB_U64,
-                    state_row_alignment: 2 * MIB_U64,
-                    state_row_maximum: 256,
-                    codec_fields: vec![],
-                    async_channels: if pooled {
-                        vec![(4096, 64 * GIB_U64)]
-                    } else {
-                        vec![]
-                    },
-                    has_external_extents: pooled,
-                    engram_weight_bytes: 0,
-                    engram_scale_bytes: 0,
-                    engram_staging_bytes: 0,
-                    engram_prefetch_queue_bytes: 0,
-                }],
-            }
+            test_deployment_capabilities(
+                0,
+                id,
+                "gb202",
+                [12, 0],
+                1,
+                None,
+                fixed_gib * GIB_U64,
+                64 * MIB_U64,
+                pooled,
+                has_decode,
+                128 * 1024,
+                128 * MIB_U64,
+            )
         };
 
         let make_pool = |free_gib: u64, total_gib: u64| -> (Vec<Node>, Vec<NodeStatus>) {
@@ -5758,71 +5791,20 @@ mod tests {
                               mapped_gib: u64,
                               pooled: bool|
          -> runtime_core::DeploymentCapabilities {
-            let make_rank = |rank: u32| runtime_core::RankMemoryProfile {
-                rank,
-                fixed_device_bytes: fixed_gib * GIB_U64,
-                fixed_mapped_host_bytes: mapped_gib * GIB_U64,
-                uses_tma: false,
-                device_pools: if pooled {
-                    vec![runtime_core::DevicePoolBounds {
-                        min_bytes: 338 * MIB_U64,
-                        max_bytes: 64 * GIB_U64,
-                        alignment: 2 * MIB_U64,
-                    }]
-                } else {
-                    vec![]
-                },
-                kv_planes: vec![runtime_core::KvPlaneBounds {
-                    name: "kv".into(),
-                    unit_bytes: 64 * 1024,
-                    alignment: 2 * MIB_U64,
-                    maximum: 65536,
-                }],
-                state_row_name: "state_pool".into(),
-                state_row_unit_bytes: 4 * MIB_U64,
-                state_row_alignment: 2 * MIB_U64,
-                state_row_maximum: 256,
-                codec_fields: vec![],
-                async_channels: if pooled {
-                    vec![(4096, 64 * GIB_U64)]
-                } else {
-                    vec![]
-                },
-                has_external_extents: pooled,
-                engram_weight_bytes: 0,
-                engram_scale_bytes: 0,
-                engram_staging_bytes: 0,
-                engram_prefetch_queue_bytes: 0,
-            };
-            runtime_core::DeploymentCapabilities {
-                index: usize::from(pooled),
-                deployment_id: id.into(),
-                hardware_identity: "gb10".into(),
-                architecture: [12, 1],
-                tensor_parallel: 2,
-                cluster_world: Some(2),
-                has_device_pool: pooled,
-                has_async_transfers: pooled,
-                has_external_extents: pooled,
-                has_mapped_host_weights: mapped_gib > 0,
-                max_active: 16,
-                speculative_widths: vec![1, 6],
-                max_draft_tokens: 5,
-                has_decode_graph: true,
-                spec_state_rows_per_request: 1,
-                plain_state_rows_per_request: 1,
-                spec_draft_page_offset: 0,
-                plain_draft_page_offset: 0,
-                max_sequence_tokens: 262_144,
-                page_tokens: 64,
-                reserve_bytes: 2 * GIB_U64,
-                engram: runtime_core::EngramMemoryProfile::default(),
-                input_window_bytes: 0,
-                source_window_bytes: 0,
-                has_codec_layout: false,
-                has_gpu_codec_module: false,
-                ranks: vec![make_rank(0), make_rank(1)],
-            }
+            test_deployment_capabilities(
+                usize::from(pooled),
+                id,
+                "gb10",
+                [12, 1],
+                2,
+                Some(2),
+                fixed_gib * GIB_U64,
+                mapped_gib * GIB_U64,
+                pooled,
+                true,
+                64 * 1024,
+                4 * MIB_U64,
+            )
         };
 
         let make_spark_pool = |free_gib: u64, integrated: Option<bool>| {
@@ -5933,75 +5915,34 @@ mod tests {
         );
 
         // Discrete GPU host-RAM check: mapped-host resident needs 250 GiB RAM.
-        let mut mapped_disc = runtime_core::DeploymentCapabilities {
-            index: 0,
-            deployment_id: "gb202-tp1-mapped".into(),
-            hardware_identity: "gb202".into(),
-            architecture: [12, 0],
-            tensor_parallel: 1,
-            cluster_world: None,
-            has_device_pool: false,
-            has_async_transfers: false,
-            has_external_extents: false,
-            has_mapped_host_weights: true,
-            max_active: 16,
-            speculative_widths: vec![1, 6],
-            max_draft_tokens: 5,
-            has_decode_graph: true,
-            spec_state_rows_per_request: 1,
-            plain_state_rows_per_request: 1,
-            spec_draft_page_offset: 0,
-            plain_draft_page_offset: 0,
-            max_sequence_tokens: 262_144,
-            page_tokens: 64,
-            reserve_bytes: 2 * GIB_U64,
-            engram: runtime_core::EngramMemoryProfile::default(),
-            input_window_bytes: 0,
-            source_window_bytes: 0,
-            has_codec_layout: false,
-            has_gpu_codec_module: false,
-            ranks: vec![runtime_core::RankMemoryProfile {
-                rank: 0,
-                fixed_device_bytes: 20 * GIB_U64,
-                fixed_mapped_host_bytes: 250 * GIB_U64,
-                uses_tma: false,
-                device_pools: vec![],
-                kv_planes: vec![runtime_core::KvPlaneBounds {
-                    name: "kv".into(),
-                    unit_bytes: 64 * 1024,
-                    alignment: 2 * MIB_U64,
-                    maximum: 65536,
-                }],
-                state_row_name: "state_pool".into(),
-                state_row_unit_bytes: 4 * MIB_U64,
-                state_row_alignment: 2 * MIB_U64,
-                state_row_maximum: 256,
-                codec_fields: vec![],
-                async_channels: vec![],
-                has_external_extents: false,
-                engram_weight_bytes: 0,
-                engram_scale_bytes: 0,
-                engram_staging_bytes: 0,
-                engram_prefetch_queue_bytes: 0,
-            }],
-        };
-        let mut pooled_disc = mapped_disc.clone();
-        pooled_disc.index = 1;
-        pooled_disc.deployment_id = "gb202-tp1-pooled".into();
-        pooled_disc.has_device_pool = true;
-        pooled_disc.has_async_transfers = true;
-        pooled_disc.has_external_extents = true;
-        pooled_disc.has_mapped_host_weights = false;
-        pooled_disc.ranks[0].fixed_device_bytes = 6 * GIB_U64;
-        pooled_disc.ranks[0].fixed_mapped_host_bytes = 64 * MIB_U64;
-        pooled_disc.ranks[0].device_pools = vec![runtime_core::DevicePoolBounds {
-            min_bytes: 338 * MIB_U64,
-            max_bytes: 64 * GIB_U64,
-            alignment: 2 * MIB_U64,
-        }];
-        pooled_disc.ranks[0].async_channels = vec![(4096, 64 * GIB_U64)];
-        pooled_disc.ranks[0].has_external_extents = true;
-        mapped_disc.ranks[0].has_external_extents = false;
+        let mapped_disc = test_deployment_capabilities(
+            0,
+            "gb202-tp1-mapped",
+            "gb202",
+            [12, 0],
+            1,
+            None,
+            20 * GIB_U64,
+            250 * GIB_U64,
+            false,
+            true,
+            64 * 1024,
+            4 * MIB_U64,
+        );
+        let pooled_disc = test_deployment_capabilities(
+            1,
+            "gb202-tp1-pooled",
+            "gb202",
+            [12, 0],
+            1,
+            None,
+            6 * GIB_U64,
+            64 * MIB_U64,
+            true,
+            true,
+            64 * 1024,
+            4 * MIB_U64,
+        );
 
         let disc_nodes = vec![
             Node {

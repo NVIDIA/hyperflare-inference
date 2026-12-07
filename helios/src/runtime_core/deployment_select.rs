@@ -56,13 +56,23 @@ pub struct EngramMemoryProfile {
     pub shared_prefetch_queue_bytes: u64,
 }
 
+/// Per-rank host-memory bytes owned by one rank's delivery group when Engram tables are
+/// partitioned across ranks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngramRankBytes {
+    pub weight_bytes: u64,
+    pub scale_bytes: u64,
+    pub staging_bytes: u64,
+    pub prefetch_queue_bytes: u64,
+}
+
 /// Per-rank static and runtime-sized memory profile extracted from one authenticated `RankBody`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankMemoryProfile {
     pub rank: u32,
     pub fixed_device_bytes: u64,
     pub fixed_mapped_host_bytes: u64,
-    /// True when this rank's allocations, module globals, or kernels use CUDA TMA (`CUtensorMap`).
+    /// True when this rank's allocations, module globals, or kernels reference CUDA TMA (`CUtensorMap`).
     pub uses_tma: bool,
     pub device_pools: Vec<DevicePoolBounds>,
     /// Per-allocation bounds for every `Capacity::KV_PAGES` plane, sorted by allocation name.
@@ -76,14 +86,8 @@ pub struct RankMemoryProfile {
     /// `(alignment, max_host_pool_bytes)` for every declared `Execution.async_transfers` channel.
     pub async_channels: Vec<(u32, u64)>,
     pub has_external_extents: bool,
-    /// Resident weight-plane bytes owned by this rank's delivery group when tables are partitioned.
-    pub engram_weight_bytes: u64,
-    /// Resident scale-plane bytes owned by this rank's delivery group when tables are partitioned.
-    pub engram_scale_bytes: u64,
-    /// Pinned host staging bytes owned by this rank's delivery group when tables are partitioned.
-    pub engram_staging_bytes: u64,
-    /// Prefetch queue bytes owned by this rank's delivery group when tables are partitioned.
-    pub engram_prefetch_queue_bytes: u64,
+    /// Per-rank Engram host-memory bytes owned when tables are partitioned across ranks.
+    pub engram: EngramRankBytes,
 }
 
 /// Bounds of one runtime-sized `Capacity::DEVICE_POOL` allocation on one rank.
@@ -371,6 +375,7 @@ impl DeploymentCapabilities {
             let mut mapped_host_allocations = std::collections::HashSet::new();
             let mut named_device_pools = Vec::new();
             let mut kv_planes = Vec::new();
+            let mut seen_state_rows = false;
             let mut state_row_name = String::new();
             let mut state_row_unit_bytes = 0u64;
             let mut state_row_alignment = 1u64;
@@ -406,11 +411,15 @@ impl DeploymentCapabilities {
                             });
                         }
                         Ok(rwire::Capacity::StateRows) => {
+                            if seen_state_rows {
+                                return Err(invalid(
+                                    "rank declares more than one continuation-row allocation",
+                                ));
+                            }
+                            seen_state_rows = true;
                             state_row_name = alloc.name.clone();
-                            state_row_unit_bytes = state_row_unit_bytes
-                                .checked_add(sizing.unit_bytes)
-                                .ok_or_else(|| invalid("state row size overflow"))?;
-                            state_row_alignment = state_row_alignment.max(alloc.alignment.max(1));
+                            state_row_unit_bytes = sizing.unit_bytes;
+                            state_row_alignment = alloc.alignment.max(1);
                             state_row_maximum = sizing.maximum;
                         }
                         Err(_) => {}
@@ -451,7 +460,6 @@ impl DeploymentCapabilities {
                 })
             }) || rank.functions.iter().any(|function| {
                 function.parameter_sizes.iter().any(|&size| size >= 128)
-                    || function.symbol.to_ascii_lowercase().contains("tma")
             });
 
             if !mapped_host_allocations.is_empty()
@@ -510,10 +518,7 @@ impl DeploymentCapabilities {
                 codec_fields,
                 async_channels,
                 has_external_extents: rank_has_extents,
-                engram_weight_bytes: 0,
-                engram_scale_bytes: 0,
-                engram_staging_bytes: 0,
-                engram_prefetch_queue_bytes: 0,
+                engram: EngramRankBytes::default(),
             });
         }
 
@@ -633,7 +638,7 @@ impl DeploymentCapabilities {
             && !self.engram.has_tables
         {
             return Err(format!(
-                "{}: no embedding table catalog for --embedding-table-cache",
+                "{}: no embedding table catalog for --embedding-table-cache-size",
                 self.deployment_id
             ));
         }
@@ -652,6 +657,14 @@ impl DeploymentCapabilities {
             }
         }
         if options.prefix_cache.compression != crate::offload::KvCompression::Off {
+            options
+                .prefix_cache
+                .validate_compression()
+                .map_err(|err| format!("{}: {err}", self.deployment_id))?;
+            options
+                .prefix_cache
+                .validate_topology(self.cluster_world.is_some() || options.cluster_rank.is_some())
+                .map_err(|err| format!("{}: {err}", self.deployment_id))?;
             if !self.has_codec_layout {
                 return Err(format!(
                     "{}: exported without a checkpoint codec layout for --lossless-kv-compression",
@@ -733,28 +746,28 @@ impl DeploymentCapabilities {
         let weight_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_weight_bytes,
             |acc, rank| {
-                acc.checked_add(rank.engram_weight_bytes)
+                acc.checked_add(rank.engram.weight_bytes)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
             },
         )?;
         let scale_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_scale_bytes,
             |acc, rank| {
-                acc.checked_add(rank.engram_scale_bytes)
+                acc.checked_add(rank.engram.scale_bytes)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
             },
         )?;
         let staging_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_staging_bytes,
             |acc, rank| {
-                acc.checked_add(rank.engram_staging_bytes)
+                acc.checked_add(rank.engram.staging_bytes)
                     .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
             },
         )?;
         let prefetch_queue_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_prefetch_queue_bytes,
             |acc, rank| {
-                acc.checked_add(rank.engram_prefetch_queue_bytes)
+                acc.checked_add(rank.engram.prefetch_queue_bytes)
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
@@ -1200,24 +1213,28 @@ fn extract_engram_profile(
                         aligned_engram_plane_bytes(raw_scale)?,
                     )
                 };
-                rank_profile.engram_weight_bytes = rank_profile
-                    .engram_weight_bytes
+                rank_profile.engram.weight_bytes = rank_profile
+                    .engram
+                    .weight_bytes
                     .checked_add(rank_weight)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
-                rank_profile.engram_scale_bytes = rank_profile
-                    .engram_scale_bytes
+                rank_profile.engram.scale_bytes = rank_profile
+                    .engram
+                    .scale_bytes
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
                 let tokens = rank_engram_max_tokens(rank);
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
-                rank_profile.engram_staging_bytes = rank_profile
-                    .engram_staging_bytes
+                rank_profile.engram.staging_bytes = rank_profile
+                    .engram
+                    .staging_bytes
                     .checked_add(staging)
                     .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
                 let prefetch = table_prefetch_queue_bytes(rank, table)?;
-                rank_profile.engram_prefetch_queue_bytes = rank_profile
-                    .engram_prefetch_queue_bytes
+                rank_profile.engram.prefetch_queue_bytes = rank_profile
+                    .engram
+                    .prefetch_queue_bytes
                     .checked_add(prefetch)
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))?;
             }
@@ -1230,6 +1247,9 @@ fn rank_codec_fields(
     rank: &pwire::RankBody,
     layout: &rwire::CodecLayout,
 ) -> Option<Vec<CodecField>> {
+    if layout.revision != 1 {
+        return None;
+    }
     let buffers: HashMap<_, _> = rank
         .execution
         .as_ref()?
@@ -1364,6 +1384,10 @@ fn check_deployment_feasibility(
     requested_rank: Option<u32>,
     options: &LoadOptions,
 ) -> Result<Feasibility> {
+    options
+        .prefix_cache
+        .validate_compression()
+        .map_err(|error| invalid(error.to_string()))?;
     if devices.is_empty() {
         return Ok(Feasibility::Feasible);
     }
@@ -2070,10 +2094,7 @@ mod tests {
                 codec_fields: vec![],
                 async_channels: vec![],
                 has_external_extents: false,
-                engram_weight_bytes: 0,
-                engram_scale_bytes: 0,
-                engram_staging_bytes: 0,
-                engram_prefetch_queue_bytes: 0,
+                engram: EngramRankBytes::default(),
             }],
         }
     }
@@ -2129,10 +2150,7 @@ mod tests {
                 codec_fields: vec![],
                 async_channels: vec![(4096, 64 * GIB)],
                 has_external_extents: true,
-                engram_weight_bytes: 0,
-                engram_scale_bytes: 0,
-                engram_staging_bytes: 0,
-                engram_prefetch_queue_bytes: 0,
+                engram: EngramRankBytes::default(),
             }],
         }
     }
@@ -3518,7 +3536,7 @@ mod tests {
         // 400M rows * 256 B = ~95.37 GiB weights, 400M * 32 B = ~11.92 GiB scales (~107.29 GiB total).
         let unpart = make_engram_deployment(false, 400_000_000);
         assert!(unpart.engram.has_tables && unpart.engram.has_scale_planes);
-        assert_eq!(unpart.ranks[0].engram_weight_bytes, 0);
+        assert_eq!(unpart.ranks[0].engram.weight_bytes, 0);
         assert_eq!(unpart.engram.shared_weight_bytes, 400_000_000u64 * 256);
         assert_eq!(unpart.engram.shared_scale_bytes, 400_000_000u64 * 32);
 
@@ -3542,8 +3560,8 @@ mod tests {
         // Partitioned TP2 splits weights/scales across rank 0 and rank 1 (~53.6 GiB per rank).
         let part = make_engram_deployment(true, 400_000_000);
         assert_eq!(part.engram.shared_weight_bytes, 0);
-        assert_eq!(part.ranks[0].engram_weight_bytes, 200_000_000u64 * 256);
-        assert_eq!(part.ranks[1].engram_weight_bytes, 200_000_000u64 * 256);
+        assert_eq!(part.ranks[0].engram.weight_bytes, 200_000_000u64 * 256);
+        assert_eq!(part.ranks[1].engram.weight_bytes, 200_000_000u64 * 256);
 
         let spark_128g = DeviceCapability {
             architecture: [12, 1],
@@ -3777,13 +3795,64 @@ mod tests {
         assert!(with_codec.check_requested_capabilities(&gpu_compress).is_err());
         with_codec.has_gpu_codec_module = true;
         assert!(with_codec.check_requested_capabilities(&gpu_compress).is_ok());
+
+        // `--lossless-kv-compression` without any offload tier surfaces `validate_compression()`'s
+        // diagnostic instead of failing inside `checked_profile(&[])` with "no cache ranks".
+        let compress_no_tier = LoadOptions {
+            prefix_cache: crate::offload::PrefixCacheOffload {
+                compression: crate::offload::KvCompression::Cpu,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cap_err = with_codec
+            .check_requested_capabilities(&compress_no_tier)
+            .unwrap_err();
+        assert!(
+            cap_err.contains("requires an offload tier") && !cap_err.contains("no cache ranks"),
+            "{cap_err}"
+        );
+        let feas_err = with_codec
+            .check_feasibility(
+                &[discrete_gpu(94, 96)],
+                ram(200 * GIB, 256 * GIB),
+                None,
+                &compress_no_tier,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            feas_err.contains("requires an offload tier") && !feas_err.contains("no cache ranks"),
+            "{feas_err}"
+        );
+        let mut with_codec_alt = with_codec.clone();
+        with_codec_alt.index = 1;
+        with_codec_alt.deployment_id = "gb202-tp1-alt".into();
+        let select_err = select_deployment(
+            &[with_codec, with_codec_alt],
+            Some(1),
+            None,
+            &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some(ram(200 * GIB, 256 * GIB)),
+                options: compress_no_tier,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            select_err.contains("requires an offload tier")
+                && !select_err.contains("no cache ranks"),
+            "{select_err}"
+        );
     }
 
     #[test]
     fn sm120_tma_pre_context_reserve_applies_only_to_sm120_tma_ranks() {
         use crate::runtime_core::memory::{PRE_CONTEXT_OVERHEAD_BYTES, SM120_TMA_RESERVE_BYTES};
 
-        // `from_bodies` detects TMA from TensorMap relocations, >=128 B by-value params, or TMA symbols.
+        // `from_bodies` detects TMA from TensorMap relocations and >=128 B by-value params,
+        // without false-positiving on kernel symbols containing "tma" as a substring.
         let dep = pwire::DeploymentBody {
             deployment_id: "sm120-tma".into(),
             architecture: vec![12, 0],
@@ -3792,12 +3861,26 @@ mod tests {
         };
         let plain_rank = pwire::RankBody {
             rank: 0,
-            functions: vec![pwire::Function {
-                module: "m".into(),
-                symbol: "gemm_plain".into(),
-                parameter_sizes: vec![8, 8, 4],
-                attributes: vec![],
-            }],
+            functions: vec![
+                pwire::Function {
+                    module: "m".into(),
+                    symbol: "gemm_plain".into(),
+                    parameter_sizes: vec![8, 8, 4],
+                    attributes: vec![],
+                },
+                pwire::Function {
+                    module: "m".into(),
+                    symbol: "OnlineSoftmaxKernel".into(),
+                    parameter_sizes: vec![8, 8, 4],
+                    attributes: vec![],
+                },
+                pwire::Function {
+                    module: "m".into(),
+                    symbol: "apply_bitmask".into(),
+                    parameter_sizes: vec![8, 8, 4],
+                    attributes: vec![],
+                },
+            ],
             ..Default::default()
         };
         assert!(
@@ -3926,5 +4009,73 @@ mod tests {
                 .unwrap(),
             Feasibility::Feasible
         );
+    }
+
+    #[test]
+    fn from_bodies_rejects_duplicate_state_rows_and_ignores_unknown_codec_revision() {
+        let dep = pwire::DeploymentBody {
+            deployment_id: "sm120-malformed".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            ..Default::default()
+        };
+        let state_alloc = |name: &str| pwire::Allocation {
+            name: name.into(),
+            nbytes: 0,
+            alignment: 2 * MIB,
+            address: Some(0x1000_0000),
+            memory: rwire::Memory::Device as i32,
+            sizing: Some(rwire::Sizing {
+                capacity: rwire::Capacity::StateRows as i32,
+                unit_bytes: 4 * MIB,
+                minimum: 1,
+                maximum: 64,
+            }),
+            relocations: vec![],
+        };
+        let dup_state_rank = pwire::RankBody {
+            rank: 0,
+            allocations: vec![state_alloc("state_a"), state_alloc("state_b")],
+            ..Default::default()
+        };
+        let err = DeploymentCapabilities::from_bodies(0, "gb202", &dep, &[dup_state_rank])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("more than one continuation-row allocation"),
+            "{err}"
+        );
+
+        let rev2_rank = pwire::RankBody {
+            rank: 0,
+            allocations: vec![state_alloc("state_pool")],
+            execution: Some(rwire::Execution {
+                buffers: vec![rwire::Buffer {
+                    name: "state_view".into(),
+                    nbytes: 4 * MIB,
+                    reference: Some(rwire::Reference {
+                        allocation: "state_pool".into(),
+                        offset: 0,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let layout_v1 = rwire::CodecLayout {
+            revision: 1,
+            fields: vec![rwire::CodecField {
+                buffer: "state_view".into(),
+                offset: 0,
+                length: 64,
+                encoding: 1,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(rank_codec_fields(&rev2_rank, &layout_v1).unwrap().len(), 1);
+        let mut layout_v2 = layout_v1;
+        layout_v2.revision = 2;
+        assert!(rank_codec_fields(&rev2_rank, &layout_v2).is_none());
     }
 }

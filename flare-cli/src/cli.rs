@@ -327,7 +327,7 @@ pub struct Inspect {
     pub tensor_parallel: Option<u32>,
 
     /// Select a specific deployment ID from a multi-deployment payload core.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", value_parser = deployment_id)]
     pub deployment: Option<String>,
 
     /// Additional publisher verification profiles (JSON).
@@ -3184,7 +3184,23 @@ mod cache_cli_tests {
 
         assert!(
             Cli::try_parse_from(["flare", "run", "model.safetensors", "--deployment", ""]).is_err(),
-            "empty --deployment ID must be rejected"
+            "empty --deployment ID must be rejected on run"
+        );
+        assert!(
+            Cli::try_parse_from(["flare", "inspect", "model.safetensors", "--deployment", ""])
+                .is_err(),
+            "empty --deployment ID must be rejected on inspect"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "inspect",
+                "model.safetensors",
+                "--deployment",
+                "   ",
+            ])
+            .is_err(),
+            "blank --deployment ID must be rejected on inspect"
         );
     }
 }
