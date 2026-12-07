@@ -93,6 +93,11 @@ impl CapturePlan {
     pub(super) fn quote(&self) -> Option<&cache_memory::SnapshotQuote> {
         self.quote.as_ref()
     }
+
+    #[cfg(test)]
+    pub(super) fn wait_snapshots(&self) -> usize {
+        self.wait_snapshots
+    }
 }
 
 fn allowance(work: u64, fraction: f64) -> u64 {
@@ -1003,7 +1008,11 @@ impl RequestScheduler {
                 // Mirror the exact reservation `commit_checkpoint_plans` performs for this
                 // lane so subsequent lanes in a packed prefill step quote disjoint snapshots.
                 let committed_quote = if cut.is_some_and(|cut| cut.role == RetentionRole::Anchor) {
-                    pool.quote_snapshots(1, 0, rank)
+                    if rows == 1 && planned_rows == 1 {
+                        quote.clone()
+                    } else {
+                        pool.quote_snapshots(1, 0, rank)
+                    }
                 } else if quote.is_some() {
                     quote.clone()
                 } else if reserve_guard && request.anchor_guard.is_none() {

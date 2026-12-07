@@ -10666,13 +10666,16 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             };
             s.costs.set_measured(&step, ns);
         };
-    let build_scheduler_with_pages = |pages: u32, snapshots: u32| {
+    let build_scheduler_with_catalog = |pages: u32, snapshots: u32, extra_batch3: bool| {
         let mut s = super::tests::scheduler(4, pages, snapshots);
         let terminal_caps = [64usize, 128, 256, 512];
         s.prefill_graphs(&terminal_caps).unwrap();
         s.terminal_prefill_graphs(&terminal_caps).unwrap();
-        s.packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 2, 128, 256)])
-            .unwrap();
+        let mut packed_shapes = vec![(GraphKind::TerminalPrefill, 2, 128, 256)];
+        if extra_batch3 {
+            packed_shapes.push((GraphKind::TerminalPrefill, 3, 128, 384));
+        }
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
         let mut graphs = super::tests::duration_graphs(4);
         for cap in terminal_caps {
             graphs.push(crate::execution::GraphDescriptor {
@@ -10706,6 +10709,23 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             input_bindings: vec![],
             tuned_bindings: vec![],
         });
+        if extra_batch3 {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: "tp-3-128-384".into(),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 3,
+                token_capacity: 128,
+                prefill_capacity: 0,
+                packed_token_capacity: 384,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
         s.measured_graph_durations(&graphs).unwrap();
         throughput_only(&mut s);
         s.policy.checkpoint_extra_work_fraction = 0.5;
@@ -10717,8 +10737,13 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, solo_ns);
         }
         set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 128, 256, 2 * MS);
+        if extra_batch3 {
+            set_packed_cost(&mut s, GraphKind::TerminalPrefill, 3, 128, 384, 2 * MS);
+        }
         s
     };
+    let build_scheduler_with_pages =
+        |pages: u32, snapshots: u32| build_scheduler_with_catalog(pages, snapshots, false);
     let build_scheduler = |snapshots: u32| build_scheduler_with_pages(512, snapshots);
     let publish_evictable = |s: &mut RequestScheduler, snap: SnapshotId, token: u32| {
         s.reserve_snapshot_id(snap);
@@ -11056,6 +11081,156 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             assert!(s.request(h0).unwrap().checkpoint_capture.is_some());
             assert!(s.request(h1).unwrap().checkpoint_capture.is_none());
             assert!(s.request(h1).unwrap().anchor_guard.is_some());
+        }
+    }
+
+    // Case 6: SnapshotQuotePool avoids cloning the pool on zero-eviction and
+    // zero-evictable-victim paths, skips redundant Anchor re-quoting when
+    // `rows == 1 && planned_rows == 1`, and preserves Anchor re-quoting when
+    // `planned_rows > 1`.
+    {
+        // 6a: Zero-eviction multi-lane Anchor (`rows == 1, planned_rows == 1`) and
+        // multi-cut Anchor (`rows == 1, planned_rows == 2`) both perform 0 pool clones.
+        for (prompt_len, boundaries) in [(100usize, vec![100usize]), (200usize, vec![100usize])] {
+            let mut s = build_scheduler(8);
+            let mut spec0 = super::tests::spec(prompt_len, 16);
+            spec0.message_boundaries = boundaries.clone();
+            let mut spec1 = super::tests::spec(prompt_len, 16);
+            spec1.prompt = (9000..9000 + prompt_len as u32).collect();
+            spec1.message_boundaries = boundaries;
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+
+            let step = s.plan().unwrap().step;
+            assert_eq!(step.lanes.len(), 2);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "zero-eviction packed prefill quoting must not clone SnapshotQuotePool"
+            );
+            assert_eq!(plans.len(), 2);
+            let q0 = plans[0].quote().expect("lane 0 quote");
+            let q1 = plans[1].quote().expect("lane 1 quote");
+            assert_ne!(q0.snapshots, q1.snapshots);
+        }
+
+        // 6b: Exhausted pool with zero evictable checkpoints across 2 Anchor lanes performs
+        // 0 pool clones (lane 0 hits the immediate path; lane 1 exits before cloning).
+        {
+            let mut s = build_scheduler(2);
+            let mut spec0 = super::tests::spec(100, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(100, 16);
+            spec1.prompt = (9400..9500).collect();
+            spec1.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+            let step = s.plan().unwrap().step;
+            let _held = s.reserve_snapshot(0).unwrap();
+
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "un-evictable exhausted pool must not clone SnapshotQuotePool"
+            );
+            assert!(plans[0].quote().is_some());
+            assert!(plans[1].quote().is_none());
+        }
+
+        // 6c: Eviction path on unguarded Anchor cuts with `rows == 1 && planned_rows == 1`
+        // clones once per lane (reusing `quote` instead of re-quoting `pool.quote_snapshots`).
+        {
+            let mut s = build_scheduler(2);
+            publish_evictable(&mut s, SnapshotId(0), 9600);
+            publish_evictable(&mut s, SnapshotId(1), 9601);
+            assert_eq!(s.free_snapshot_count(), 0);
+
+            let mut spec0 = super::tests::spec(100, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(100, 16);
+            spec1.prompt = (9700..9800).collect();
+            spec1.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+
+            let plan = s.plan().unwrap();
+            assert_eq!(plan.lanes.len(), 2);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&plan.step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                2,
+                "each Anchor lane with planned_rows == 1 must clone at most once under eviction"
+            );
+            let q0 = plans[0].quote().expect("lane 0 evicted quote");
+            let q1 = plans[1].quote().expect("lane 1 evicted quote");
+            assert_ne!(q0.victims, q1.victims);
+            assert_ne!(q0.snapshots, q1.snapshots);
+
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&plan, f).unwrap();
+            assert_eq!(s.stats().checkpoint_skip_storage, 0);
+            assert_eq!(s.stats().snapshot_evictions, 2);
+            let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 anchor armed");
+            let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 anchor armed");
+            assert_ne!(c0.snapshot, c1.snapshot);
+        }
+
+        // 6d: Unguarded Anchor with `planned_rows == 2` still advances the pool via
+        // `pool.quote_snapshots(1, 0, rank)` when `quote` (`planned_rows == 2`) returns None.
+        {
+            let mut s = build_scheduler_with_catalog(512, 2, true);
+            assert_eq!(s.free_snapshot_count(), 2);
+
+            let mut spec0 = super::tests::spec(200, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(200, 16);
+            spec1.prompt = (9900..10100).collect();
+            spec1.message_boundaries = vec![100];
+            let mut spec2 = super::tests::spec(200, 16);
+            spec2.prompt = (10200..10400).collect();
+            spec2.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            let h2 = s.admit(spec2).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+            initialize(&mut s, h2);
+
+            let plan = s.plan().unwrap();
+            assert_eq!(plan.lanes.len(), 3);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&plan.step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "planned_rows == 2 failure with zero evictable checkpoints and Anchor 1-row immediate hit must not clone"
+            );
+            // Lane 0 quotes both planned rows (2 -> 1 free). Lane 1 fails `planned_rows == 2`
+            // (`quote == None`) but its Anchor re-quote reserves the remaining free snapshot
+            // (1 -> 0 free), so lane 2 observes `wait_snapshots == 3`.
+            assert!(plans[0].quote().is_some());
+            assert!(plans[1].quote().is_none());
+            assert!(plans[2].quote().is_none());
+            assert_eq!(plans[0].wait_snapshots(), 1);
+            assert_eq!(plans[1].wait_snapshots(), 2);
+            assert_eq!(plans[2].wait_snapshots(), 3);
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&plan, f).unwrap();
+            assert_eq!(s.stats().checkpoint_skip_storage, 1);
+            assert!(s.request(h0).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h1).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h2).unwrap().checkpoint_capture.is_none());
         }
     }
 }

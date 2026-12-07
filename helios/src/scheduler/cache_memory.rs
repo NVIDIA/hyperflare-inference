@@ -11,6 +11,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reusable scratch buffers for read-only backing and snapshot-fit projections.
@@ -109,15 +110,9 @@ impl<'a> SnapshotQuotePool<'a> {
             return None;
         }
         if rows == planned_rows {
-            return self.clone().simulate_quote(
-                rows,
-                keep_pages,
-                rank,
-                protected_token_budget,
-                None,
-            );
+            return self.quote_or_simulate(rows, keep_pages, rank, protected_token_budget, None);
         }
-        let future = self.clone().simulate_quote(
+        let future = self.quote_or_simulate(
             planned_rows,
             keep_pages,
             rank,
@@ -125,7 +120,7 @@ impl<'a> SnapshotQuotePool<'a> {
             None,
         )?;
         let candidates = future.snapshots.iter().copied().collect();
-        let mut current = self.clone().simulate_quote(
+        let mut current = self.quote_or_simulate(
             rows,
             keep_pages,
             rank,
@@ -135,6 +130,75 @@ impl<'a> SnapshotQuotePool<'a> {
         current.planned_rows = planned_rows;
         current.witness = future.snapshots;
         Some(current)
+    }
+
+    /// Read-only zero-eviction fast path: select snapshots directly from the current pool
+    /// state without cloning the pool when enough free snapshots and backing pages exist.
+    fn try_select_immediate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages = keep_pages.max(self.scheduler.decode_growth_pages());
+        let candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if self.available_pages < keep_pages || active_candidates.len() < rows {
+            return None;
+        }
+        let snapshots = select_snapshots(
+            &self.backing,
+            &self.refs,
+            &self.scheduler.snapshot_pages,
+            active_candidates,
+            keep_pages,
+            rows,
+        )?;
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        })
+    }
+
+    fn quote_or_simulate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        if let Some(quote) =
+            self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, allowed)
+        {
+            return Some(quote);
+        }
+        if self
+            .cache
+            .evictable_snapshots(Some(rank), true, protected_token_budget)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        SNAPSHOT_POOL_CLONES.set(SNAPSHOT_POOL_CLONES.get() + 1);
+        self.clone().simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            true,
+        )
     }
 
     pub(super) fn apply_quote(&mut self, quote: &SnapshotQuote) {
@@ -189,12 +253,31 @@ impl<'a> SnapshotQuotePool<'a> {
     }
 
     fn simulate_quote(
+        self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        self.simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            false,
+        )
+    }
+
+    fn simulate_quote_after_check(
         mut self,
         rows: usize,
         keep_pages: usize,
         rank: crate::cache::RetentionRank,
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
+        already_checked_immediate: bool,
     ) -> Option<SnapshotQuote> {
         #[cfg(test)]
         STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
@@ -204,31 +287,21 @@ impl<'a> SnapshotQuotePool<'a> {
         let mut remaining_budget = protected_token_budget;
         let mut scratch = scheduler.freeable_prefix_scratch.borrow_mut();
         let mut prefix_state: Option<bool> = None;
+        let mut check_now = !already_checked_immediate;
         loop {
-            let candidates = allowed
-                .map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
-            let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
-            if self.available_pages >= keep_pages
-                && active_candidates.len() >= rows
-                && let Some(snapshots) = select_snapshots(
-                    &self.backing,
-                    &self.refs,
-                    &scheduler.snapshot_pages,
-                    active_candidates,
-                    keep_pages,
+            if check_now
+                && let Some(mut quote) = self.try_select_immediate(
                     rows,
-                )
-            {
-                return Some(SnapshotQuote {
-                    witness: snapshots.clone(),
-                    snapshots,
-                    victims,
-                    planned_rows: rows,
                     keep_pages,
                     rank,
                     protected_token_budget,
-                });
+                    allowed,
+                )
+            {
+                quote.victims = victims;
+                return Some(quote);
             }
+            check_now = true;
             let page_pressure =
                 !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
             let (id, spent) = if page_pressure {
