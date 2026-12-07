@@ -440,7 +440,7 @@ struct Pending {
     prompt_rows: usize,
     fence: Fence,
     graph_index: usize,
-    grammar: bool,
+    blocks_following: bool,
     dispatched: Instant,
     queued: bool,
 }
@@ -472,12 +472,10 @@ impl Readback {
         })
     }
 
-    unsafe fn enqueue_copy(&self, stream: &Stream, source: usize, nbytes: usize) -> Result<()> {
+    fn device_copy_destination(&self) -> Option<u64> {
         match self {
-            Self::MappedHost { .. } => Ok(()),
-            // SAFETY: The caller retains the device source and this pinned
-            // destination until the transfer stream completes.
-            Self::DeviceCopy(host) => unsafe { stream.download(host, source, nbytes) },
+            Self::MappedHost { .. } => None,
+            Self::DeviceCopy(host) => Some(host.address() as u64),
         }
     }
 
@@ -509,6 +507,87 @@ impl Readback {
             }
             Self::DeviceCopy(host) => host.bytes(),
         }
+    }
+}
+
+/// Stack-allocated batcher coalescing linear per-frame DtoH telemetry readbacks
+/// (`completion_records`, `prompt_logprobs`, `proposal_confidence`,
+/// `completion_speculative_survival`, `readiness_timestamps`) into one
+/// `cuMemcpyBatchAsync_v2` call with automatic `BATCH_BYTES` chunking and zero
+/// heap allocation.
+struct ReadbackCopyBatch {
+    destinations: [u64; 8],
+    sources: [u64; 8],
+    sizes: [usize; 8],
+    len: usize,
+    bytes: usize,
+}
+
+impl ReadbackCopyBatch {
+    fn new() -> Self {
+        Self {
+            destinations: [0; 8],
+            sources: [0; 8],
+            sizes: [0; 8],
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push_and_flush(
+        &mut self,
+        destination: u64,
+        source: u64,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < nbytes {
+            if self.len == self.sizes.len() || self.bytes == BATCH_BYTES {
+                self.flush(submit)?;
+            }
+            let chunk = (nbytes - offset).min(BATCH_BYTES - self.bytes);
+            self.destinations[self.len] = destination + offset as u64;
+            self.sources[self.len] = source + offset as u64;
+            self.sizes[self.len] = chunk;
+            self.len += 1;
+            self.bytes += chunk;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn push_readback(
+        &mut self,
+        readback: &Readback,
+        source: usize,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(dst) = readback.device_copy_destination() {
+            self.push_and_flush(dst, source as u64, nbytes, submit)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let count = self.len;
+        self.len = 0;
+        self.bytes = 0;
+        submit(
+            &self.destinations[..count],
+            &self.sources[..count],
+            &self.sizes[..count],
+        )
     }
 }
 
@@ -855,7 +934,7 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
@@ -955,6 +1034,53 @@ impl GraphExecutor {
         })
     }
 
+    fn pending_all_non_feedback_prefill(&self) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .all(|pending| {
+                !pending.blocks_following
+                    && self.manifest.graphs[pending.graph_index].kind == GraphKind::Prefill
+            })
+    }
+
+    fn submission_step_constraints(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<(bool, bool)> {
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        let blocks_following = blocks_following || !graph.kind.pipelines();
+        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
+            graph.kind,
+            requires_empty_queue,
+            blocks_following,
+            self.pending_all_non_feedback_prefill(),
+        );
+        Ok((must_be_empty, blocks_following))
+    }
+
+    pub(crate) fn can_submit_step(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Ok((must_be_empty, _)) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)
+        else {
+            return false;
+        };
+        self.can_submit(must_be_empty)
+    }
+
     /// Validate a coordinated submission without touching CUDA or advancing its fence.
     pub(super) fn validate_submission(
         &mut self,
@@ -962,12 +1088,31 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar
+            || !self
+                .manifest
+                .graphs
+                .get(graph)
+                .is_some_and(|g| g.kind.pipelines());
+        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+    }
+
+    pub(super) fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
-        if !self.can_submit(grammar || !self.manifest.graphs[graph].kind.pipelines()) {
+        let (must_be_empty, _) =
+            self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
+        if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        if crate::engram::consumes(self.manifest.graphs[graph].kind) {
+        let kind = self.manifest.graphs[graph].kind;
+        if crate::engram::consumes(kind) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -995,6 +1140,24 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar_constrained
+            || !self
+                .manifest
+                .graphs
+                .get(graph_index)
+                .is_some_and(|g| g.kind.pipelines());
+        self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
+    }
+
+    /// Submit a graph separating whether it requires an empty queue ahead of it from
+    /// whether it blocks following submissions until completion.
+    pub(crate) fn submit_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1008,27 +1171,25 @@ impl GraphExecutor {
                 "startup tuning has not completed",
             ));
         }
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let graph =
-            self.manifest.graphs.get(graph_index).ok_or_else(|| {
-                Error::execution(ExecutionError::State, "graph index out of range")
-            })?;
-        let grammar_constrained = grammar_constrained || !graph.kind.pipelines();
+        let graph = &self.manifest.graphs[graph_index];
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && grammar_constrained)
+        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
         {
             return Ok(None);
         }
@@ -1074,7 +1235,7 @@ impl GraphExecutor {
             prompt_rows,
             fence,
             graph_index,
-            grammar: grammar_constrained,
+            blocks_following,
             dispatched,
             queued,
         });
@@ -1100,16 +1261,64 @@ impl GraphExecutor {
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
                 + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds both completion rows; index selects one
-            // row in that retained allocation. The copy stream waits for the model
-            // event, and the pinned output is not read or reused before transferred
-            // completes. Shutdown drains both streams before releasing either owner.
+            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
+            // row in each retained allocation. The copy stream waits for the model event,
+            // and pinned destinations are not read or reused before `transferred` completes.
+            // Shutdown drains both streams before releasing any owner.
+            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
+            // submission on the copy stream.
             unsafe {
-                resources.copy.download(
-                    &frame.output,
-                    address,
+                let mut downloads = ReadbackCopyBatch::new();
+                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                    resources.copy.copy_batch(dst, src, sizes)
+                };
+                downloads.push_and_flush(
+                    frame.output.address() as u64,
+                    address as u64,
                     self.manifest.completion_bytes(),
+                    &mut submit_downloads,
                 )?;
+                if prompt_rows != 0 {
+                    let b = self.manifest.buffer("prompt_logprobs")?;
+                    downloads.push_readback(
+                        frame.prompt_logprobs.as_ref().unwrap(),
+                        b.address + index * b.nbytes / 2,
+                        prompt_rows * super::PROMPT_FIELDS * 4,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if graph.confidence_width > 0 {
+                    let confidence = self.manifest.buffer("proposal_confidence")?;
+                    downloads.push_readback(
+                        frame.confidence.as_ref().unwrap(),
+                        confidence.address + index * confidence.nbytes / 2,
+                        confidence.nbytes / 2,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if reads_speculative_survival(graph) {
+                    if let Some(readback) = &frame.survival {
+                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if crate::engram::consumes(graph.kind) {
+                    if let Some(readback) = &frame.readiness {
+                        let buffer = self.manifest.buffer("readiness_timestamps")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                downloads.flush(&mut submit_downloads)?;
                 if logprobs != 0 {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
@@ -1117,31 +1326,6 @@ impl GraphExecutor {
                         b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
-                }
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    frame.prompt_logprobs.as_ref().unwrap().enqueue_copy(&resources.copy,
-                        b.address + index * b.nbytes / 2, prompt_rows * super::PROMPT_FIELDS * 4)?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    frame.confidence.as_ref().unwrap().enqueue_copy(
-                        &resources.copy, confidence.address + index * confidence.nbytes / 2, confidence.nbytes / 2,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
-                }
-                if crate::engram::consumes(graph.kind) {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
                 }
             }
             resources.copy.record(&frame.transferred)?;
@@ -1874,6 +2058,68 @@ mod input_copy_tests {
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
     }
+
+    #[test]
+    fn readback_copy_batch_coalesces_steady_telemetry_and_splits_oversized_copies() {
+        let collect_calls = |ops: &[(u64, u64, usize)]| -> Vec<Vec<(u64, u64, usize)>> {
+            let mut batch = ReadbackCopyBatch::new();
+            let mut calls: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+            let mut record = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+                assert!(!sizes.is_empty());
+                assert!(sizes.iter().all(|&s| s > 0));
+                assert!(sizes.iter().sum::<usize>() <= BATCH_BYTES);
+                calls.push(
+                    dst.iter()
+                        .zip(src)
+                        .zip(sizes)
+                        .map(|((&d, &s), &n)| (d, s, n))
+                        .collect(),
+                );
+                Ok(())
+            };
+            for &(d, s, n) in ops {
+                batch.push_and_flush(d, s, n, &mut record).unwrap();
+            }
+            batch.flush(&mut record).unwrap();
+            // Flushing an already-empty batch must be a no-op.
+            batch.flush(&mut record).unwrap();
+            calls
+        };
+
+        // Steady-state decode telemetry readbacks coalesce into one batch call.
+        let steady = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x2000, 0xB000, 0), // zero-byte skipped
+            (0x3000, 0xC000, 320),
+            (0x4000, 0xD000, 48),
+        ]);
+        assert_eq!(steady.len(), 1);
+        assert_eq!(
+            steady[0],
+            vec![
+                (0x1000, 0xA000, 2816),
+                (0x3000, 0xC000, 320),
+                (0x4000, 0xD000, 48),
+            ]
+        );
+
+        // Oversized readback (> BATCH_BYTES) splits cleanly across driver limits preserving all ranges.
+        let big = BATCH_BYTES + 1024;
+        let split = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x10_0000, 0x20_0000, big),
+        ]);
+        assert_eq!(split.len(), 2);
+        let flattened: Vec<(u64, u64, usize)> = split.into_iter().flatten().collect();
+        assert_eq!(flattened[0], (0x1000, 0xA000, 2816));
+        let mut cursor = 0usize;
+        for &(d, s, n) in &flattened[1..] {
+            assert_eq!(d, 0x10_0000 + cursor as u64);
+            assert_eq!(s, 0x20_0000 + cursor as u64);
+            cursor += n;
+        }
+        assert_eq!(cursor, big);
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -1977,7 +2223,14 @@ mod confidence_tests {
                     model.record(&produced).unwrap();
                     copy.wait(&produced).unwrap();
                     unsafe {
-                        confidence.enqueue_copy(&copy, address, BYTES).unwrap();
+                        let mut downloads = ReadbackCopyBatch::new();
+                        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                            copy.copy_batch(dst, src, sizes)
+                        };
+                        downloads
+                            .push_readback(&confidence, address, BYTES, &mut submit_downloads)
+                            .unwrap();
+                        downloads.flush(&mut submit_downloads).unwrap();
                     }
                     copy.record(&transferred).unwrap();
                     while !transferred.completed().unwrap() {

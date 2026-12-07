@@ -3203,14 +3203,6 @@ impl<'a> Worker<'a> {
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        if !executor.can_submit(self.scheduler.plan_requires_feedback(step))
-            || !self
-                .scheduler
-                .submission_window_available(step.estimated_duration_ns())
-        {
-            return Ok(false);
-        }
-        validate_sampling_admissions(step, &self.admissions)?;
         let graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
@@ -3222,9 +3214,25 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        let empty_queue = self.scheduler.plan_requires_empty_queue(step);
+        let feedback = self.scheduler.plan_requires_feedback(step);
+        if !executor.can_submit_step(graph, empty_queue, feedback)
+            || !self
+                .scheduler
+                .submission_window_available(step.estimated_duration_ns())
+        {
+            return Ok(false);
+        }
+        validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack(step, fence)?;
-        let feedback = self.scheduler.submitted_step(fence)?.requires_feedback;
+        debug_assert_eq!(
+            self.scheduler
+                .submitted_step(fence)
+                .ok()
+                .map(|submitted| submitted.requires_feedback),
+            Some(feedback),
+        );
         let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut selections = Vec::new();
@@ -3274,9 +3282,10 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        if executor.submit(
+        if executor.submit_step(
             graph,
             &uploads,
+            empty_queue,
             feedback,
         )? != Some(fence)
         {

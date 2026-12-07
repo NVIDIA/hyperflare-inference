@@ -2169,6 +2169,197 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
 }
 
 #[test]
+fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requires_empty_queue() {
+    use crate::execution::{ExecutionTiming, TokenVector};
+    for source in [
+        Some(ValueSource::ConsumedTokens),
+        Some(ValueSource::SnapshotConsumedTokens),
+        None,
+    ] {
+        let mut cfg = config();
+        cfg.limits.max_active = 1;
+        cfg.speculative_widths.clear();
+        cfg.speculative_token_capacity = 0;
+
+        let chunk_tokens = cfg.limits.prefill_chunk_size;
+        let base_contract = cfg
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphOperation::Prefill && g.graph == "Prefill-1-1")
+            .unwrap()
+            .clone();
+        let mut term_contract = base_contract.clone();
+        term_contract.graph = format!("TerminalPrefill-1-{chunk_tokens}");
+        term_contract.kind = GraphOperation::TerminalPrefill;
+        if let Some(source) = source {
+            term_contract.inputs.push(testing::binding(
+                "terminal_cursor",
+                source,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        }
+        cfg.contract.graphs.push(term_contract);
+
+        let mut m = manifest(&cfg);
+        m.graphs.retain(|g| {
+            !matches!(
+                g.kind,
+                GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision
+            ) && (g.kind != GraphKind::Prefill
+                || (g.batch_capacity == 1 && g.token_capacity == chunk_tokens))
+        });
+        for (index, graph) in m.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        let names: std::collections::HashSet<_> =
+            m.graphs.iter().map(|graph| graph.name.clone()).collect();
+        cfg.contract
+            .graphs
+            .retain(|graph| names.contains(&graph.graph));
+        let term_graph = m
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::TerminalPrefill)
+            .unwrap()
+            .clone();
+
+        catalog::validate(&cfg, &m).unwrap();
+        let mut inputs = Inputs::new(&cfg, &m).unwrap();
+        let capabilities = scheduler_capabilities_with_manifest(&cfg, &m).unwrap();
+        if source.is_some() {
+            assert_eq!(
+                capabilities.completion_inputs,
+                vec![(
+                    (
+                        GraphKind::TerminalPrefill,
+                        term_graph.batch_capacity,
+                        term_graph.draft_tokens,
+                        term_graph.token_capacity,
+                        term_graph.packed_token_capacity,
+                        term_graph.prefill_capacity,
+                    ),
+                    vec!["terminal_cursor".to_owned()],
+                )]
+            );
+        } else {
+            assert!(capabilities.completion_inputs.is_empty());
+        }
+
+        let prompt_len = chunk_tokens * 2;
+        let mut scheduler =
+            RequestScheduler::new(cfg.identity, cfg.limits, capabilities).unwrap();
+        scheduler.prefill_graphs(&[chunk_tokens]).unwrap();
+        scheduler.terminal_prefill_graphs(&[chunk_tokens]).unwrap();
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let handle = scheduler
+            .admit(RequestSpec {
+                message_boundaries: vec![],
+                prompt: vec![7; prompt_len],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt: vec![7; prompt_len],
+            data: PromptData {
+                positions: (0..prompt_len as i64).map(|position| [position; 3]).collect(),
+                vision_token_indices: vec![-1; prompt_len],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: true,
+            prompt_logprobs: false,
+        });
+
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1000);
+        let mut seq = 0u64;
+        // Advance past init / state ops until the first non-terminal Prefill chunk.
+        let chunk0 = loop {
+            let plan = scheduler.plan().unwrap();
+            if plan.kind == GraphKind::Prefill {
+                break plan;
+            }
+            seq += 1;
+            let fence = Fence(seq);
+            scheduler.commit(&plan, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[handle.slot as usize] = CompletionRecord {
+                generation: handle.generation as i64,
+                submission_sequence: fence.0 as i64,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                vector: Some(TokenVector::default()),
+                ..Default::default()
+            };
+            scheduler.complete(fence, &records, timing).unwrap();
+        };
+        assert!(!scheduler.plan_requires_feedback(&chunk0));
+        assert!(!scheduler.plan_requires_empty_queue(&chunk0));
+        seq += 1;
+        let chunk0_fence = Fence(seq);
+        scheduler.commit(&chunk0, chunk0_fence).unwrap();
+
+        if source.is_some() {
+            // While chunk 0 is in flight, TerminalPrefill binding ConsumedTokens or
+            // SnapshotConsumedTokens must require an empty queue and wait for chunk 0.
+            assert!(
+                scheduler.plan().is_none(),
+                "TerminalPrefill with {source:?} must not chain behind an in-flight Prefill chunk"
+            );
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[handle.slot as usize] = CompletionRecord {
+                generation: handle.generation as i64,
+                submission_sequence: chunk0_fence.0 as i64,
+                consumed_tokens: chunk_tokens as i64,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                vector: Some(TokenVector::default()),
+                ..Default::default()
+            };
+            scheduler.complete(chunk0_fence, &records, timing).unwrap();
+            let tail = scheduler.plan().unwrap();
+            assert_eq!(tail.kind, GraphKind::TerminalPrefill);
+            assert!(scheduler.plan_requires_feedback(&tail));
+            assert!(scheduler.plan_requires_empty_queue(&tail));
+            seq += 1;
+            scheduler.commit(&tail, Fence(seq)).unwrap();
+            pack_inputs(&mut inputs, &cfg, &scheduler, &tail, &admissions).unwrap();
+            let uploads = inputs.uploads();
+            let cursor = uploads
+                .iter()
+                .find(|upload| upload.buffer == "terminal_cursor")
+                .unwrap();
+            assert_eq!(
+                i64::from_le_bytes(cursor.bytes[..8].try_into().unwrap()),
+                chunk_tokens as i64
+            );
+        } else {
+            // Control: without completion-dependent inputs, TerminalPrefill chains behind chunk 0.
+            let tail = scheduler.plan().unwrap();
+            assert_eq!(tail.kind, GraphKind::TerminalPrefill);
+            assert!(scheduler.plan_requires_feedback(&tail));
+            assert!(!scheduler.plan_requires_empty_queue(&tail));
+        }
+    }
+}
+
+#[test]
 fn prompt_lookahead_contract_validation_rejects_malformed_bindings() {
     let base_with_lookahead = || {
         let mut cfg = config();
