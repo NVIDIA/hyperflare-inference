@@ -922,16 +922,12 @@ impl RequestScheduler {
                 .find(|cut| cut.role == RetentionRole::Anchor)
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
-            let non_terminal = if step.kind == GraphKind::Mixed {
-                self.is_non_terminal_prefill(kind, step.prefill_capacity())
-            } else {
-                self.is_non_terminal_prefill_step(
-                    kind,
-                    step.batch_capacity,
-                    step.token_capacity,
-                    step.packed_token_capacity,
-                )
-            };
+            let non_terminal = self.is_non_terminal_prefill_step(
+                step.kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
             let deferred_after =
                 (request.deferred_prefill || non_terminal) && kind != GraphKind::TerminalPrefill;
             let cut = accounting

@@ -18,13 +18,18 @@ A live request with `g` generated tokens conditions its prior on `L > g`.
 Priors and acceptance outcomes are independent across requests; length and
 acceptance are also independent within a request in this model.
 
-An action chooses a prepared graph, at most one prefill request, and any subset
-of decode requests fitting its capacity. Every cohort is enumerated. Partial
-and empty physical lanes retain the complete graph cost. Pure and mixed graph
-variants have equal eligibility, with no duration limit. Prefill consumes the
-minimum of remaining prompt work and physical capacity. Completion emits one
-first token. Decode emits an accepted prefix truncated at EOS. All output
-becomes visible at graph completion.
+An action chooses a prepared graph and a feasible request cohort. Single-prefill
+and mixed graphs select at most one prefill request and any subset of decode
+requests fitting `decode_capacity`. Packed prefill graphs
+(`prefill_batch_capacity >= 2`) are prefill-only and enumerate every cohort of
+two to `prefill_batch_capacity` prefill requests whose aggregate consumed tokens
+(each lane capped at `prefill_capacity`) do not exceed `packed_token_capacity`.
+Every feasible cohort is enumerated. Partial and empty physical lanes retain the
+complete graph cost. Pure, mixed, and packed graph variants have equal
+eligibility, with no duration limit. Each selected prefill lane consumes the
+minimum of remaining prompt work and `prefill_capacity`; each completing prefill
+lane independently emits one first token. Decode emits an accepted prefix
+truncated at EOS. All output becomes visible at graph completion.
 
 Graph timing is fixed and known. Every action advances at least one request;
 idle actions are absent. Finite prompt sizes and bounded output-length priors

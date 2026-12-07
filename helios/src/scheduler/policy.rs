@@ -2391,25 +2391,7 @@ impl RequestScheduler {
         let mut candidates = self.candidates.borrow_mut();
         self.candidates(&mut candidates, &values, age_price);
         let ordinary_count = self.prune_padding(&mut candidates);
-        let compare = |a: &Candidate, b: &Candidate| {
-            let last = |c: &Candidate| {
-                bits(c.mask)
-                    .map(|s| self.slots[s].request.as_ref().unwrap().last_use.0 as u128)
-                    .sum::<u128>()
-            };
-            a.rate
-                .compare(b.rate)
-                .then(a.mask.count_ones().cmp(&b.mask.count_ones()))
-                .then(last(b).cmp(&last(a)))
-                .then(b.batch.cmp(&a.batch))
-                .then(b.capacity.cmp(&a.capacity))
-                .then(b.draft_tokens.cmp(&a.draft_tokens))
-                .then_with(|| if a.packed_token_capacity != 0 && b.packed_token_capacity != 0 {
-                    b.packed_token_capacity.cmp(&a.packed_token_capacity)
-                } else { std::cmp::Ordering::Equal })
-                .then(b.prefill_capacity.cmp(&a.prefill_capacity))
-                .then(b.mask.cmp(&a.mask))
-        };
+        let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
         if self.is_unmeasured_candidate(ordinary) {
             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
@@ -2427,50 +2409,51 @@ impl RequestScheduler {
                     if candidate.cost_key() != target {
                         return false;
                     }
-                    if candidate.kind == GraphKind::Prefill {
-                        if candidate.batch == 1 {
-                            let slot = bits(candidate.mask).next().unwrap();
+                    if candidate.kind == GraphKind::Prefill && candidate.batch == 1 {
+                        let slot = bits(candidate.mask).next().unwrap();
+                        let request = self.slots[slot].request.as_ref().unwrap();
+                        let cut = self.checkpoint_cut(request);
+                        let work = self.prefill_work_through(request, candidate.capacity, cut);
+                        if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
+                            != GraphKind::Prefill
+                            || self.prefill_requires_terminal_completion_for_age(
+                                request, cut, age_price,
+                            )
+                        {
+                            return false;
+                        }
+                    } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+                        let non_terminal = self.is_non_terminal_prefill_step(
+                            candidate.kind,
+                            candidate.batch,
+                            candidate.capacity,
+                            candidate.packed_token_capacity,
+                        );
+                        let mut total_work = 0usize;
+                        for slot in bits(candidate.mask) {
                             let request = self.slots[slot].request.as_ref().unwrap();
                             let cut = self.checkpoint_cut(request);
                             let work = self.prefill_work_through(request, candidate.capacity, cut);
-                            if self.resolve_prefill_kind(request, candidate.capacity, work, cut)
-                                != GraphKind::Prefill
-                                || self.prefill_requires_terminal_completion_for_age(
+                            let terminal_only = self
+                                .prefill_requires_terminal_completion_for_age(
                                     request, cut, age_price,
+                                );
+                            if work == 0
+                                || !self.packed_prefill_lane_compatible(
+                                    request,
+                                    candidate.kind,
+                                    non_terminal,
+                                    terminal_only,
+                                    work,
+                                    cut,
                                 )
                             {
                                 return false;
                             }
-                        } else {
-                            let non_terminal = self.is_non_terminal_prefill_step(
-                                candidate.kind,
-                                candidate.batch,
-                                candidate.capacity,
-                                candidate.packed_token_capacity,
-                            );
-                            for slot in bits(candidate.mask) {
-                                let request = self.slots[slot].request.as_ref().unwrap();
-                                let cut = self.checkpoint_cut(request);
-                                let terminal_only = self
-                                    .prefill_requires_terminal_completion_for_age(
-                                        request, cut, age_price,
-                                    );
-                                let work = candidate
-                                    .host_lengths
-                                    .map_or(0, |lengths| lengths[slot]);
-                                if work == 0
-                                    || !self.packed_prefill_lane_compatible(
-                                        request,
-                                        candidate.kind,
-                                        non_terminal,
-                                        terminal_only,
-                                        work,
-                                        cut,
-                                    )
-                                {
-                                    return false;
-                                }
-                            }
+                            total_work += work;
+                        }
+                        if total_work > candidate.packed_token_capacity {
+                            return false;
                         }
                     }
                     true
@@ -2491,6 +2474,30 @@ impl RequestScheduler {
             }
         }
         self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Ordinary)
+    }
+
+    fn compare_candidates(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+        let last = |c: &Candidate| {
+            bits(c.mask)
+                .map(|s| self.slots[s].request.as_ref().unwrap().last_use.0 as u128)
+                .sum::<u128>()
+        };
+        a.rate
+            .compare(b.rate)
+            .then(a.mask.count_ones().cmp(&b.mask.count_ones()))
+            .then(last(b).cmp(&last(a)))
+            .then(b.batch.cmp(&a.batch))
+            .then(b.capacity.cmp(&a.capacity))
+            .then(b.draft_tokens.cmp(&a.draft_tokens))
+            .then_with(|| {
+                if a.packed_token_capacity != 0 && b.packed_token_capacity != 0 {
+                    b.packed_token_capacity.cmp(&a.packed_token_capacity)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then(b.prefill_capacity.cmp(&a.prefill_capacity))
+            .then(b.mask.cmp(&a.mask))
     }
 
     pub(super) fn available_plan(
@@ -2532,6 +2539,68 @@ impl RequestScheduler {
                     };
                 }
             }
+        } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+            let non_terminal = self.is_non_terminal_prefill_step(
+                candidate.kind,
+                candidate.batch,
+                candidate.capacity,
+                candidate.packed_token_capacity,
+            );
+            let host = candidate.host_lengths.unwrap_or([0; REQUEST_LANES]);
+            let mut changed = false;
+            let mut compatible = true;
+            let mut new_lengths = [0usize; REQUEST_LANES];
+            let mut new_work = 0usize;
+            let mut new_value = 0.0f64;
+            for slot in bits(candidate.mask) {
+                let request = self.slots[slot].request.as_ref().unwrap();
+                let cut = self.checkpoint_cut(request);
+                let actual_work = self.prefill_work_through(request, candidate.capacity, cut);
+                let terminal_only =
+                    self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
+                if actual_work != host[slot] {
+                    changed = true;
+                }
+                if actual_work == 0
+                    || !self.packed_prefill_lane_compatible(
+                        request,
+                        candidate.kind,
+                        non_terminal,
+                        terminal_only,
+                        actual_work,
+                        cut,
+                    )
+                {
+                    compatible = false;
+                }
+                new_lengths[slot] = actual_work;
+                new_work += actual_work;
+                new_value +=
+                    self.prefill_lane_value(request, candidate.kind, actual_work, values[slot]);
+            }
+            let fits_packed = compatible && new_work <= candidate.packed_token_capacity;
+            if matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery) {
+                if changed || !fits_packed {
+                    if let Some(resized) =
+                        self.resize_packed_prefill(candidate, values, age_price)
+                    {
+                        candidate = resized;
+                        origin = if self.is_unmeasured_candidate(candidate) {
+                            PlanOrigin::Discovery
+                        } else {
+                            PlanOrigin::Ordinary
+                        };
+                    } else if !fits_packed {
+                        return None;
+                    }
+                }
+            } else if !fits_packed {
+                return None;
+            } else if changed {
+                candidate.host_lengths = Some(new_lengths);
+                candidate.work = new_work;
+                candidate.rate = ValueRate::new(candidate.duration_ns, new_value, age_price);
+            }
         }
         let plan = self.materialize(candidate, log_scale, origin);
         // A winning feedback operation drains the queue instead of yielding to
@@ -2541,6 +2610,65 @@ impl RequestScheduler {
             return None;
         }
         Some(plan)
+    }
+
+    fn resize_packed_prefill(
+        &self,
+        candidate: Candidate,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+    ) -> Option<Candidate> {
+        let mut quoted_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            if !self.eligible(request)
+                || self.request_kind(request) != Some(GraphKind::Prefill)
+                || !Self::is_text_only_prefill_request(request)
+            {
+                continue;
+            }
+            let cut = self.checkpoint_cut(request);
+            quoted_plans[slot] = PrefillSlotPlan {
+                ready: true,
+                cut,
+                terminal_only: self.prefill_requires_terminal_completion_for_age(
+                    request, cut, age_price,
+                ),
+                nat_fit_ready: false,
+                nat_fit: None,
+            };
+        }
+        let mut rebuilt = Vec::new();
+        self.packed_prefill_candidates(&mut rebuilt, values, age_price, &mut quoted_plans);
+        let retained = self.prune_padding(&mut rebuilt);
+        if let Some(best) = rebuilt[..retained]
+            .iter()
+            .copied()
+            .max_by(|a, b| self.compare_candidates(a, b))
+        {
+            return Some(best);
+        }
+        let mut solo = Vec::new();
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            for &capacity in self.prefill_catalog(kind) {
+                self.add_prefill_candidate(
+                    &mut solo,
+                    kind,
+                    capacity,
+                    candidate.mask,
+                    values,
+                    age_price,
+                    &mut quoted_plans,
+                );
+            }
+        }
+        let solo_retained = self.prune_padding(&mut solo);
+        solo[..solo_retained]
+            .iter()
+            .copied()
+            .max_by(|a, b| self.compare_candidates(a, b))
     }
 
     fn resize_prefill(
