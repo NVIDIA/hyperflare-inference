@@ -86,7 +86,9 @@ def _csf_container(snapshot: Path):
     if not path.is_file():
         return None
     value = json.loads(path.read_text())
-    return value if isinstance(value, dict) and value.get("schema") == "lil-mxfp4-csf-checkpoint/1" else None
+    from ignition.preparation.csf_checkpoint import csf_format
+
+    return value if csf_format(value) is not None else None
 
 
 def _csf_stored_bytes(container, snapshot):
@@ -194,7 +196,7 @@ class ResolvedModel:
           download), validates any present overlay manifest and carrier index
           metadata without failing on not-yet-downloaded shards or sidecars.
 
-        MXFP4-CSF containers take precedence over native Diffusers `model_index.json`
+        CSF containers take precedence over native Diffusers `model_index.json`
         snapshots. For native Diffusers snapshots (no root `config.json`, valid root
         `model_index.json`), `complete` follows the same default (`True` for local
         directories, `False` for pre-download Hub checks): `complete=False` validates
@@ -270,7 +272,7 @@ def _detect_overlays(directory: Path, recipes: Sequence[Recipe]) -> dict[Checkpo
     """Return declared `CheckpointOverlay` entries matching `directory`, mapped to their parsed manifests.
 
     Each distinct manifest filename under `directory` is read and parsed at most once.
-    Callers check MXFP4-CSF containers before invoking this helper so root CSF
+    Callers check CSF containers before invoking this helper so root CSF
     containers take precedence over overlay detection.
     """
     from ignition.preparation.checkpoint import _read_manifest_json
@@ -700,7 +702,7 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
     """Describe an unregistered checkpoint, letting the recipe inspect alternate weight containers.
 
     `metadata` is the directory holding `config.json` or `model_index.json`:
-    the checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
+    the checkpoint root for plain checkpoints, `metadata/` for CSF containers, and
     `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
@@ -892,8 +894,10 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
     back to the top-level `model_index.json` pipeline class (`_class_name`) and
     aggregate weights across declared component subdirectories. Overlay
     carriers always use `config.json` from `overlay.assets_subdir` (or the
-    checkpoint root when empty), and MXFP4-CSF containers (`manifest.json` with
-    schema `lil-mxfp4-csf-checkpoint/1`) take precedence over overlay detection.
+    checkpoint root when empty), and CSF containers (`manifest.json` with a
+    schema in `ignition.preparation.csf_checkpoint.FORMATS`, such as
+    `lil-mxfp4-csf-checkpoint/1` or `lil-nvfp4-csf-checkpoint/1`) take
+    precedence over overlay detection.
     """
     if recipes is None:
         recipes = current_recipes()
