@@ -180,6 +180,7 @@ impl NativeResources {
                     metrics_offset,
                     metrics_address,
                     metrics_count,
+                    uses_copy_gate: self.graph_uses_copy_gate(index),
                     control: self.persistent_worker_control(),
                 })
             })

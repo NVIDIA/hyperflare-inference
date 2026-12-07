@@ -685,6 +685,7 @@ fn socket_parallel_execution_rejects_persistent_workers() {
         metrics_offset: 0,
         metrics_address: 0,
         metrics_count: 0,
+        uses_copy_gate: false,
         control: None,
     });
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();

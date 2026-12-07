@@ -72,13 +72,16 @@ green context partition is active.
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context, loads all modules, and
 instantiates and uploads every graph executable under its partition's green
-context and non-blocking stream—clamping non-peer cooperative launch grids with
-`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
-rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
-resident CTA capacity, rejecting peer-accessing cooperative kernels whose
-captured grid would shrink on rank 0's persistent-worker compute partition, and
-validating kernel cluster dimensions against the partition's SM count and
-co-scheduled alignment—before any persistent worker starts. Serving and copy
+context and non-blocking stream—clamping non-peer cooperative launch grids and
+rank 0's dedicated worker graph with `CLAMP_LARGEST_AXIS` or `UNSPECIFIED`
+policy to their partition's SM count, rejecting `COOPERATIVE_GRID_POLICY_FIXED`
+cooperative kernels exceeding resident CTA capacity, rejecting cross-rank
+peer-accessing cooperative kernels whose captured grid would shrink on any rank
+of a rank-0 persistent-worker deployment, rejecting prefix-cache offload when
+the dedicated worker graph requires `CopyEngineGate` serialization (via
+`Node::Copy(Memory::Peer)`, or via peer access on a single-host PCIe multi-rank
+deployment), and validating kernel cluster dimensions against the partition's SM
+count and co-scheduled alignment—before any persistent worker starts. Serving and copy
 streams open on the compute green context via `cuCtxFromGreenCtx`, GPU KV-codec
 streams open on the codec green context, and the worker graph launches once on
 a dedicated non-blocking stream inside the worker green context after startup

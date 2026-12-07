@@ -41,7 +41,9 @@ configured:
   `(worker, codec, compute)` on cores declaring a persistent worker—validates
   graph `min_compute_sms` and `max_cluster_size` against the compute partition,
   and opens the host store (calling `cuModuleLoadData`) before starting any
-  persistent worker graph. Only compressed bytes cross PCIe during capture and
+  persistent worker graph (local multi-rank cores whose rank-0 persistent worker
+  requires `CopyEngineGate` serialization reject host prefix-cache offload
+  before launch; see Section 2.10). Only compressed bytes cross PCIe during capture and
   GPU-decoded restores, with zero runtime dependencies beyond `libcuda.so.1`.
 
 Pure-CUDA kernels in `ignition/preparation/kv_codec_gpu.cu` compile during
@@ -481,7 +483,12 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   kernels, memsets, globals, or pointer tables access `Memory::Peer`, a
   per-model `CopyEngineGate` pauses new 16 MiB offload batches while gated
   graphs execute (120 s graph drain bound, with fairness turns under continuous
-  pipelining); models without gated graphs stay ungated. Offload threads run at
+  pipelining); models without gated graphs stay ungated. Local multi-rank cores
+  whose rank-0 persistent worker requires `CopyEngineGate` serialization (via
+  `Node::Copy` with `Memory::Peer`, or peer access on a single-host PCIe
+  multi-rank topology) reject host prefix-cache offload at load time and
+  manifest validation because a continuously running worker cannot serialize
+  behind per-step `PeerGraphLeases`. Offload threads run at
   `SCHED_BATCH` with positive nice on Linux (inherited by scoped hashing
   helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound polling
   runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep on

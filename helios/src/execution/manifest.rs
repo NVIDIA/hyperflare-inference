@@ -410,6 +410,9 @@ pub struct PersistentWorkerDescriptor {
     pub metrics_address: usize,
     /// Number of 64-bit counters at `metrics_address`, or 0 when absent.
     pub metrics_count: usize,
+    /// True when the worker graph requires `CopyEngineGate` serialization against host
+    /// prefix-cache offload Copy Engine transfers.
+    pub uses_copy_gate: bool,
     /// Shared lifecycle controller bound by `NativeResources`.
     pub control: Option<PersistentWorkerControl>,
 }
@@ -548,6 +551,12 @@ impl ExecutionManifest {
                     ));
                 }
             }
+        }
+        if worker.uses_copy_gate && self.offload.is_some() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "prefix-cache offload cannot be enabled when a persistent worker graph requires CopyEngineGate serialization",
+            ));
         }
         Ok(())
     }

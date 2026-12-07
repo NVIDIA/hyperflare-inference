@@ -166,6 +166,36 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+/// True when a local multi-rank deployment declares a persistent worker on rank 0,
+/// creating asymmetric SM partitions across ranks.
+fn deployment_has_rank0_persistent_worker(cores: &[Core]) -> bool {
+    cores.len() > 1
+        && cores.first().is_some_and(|core| {
+            core.execution
+                .as_ref()
+                .is_some_and(|execution| !execution.persistent_workers.is_empty())
+        })
+}
+
+/// Reject prefix-cache offload when a rank's persistent worker graph requires
+/// `CopyEngineGate` serialization. A persistent worker runs continuously across the
+/// serving lifetime outside `RankExecutor`'s per-step `PeerGraphLeases`, so concurrent
+/// host prefix-cache Copy Engine transfers cannot serialize against it without risking
+/// PCIe Copy Engine deadlock or permanent offload starvation.
+fn validate_persistent_worker_offload_compatibility(
+    prefix_cache_enabled: bool,
+    worker_uses_copy_gate: bool,
+) -> Result<()> {
+    if prefix_cache_enabled && worker_uses_copy_gate {
+        return Err(invalid(
+            "prefix-cache offload cannot be enabled when a persistent worker graph requires \
+             CopyEngineGate serialization; a continuously running worker cannot share the \
+             Copy Engine gate with host offload transfers",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
 /// Falls back to `false` (treat as PCIe) when fewer than two ranks are local or NVML cannot
 /// confirm NVLink connectivity.
@@ -1068,9 +1098,11 @@ impl NativeModel {
                     .flat_map(|p| &p.graphs)
                     .map(|graph| graph.node_count as u64 + 1)
                     .sum();
+                let deployment_has_persistent_worker =
+                    deployment_has_rank0_persistent_worker(cores);
                 let phase = stage_progress.phase("Prepare execution", Some(nodes));
                 model.parallel(cores, &files, |rank, core, files| {
-                    rank.prepare_graphs(files, core, &phase)
+                    rank.prepare_graphs(files, core, &phase, deployment_has_persistent_worker)
                 })?;
                 let has_peer_copy_nodes = model
                     .ranks
@@ -1092,6 +1124,14 @@ impl NativeModel {
                         rank.set_gate_peer_access(true);
                     }
                 }
+                let worker_uses_copy_gate = model
+                    .ranks
+                    .iter()
+                    .any(NativeResources::persistent_worker_uses_copy_gate);
+                validate_persistent_worker_offload_compatibility(
+                    options.prefix_cache.enabled(),
+                    worker_uses_copy_gate,
+                )?;
                 model.copy_gate = enable_copy_gate
                     .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
                 phase.finish(format!("concurrency {active}"));
@@ -2774,6 +2814,106 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("rank 0 of a local core"), "{cluster_err}");
+
+        assert!(!deployment_has_rank0_persistent_worker(&[worker_core()]));
+        assert!(deployment_has_rank0_persistent_worker(&[
+            worker_core(),
+            plain_core()
+        ]));
+        assert!(!deployment_has_rank0_persistent_worker(&[
+            plain_core(),
+            plain_core()
+        ]));
+    }
+
+    #[test]
+    fn persistent_worker_copy_gate_rejects_offload_including_when_worker_is_sole_gated_graph() {
+        let execution = protobuf::wire::Execution {
+            persistent_workers: vec![protobuf::wire::PersistentWorker {
+                worker_sm_count: 8,
+                graph: "worker_loop".into(),
+                stop_flag: Some(protobuf::wire::Reference {
+                    allocation: "worker_ctrl".into(),
+                    offset: 0,
+                }),
+                metrics: None,
+                metrics_count: 0,
+            }],
+            ..Default::default()
+        };
+        let names = vec!["decode_1".to_owned(), "worker_loop".to_owned()];
+
+        // Case 1: Worker is the SOLE graph requiring the gate via Node::Copy(Memory::Peer).
+        let peer_copy_graphs = [false, true];
+        let peer_access_graphs = [false, true];
+        for all_nvlink in [false, true] {
+            let (gate_peer_access, enable_gate) = copy_gate_policy(
+                2,
+                all_nvlink,
+                peer_copy_graphs.iter().any(|&v| v),
+                peer_access_graphs.iter().any(|&v| v),
+            );
+            assert!(enable_gate);
+            let worker_uses_gate = super::super::worker_graph_requires_copy_gate(
+                &names,
+                &peer_copy_graphs,
+                &peer_access_graphs,
+                gate_peer_access,
+                Some(&execution),
+            );
+            assert!(worker_uses_gate);
+            let err = validate_persistent_worker_offload_compatibility(true, worker_uses_gate)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("CopyEngineGate"), "{err}");
+            // With prefix-cache offload disabled, the same worker graph is permitted.
+            validate_persistent_worker_offload_compatibility(false, worker_uses_gate).unwrap();
+        }
+
+        // Case 2: Worker is the SOLE graph touching peer memory via kernel peer access only.
+        let peer_copy_graphs = [false, false];
+        let peer_access_graphs = [false, true];
+        // On PCIe (all_nvlink = false), kernel peer access requires the copy gate -> reject offload.
+        let (gate_peer_access, enable_gate) = copy_gate_policy(2, false, false, true);
+        assert!(gate_peer_access && enable_gate);
+        let pcie_worker_uses_gate = super::super::worker_graph_requires_copy_gate(
+            &names,
+            &peer_copy_graphs,
+            &peer_access_graphs,
+            gate_peer_access,
+            Some(&execution),
+        );
+        assert!(pcie_worker_uses_gate);
+        assert!(validate_persistent_worker_offload_compatibility(true, pcie_worker_uses_gate).is_err());
+        validate_persistent_worker_offload_compatibility(false, pcie_worker_uses_gate).unwrap();
+
+        // On NVLink (all_nvlink = true), kernel-only peer access does not require the copy gate -> allow offload.
+        let (gate_peer_access, enable_gate) = copy_gate_policy(2, true, false, true);
+        assert!(!gate_peer_access && !enable_gate);
+        let nvlink_worker_uses_gate = super::super::worker_graph_requires_copy_gate(
+            &names,
+            &peer_copy_graphs,
+            &peer_access_graphs,
+            gate_peer_access,
+            Some(&execution),
+        );
+        assert!(!nvlink_worker_uses_gate);
+        validate_persistent_worker_offload_compatibility(true, nvlink_worker_uses_gate).unwrap();
+
+        // Case 3: Serving graphs require the gate while the worker graph does not touch peer memory -> allow offload.
+        let peer_copy_graphs = [true, false];
+        let peer_access_graphs = [true, false];
+        let (gate_peer_access, enable_gate) = copy_gate_policy(2, false, true, true);
+        assert!(gate_peer_access && enable_gate);
+        let non_peer_worker_uses_gate = super::super::worker_graph_requires_copy_gate(
+            &names,
+            &peer_copy_graphs,
+            &peer_access_graphs,
+            gate_peer_access,
+            Some(&execution),
+        );
+        assert!(!non_peer_worker_uses_gate);
+        validate_persistent_worker_offload_compatibility(true, non_peer_worker_uses_gate).unwrap();
     }
 
     #[test]
