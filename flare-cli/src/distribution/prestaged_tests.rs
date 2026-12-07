@@ -465,7 +465,8 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
                             0,
                             bytes.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id: payload_id,
                         tensor: None,
                     }],

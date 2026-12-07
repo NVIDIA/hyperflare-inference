@@ -225,6 +225,22 @@ pub fn raise_open_file_limit(_desired: u64) -> Option<u64> {
     None
 }
 
+/// Clamp host `(available, total)` memory bytes; Windows has no Linux cgroup hierarchy.
+pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
+    (available.min(total), total)
+}
+
+/// Total physical host memory in bytes, when reportable by the operating system.
+pub fn total_host_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

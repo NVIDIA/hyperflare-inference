@@ -1,13 +1,10 @@
 # RoCE ring transport
 
-Flare's experimental `--roce-ring` option serves tensor-parallel ranks cabled in
-rank order without a switch. By default (`Shape::HairpinRing`), ranks open
-direct RoCEv2 queue pairs to every peer and rely on intermediate ConnectX-7 NIC
-hardware hairpinning (`2..=4` ranks); adding `--roce-proxy` (`Shape::Ring`)
-connects each rank to its neighbors only and forwards multi-hop transfers
-through a native CPU proxy (`2..=16` ranks). Each model recipe determines which
-tensor-parallel sizes it can prepare, and the multi-host preparation rendezvous
-admits two, three, or four ranks.
+Flare's experimental `--roce-ring` option connects each tensor-parallel rank to
+its neighbors in rank order. A native CPU proxy forwards transfers addressed to
+other ranks through those neighbors. The transport and multi-host preparation
+rendezvous support 2 through 16 ranks; each model recipe determines which
+tensor-parallel sizes it can prepare.
 GLM-5.3 Flash, MiMo V2.6, DeepSeek V4 Flash, and Qwen3.8 Flash prepare multi-host TP2 and TP4 cores;
 Inkling 2 Small NVFP4 prepares multi-host TP4 cores.
 

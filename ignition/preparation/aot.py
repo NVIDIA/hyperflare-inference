@@ -20,7 +20,7 @@ import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -39,7 +39,8 @@ from ignition import runtime_patches
 
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
-from .device_binding import bind_device, relocate_inductor, restore_device, restore_prepared_device
+from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
+                             bind_device, relocate_inductor, restore_device, restore_prepared_device)
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -126,12 +127,22 @@ def _load_inductor(data, original, *, frozen=False):
     entry.compiled_fw.result.inductor_post_grad_graph_str = None
     entry.compiled_fw.result.cache_linemap = None
     relocate_inductor(entry, original, freeze_tuning=frozen)
-    if entry.compiled_fw.result._triton_bundle is not None:
+    graph = entry.compiled_fw.result
+    bundle = graph._triton_bundle
+    if not _needs_relocate_or_freeze(original, frozen):
+        retained = _filter_static_autotuners(bundle, graph.source_code)
+        if bundle is not None and (
+            len(retained) != len(bundle.static_autotuners)
+            or any(left is not right for left, right in zip(retained, bundle.static_autotuners))
+        ):
+            bundle = replace(bundle, static_autotuners=retained)
+            graph._triton_bundle = bundle
+    if bundle is not None:
         from .inductor_tuning import _materialize_selected_cubin, _sanitize_static_bundle
 
-        _sanitize_static_bundle(entry.compiled_fw.result._triton_bundle, frozen=frozen)
+        _sanitize_static_bundle(bundle, frozen=frozen)
         if frozen:
-            for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
+            for tuner in bundle.static_autotuners:
                 for result in tuner.kernel.compile_results:
                     _materialize_selected_cubin(result)
     serialized = (

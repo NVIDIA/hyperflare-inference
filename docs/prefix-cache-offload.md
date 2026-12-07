@@ -1884,10 +1884,28 @@ transfer capability from transient execution-gate and copier queue delays:
   while a genuinely slow peer disk is never masked. `DiskStore` uses the
   resulting active inbound rate when pricing standalone NVMe spills and oversize
   composite records that bypass DRAM; `PooledStore` uses per-level active rates
-  when computing `pool_spill_policy` for downstream tiers (in multi-process
-  pooled deployments, `RankAgent` does not forward peer-rank copier wait back to
-  rank zero, so only rank zero's copier wait is excluded). Genuine storage,
-  decode, or network slowdowns remain inside active time and continue to skip
+  when computing `pool_spill_policy` for downstream tiers. In multi-process
+  pooled deployments, `RankAgent` tracks inbound copier wait per shared-memory
+  window (`Msg::WindowDone`) and per transfer (`Msg::Done`) on the rank link.
+  The trailing `excluded_wait` nanosecond field on `Msg::WindowDone` and
+  `Msg::Done` requires every rank process to run the same build; mixed-build
+  peers fail frame decoding and close the rank link. For lockstep
+  shared-memory ranks, rank zero computes a
+  copier-busy-time wait estimate by summing
+  `episode_wall.saturating_sub(episode_active)` across contiguous busy episodes
+  while at least one shared window is in flight (where `episode_active` sums
+  each window's bottleneck active duration in that episode), capped by reported
+  copier waits, so slow decode or unattributed copier delay on any
+  shared rank (including alternating slow ranks across windows) is not masked.
+  For independent data-channel peers, rank zero combines each rank's
+  transfer-level `elapsed - excluded_wait` from claim grant (matching multi-host
+  `Sharded`), preserving a peer's gate wait when another rank is fast without
+  masking an uncontended slow peer. As in single-process `CopierWaitTracker`
+  restores, copier wait that overlaps independent upstream source, storage, or
+  network readiness latency across pipelined windows (in either shared-memory
+  or data-channel mode) cannot be separated on the requester side and remains
+  part of the estimated excluded wait. Genuine storage, decode, or uncontended
+  network slowdowns remain inside active time and continue to skip
   unprofitable spills.
 
 The `Direct` transport design adds two measurements when it is implemented:

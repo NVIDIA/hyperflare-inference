@@ -913,6 +913,197 @@ pub fn raise_open_file_limit(desired: u64) -> Option<u64> {
     Some(current)
 }
 
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        if hierarchy == "0" || !controllers.split(',').any(|controller| controller == "memory") {
+            return None;
+        }
+        Some(path.trim())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let limit = trimmed.parse::<u64>().ok()?;
+    (limit > 0).then_some(limit)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_descendant(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in Path::new(relative.trim_start_matches('/')).components() {
+        match component {
+            std::path::Component::Normal(part) => path.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_stat_field(memory_stat: &str, key: &str) -> u64 {
+    memory_stat
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == key).then_some(())?;
+            fields.next()?.parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cgroup_entry(
+    available: u64,
+    total: u64,
+    limit_text: &str,
+    current_text: Option<&str>,
+    stat_text: Option<&str>,
+    inactive_file_key: &str,
+) -> (u64, u64) {
+    let Some(limit) = parse_cgroup_limit_bytes(limit_text) else {
+        return (available.min(total), total);
+    };
+    let next_total = total.min(limit);
+    let next_available = match current_text.and_then(|text| text.trim().parse::<u64>().ok()) {
+        Some(current) => {
+            let reclaimable =
+                stat_text.map_or(0, |text| parse_cgroup_stat_field(text, inactive_file_key));
+            let used = current.saturating_sub(reclaimable);
+            available.min(limit.saturating_sub(used))
+        }
+        None => available,
+    };
+    (next_available.min(next_total), next_total)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn clamp_cgroup_hierarchy_memory(
+    mut available: u64,
+    mut total: u64,
+    root: &Path,
+    relative: &str,
+    limit_file: &str,
+    current_file: &str,
+    stat_file: &str,
+    inactive_file_key: &str,
+) -> (u64, u64) {
+    let Some(mut current) = cgroup_descendant(root, relative) else {
+        return (available.min(total), total);
+    };
+    loop {
+        if let Ok(limit_text) = std::fs::read_to_string(current.join(limit_file)) {
+            let current_text = std::fs::read_to_string(current.join(current_file)).ok();
+            let stat_text = std::fs::read_to_string(current.join(stat_file)).ok();
+            (available, total) = clamp_cgroup_entry(
+                available,
+                total,
+                &limit_text,
+                current_text.as_deref(),
+                stat_text.as_deref(),
+                inactive_file_key,
+            );
+        }
+        if current == root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    (available.min(total), total)
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_linux_cgroup_memory_at(
+    available: u64,
+    total: u64,
+    proc_self_cgroup: &str,
+    cgroup_root: &Path,
+) -> (u64, u64) {
+    let (mut available, mut total) = (available.min(total), total);
+    if let Some(rel) = parse_cgroup_v2_path(proc_self_cgroup) {
+        (available, total) = clamp_cgroup_hierarchy_memory(
+            available,
+            total,
+            cgroup_root,
+            rel,
+            "memory.max",
+            "memory.current",
+            "memory.stat",
+            "inactive_file",
+        );
+    }
+    if let Some(rel) = parse_cgroup_v1_memory_path(proc_self_cgroup) {
+        let v1_root = cgroup_root.join("memory");
+        (available, total) = clamp_cgroup_hierarchy_memory(
+            available,
+            total,
+            &v1_root,
+            rel,
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "memory.stat",
+            "total_inactive_file",
+        );
+    }
+    (available.min(total), total)
+}
+
+/// Clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory limits.
+///
+/// Accounts for reclaimable file cache (`inactive_file` on cgroup v2, `total_inactive_file` on
+/// cgroup v1) when usage counters are readable. On non-Linux Unix systems, returns
+/// `(available.min(total), total)`.
+pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") {
+            return clamp_linux_cgroup_memory_at(
+                available,
+                total,
+                &cgroup_text,
+                Path::new("/sys/fs/cgroup"),
+            );
+        }
+    }
+    (available.min(total), total)
+}
+
+/// Total physical host memory in bytes, clamped to active Linux cgroup memory limits when smaller.
+pub fn total_host_memory() -> Option<u64> {
+    // SAFETY: `sysconf` is thread-safe and reads OS configuration constants.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_bytes <= 0 {
+        return None;
+    }
+    let physical = (pages as u64).checked_mul(page_bytes as u64)?;
+    Some(clamp_cgroup_memory(physical, physical).1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,5 +1844,110 @@ VmFlags: rd wr mr mw me ac hg sd
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn total_host_memory_clamps_cgroup_v2_and_v1_hierarchies() {
+        let root = std::env::temp_dir().join(format!("eos-cgroup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gib = 1u64 << 30;
+        let physical = 64 * gib;
+
+        // cgroup v2: parent sets 12 GiB, leaf sets "max" -> clamps to parent 12 GiB.
+        let v2_parent = root.join("slice");
+        let v2_leaf = v2_parent.join("leaf");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 12 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root),
+            (12 * gib, 12 * gib)
+        );
+
+        // cgroup v2 with reclaimable inactive_file: 32 GiB limit using 10 GiB (6 GiB anon +
+        // 4 GiB reclaimable inactive_file) exposes 26 GiB available out of 32 GiB total.
+        std::fs::write(v2_parent.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 32 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.current"), format!("{}\n", 10 * gib)).unwrap();
+        std::fs::write(
+            v2_leaf.join("memory.stat"),
+            format!("anon {}\ninactive_file {}\n", 6 * gib, 4 * gib),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(200 * gib, 256 * gib, "0::/slice/leaf\n", &root),
+            (26 * gib, 32 * gib)
+        );
+        // Host pressure tighter than cgroup ceiling keeps the tighter host value.
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(8 * gib, 256 * gib, "0::/slice/leaf\n", &root),
+            (8 * gib, 32 * gib)
+        );
+
+        // Leaf tighter than parent (8 GiB < 12 GiB) -> clamps to 8 GiB.
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 12 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 8 * gib)).unwrap();
+        let _ = std::fs::remove_file(v2_leaf.join("memory.current"));
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root).1,
+            8 * gib
+        );
+
+        // Limit above physical RAM never exceeds physical RAM.
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 128 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root),
+            (physical, physical)
+        );
+
+        // cgroup v1: finite memory.limit_in_bytes clamps physical RAM and usage/reclaimable file
+        // cache clamps available bytes; kernel unlimited sentinel does not clamp.
+        let v1_leaf = root.join("memory/docker/container");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        std::fs::write(
+            root.join("memory/docker/memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        let v1_proc = "5:cpu,cpuacct:/docker/container\n4:memory:/docker/container\n";
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, v1_proc, &root),
+            (physical, physical)
+        );
+
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), format!("{}\n", 10 * gib)).unwrap();
+        std::fs::write(v1_leaf.join("memory.usage_in_bytes"), format!("{}\n", 4 * gib)).unwrap();
+        std::fs::write(
+            v1_leaf.join("memory.stat"),
+            format!("total_inactive_file {}\n", 1 * gib),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, v1_proc, &root),
+            (7 * gib, 10 * gib)
+        );
+
+        // Hybrid v1 + v2 takes the tightest limit across both hierarchies.
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 14 * gib)).unwrap();
+        let hybrid_proc = "4:memory:/docker/container\n0::/slice/leaf\n";
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, hybrid_proc, &root),
+            (7 * gib, 10 * gib)
+        );
+
+        // Traversal path in /proc/self/cgroup is ignored safely.
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/../../etc\n", &root),
+            (physical, physical)
+        );
+
+        // Live OS query returns a positive value bounded by physical sysconf RAM.
+        let live = total_host_memory().expect("Linux reports host memory");
+        assert!(live > 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

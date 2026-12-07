@@ -386,8 +386,9 @@ Canonical payload cores do not use logical filenames, layout segments, or
 key-free conversion of signed logical ranges: they use signed content ids,
 payload-relative initializer slices, and unsigned `LocationSet` entries, with
 a signing key required only when payload partitioning or signed semantics
-change: `ignition sign` and `ignition combine` sign with a publisher key, and
-`ignition edit` signs its output with the development key.
+change: `ignition sign` signs with a publisher key, `ignition edit` signs its
+output with the development key, and `ignition relocate-weights` rewrites only
+unsigned `flare.locations` without a key.
 See [payload cores](core-format-design.md) for the present-state rules on
 canonical forms, packing, publication, locations, and conversion.
 
@@ -780,8 +781,11 @@ across local discrete ranks, reserve
 `pinned_bytes.saturating_mul(discrete_ranks).div_ceil(512) + 256 MiB` of VRAM
 per rank for aggregate multi-rank UVA `cuMemHostRegister_v2` GPU MMU page tables
 and worker streams (covering each channel's planned pinned `HOST_POOL` and
-bounded internal bounce pool, which is disabled when channel alignment exceeds
-32 MiB), and deduct the pinned host reservation from prefix-cache capture
+bounded internal bounce pool, which caps at 512 MiB with a 16-slot floor on
+hosts with at least 16 GiB or unknown total RAM, caps at 64 MiB with a 1-slot
+floor when total host RAM clamped by Linux cgroups is strictly below 16 GiB,
+and is disabled when channel alignment exceeds 32 MiB), and deduct the pinned
+host reservation from prefix-cache capture
 growth. On integrated
 unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
 `DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`

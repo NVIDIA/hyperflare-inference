@@ -2762,6 +2762,7 @@ impl PayloadVerifiedCore {
                 .into_iter()
                 .map(|(name, bytes)| serde_json::json!({"name": name, "bytes": bytes}))
                 .collect::<Vec<_>>(),
+            "external_repositories": super::describe::external_repositories_json(&self.metadata.locations),
             "ranks": self.verified.ranks().len(),
             "tensor_parallel": deployment.map(|deployment| deployment.tensor_parallel),
             "cluster": deployment.and_then(|deployment| deployment.cluster.as_ref()).map(|cluster| serde_json::json!({
@@ -3426,7 +3427,8 @@ mod payload_core_tests {
                             &weights_path,
                             weights.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id: weights_id,
                         tensor: None,
                     }],
@@ -3497,7 +3499,9 @@ mod payload_core_tests {
                     payloads: vec![PublishPayload {
                         role: pw::PayloadRole::Weights,
                         relative: format!("weights/rank-{rank}.safetensors"),
-                        source: crate::core::export::pin_file(&weight_path, weight_len).unwrap(),
+                        source: crate::core::export::pin_file(&weight_path, weight_len)
+                            .unwrap()
+                            .into(),
                         id: weight_id,
                         tensor: None,
                     }],
@@ -3582,7 +3586,7 @@ mod payload_core_tests {
             |id: PayloadId, path: &std::path::Path, nbytes: u64, name: &str| PublishPayload {
                 role: pw::PayloadRole::Weights,
                 relative: name.into(),
-                source: crate::core::export::pin_file(path, nbytes).unwrap(),
+                source: crate::core::export::pin_file(path, nbytes).unwrap().into(),
                 id,
                 tensor: None,
             };
@@ -3737,7 +3741,9 @@ mod payload_core_tests {
                 PublishPayload {
                     role,
                     relative: name.into(),
-                    source: crate::core::export::pin_file(&path, bytes.len() as u64).unwrap(),
+                    source: crate::core::export::pin_file(&path, bytes.len() as u64)
+                        .unwrap()
+                        .into(),
                     id,
                     tensor: None,
                 },
@@ -5049,7 +5055,8 @@ mod payload_core_tests {
                             role: pw::PayloadRole::Weights,
                             relative: "weights/layer-0.safetensors".into(),
                             source: crate::core::export::pin_file(&weights_path, weights.len() as u64)
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                             id: weights_id,
                             tensor: None,
                         },
@@ -5057,7 +5064,8 @@ mod payload_core_tests {
                             role: pw::PayloadRole::Weights,
                             relative: dir_rel.into(),
                             source: crate::core::export::pin_file(&dir_path, dir.len() as u64)
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                             id: dir_id,
                             tensor: None,
                         },
@@ -5068,7 +5076,8 @@ mod payload_core_tests {
                                 &weight_seg_path,
                                 weight_seg.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id: weight_seg_id,
                             tensor: None,
                         },
@@ -5079,7 +5088,8 @@ mod payload_core_tests {
                                 &state_seg_path,
                                 state_seg.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id: state_seg_id,
                             tensor: None,
                         },
@@ -5227,7 +5237,9 @@ mod payload_core_tests {
         let make_payload = |name: &str| PublishPayload {
             role: pw::PayloadRole::Weights,
             relative: name.into(),
-            source: crate::core::export::pin_file(&weight_path, weight.len() as u64).unwrap(),
+            source: crate::core::export::pin_file(&weight_path, weight.len() as u64)
+                .unwrap()
+                .into(),
             id: weight_id,
             tensor: None,
         };

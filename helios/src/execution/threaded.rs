@@ -1924,18 +1924,8 @@ mod tests {
                         Index {
                             tables: vec![Table {
                                 planes: crate::engram::Planes::two(
-                                    Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * 256,
-                                        row_bytes: 256,
-                                    },
-                                    Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * 8,
-                                        row_bytes: 8,
-                                    },
+                                    Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
+                                    Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                 ),
                                 partition: partitioned.then_some(rank),
                                 heads: 24,
@@ -2066,18 +2056,8 @@ mod tests {
                             Index {
                                 tables: vec![Table {
                                     planes: crate::engram::Planes::two(
-                                        Plane {
-                                            file: rank,
-                                            offset: rank as u64 * 4096,
-                                            nbytes: (100 + rank) * 256,
-                                            row_bytes: 256,
-                                        },
-                                        Plane {
-                                            file: rank,
-                                            offset: rank as u64 * 4096,
-                                            nbytes: (100 + rank) * 8,
-                                            row_bytes: 8,
-                                        },
+                                        Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
+                                        Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                     ),
                                     partition: partitioned.then_some(rank),
                                     heads: 24,

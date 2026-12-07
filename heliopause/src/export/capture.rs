@@ -1426,6 +1426,36 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn strided_initializer_destination_ranges(
+    strided_initializers: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    for init in strided_initializers {
+        if init.record_count == 0 {
+            return Err(invalid("strided_initializers record_count must be positive"));
+        }
+        for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided_initializers field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided_initializers field inner span overflow"))?;
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(inner_dst_span))
+                .ok_or_else(|| invalid("strided_initializers field span overflow"))?;
+            ranges.push((field.address, span));
+        }
+    }
+    Ok(ranges)
+}
+
 fn prepare_allocations(
     cuda: &Cuda,
     request: &CaptureRequest,
@@ -1514,18 +1544,9 @@ fn prepare_allocations(
         })
         .collect();
     let mut zero_inputs = request.zero_ranges.clone();
-    for init in &request.strided_initializers {
-        if init.record_count == 0 {
-            return Err(invalid("strided_initializers record_count must be positive"));
-        }
-        for field in &init.fields {
-            let span = (init.record_count - 1)
-                .checked_mul(field.destination_stride)
-                .and_then(|n| n.checked_add(field.nbytes))
-                .ok_or_else(|| invalid("strided_initializers field span overflow"))?;
-            zero_inputs.push((field.address, span));
-        }
-    }
+    zero_inputs.extend(strided_initializer_destination_ranges(
+        &request.strided_initializers,
+    )?);
     let zero = storage_ranges(&zero_inputs)?;
     for allocation in &mut allocations {
         without_zero_ranges(allocation, &zero);
@@ -1932,7 +1953,8 @@ fn pass_one_skip_numeric(
     // Declared captures with a cache persist only semantic objects; the scan
     // validates reachability outside numeric ranges and records sparse spans,
     // while owner bytes are downloaded once through the live downloader later.
-    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
+    let cache_scan = request.weight_payload.is_some()
+        && (request.options.cache.is_some() || request.options.lcm_atom_dir.is_some());
     let skip_numeric = if cache_scan {
         merge_ranges(request.numeric.clone())
     } else {
@@ -2228,19 +2250,7 @@ fn resolve_weight_payload(
         return Ok(None);
     };
     let mut declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
-    let mut strided_ranges = Vec::new();
-    for init in &request.strided_initializers {
-        if init.record_count > 0 {
-            for field in &init.fields {
-                if let Some(span) = (init.record_count - 1)
-                    .checked_mul(field.destination_stride)
-                    .and_then(|n| n.checked_add(field.nbytes))
-                {
-                    strided_ranges.push((field.address, span));
-                }
-            }
-        }
-    }
+    let strided_ranges = strided_initializer_destination_ranges(&request.strided_initializers)?;
     weight_payload::exclude_covered_views(&mut declaration.views, &strided_ranges)?;
     let allocations = weight_allocations(all_allocations);
     if allocations.is_empty() {
@@ -2262,7 +2272,10 @@ fn resolve_weight_payload(
         })
         .collect();
     let retained_allocations = weight_allocations(&output.allocations);
-    let retained = retained_allocations.iter().map(|a| a.name.as_str()).collect();
+    let retained_names: BTreeSet<&str> = retained_allocations
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
     let mut zero_ranges = request.zero_ranges.clone();
     zero_ranges.extend_from_slice(&strided_ranges);
     for allocation in &output.allocations {
@@ -2275,10 +2288,12 @@ fn resolve_weight_payload(
             zero_ranges.push((allocation.address, allocation.nbytes));
         }
     }
-    let catalog = weight_payload::extract_retained(
-        &declaration.into_request(allocations, zero_ranges),
-        &retained,
-    )?;
+    let weight_request = declaration.into_request(allocations, zero_ranges);
+    let catalog = weight_payload::extract_retained(&weight_request, &retained_names)?;
+    if request.options.lcm_atom_dir.is_some() && request.options.reuse_weights.is_some() {
+        return Err(invalid("lcm_atom_dir cannot be combined with reuse_weights"));
+    }
+    let lcm_atom_dir = request.options.lcm_atom_dir.clone();
     let root = match request.options.cache.as_ref() {
         Some(cache) => Some(helios_core::core::cache::Root::open(cache)?),
         None => None,
@@ -2300,11 +2315,12 @@ fn resolve_weight_payload(
     let reused = request.options.reuse_weights.as_ref().map(|source| source.groups(
         request, output, &catalog, &WeightPayloadSources { views: views.clone(), ..Default::default() },
     )).transpose()?;
+    let skip_groups = reused.is_some() || lcm_atom_dir.is_some();
     let mut payloads: Vec<(bool, String, weight_payload::StorageClass, &[weight_payload::PayloadSpan])> =
         catalog
             .groups
             .iter()
-            .filter(|_| reused.is_none())
+            .filter(|_| !skip_groups)
             .map(|group| (true, group.name.clone(), group.storage, group.spans.as_slice()))
             .chain(std::iter::once((
                 false,
@@ -2368,6 +2384,10 @@ fn resolve_weight_payload(
             ));
             continue;
         }
+        let mut download = device_reader
+            .as_deref_mut()
+            .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+            .transpose()?;
         let file = format!("weight-{}.bin", resolved.len());
         let path = stage.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -2375,8 +2395,9 @@ fn resolve_weight_payload(
         let mut mapped = Vec::new();
         weight_payload::for_each_owner_block(
             spans,
-            &mut |allocation, destination, buffer| {
-                reader.read_into(allocation, destination, buffer)
+            &mut |allocation, destination, buffer| match download.as_mut() {
+                Some(download) => download.read_into(allocation, destination, buffer),
+                None => reader.read_into(allocation, destination, buffer),
             },
             &mut |span, offset, block| {
                 writer.write_all(block)?;
@@ -2437,6 +2458,45 @@ fn resolve_weight_payload(
         ));
     }
 
+    let lcm_atoms = if let Some(atom_dir) = lcm_atom_dir.as_deref() {
+        super::lcm_atoms::extract_atoms(
+            atom_dir,
+            &weight_request.views,
+            &weight_request.allocations,
+            &retained_names,
+            &mut |allocation_name, destination, buffer| match device_reader.as_deref_mut() {
+                Some(downloader) => {
+                    let allocation = device_allocations
+                        .iter()
+                        .find(|a| a.name == allocation_name)
+                        .ok_or_else(|| invalid("LCM atom read requires a retained allocation"))?;
+                    let whole = [(0, allocation.nbytes)];
+                    let ranges = if allocation.initialize == "zero" {
+                        &[][..]
+                    } else {
+                        allocation.snapshot_spans.as_deref().unwrap_or(&whole)
+                    };
+                    copy_recorded_ranges(
+                        ranges,
+                        allocation.nbytes,
+                        destination,
+                        buffer,
+                        |offset, output| {
+                            downloader.read(
+                                allocation.address + offset,
+                                &allocation.memory,
+                                output,
+                            )
+                        },
+                    )
+                }
+                None => reader.read_into(allocation_name, destination, buffer),
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+
     let mut groups = Vec::new();
     let mut initial_state = None;
     for (is_weight, name, storage, spans, payload_id, nbytes) in resolved {
@@ -2473,10 +2533,16 @@ fn resolve_weight_payload(
         })
         .unwrap_or(remote_cached);
     let sources = WeightPayloadSources {
-        cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
+        cached,
+        engram: output
+            .weight_payload
+            .as_ref()
+            .and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
         initial_state,
         views,
+        lcm_atom_dir,
+        lcm_atoms,
     };
     Ok(Some(sources))
 }
@@ -2990,11 +3056,25 @@ fn resolve_strided_initializers(
         if init.fields.is_empty() {
             return Err(invalid("strided initializer requires at least one field"));
         }
+        if let Some(name) = init.payload_name.as_deref().filter(|s| !s.is_empty()) {
+            super::core::safe_relative_stem(name)?;
+        }
         let mut fields = Vec::with_capacity(init.fields.len());
         for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
             let span = (init.record_count - 1)
                 .checked_mul(field.destination_stride)
-                .and_then(|n| n.checked_add(field.nbytes))
+                .and_then(|n| n.checked_add(inner_dst_span))
                 .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
             let owner = allocations
                 .iter()
@@ -3017,13 +3097,16 @@ fn resolve_strided_initializers(
                 ));
             }
             let destination_offset = field.address - owner.address;
-            helios_core::core::schema::validate_strided_field(
+            helios_core::core::schema::validate_strided_field_3d(
                 init.record_stride,
                 init.record_count,
                 destination_offset,
                 field.destination_stride,
                 field.source_offset,
                 field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
                 owner.nbytes,
             )
             .ok_or_else(|| {
@@ -3035,6 +3118,9 @@ fn resolve_strided_initializers(
                 destination_stride: field.destination_stride,
                 source_offset: field.source_offset,
                 nbytes: field.nbytes,
+                inner_count: field.inner_count,
+                inner_source_stride: field.inner_source_stride,
+                inner_destination_stride: field.inner_destination_stride,
             });
         }
         resolved.push(super::ResolvedStridedInitializer {
@@ -3078,6 +3164,19 @@ fn validate_external_extents(
                 "external_extents channel {:?} requires at least one segment",
                 ext.channel
             )));
+        }
+        if !ext.segment_names.is_empty() && ext.segment_names.len() != ext.segments.len() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} segment_names length {} differs from segments length {}",
+                ext.channel,
+                ext.segment_names.len(),
+                ext.segments.len(),
+            )));
+        }
+        for name in &ext.segment_names {
+            if !name.is_empty() {
+                super::core::safe_relative_stem(name)?;
+            }
         }
         let align = u64::from(channel.alignment);
         if align < min_align || !align.is_power_of_two() {
@@ -5883,6 +5982,7 @@ mod tests {
             channel: "experts".into(),
             directory: dir_path.clone(),
             segments: vec![seg_path.clone()],
+            segment_names: vec![],
         }];
 
         // 4 KiB matches core container alignment and passes validation.
@@ -5907,6 +6007,7 @@ mod tests {
             channel: "experts".into(),
             directory: empty_dir_path,
             segments: vec![seg_path],
+            segment_names: vec![],
         }];
         let err = validate_external_extents(&make_exec(4096), &empty_input)
             .unwrap_err()
@@ -6188,12 +6289,18 @@ mod tests {
                     destination_stride: 128,
                     source_offset: 0,
                     nbytes: 128,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
                 },
                 crate::export::StridedFieldInput {
                     address: 0x10200,
                     destination_stride: 64,
                     source_offset: 128,
                     nbytes: 64,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
                 },
             ],
             payload_name: Some("extents-tiered_moe-seg-0".into()),
@@ -6211,9 +6318,86 @@ mod tests {
         assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[to_pool]).is_err());
 
         // Source extending past file length is rejected.
-        let mut past_eof = valid;
+        let mut past_eof = valid.clone();
         past_eof.source_offset = 4096 - 512;
-        assert!(resolve_strided_initializers(&[fixed, pooled], &[past_eof]).is_err());
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[past_eof]).is_err());
+
+        // Relative stems containing `/` are accepted; traversal or absolute paths are rejected.
+        for ok_name in [
+            "shard-00/extents-experts-seg-000",
+            "tp4/rank-0/extents-experts-sfb-000",
+            "shared/repack-flag",
+        ] {
+            let mut named = valid.clone();
+            named.payload_name = Some(ok_name.into());
+            let resolved = resolve_strided_initializers(&[fixed.clone()], &[named])?;
+            assert_eq!(resolved[0].payload_name.as_deref(), Some(ok_name));
+        }
+        for bad_name in [
+            "/leading/slash",
+            "trailing/",
+            "shard-00/../escape",
+            "a/b/c/d/e",
+            "bad\\slash",
+        ] {
+            let mut bad = valid.clone();
+            bad.payload_name = Some(bad_name.into());
+            assert!(
+                resolve_strided_initializers(&[fixed.clone()], &[bad]).is_err(),
+                "expected rejection for {bad_name:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strided_3d_zero_inputs_exclude_full_final_record_tail_from_snapshot_spans() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_3d.bin");
+        fs::write(&seg, vec![0x33u8; 4096])?;
+
+        // 2 outer records (stride 256), 3 inner runs per outer record (inner_dst_stride 64, nbytes 32).
+        // Full 3D destination span = (2 - 1) * 256 + (3 - 1) * 64 + 32 = 416 bytes: [0x10040..0x101E0).
+        // A 2D formula would stop at 256 + 32 = 288 bytes (0x10160), leaving [0x10160..0x101E0) in snapshot_spans.
+        let init = crate::export::StridedInitializerInput {
+            source_path: seg,
+            source_offset: 0,
+            record_stride: 96,
+            record_count: 2,
+            fields: vec![crate::export::StridedFieldInput {
+                address: 0x10040,
+                destination_stride: 256,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 3,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+            payload_name: Some("shard-00/strided-3d".into()),
+        };
+
+        let ranges = strided_initializer_destination_ranges(&[init])?;
+        assert_eq!(ranges, vec![(0x10040, 416)]);
+
+        let mut allocation = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 0x300,
+            alignment: 256,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let zero = storage_ranges(&ranges)?;
+        without_zero_ranges(&mut allocation, &zero);
+        // Remaining snapshot spans must be strictly [0..0x40) and [0x1E0..0x300), with zero overlap on the 3D tail.
+        assert_eq!(
+            allocation.snapshot_spans,
+            Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
+        );
         Ok(())
     }
 }

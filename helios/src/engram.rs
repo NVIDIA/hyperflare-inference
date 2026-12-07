@@ -17,7 +17,7 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{Plane, Planes};
+pub(crate) use reader::{Plane, PlaneSegment, Planes};
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
@@ -699,7 +699,7 @@ impl Shared {
             );
             let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
             let buffers = staging.clone();
-            let planes = table.planes;
+            let planes = table.planes.clone();
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
             let prefetch_cap = if prefetch {
@@ -1012,7 +1012,7 @@ impl Transfers {
                     rows * table.planes.weights.row_bytes,
                 )?;
                 if let (Some(scales_dst), Some(scales_plane)) =
-                    (transfer.scales, table.planes.scales)
+                    (transfer.scales, &table.planes.scales)
                 {
                     transfer.stream.upload(
                         scales_dst,
@@ -1064,8 +1064,8 @@ mod tests {
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
             planes: Planes::two(
-                Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 },
-                Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 },
+                Plane::single(0, 0, 1024, 64),
+                Plane::single(0, 1024, 128, 8),
             ),
             partition: None,
             heads: 4, weights: "weights".into(), scales: Some("scales".into()),
@@ -1248,18 +1248,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
@@ -1390,18 +1380,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
@@ -1491,18 +1471,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
 

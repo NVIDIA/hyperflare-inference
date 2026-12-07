@@ -601,18 +601,10 @@ not retry it automatically.
 
 ## Experimental rings
 
-`--roce-ring` connects neighbors in selected rank order and defaults to
-ConnectX-7 NIC hardware hairpinning (`Shape::HairpinRing`) for multi-hop
-destinations, with `--roce-proxy` opting into host CPU proxy relays
-(`Shape::Ring`). Transport supports 2 through 16 ranks, subject to each
-recipe's supported sizes; the multi-host preparation rendezvous admits two,
-three, or four ranks. `--roce-chain` uses the same hardware-hairpin default
-(or `--roce-proxy` relays) over a chain with open ends. Qualified: GLM-5.3
-Flash TP4 (CPU proxy) and Qwen3.8-27B-NVFP4 / DeepSeek-V4.1-Flash TP4
-(hardware hairpin with 128 KiB multi-hop pacing) on four DGX Sparks cabled as a
-physical ring. Dual-PF ConnectX-7 hardware hairpin in `mode legacy` requires an
-external sending-host TX Ethertype tagger scoped to multi-hop transit
-destinations only paired with `--transit-ethertype` on intermediate nodes. Not
-qualified: other recipes, other rank counts, `--roce-chain`, and x86_64 hosts.
-See [hardware-hairpin ring and chain](roce-ring.md#hardware-hairpin-ring-and-chain-default---roce-ring---roce-chain)
-and [hardware validation](roce-ring.md#hardware-validation).
+`--roce-ring` connects neighbors in selected rank order and uses native CPU relays
+for other destinations. Transport and the multi-host preparation rendezvous
+support 2 through 16 ranks, subject to each recipe's supported sizes.
+`--roce-chain` uses the same relays over a chain with
+open ends. Qualified: GLM-5.3 Flash TP4 on four DGX Sparks cabled as a physical
+ring. Not qualified: other recipes, other rank counts, `--roce-chain`, and
+x86_64 hosts. See [RoCE ring transport](roce-ring.md#validation-and-limits).

@@ -425,6 +425,20 @@ pub(super) fn describe_index(
     )
 }
 
+pub(super) fn external_repositories_json(locations: &pwire::LocationSet) -> Vec<Value> {
+    locations
+        .external_repositories
+        .iter()
+        .map(|hint| {
+            json!({
+                "id": hint.id,
+                "repository": hint.repository,
+                "commit_sha": hint.commit_sha,
+            })
+        })
+        .collect()
+}
+
 /// Describe an authenticated payload-format deployment directly from its verified
 /// schema records and decoded rank cores without synthesizing a legacy `ModelIndex`.
 pub(super) fn describe_payload(
@@ -492,7 +506,7 @@ pub(super) fn describe_payload(
         .collect::<Result<Vec<_>>>()?;
     #[allow(deprecated)]
     let rebuild = deployment.rebuild.as_ref();
-    describe_common(
+    let mut document = describe_common(
         DescribeSections {
             contract,
             frontend,
@@ -514,7 +528,9 @@ pub(super) fn describe_payload(
             ranks,
         },
         options,
-    )
+    )?;
+    document["external_repositories"] = json!(external_repositories_json(locations));
+    Ok(document)
 }
 
 pub(super) fn frontend_json(
@@ -834,13 +850,17 @@ fn initializer_spans(body: &pwire::RankBody) -> BTreeMap<String, Vec<wire::Span>
 }
 
 fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) -> Vec<Value> {
-    let placed: BTreeMap<&[u8], (&str, &str)> = locations
+    let placed: BTreeMap<&[u8], (&str, &str, u32)> = locations
         .locations
         .iter()
         .map(|location| {
             (
                 location.payload_id.as_slice(),
-                (location.file.as_str(), location.tensor.as_str()),
+                (
+                    location.file.as_str(),
+                    location.tensor.as_str(),
+                    location.external_repository_id,
+                ),
             )
         })
         .collect();
@@ -856,10 +876,10 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
         if slice.nbytes == 0 {
             continue;
         }
-        let (file, tensor) = placed
+        let (file, tensor, external_repository_id) = placed
             .get(slice.payload_id.as_slice())
             .copied()
-            .unwrap_or(("", ""));
+            .unwrap_or(("", "", 0));
         detail.push(json!({
             "allocation": initializer.allocation,
             "destination_offset": initializer.destination_offset,
@@ -868,6 +888,7 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
             "nbytes": slice.nbytes,
             "file": file,
             "tensor": tensor,
+            "external_repository_id": external_repository_id,
         }));
     }
     detail
@@ -877,13 +898,17 @@ fn strided_initializer_detail(
     body: &pwire::RankBody,
     locations: &pwire::LocationSet,
 ) -> Vec<Value> {
-    let placed: BTreeMap<&[u8], (&str, &str)> = locations
+    let placed: BTreeMap<&[u8], (&str, &str, u32)> = locations
         .locations
         .iter()
         .map(|location| {
             (
                 location.payload_id.as_slice(),
-                (location.file.as_str(), location.tensor.as_str()),
+                (
+                    location.file.as_str(),
+                    location.tensor.as_str(),
+                    location.external_repository_id,
+                ),
             )
         })
         .collect();
@@ -891,10 +916,10 @@ fn strided_initializer_detail(
         .iter()
         .filter_map(|init| {
             let slice = init.source.as_ref().and_then(|use_| use_.slice.as_ref())?;
-            let (file, tensor) = placed
+            let (file, tensor, external_repository_id) = placed
                 .get(slice.payload_id.as_slice())
                 .copied()
-                .unwrap_or(("", ""));
+                .unwrap_or(("", "", 0));
             Some(json!({
                 "payload_id": hex_bytes(&slice.payload_id),
                 "source_offset": slice.offset,
@@ -903,12 +928,16 @@ fn strided_initializer_detail(
                 "record_count": init.record_count,
                 "file": file,
                 "tensor": tensor,
+                "external_repository_id": external_repository_id,
                 "fields": init.fields.iter().map(|field| json!({
                     "allocation": field.allocation,
                     "destination_offset": field.destination_offset,
                     "destination_stride": field.destination_stride,
                     "source_offset": field.source_offset,
                     "nbytes": field.nbytes,
+                    "inner_count": field.inner_count,
+                    "inner_source_stride": field.inner_source_stride,
+                    "inner_destination_stride": field.inner_destination_stride,
                 })).collect::<Vec<_>>(),
             }))
         })
@@ -1876,6 +1905,86 @@ mod tests {
         assert!(
             conflict_err.contains("both inline and compressed prepared weight catalogs"),
             "unexpected conflicting catalog error: {conflict_err}"
+        );
+    }
+
+    #[test]
+    fn payload_description_exposes_3d_strided_fields_and_external_repository_hints() {
+        let payload_id = vec![0x42u8; 32];
+        let locations = pwire::LocationSet {
+            version: 1,
+            locations: vec![pwire::PayloadLocation {
+                payload_id: payload_id.clone(),
+                file: "weights/shard-00/group-000.safetensors".into(),
+                tensor: "flare.payload".into(),
+                external_repository_id: 2,
+            }],
+            available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![pwire::ExternalRepositoryHint {
+                id: 2,
+                repository: "org/weights--v2".into(),
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            }],
+        };
+        let rank_body = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            initializers: vec![pwire::Initializer {
+                allocation: "w0".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: payload_id.clone(),
+                        offset: 0,
+                        nbytes: 128,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            strided_initializers: vec![pwire::StridedInitializer {
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: payload_id.clone(),
+                        offset: 128,
+                        nbytes: 1024,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![pwire::StridedField {
+                    allocation: "w1".into(),
+                    destination_offset: 32,
+                    destination_stride: 512,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let init_json = initializer_detail(&rank_body, &locations);
+        assert_eq!(init_json.len(), 1);
+        assert_eq!(init_json[0]["external_repository_id"], 2);
+        assert_eq!(init_json[0]["file"], "weights/shard-00/group-000.safetensors");
+
+        let strided_json = strided_initializer_detail(&rank_body, &locations);
+        assert_eq!(strided_json.len(), 1);
+        assert_eq!(strided_json[0]["external_repository_id"], 2);
+        assert_eq!(strided_json[0]["fields"][0]["inner_count"], 8);
+        assert_eq!(strided_json[0]["fields"][0]["inner_source_stride"], 32);
+        assert_eq!(strided_json[0]["fields"][0]["inner_destination_stride"], 64);
+
+        let ext_repos = external_repositories_json(&locations);
+        assert_eq!(ext_repos.len(), 1);
+        assert_eq!(ext_repos[0]["id"], 2);
+        assert_eq!(ext_repos[0]["repository"], "org/weights--v2");
+        assert_eq!(
+            ext_repos[0]["commit_sha"],
+            "0123456789abcdef0123456789abcdef01234567"
         );
     }
 }

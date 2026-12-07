@@ -81,7 +81,7 @@ ignition edit CORE --output PATH [flags]      edit frontend metadata without pre
 ignition keygen --directory DIR --name NAME --namespace NAMESPACE  create a production signing key
 ignition key-password --signing-key PATH        change a signing key's passphrase
 ignition sign CORE --output PATH [flags]        sign a development core for production
-ignition combine CORE... --output PATH [flags]  combine signed cores' deployments into one core
+ignition relocate-weights CORE --weight-repo [ORG/NAME]@COMMIT --output PATH [flags]  keylessly point weights at another Hub commit or repository
 ```
 
 Every command has exactly one name. `MODEL` is a recipe alias, a Hugging Face
@@ -428,16 +428,20 @@ directory entry in the shared model cache. Listener flags apply only to
 | `--verbose` | Per-phase detail on stderr | off |
 | `--config PATH` | Configuration file | `~/.config/flare/config.toml` |
 | `--image-concurrency N` | Maximum active image requests, 1 through the concurrency limit; vision recipes declaring `VisionParameters` only | The smaller of 4 and `--max-concurrency` |
-| `--no-weights` | Export only when exact stored-data blobs are cached. `export` only. | Off |
-| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts. `export` only. | Off |
+| `--no-weights` | Export only when exact stored-data blobs are cached; rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
+| `--reuse-weights` | Reuse the cached default version's weight hashes and mappings without reading live or cached weight payloads; requires matching checkpoint and prepared layouts and is rejected during unified multi-deployment (`--tp` or multi-variant) export. `export` only. | Off |
 | `--publisher-key PATH` | Public publisher profile authenticating the cached weight source; repeatable. `export` only. | Embedded profiles and the local development profile |
 | `--repo-id NAMESPACE/REPOSITORY` | Hugging Face target printed with the exported entry path. Export validates the identifier; the value is not stored in the entry and does not change its cache location. `export` only. | Recipe `export_repository` when declared; otherwise no target is printed |
+| `--tp N[,N...]` | Comma-separated tensor-parallel sizes exported into one signed core sharing canonical LCM weight shards. `export` only. | Single deployment sized by `--gpus` |
+| `--fail-on-divergence` | Fail unified multi-TP export if any shared or partitioned view produces distinct SHA-256 bytes across deployments. `export` only. | Off (diverged views route per-TP) |
 | `--official-source URL` | Published repository URL under the configured publisher namespace | `[publishing] official_source` |
 
 Normal export reuses matching cached weight payloads automatically after hashing
 the live prepared weights. `--no-weights` retains that hashing and rejects cache
 misses. `--reuse-weights` instead takes the prepared weight bytes from the model's
-cached default version. The two flags are mutually exclusive. Weight loading,
+cached default version. The two flags are mutually exclusive, and neither may be
+combined with unified multi-deployment (`--tp` or recipe-declared multi-variant)
+export. Weight loading,
 tuning, compilation, and capture still run; graphs and initial state are exported
 from that preparation.
 
@@ -988,6 +992,7 @@ Both commands accept these download options:
 | `--token-file PATH` | File containing a Hub access token (must exist and be non-empty when passed) | `HF_TOKEN`, then `$HF_TOKEN_PATH` / `$HF_HOME/token` / `~/.cache/huggingface/token` when present, otherwise unauthenticated |
 | `--offline` | Resolve prepared cores only from the Flare model cache and skip the remote publisher identity check; make no network requests. Accepted with a local core path | Off |
 | `--tensor-parallel N[,N...]` | Tensor-parallel deployments of the repository's core to install | The selected GPU count, or the core's sole deployment when neither `--tensor-parallel` nor `--gpus` is given |
+| `--rank N` | Fetch only rank `N`'s payload closure for a single `--tensor-parallel` deployment (payload-format cores only; rejected when multiple `--tensor-parallel` sizes are selected or `N >= tensor_parallel`). Single-rank downloads do not update the default `refs/<model>` selection | All ranks of the selected deployment |
 | `--core-cache PATH` | Flare prepared-model cache directory | `paths.core_cache`, otherwise `~/.cache/flare/cores` |
 
 Online acquisition uses the shared Hugging Face transport tree described under
@@ -1023,7 +1028,7 @@ repository share disk storage. Concurrent Flare downloads serialize the content
 lookup and transfer on the content's lock file to preserve that sharing.
 
 Dependency files with distinct content identities download concurrently across up
-to eight file workers, ordered largest first, and paths that share one planned
+to eight file workers (four on hosts with less than 16 GiB of total RAM), ordered largest first, and paths that share one planned
 ETag link to the completed blob without redundant transfers. Transfers negotiate
 HTTP/2 over TLS (falling back to HTTP/1.1 when the server does not offer `h2`),
 striped across 32 independent connection pools. Transfers resume a
@@ -1296,17 +1301,16 @@ See [core snapshots](#core-snapshots).
 model preparation or GPU access. See [production signing](signing.md) for key
 custody, commands, and core promotion.
 
-`ignition combine CORE... --output DIR` writes one signed directory-form core
-that keeps every deployment of the listed payload-format cores, such as the
-tensor-parallel sizes of one model. It signs with `--signing-key`,
-`--namespace`, and `--official-source`, each defaulting to its `[publishing]`
-value; all three are required, and the local development key is not used. The
-sources must already be signed under that namespace, so development cores are
-promoted with `ignition sign` first. `--publisher-keys PATH` adds public profiles
-that authenticate the sources and is repeatable. Sources must agree on model,
-hardware, and publisher identity, frontend settings, sampling defaults, and
-preparation inputs other than tensor-parallel size and capacities. Combining
-needs no model preparation or GPU access, and `--output` must not exist.
+`ignition relocate-weights CORE --weight-repo [ORG/NAME]@COMMIT --output DIR [--prefix PREFIX]`
+rewrites only unsigned `flare.locations` in a directory-form payload core so
+companion files under `PREFIX` (default `weights/`) reference a pinned 40-character
+lowercase commit SHA in the same repository (`@COMMIT`) or another Hugging Face
+repository (`ORG/NAME@COMMIT`). Signed `CoreBody`, `DeploymentBody`, and `RankBody`
+bytes and Ed25519 signatures remain unchanged, no signing key is required, and
+relocated companion files are omitted from `DIR`. On acquisition, Flare downloads
+referenced companions from the target repository and commit, verifies every byte
+against its signed `PayloadDescriptor.id` SHA-256, and clears the external hint in
+the installed offline cache entry.
 
 With no publishing identity configured, Ignition creates and reuses
 `development-signing-key.pem` beside its configuration file, with owner-only

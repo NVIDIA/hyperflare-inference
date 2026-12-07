@@ -4292,8 +4292,10 @@ mod tests {
                 payload_id: vec![7; 32],
                 file: "weights/tp4/rank-0/layer.safetensors".into(),
                 tensor: "flare.payload".into(),
+                external_repository_id: 0,
             }],
             available_deployments: Vec::new(),
+            external_repositories: Vec::new(),
         };
         let primary = core.join("model.safetensors");
         let mut writer = Writer::new(File::create(&primary).unwrap(), PAYLOAD_FORMAT).unwrap();
@@ -4437,7 +4439,8 @@ mod tests {
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                             tensor: None,
                         }],
@@ -6279,7 +6282,8 @@ mod tests {
                             0,
                             weights.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id: weights_id,
                         tensor: None,
                     }],

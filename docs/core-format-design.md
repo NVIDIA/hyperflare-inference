@@ -97,10 +97,16 @@ its reader and row cache. Disk backing requires only bounded staging and row
 cache memory. DeepSeek's projection and reduction are TP-sharded, while
 its graph requests use canonical full-table row IDs on every rank. A core
 whose tables record partition-local rows executes with that recorded layout.
-A table recorded with rank-owned row partitions (`EngramTable.shards`) stores
-each partition's planes as
+A table recorded with rank-owned row partitions (`EngramTable.shards`) assigns
+one or more contiguous row shards to each rank in non-decreasing rank order,
+covering every rank `0..ranks-1` and every row `0..rows-1` contiguously. Single-deployment
+exports store each shard's planes as
 `deployments/<deployment>/engram-<index>-shard-<position>-weights.safetensors`
-and, for two-plane encodings, the matching `-scales` file.
+and, for two-plane encodings, the matching `-scales` file. Unified multi-TP exports with canonical LCM sharing store each canonical shard
+once under `weights/shard-<position:02>/engram-<index>-weights.safetensors` and
+the matching `-scales` file, allowing every tensor-parallel size dividing the
+canonical shard count to map contiguous subsets of those shared shard files onto
+its local ranks without duplicating Engram bytes.
 
 Hardware names in deployment IDs and cache-entry names use device identifiers
 such as `gb202` and `gb10`, producing names such as `gb202-tp1` and `gb10-tp2`.
@@ -181,7 +187,7 @@ writer fills the gaps with tensors whose names carry the reserved prefix
 | --- | --- | --- |
 | `model.safetensors` | `flare.manifest` | U8-encoded core envelope (`ProtectedCore`), signed shared body, and inline or external references to deployment and rank bodies. |
 | `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` records spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame. |
-| `model.safetensors` | `flare.locations` | U8-encoded unsigned physical locations and locally available deployment selections. |
+| `model.safetensors` | `flare.locations` | U8-encoded unsigned physical locations (`LocationSet`), optional `ExternalRepositoryHint` records for cross-commit or cross-repository companion fetches on the same Hub endpoint, and locally available deployment selections. |
 | `model.safetensors` | `flare.derivations` | Optional U8-encoded bounded byte-copy/fill recipes for reconstructing signed payloads. |
 | `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend payloads; format and interpretation come from signed frontend metadata. |
 | `weights/*.safetensors` and nested weight files | `flare.payload` | U8 stable weight, tuning-dependent weight, or TP-specific weight payload. |
@@ -217,7 +223,7 @@ not substitutes for identifiers.
 | `PayloadUse` | One `PayloadSlice` and its use role: weights, tuned weights, initial state, kernels, graphs, or frontend. |
 | `Allocation` | Name, memory kind, recorded address, byte length, alignment, declared runtime sizing, and supported typed relocations. |
 | `Initializer` | Allocation name, destination offset, source `PayloadUse`. |
-| `StridedInitializer` | Fixed-stride record source (`PayloadUse` with `Weights` or `TunedWeights` role, `record_stride`, `record_count`) and per-record `StridedField` descriptors (`allocation`, `destination_offset`, `destination_stride`, `source_offset`, `nbytes`). Scatters contiguous per-record fields directly into fixed `Device` or `MappedHost` allocations at load without overlap with plain `Initializer`s or sibling strided fields, allowing a fixed-residency deployment to share 4 KiB-aligned payload slabs with an `ExternalExtentTable` deployment in one combined core. |
+| `StridedInitializer` | Fixed-stride record source (`PayloadUse` with `Weights` or `TunedWeights` role, `record_stride`, `record_count`) and per-record `StridedField` descriptors (`allocation`, `destination_offset`, `destination_stride`, `source_offset`, `nbytes`, and optional 3D `inner_count`, `inner_source_stride`, `inner_destination_stride`). Scatters 2D or 3D per-record fields directly into fixed `Device` or `MappedHost` allocations at load via `cuMemcpy2DAsync_v2`, with `O(F log F)` periodic interleave-family disjointness validation across plain `Initializer`s and sibling strided fields so interleaved column-sharded weights and shared 4 KiB-aligned payload slabs load without overlap or host repacking. |
 | `ExecutableResource` | Preassigned resource ID, kind, stored compressed `PayloadSlice`, signed decoded length, 4 MiB chunk metadata, and compressed chunk commitments. |
 | `Module` / `Function` | Cubin resource reference; module reference, symbol, parameter layout and launch attributes. |
 | `Graph` | Graph name, instantiation flags, compressed graph resource reference, node and edge counts, function dependencies, and optional per-graph SM bounds (`min_compute_sms`, `max_cluster_size`, with `0` meaning unspecified). Graph bytes encode nodes, edges, parameters, and dependencies. The rank's `flare.runtime.Execution` record carries each graph's operation kind, capacities, and input bindings. |
@@ -474,7 +480,7 @@ Scale atom boundaries can prevent sharing even when the corresponding weight
 rows share. Quantization based on a shard's absolute maximum can change actual
 values and requires per-TP bytes. A layer containing both reusable weights and
 shard-dependent scales need not retain a complete independent layer payload.
-The combiner stores the uncovered target ranges in a signed TP-specific
+Derivation-based combination stores the uncovered target ranges in a signed TP-specific
 exception payload and reconstructs the layer from canonical copies plus copies
 of those exception bytes. Exception companions use
 `weights/exceptions/<deployment>/rank-<rank>/<name>-exceptions.safetensors`,
@@ -543,66 +549,30 @@ closure. No derivation is executed by the serving loader.
 All operation offsets address stored payload bytes after zero elision, not the
 allocation's expanded byte image. A fill supplies bytes present in the target
 payload, including stored padding; it does not insert allocation-only zero holes.
-The combiner translates owner and allocation regions through both exports'
+Derivation-based combination translates owner and allocation regions through both exports'
 initializer maps before describing copies. `flare.derivations` resides in the
 primary in either canonical form.
 
-### Combining independently prepared deployments
+### Unified multi-TP export and canonical LCM weight assembly
 
-The Rust combiner (`combine` in `helios/src/core/conversion.rs`, invoked by
-`ignition combine`) consumes independently exported deployments and their prepared
-weight catalogs. Multiple deployments may share a tensor-parallel size when they
-carry distinct `deployment_id` values (for example, a fixed-residency deployment
-and a runtime-sized `DEVICE_POOL` / `ExternalExtentTable` deployment sharing
-routed-expert slab payloads by SHA-256 content ID). Deployments are ordered
-canonically by `(tensor_parallel, has_external_extents, has_async_transfers,
-has_device_pool, source, deployment)`. It checks compatible model/checkpoint and hardware identities,
-matches semantic owners, intersects logical source regions, and proposes byte
-relations from the declared packing and padding. Each deployment records its own
-preparer source revision, and those revisions may differ; declared checkpoint,
-recipe, and preparation semantics must agree. Engram vocabulary, table encoding
-geometry, and hash methods, orders, multipliers, and primes must agree.
-TP-specific plane partitions and hash row offsets are per deployment and keep
-that deployment's own payloads. Shared tables require exact equality.
-The combiner compares every candidate against the independently
-exported target bytes. Only exact equality permits sharing or a derivation;
-unsupported relations store the exported bytes.
+`ignition export MODEL --tp N[,N...]` prepares multiple tensor-parallel sizes and optional recipe-declared deployment variants (for example, fixed-residency and pooled external-extent deployments) in one signed directory core with canonical least-common-multiple (LCM) weight sharing:
 
-Constructing a core catalog or replacing a rank's initializer bindings with
-canonical slices changes signed semantics and requires signing the affected
-bodies and their parent commitments. Constructing reconstruction hints for
-unchanged signed targets does not. Combining requires no GPU and does not
-substitute its byte comparisons for qualification of each exported deployment.
-Its report distinguishes directly shared, locally derivable, and independently
-stored bytes, including reasons for failed sharing candidates.
+- Ignition computes `M = lcm(tp_sizes)` and exposes `lcm_shards = M` on `ParameterContext`. Recipes describe per-view byte geometry through generic partition descriptors (`Replicated`, `Partitioned(lcm_shards, parts)`, `Opaque`) and optional file-backed `StridedInitializer` / `ExternalExtentTable` segments.
+- During each child deployment export, Heliopause extracts declared weight views from live GPU memory as content-addressed SHA-256 atoms (skipping spans covered by explicit `StridedInitializer` declarations).
+- At assembly time (`heliopause/src/export/lcm_atoms.rs` and `assemble_deployments` in `helios/src/core/conversion.rs`), deployments are merged in `O(metadata)` without emitting `flare.derivations`. Identical atoms pack into `weights/shared/group-*.safetensors` and `weights/shard-XX/group-*.safetensors`; identical canonical Engram shards deduplicate into `weights/shard-XX/engram-*-{weights,scales}.safetensors`; atoms replicated within a single tensor-parallel size pack into `weights/tpW/shared/group-*.safetensors`; and opaque atoms or views whose SHA-256 diverges across deployments are automatically routed to `weights/tpW/rank-r/group-*.safetensors` (`--fail-on-divergence` rejects unexpected divergence).
+- Keyless relocation (`ignition relocate-weights` / `relocate_locations` in `helios/src/core/conversion.rs`) rewrites only unsigned `flare.locations` to point weight companions at a pinned `ExternalRepositoryHint` (`[ORG/NAME]@COMMIT`) while leaving signed `CoreBody`, `DeploymentBody`, and `RankBody` bytes and Ed25519 signatures untouched. Cache installation verifies every downloaded companion byte-for-byte against its signed `PayloadDescriptor.id` SHA-256 and clears `external_repository_id` to `0` so installed cache entries are self-contained offline.
 
-Tiled W4A16, QMMA, and IQ2 weight producers describe aligned encoded tiles;
-shard-dependent scales require independent bytes. Piece mappings account for
-different shard-local FC1 row rotations.
+Pre-existing cores that carry `flare.derivations` remain permanently supported by the read-only derivation, inverse-planner, and slice-synthesis readers (`derivation.rs`, `inverse.rs`, `synthesis.rs`, and `conversion::combine`).
 
 Qualification:
 
-- **Producer mappings.** Qualified by GPU byte comparison of independently
-  prepared TP1 and TP2 owners for tiled W4A16, QMMA, and IQ2, including
-  MXFP4-CSF gate/up rotation and compressed-scale and expanded-scale NVFP4-CSF
-  preparation.
-- **Derived materialization.** Qualified byte for byte on a signed fixture of
-  W4A16 owners, scales, and globals through export, combination, keyless
-  packed/directory conversion, and cache materialization. In that fixture
-  weights copy from canonical payloads, and only scales and global scalars
-  occupy exception payloads.
-- **Rank distribution.** Transport and publication are qualified with a signed
-  TP2/TP4 fixture between two ARM hosts over CX7, cold and with a verified cache
-  entry already present; the receiving host stores only its selected rank and
-  the shared payloads. The fixture's synthetic graphs do not qualify model
-  execution or GPU loading.
-- **Full models.** Qualified at TP1 only, including Nemotron Bolt IQ2 catalogs
-  through export and native serving. Not qualified: full-model TP2 resharding.
+- **Canonical LCM weight assembly and 3D strided loading.** Qualified on 4× SM120 through unified multi-TP export (`--tp 1,2,4`), 3D strided initialization (`cuMemcpy2DAsync_v2` and CPU `MappedHost` parity), multi-segment `O_DIRECT` Engram loading, and live native serving across single-rank, two-rank, and four-rank deployments (both resident and pooled external-extent variants).
+- **Keyless relocation and multi-repository Hub acquisition.** Qualified through CPU unit and integration tests covering `ignition relocate-weights`, `flare download --tensor-parallel N --rank R`, SHA-256 verification of external companions, and zero-copy cache adoption (`AcquisitionPlan::adopt_companions`).
+- **Legacy derivation materialization.** Qualified through CPU byte-exact round-trip tests on signed fixtures covering rectangular copies, padding, exceptions, and inverse mappings. Not qualified: arm64/GB10 unified-export serving and live multi-host cross-repository download against a remote Hub server.
 
 ### Download behavior
 
-`flare download --tensor-parallel N` selects a prepared deployment and completes all fetching,
-resharding, verification, and cache installation before reporting it ready.
+`flare download --tensor-parallel N [--rank R]` selects a prepared deployment (or a single rank's closure when `--rank R` is supplied) and completes all fetching, verification, and cache installation before reporting it ready. Companions tagged with an `ExternalRepositoryHint` fetch from the referenced repository and commit on the same Hugging Face Hub endpoint, link into the transport snapshot, and authenticate against their signed SHA-256 `PayloadDescriptor.id` before cache installation.
 `flare run` may invoke the same acquisition path for a remote or incomplete
 source, but reports that work as download/acquisition before native model loading.
 Startup of a ready cache entry performs no resharding.

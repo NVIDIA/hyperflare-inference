@@ -163,7 +163,8 @@ fn build_signed_repository_core(
                         0,
                         weights.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                 }],
                 resources: vec![publish::PublishResource {

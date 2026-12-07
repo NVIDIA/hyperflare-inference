@@ -493,22 +493,45 @@ both acceptance and rejection, including overflow and exact boundaries. Each
 vector allocates one element before selecting its empty/single-element length;
 allocation sites are independent of the geometry cases.
 
-Four harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
-against independent `u128` arithmetic oracles over arbitrary inputs:
+Six harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
+and `async_transfer/worker.rs` against independent `u128` arithmetic oracles over
+arbitrary inputs:
 `control_layout_matches_u128_oracle` (`validate_control_layout`),
 `extent_entry_matches_u128_oracle` (`validate_extent_entry`),
 `resolve_pool_bytes_is_aligned_and_bounded` (`resolve_pool_bytes`, including
-alignment maximality), and
+alignment maximality),
 `validate_command_guarantees_bounds_and_alignment_for_all_inputs`
 (`validate_command` across all opcodes, priorities, completion slots, bounce
-sentinels, and two-entry extent slices).
+sentinels, and two-entry extent slices),
+`bounce_pool_geometry_never_exceeds_reserved_bound`
+(`bounce_pool_geometry_for_host` at `u64::MAX` host RAM), and
+`bounce_pool_geometry_for_host_never_exceeds_reserved_bound`
+(`bounce_pool_geometry_for_host` and `max_bounce_pool_bytes_for_host` across all
+`u64` extents, `u32` alignments, and `u64` host RAM sizes, including the 16 GiB
+threshold).
 
-Three harnesses in `core/schema.rs` (`core::schema::kani_proofs`) verify
-checked sizing and strided-initializer arithmetic against independent `u128`
-oracles across all `u64` inputs: `align_up_product_matches_u128_oracle`
-(`align_up_product`), `strided_source_matches_u128_oracle`
-(`validate_strided_source`), and `strided_field_matches_u128_oracle`
-(`validate_strided_field`).
+Nine harnesses in `core/schema.rs` (`core::schema::kani_proofs`) verify checked
+sizing, 2D/3D strided-initializer arithmetic, and periodic cluster disjointness:
+
+- Full `u64` oracles: `align_up_product_matches_u128_oracle` (`align_up_product`),
+  `strided_source_matches_u128_oracle` (`validate_strided_source`),
+  `checked_strided_span_matches_u128_oracle` (`checked_strided_span`), and
+  `strided_field_matches_u128_oracle` (`validate_strided_field`).
+- 3D strided field oracles: `strided_field_3d_matches_u128_oracle` checks
+  `validate_strided_field_3d` over all `u16` counts, offsets, strides, widths,
+  and extents; `strided_field_3d_u64_bounds_match_u128_oracle` checks
+  unconstrained `u64` offsets, strides, widths, and extents for repeat counts
+  zero through four.
+- Periodic cluster collapse (`collapse_periodic_cluster`, unwind bound 4):
+  `periodic_cluster_collapse_sound` proves pairwise byte disjointness across all
+  collapsed members and repeats plus envelope containment over sorted 1..=3
+  member slices with `u16` offsets/lengths/strides, `u32` limits, and repeat
+  counts zero through three; `periodic_cluster_collapse_u64_invariants` proves
+  overflow safety, intra-period phase ordering, period containment, and exact
+  `u128` span equality across unconstrained `u64` offsets, lengths, repeat
+  counts, strides, and optional limits; and
+  `periodic_cluster_collapse_accepts_interleaved_members` checks positive
+  acceptance of a three-way interleaved cluster.
 
 Run the accompanying manifest-lookup and diagnostic test:
 

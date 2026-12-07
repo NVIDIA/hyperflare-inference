@@ -5255,7 +5255,8 @@ exit 0
                                     0,
                                     weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                                 tensor: None,
                             }],

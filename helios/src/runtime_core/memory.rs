@@ -41,12 +41,25 @@ pub(super) struct PlannedHostBudgets {
 /// When `apply_reserve` is false (explicit `--pool-ram`), Selene's implicit service and
 /// system reserves are omitted so the caller's reserve or byte ceiling is not double-subtracted.
 pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> (u64, u64) {
-    flare_selene::offload::host_pool_budget_and_total_with_reserve(host_future, apply_reserve)
-        .unwrap_or((0, 0))
+    let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
+    match flare_selene::offload::host_pool_budget_and_total_with_reserve(
+        host_future,
+        apply_reserve,
+    ) {
+        Ok((available, total)) => {
+            let effective_total = if total_host_ram > 0 {
+                total.min(total_host_ram)
+            } else {
+                total
+            };
+            (available.min(effective_total), effective_total)
+        }
+        Err(_) => (0, total_host_ram),
+    }
 }
 
-/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v2 memory limits when present and
-/// excluding Selene's implicit service/system reserves.
+/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when present
+/// and excluding Selene's implicit service/system reserves.
 pub fn host_ram_bytes() -> Option<MemorySnapshot> {
     flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
         .ok()
@@ -89,9 +102,12 @@ pub(super) fn async_transfer_device_reserve_from_specs(
         };
     }
     let total_bounce = channels.iter().fold(0u64, |acc, &(alignment, _)| {
-        acc.saturating_add(crate::async_transfer::worker::max_bounce_pool_bytes(
-            alignment,
-        ))
+        acc.saturating_add(
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(
+                alignment,
+                host_ram_total,
+            ),
+        )
     });
     let ranks = local_ranks.max(1) as u64;
     let cap = if integrated {
@@ -1449,11 +1465,12 @@ impl NativeModel {
         };
         let mut async_transfer_host_total = 0u64;
         let async_transfer_host_caps = if has_async_transfers {
+            let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
             let (discrete_avail, discrete_total) = if discrete_ranks > 0 {
                 async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
             } else {
-                (0, 0)
+                (0, total_host_ram)
             };
             let mut caps = Vec::with_capacity(cores.len());
             for (idx, ((avail, rank), core)) in available
@@ -1467,7 +1484,7 @@ impl NativeModel {
                         avail.saturating_sub(
                             min_kv_reserve[idx].saturating_add(min_pool_reserve[idx]),
                         ),
-                        observations[idx].total,
+                        total_host_ram,
                         1,
                     )
                 } else {
@@ -2854,7 +2871,8 @@ mod tests {
 
         let gib = 1u64 << 30;
         let mib = 1u64 << 20;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
 
         // No async transfer channels -> zero device reserve and zero host cap.
@@ -2990,6 +3008,23 @@ mod tests {
         let b_tight = async_transfer_device_reserve(&p, 2 * gib, 64 * gib, 1, None, false);
         assert!(b_tight.host_reserve <= 2 * gib);
         assert_eq!(b_tight.host_cap, 2 * gib - bounce);
+
+        // Host with < 16 GiB total RAM caps bounce reserve to 64 MiB instead of 512 MiB.
+        let low_bounce = crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES;
+        let b_low_ram = async_transfer_device_reserve(
+            &p,
+            4 * gib,
+            8 * gib,
+            1,
+            Some(PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            false,
+        );
+        assert_eq!(b_low_ram.host_cap, 0);
+        assert_eq!(b_low_ram.host_reserve, low_bounce);
+        assert_eq!(
+            b_low_ram.device_reserve,
+            low_bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES
+        );
     }
 
     #[test]
@@ -3000,7 +3035,8 @@ mod tests {
         };
 
         let gib = 1u64 << 30;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
         p.execution = Some(Execution {
             async_transfers: vec![AsyncTransfer {
@@ -3062,7 +3098,75 @@ mod tests {
             oversized.device_reserve,
             avail_above_kv
         );
+
+        // 8 GiB integrated host caps bounce reserve to 64 MiB.
+        let low_bounce = crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES;
+        let low_integrated = async_transfer_device_reserve(&p, 4 * gib, 8 * gib, 1, None, true);
+        assert_eq!(low_integrated.host_cap, 0);
+        let expected_low =
+            low_bounce + low_bounce.div_ceil(512) + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
+        assert_eq!(low_integrated.device_reserve, expected_low);
+        assert_eq!(low_integrated.host_reserve, expected_low);
         assert!(oversized.host_cap > 70 * gib);
+    }
+
+    #[test]
+    fn bounce_pool_reservation_and_worker_allocation_share_host_ram_threshold() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let alignment = 4096u32;
+
+        // Live OS/cgroup host RAM queried by memory.rs and worker.rs must be identical.
+        let worker_total = crate::async_transfer::worker::total_host_ram_bytes();
+        let (_, memory_total) = async_transfer_host_ram(0, false);
+        assert_eq!(
+            memory_total, worker_total,
+            "memory.rs and worker.rs must observe the exact same host RAM total"
+        );
+        assert!(worker_total > 0);
+
+        // Across the 16 GiB boundary (below, at, and above) both integrated reservation and
+        // worker allocation must agree on the bounce pool ceiling, and allocated bounce bytes
+        // must never exceed the reserved ceiling.
+        let low_ram = 16 * gib - 4096;
+        let at_threshold = 16 * gib;
+        let high_ram = 64 * gib;
+        for (total_ram, expected_cap) in [
+            (low_ram, crate::async_transfer::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES),
+            (at_threshold, crate::async_transfer::worker::MAX_BOUNCE_POOL_BYTES),
+            (high_ram, crate::async_transfer::worker::MAX_BOUNCE_POOL_BYTES),
+            (worker_total, crate::async_transfer::worker::effective_max_bounce_pool_bytes(worker_total)),
+        ] {
+            let reserved_bounce =
+                crate::async_transfer::worker::max_bounce_pool_bytes_for_host(alignment, total_ram);
+            assert_eq!(reserved_bounce, expected_cap);
+            let integrated_budget = async_transfer_device_reserve_from_specs(
+                &[(alignment, 64 * gib)],
+                total_ram / 2,
+                total_ram,
+                1,
+                None,
+                true,
+            );
+            let expected_reserve = reserved_bounce
+                + reserved_bounce.div_ceil(512)
+                + ASYNC_TRANSFER_DEVICE_MARGIN_BYTES;
+            assert_eq!(integrated_budget.device_reserve, expected_reserve);
+            for extent_bytes in [1 * mib, 8 * mib, 16 * mib, 32 * mib, 48 * mib] {
+                let (slots, slot_bytes) =
+                    crate::async_transfer::worker::bounce_pool_geometry_for_host(
+                        extent_bytes,
+                        alignment,
+                        total_ram,
+                    );
+                assert!(
+                    (slots as u64) * slot_bytes <= reserved_bounce,
+                    "worker bounce pool {} exceeds reserved {} at total_ram={total_ram}",
+                    (slots as u64) * slot_bytes,
+                    reserved_bounce
+                );
+            }
+        }
     }
 
     #[test]
