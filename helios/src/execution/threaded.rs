@@ -2566,6 +2566,7 @@ mod tests {
             metrics_offset: 0,
             metrics_address: 0,
             metrics_count: 0,
+            uses_copy_gate: false,
             control: Some(control),
         }];
         root

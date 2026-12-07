@@ -667,9 +667,10 @@ preserves the captured grid (for example, a reduction with a compiled-in
 the count-based clustered path, the reduced extent rounds down to a positive
 multiple of the effective preferred cluster dimension on that axis, or the
 regular dimension without a preference. If no such grid fits, loading fails. On
-a rank declaring a persistent worker, a peer-accessing cooperative kernel whose
-grid would be reduced by clamping also rejects loading so rank 0 cannot silently
-launch fewer cooperative CTAs than peer ranks.
+a local multi-rank core declaring a rank-0 persistent worker, a peer-accessing
+cooperative kernel in any cross-rank graph (excluding rank 0's dedicated worker
+graph) whose grid would be reduced by clamping on any rank also rejects loading
+so ranks cannot silently launch mismatched cooperative CTA counts.
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on

@@ -87,10 +87,15 @@ Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
 `active_clusters * regular_cluster_size` for clustered cooperative nodes on a
 count-based compute partition. `FIXED` rejects oversized grids rather than
 changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
-largest axis; on the count-based clustered path its reduced extent must fit a
+largest axis (for non-peer cooperative kernels and rank 0's dedicated worker
+graph); on the count-based clustered path its reduced extent must fit a
 positive multiple of the preferred (if effective) or regular cluster dimension.
-On a rank declaring a persistent worker, a peer-accessing cooperative kernel
-whose grid would shrink under clamping also rejects loading.
+On a local multi-rank core declaring a rank-0 persistent worker, a cross-rank
+peer-accessing cooperative kernel (excluding rank 0's dedicated worker graph)
+whose grid would shrink under clamping on any rank also rejects loading, and
+host prefix-cache offload is rejected when the dedicated worker graph requires
+`CopyEngineGate` serialization (via `Node::Copy(Memory::Peer)`, or via peer
+access on a single-host PCIe multi-rank deployment).
 These checks finish before any persistent worker starts. Serving and copy
 streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and

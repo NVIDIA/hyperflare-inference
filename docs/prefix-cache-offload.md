@@ -41,7 +41,9 @@ configured:
   `(worker, codec, compute)` on cores declaring a persistent worker—validates
   graph `min_compute_sms` and `max_cluster_size` against the compute partition,
   and opens the host store (calling `cuModuleLoadData`) before starting any
-  persistent worker graph. Only compressed bytes cross PCIe during capture and
+  persistent worker graph (local multi-rank cores whose rank-0 persistent worker
+  requires `CopyEngineGate` serialization reject host prefix-cache offload
+  before launch; see Section 2.10). Only compressed bytes cross PCIe during capture and
   GPU-decoded restores, with zero runtime dependencies beyond `libcuda.so.1`.
 
 Pure-CUDA kernels in `ignition/preparation/kv_codec_gpu.cu` compile during
@@ -556,7 +558,12 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   `Memory::Peer`, a
   per-model `CopyEngineGate` serializes offload Copy Engine batches against
   gated peer-access graphs (120 s drain bound); models without gated graphs stay
-  ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
+  ungated. Local multi-rank cores whose rank-0 persistent worker requires
+  `CopyEngineGate` serialization (via `Node::Copy` with `Memory::Peer`, or peer
+  access on a single-host PCIe multi-rank topology) reject host prefix-cache
+  offload at load time and manifest validation because a continuously running
+  worker cannot serialize behind per-step `PeerGraphLeases`. `CopyEngineGate`
+  separates latency-critical inbound H2D restores
   (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
   peer-copy admissions blocking new background D2H admissions while urgent
   batches are active or waiting) from opportunistic outbound D2H checkpoint

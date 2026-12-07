@@ -4391,7 +4391,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     &files, &core, &phase, None, true, Some(&codec_cubin), None,
                 )
                 .unwrap();
-            owner.prepare_graphs(&files, &core, &phase).unwrap();
+            owner.prepare_graphs(&files, &core, &phase, false).unwrap();
         }
         let partition = owner.green_partition.as_ref().unwrap();
         assert!(partition.worker_sm_count >= 8);
@@ -4986,7 +4986,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     None,
                 )
                 .unwrap();
-            owner.prepare_graphs(&files, &core, &phase).unwrap();
+            owner.prepare_graphs(&files, &core, &phase, false).unwrap();
         }
         let partition = owner.green_partition.as_ref().unwrap();
         assert_eq!(partition.worker_sm_count, 0);
@@ -5627,7 +5627,7 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
         }
         let err_fixed = unsafe {
             owner
-                .prepare_graphs(&files, &fixed_core, &phase)
+                .prepare_graphs(&files, &fixed_core, &phase, false)
                 .expect_err("fixed cooperative kernel exceeding Green Context partition must fail")
         }
         .to_string();
@@ -5653,7 +5653,7 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
                 .prepare_kernels(&files, &mixed_core, &phase_mixed, None, true)
                 .unwrap();
             mixed_owner
-                .prepare_graphs(&files, &mixed_core, &phase_mixed)
+                .prepare_graphs(&files, &mixed_core, &phase_mixed, false)
                 .unwrap();
         }
         let compute_sms = mixed_owner.green_partition.as_ref().unwrap().compute_sm_count;

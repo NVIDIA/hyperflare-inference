@@ -170,26 +170,96 @@ fn plan_cooperative_grid_enforces_fixed_policy_and_clamps_clampable_or_legacy() 
 }
 
 #[test]
-fn peer_cooperative_clamp_rejects_asymmetric_reduction_on_rank_zero_worker_partition() {
+fn peer_cooperative_clamp_rejects_asymmetric_reduction_on_rank_zero_or_peer_and_exempts_worker_graph() {
     let captured = [48, 1, 1];
     let clamped = clamp_cooperative_grid(captured, 40).unwrap();
     assert_eq!(clamped, [40, 1, 1]);
 
-    // A peer-accessing collective that shrinks under rank 0's worker partition is rejected.
-    let err = check_peer_cooperative_clamp(captured, clamped, true, true, "decode_1", Some(40))
-        .unwrap_err()
-        .to_string();
+    // Rank 0 shrinking a peer-accessing collective under its compute partition is rejected.
+    let err = check_peer_cooperative_clamp(
+        captured,
+        clamped,
+        true,
+        true,
+        false,
+        0,
+        "decode_1",
+        Some(40),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("peer-access cooperative kernel"), "{err}");
+    assert!(err.contains("rank 0"), "{err}");
     assert!(err.contains("40 SMs"), "{err}");
 
-    // A peer-accessing collective that already fits rank 0's compute partition succeeds.
-    check_peer_cooperative_clamp(clamped, clamped, true, true, "decode_1", Some(40)).unwrap();
+    // A peer-only reduction when rank 0 fits is also rejected (both with a green codec
+    // compute partition and on a full-device cooperative clamp).
+    check_peer_cooperative_clamp(captured, captured, true, true, false, 0, "decode_1", Some(48))
+        .unwrap();
+    let peer_partition_err = check_peer_cooperative_clamp(
+        captured,
+        clamped,
+        true,
+        true,
+        false,
+        1,
+        "decode_1",
+        Some(40),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(peer_partition_err.contains("rank 1"), "{peer_partition_err}");
+    assert!(peer_partition_err.contains("40 SMs"), "{peer_partition_err}");
 
-    // Local (non-peer) cooperative kernels may still clamp on rank 0's compute partition.
-    check_peer_cooperative_clamp(captured, clamped, false, true, "decode_1", Some(40)).unwrap();
+    let peer_device_err = check_peer_cooperative_clamp(
+        captured,
+        clamped,
+        true,
+        true,
+        false,
+        1,
+        "decode_1",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(peer_device_err.contains("rank 1"), "{peer_device_err}");
+    assert!(
+        peer_device_err.contains("device cooperative capacity"),
+        "{peer_device_err}"
+    );
 
-    // Cores without a persistent worker (symmetric partitions across ranks) are unaffected.
-    check_peer_cooperative_clamp(captured, clamped, true, false, "decode_1", Some(40)).unwrap();
+    // Rank 0's dedicated persistent worker graph runs only on rank 0's worker partition and
+    // is never launched on peers, so a one-sided peer-reading cooperative worker may clamp.
+    check_peer_cooperative_clamp(
+        captured,
+        clamped,
+        true,
+        true,
+        true,
+        0,
+        "worker_loop",
+        Some(8),
+    )
+    .unwrap();
+
+    // A peer-accessing collective that fits every rank's compute partition succeeds.
+    check_peer_cooperative_clamp(clamped, clamped, true, true, false, 0, "decode_1", Some(40))
+        .unwrap();
+    check_peer_cooperative_clamp(clamped, clamped, true, true, false, 1, "decode_1", Some(40))
+        .unwrap();
+
+    // Local (non-peer) cooperative kernels may still clamp on any rank.
+    check_peer_cooperative_clamp(captured, clamped, false, true, false, 0, "decode_1", Some(40))
+        .unwrap();
+    check_peer_cooperative_clamp(captured, clamped, false, true, false, 1, "decode_1", Some(40))
+        .unwrap();
+
+    // Workerless multi-rank cores (no rank-0 persistent worker) retain existing clamp behavior.
+    check_peer_cooperative_clamp(captured, clamped, true, false, false, 0, "decode_1", Some(40))
+        .unwrap();
+    check_peer_cooperative_clamp(captured, clamped, true, false, false, 1, "decode_1", Some(40))
+        .unwrap();
 }
 
 #[test]
