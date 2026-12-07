@@ -827,8 +827,8 @@ impl NativeModel {
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
                 .flat_map(|table| {
-                    std::iter::once((false, table.planes.weights))
-                        .chain(table.planes.scales.map(|plane| (true, plane)))
+                    std::iter::once((false, &table.planes.weights))
+                        .chain(table.planes.scales.as_ref().map(|plane| (true, plane)))
                 })
                 .filter(|(is_scale, _)| ram || (embedding_table_resident_scales && *is_scale))
                 .try_fold(0u64, |bytes, (_, plane)| {
@@ -967,17 +967,19 @@ impl NativeModel {
                 for (index, _) in &mut engram {
                     for table in &mut index.tables {
                         for plane in table.planes.iter_mut() {
-                            let target = match mapped_files.entry(plane.file) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    *entry.get()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
-                                    *slot.insert(next)
-                                }
-                            };
-                            plane.file = target;
+                            for segment in &mut plane.segments {
+                                let target = match mapped_files.entry(segment.file) {
+                                    std::collections::btree_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        let next = direct_files.len();
+                                        direct_files.push(files.direct_file(segment.file)?);
+                                        *slot.insert(next)
+                                    }
+                                };
+                                segment.file = target;
+                            }
                         }
                     }
                 }

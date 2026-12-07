@@ -97,10 +97,16 @@ its reader and row cache. Disk backing requires only bounded staging and row
 cache memory. DeepSeek's projection and reduction are TP-sharded, while
 its graph requests use canonical full-table row IDs on every rank. A core
 whose tables record partition-local rows executes with that recorded layout.
-A table recorded with rank-owned row partitions (`EngramTable.shards`) stores
-each partition's planes as
+A table recorded with rank-owned row partitions (`EngramTable.shards`) assigns
+one or more contiguous row shards to each rank in non-decreasing rank order,
+covering every rank `0..ranks-1` and every row `0..rows-1` contiguously. Single-deployment
+exports store each shard's planes as
 `deployments/<deployment>/engram-<index>-shard-<position>-weights.safetensors`
-and, for two-plane encodings, the matching `-scales` file.
+and, for two-plane encodings, the matching `-scales` file. Unified multi-TP exports with canonical LCM sharing store each canonical shard
+once under `weights/shard-<position:02>/engram-<index>-weights.safetensors` and
+the matching `-scales` file, allowing every tensor-parallel size dividing the
+canonical shard count to map contiguous subsets of those shared shard files onto
+its local ranks without duplicating Engram bytes.
 
 Hardware names in deployment IDs and cache-entry names use device identifiers
 such as `gb202` and `gb10`, producing names such as `gb202-tp1` and `gb10-tp2`.
@@ -553,7 +559,7 @@ primary in either canonical form.
 
 - Ignition computes `M = lcm(tp_sizes)` and exposes `lcm_shards = M` on `ParameterContext`. Recipes describe per-view byte geometry through generic partition descriptors (`Replicated`, `Partitioned(lcm_shards, parts)`, `Opaque`) and optional file-backed `StridedInitializer` / `ExternalExtentTable` segments.
 - During each child deployment export, Heliopause extracts declared weight views from live GPU memory as content-addressed SHA-256 atoms (skipping spans covered by explicit `StridedInitializer` declarations).
-- At assembly time (`heliopause/src/export/lcm_atoms.rs` and `assemble_deployments` in `helios/src/core/conversion.rs`), deployments are merged in `O(metadata)` without emitting `flare.derivations`. Identical atoms pack into `weights/shared/group-*.safetensors` and `weights/shard-XX/group-*.safetensors`; atoms replicated within a single tensor-parallel size pack into `weights/tpW/shared/group-*.safetensors`; and opaque atoms or views whose SHA-256 diverges across deployments are automatically routed to `weights/tpW/rank-r/group-*.safetensors` (`--fail-on-divergence` rejects unexpected divergence).
+- At assembly time (`heliopause/src/export/lcm_atoms.rs` and `assemble_deployments` in `helios/src/core/conversion.rs`), deployments are merged in `O(metadata)` without emitting `flare.derivations`. Identical atoms pack into `weights/shared/group-*.safetensors` and `weights/shard-XX/group-*.safetensors`; identical canonical Engram shards deduplicate into `weights/shard-XX/engram-*-{weights,scales}.safetensors`; atoms replicated within a single tensor-parallel size pack into `weights/tpW/shared/group-*.safetensors`; and opaque atoms or views whose SHA-256 diverges across deployments are automatically routed to `weights/tpW/rank-r/group-*.safetensors` (`--fail-on-divergence` rejects unexpected divergence).
 - Keyless relocation (`ignition relocate-weights` / `relocate_locations` in `helios/src/core/conversion.rs`) rewrites only unsigned `flare.locations` to point weight companions at a pinned `ExternalRepositoryHint` (`[ORG/NAME]@COMMIT`) while leaving signed `CoreBody`, `DeploymentBody`, and `RankBody` bytes and Ed25519 signatures untouched. Cache installation verifies every downloaded companion byte-for-byte against its signed `PayloadDescriptor.id` SHA-256 and clears `external_repository_id` to `0` so installed cache entries are self-contained offline.
 
 Pre-existing cores that carry `flare.derivations` remain permanently supported by the read-only derivation, inverse-planner, and slice-synthesis readers (`derivation.rs`, `inverse.rs`, `synthesis.rs`, and `conversion::combine`).

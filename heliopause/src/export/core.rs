@@ -868,6 +868,7 @@ fn publish_payload_with_fd_limits(
                     .as_ref()
                     .ok_or_else(|| invalid("Engram reuse requires the core cache"))?,
                 &deployment_id,
+                root_atom_dir.is_some(),
                 &mut engram_payloads,
                 &mut leases,
             )?)
@@ -1734,6 +1735,7 @@ fn cached_engram(
     engram: &helios_core::core::schema::wire::Engram,
     root: &helios_core::core::cache::Root,
     deployment: &str,
+    canonical_shards: bool,
     installed: &mut Vec<helios_core::core::export::PublishPayload>,
     leases: &mut LeaseMap,
 ) -> Result<helios_core::core::schema::wire::Engram> {
@@ -1750,8 +1752,18 @@ fn cached_engram(
             ),
         ];
         for (position, shard) in table.shards.iter().enumerate() {
-            planes.extend([(format!("deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"), &shard.weights),
-                (format!("deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"), &shard.scales)]);
+            let (weights_path, scales_path) = if canonical_shards {
+                (
+                    format!("weights/shard-{position:02}/engram-{index}-weights.safetensors"),
+                    format!("weights/shard-{position:02}/engram-{index}-scales.safetensors"),
+                )
+            } else {
+                (
+                    format!("deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"),
+                    format!("deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"),
+                )
+            };
+            planes.extend([(weights_path, &shard.weights), (scales_path, &shard.scales)]);
         }
         for (relative, source) in planes {
             let Some(source) = source else { continue };
@@ -1858,25 +1870,46 @@ fn core_engram_with_atoms(
                 ));
             }
             let mut shard_plans = Vec::with_capacity(table.shards.len());
-            let mut shard_ranks = BTreeSet::new();
+            let mut current_rank: Option<u32> = None;
+            let mut expected_row = 0u64;
             for (position, shard) in table.shards.iter().enumerate() {
-                if !shard_ranks.insert(shard.rank) {
-                    return Err(invalid(format!(
-                        "engram table repeats shard rank {}",
-                        shard.rank
-                    )));
+                let rank_ok = match current_rank {
+                    None => shard.rank == 0,
+                    Some(prev) => shard.rank == prev || shard.rank == prev + 1,
+                };
+                if !rank_ok || shard.first_row != expected_row || shard.rows == 0 {
+                    return Err(invalid(
+                        "engram partitions must cover table rows in rank order",
+                    ));
                 }
+                current_rank = Some(shard.rank);
+                expected_row = expected_row
+                    .checked_add(shard.rows)
+                    .ok_or_else(|| invalid("engram partition overflow"))?;
                 let weights_span = shard
                     .weights
                     .as_ref()
                     .ok_or_else(|| invalid("engram shard lacks weights"))?;
+                let (weights_relative, scales_relative) = if atom_dir.is_some() {
+                    (
+                        format!("weights/shard-{position:02}/engram-{index}-weights.safetensors"),
+                        format!("weights/shard-{position:02}/engram-{index}-scales.safetensors"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"
+                        ),
+                        format!(
+                            "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
+                        ),
+                    )
+                };
                 let weights_idx = jobs.len();
                 jobs.push(PlaneJob {
                     span: weights_span,
                     staging_name: format!("engram-{index}-shard-{position}-w.payload"),
-                    relative: format!(
-                        "deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"
-                    ),
+                    relative: weights_relative,
                 });
                 let scales_idx =
                     helios_core::core::schema::engram_scales(table.encoding, &shard.scales)?.map(
@@ -1885,9 +1918,7 @@ fn core_engram_with_atoms(
                             jobs.push(PlaneJob {
                                 span: scales_span,
                                 staging_name: format!("engram-{index}-shard-{position}-s.payload"),
-                                relative: format!(
-                                    "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
-                                ),
+                                relative: scales_relative,
                             });
                             idx
                         },
@@ -1899,6 +1930,9 @@ fn core_engram_with_atoms(
                     weights_idx,
                     scales_idx,
                 ));
+            }
+            if expected_row != table.rows {
+                return Err(invalid("engram partitions must cover all table rows"));
             }
             plans.push(TablePlan::Partitioned(shard_plans));
         }
@@ -6128,9 +6162,9 @@ mod payload_export_tests {
     }
 
     #[test]
-    fn duplicate_engram_shard_rank_is_rejected_without_output_or_source_mutation() {
+    fn multi_shard_rank_succeeds_and_invalid_engram_shard_order_is_rejected_without_mutation() {
         let base = std::env::temp_dir().join(format!(
-            "flare-engram-duplicate-rank-{}",
+            "flare-engram-shard-order-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -6138,8 +6172,8 @@ mod payload_export_tests {
         let sources = base.join("sources");
         let weights = vec![0x31; 32];
         let scales = vec![0x42; 8];
-        fs::write(sources.join("duplicate-w.bin"), &weights).unwrap();
-        fs::write(sources.join("duplicate-s.bin"), &scales).unwrap();
+        fs::write(sources.join("shard-w.bin"), &weights).unwrap();
+        fs::write(sources.join("shard-s.bin"), &scales).unwrap();
         let mut rank = staged_rank_seeded(&sources, 0x77);
         rank.index.engram = Some(wire::Engram {
             token_map: vec![1, 2],
@@ -6159,12 +6193,12 @@ mod payload_export_tests {
                     primes: vec![],
                     offsets: vec![],
                 }),
-                weight_buffer: "duplicate_weights".into(),
-                scale_buffer: "duplicate_scales".into(),
-                hash_buffer: "duplicate_hashes".into(),
-                ready_event: "duplicate_ready".into(),
+                weight_buffer: "shard_weights".into(),
+                scale_buffer: "shard_scales".into(),
+                hash_buffer: "shard_hashes".into(),
+                ready_event: "shard_ready".into(),
                 encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
-                request_buffer: "duplicate_requests".into(),
+                request_buffer: "shard_requests".into(),
                 prefetch_buffer: String::new(),
                 global_scale: 1.0,
                 shards: vec![
@@ -6204,7 +6238,7 @@ mod payload_export_tests {
         rank.payload.push(FilePart {
             offset: 12288,
             source: FileSource {
-                path: sources.join("duplicate-w.bin"),
+                path: sources.join("shard-w.bin"),
                 offset: 0,
                 nbytes: weights.len() as u64,
             },
@@ -6212,15 +6246,17 @@ mod payload_export_tests {
         rank.payload.push(FilePart {
             offset: 12320,
             source: FileSource {
-                path: sources.join("duplicate-s.bin"),
+                path: sources.join("shard-s.bin"),
                 offset: 0,
                 nbytes: scales.len() as u64,
             },
         });
-        let output = base.join("core");
-        let error = publish_payload(
-            &output,
-            &[rank],
+
+        // Two contiguous shards owned by rank 0 in a 1-rank export publish cleanly.
+        let valid_output = base.join("valid-core");
+        publish_payload(
+            &valid_output,
+            std::slice::from_ref(&rank),
             vec![],
             None,
             &publisher(),
@@ -6228,14 +6264,31 @@ mod payload_export_tests {
             false,
             "directory",
         )
-        .expect_err("duplicate shard ranks must fail before publication");
+        .expect("contiguous multi-shard rank 0 must publish cleanly");
+        assert!(valid_output.exists());
+
+        // Non-monotonic shard rank order must fail before publication without mutating sources.
+        let mut bad_rank = rank;
+        bad_rank.index.engram.as_mut().unwrap().tables[0].shards[1].rank = 2;
+        let output = base.join("bad-core");
+        let error = publish_payload(
+            &output,
+            &[bad_rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .expect_err("skipped shard ranks must fail before publication");
         assert!(
-            error.to_string().contains("repeats shard rank"),
+            error.to_string().contains("must cover table rows in rank order"),
             "{error}"
         );
         assert!(!output.exists());
-        assert_eq!(fs::read(sources.join("duplicate-w.bin")).unwrap(), weights);
-        assert_eq!(fs::read(sources.join("duplicate-s.bin")).unwrap(), scales);
+        assert_eq!(fs::read(sources.join("shard-w.bin")).unwrap(), weights);
+        assert_eq!(fs::read(sources.join("shard-s.bin")).unwrap(), scales);
 
         let (gap_w0, gap_w1) = (vec![0x51; 16], vec![0x52; 32]);
         fs::write(sources.join("gap-w0.bin"), &gap_w0).unwrap();

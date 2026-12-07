@@ -622,18 +622,24 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     "partitioned engram table requires GPU request delivery",
                 ));
             }
-            if table.shards.len() != ranks as usize {
+            if ranks == 0 || table.shards.len() < ranks as usize {
                 return Err(invalid(
-                    "engram partitions must match the deployment rank count",
+                    "engram partitions must cover every deployment rank",
                 ));
             }
             let mut end = 0u64;
-            for (rank, shard) in table.shards.iter().enumerate() {
-                if shard.rank as usize != rank || shard.first_row != end || shard.rows == 0 {
+            let mut current_rank: Option<u32> = None;
+            for shard in &table.shards {
+                let rank_ok = match current_rank {
+                    None => shard.rank == 0,
+                    Some(prev) => shard.rank == prev || shard.rank == prev + 1,
+                };
+                if !rank_ok || shard.rank >= ranks || shard.first_row != end || shard.rows == 0 {
                     return Err(invalid(
                         "engram partitions must cover table rows in rank order",
                     ));
                 }
+                current_rank = Some(shard.rank);
                 end = end
                     .checked_add(shard.rows)
                     .ok_or_else(|| invalid("engram partition overflow"))?;
@@ -657,6 +663,11 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 if let Some(scales) = engram_scales(table.encoding, &shard.scales)? {
                     catalog.check_use(scales, &roles)?;
                 }
+            }
+            if current_rank != Some(ranks - 1) {
+                return Err(invalid(
+                    "engram partitions must cover every deployment rank",
+                ));
             }
             if end != table.rows {
                 return Err(invalid("engram partitions must cover all table rows"));
@@ -2772,9 +2783,49 @@ mod tests {
         ];
         assert!(validate_engram(&partitioned, 2, &catalog).is_ok());
 
-        let mut bad_shard_bytes = partitioned;
+        let mut bad_shard_bytes = partitioned.clone();
         bad_shard_bytes.tables[0].shards[0].weights = Some(use_(3, u64::from(width)));
         assert_err(&bad_shard_bytes, 2, "partition size mismatch");
+
+        // Multiple contiguous shards per rank allow cross-TP sharing of canonical shard files.
+        let mut multi_shard = partitioned;
+        let quarter = u64::from(width);
+        let mut q_catalog = Catalog::new();
+        for id in 11u8..=14 {
+            q_catalog.insert(&descriptor(id, quarter)).unwrap();
+        }
+        let make_shards = |shard_ranks: [u32; 4]| {
+            shard_ranks
+                .into_iter()
+                .enumerate()
+                .map(|(i, rank)| wire::EngramTableShard {
+                    rank,
+                    first_row: i as u64,
+                    rows: 1,
+                    weights: Some(use_(11 + i as u8, quarter)),
+                    scales: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        multi_shard.tables[0].shards = make_shards([0, 0, 0, 0]);
+        assert!(validate_engram(&multi_shard, 1, &q_catalog).is_ok());
+        assert!(validate_engram(&multi_shard, 2, &q_catalog).is_err());
+
+        multi_shard.tables[0].shards = make_shards([0, 0, 1, 1]);
+        assert!(validate_engram(&multi_shard, 2, &q_catalog).is_ok());
+        assert!(validate_engram(&multi_shard, 1, &q_catalog).is_err());
+        assert!(validate_engram(&multi_shard, 4, &q_catalog).is_err());
+
+        multi_shard.tables[0].shards = make_shards([0, 1, 2, 3]);
+        assert!(validate_engram(&multi_shard, 4, &q_catalog).is_ok());
+
+        for bad_ranks in [[0, 2, 2, 3], [0, 1, 0, 1], [1, 1, 2, 3], [0, 0, 1, 2]] {
+            multi_shard.tables[0].shards = make_shards(bad_ranks);
+            assert!(
+                validate_engram(&multi_shard, 4, &q_catalog).is_err(),
+                "expected rejection for shard ranks {bad_ranks:?}"
+            );
+        }
     }
 
     #[test]

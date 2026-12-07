@@ -4834,4 +4834,348 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cross_tp_canonical_engram_shards_deduplicate_across_tp1_tp2_tp4() {
+        use crate::export::FileSource;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let (publisher, pub_info) = test_publisher();
+
+        // Prepare 4 canonical Engram shards (rows 0..4, 4..8, 8..12, 12..16; FP8 256B weights + 8B scales).
+        let rows_per_shard = 4u64;
+        let weight_bytes = rows_per_shard * 256;
+        let scale_bytes = rows_per_shard * 8;
+        let mut shard_w_ids = Vec::new();
+        let mut shard_s_ids = Vec::new();
+        for pos in 0..4u8 {
+            let w: Vec<u8> = (0..weight_bytes as usize)
+                .map(|i| pos.wrapping_mul(37).wrapping_add((i % 251) as u8))
+                .collect();
+            let s: Vec<u8> = (0..scale_bytes as usize)
+                .map(|i| pos.wrapping_mul(53).wrapping_add((i % 199) as u8))
+                .collect();
+            let w_id = PayloadId::of(&w);
+            let s_id = PayloadId::of(&s);
+            let w_raw = scratch.path().join(format!("shard-{pos}-w.bin"));
+            let s_raw = scratch.path().join(format!("shard-{pos}-s.bin"));
+            fs::write(&w_raw, &w).unwrap();
+            fs::write(&s_raw, &s).unwrap();
+            store_pieces_as_atom_blob(
+                &atom_dir,
+                &[FileSource {
+                    path: w_raw,
+                    offset: 0,
+                    nbytes: weight_bytes,
+                }],
+                w_id,
+                weight_bytes,
+            )
+            .unwrap();
+            store_pieces_as_atom_blob(
+                &atom_dir,
+                &[FileSource {
+                    path: s_raw,
+                    offset: 0,
+                    nbytes: scale_bytes,
+                }],
+                s_id,
+                scale_bytes,
+            )
+            .unwrap();
+            shard_w_ids.push(w_id);
+            shard_s_ids.push(s_id);
+        }
+
+        let shared_weight = vec![0x42u8; 32];
+        let shared_weight_id = PayloadId::of(&shared_weight);
+        let shared_raw = scratch.path().join("shared-w.bin");
+        fs::write(&shared_raw, &shared_weight).unwrap();
+        store_pieces_as_atom_blob(
+            &atom_dir,
+            &[FileSource {
+                path: shared_raw,
+                offset: 0,
+                nbytes: 32,
+            }],
+            shared_weight_id,
+            32,
+        )
+        .unwrap();
+
+        let graph_path = scratch.path().join("graph.bin");
+        fs::write(&graph_path, b"synthetic-graph-bytes").unwrap();
+
+        let publish_tp = |dep_id: &str, world: u32, shard_ranks: [u32; 4]| -> PathBuf {
+            let dir = scratch.path().join(dep_id);
+            fs::create_dir_all(&dir).unwrap();
+            let mut dep_payloads = Vec::new();
+            let mut shards = Vec::new();
+            for (pos, rank) in shard_ranks.into_iter().enumerate() {
+                let w_id = shard_w_ids[pos];
+                let s_id = shard_s_ids[pos];
+                dep_payloads.push(PublishPayload {
+                    role: pwire::PayloadRole::Weights,
+                    relative: format!("weights/shard-{pos:02}/engram-0-weights.safetensors"),
+                    source: atom_blob_source(&atom_dir, w_id, weight_bytes).unwrap(),
+                    id: w_id,
+                    tensor: None,
+                });
+                dep_payloads.push(PublishPayload {
+                    role: pwire::PayloadRole::Weights,
+                    relative: format!("weights/shard-{pos:02}/engram-0-scales.safetensors"),
+                    source: atom_blob_source(&atom_dir, s_id, scale_bytes).unwrap(),
+                    id: s_id,
+                    tensor: None,
+                });
+                shards.push(pwire::EngramTableShard {
+                    rank,
+                    first_row: pos as u64 * rows_per_shard,
+                    rows: rows_per_shard,
+                    weights: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: w_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weight_bytes,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                    scales: Some(pwire::PayloadUse {
+                        slice: Some(pwire::PayloadSlice {
+                            payload_id: s_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: scale_bytes,
+                        }),
+                        role: pwire::PayloadRole::Weights as i32,
+                    }),
+                });
+            }
+            let engram = pwire::Engram {
+                token_map: vec![0, 1, 2, 3],
+                pad_token_id: 0,
+                compressed_vocabulary: 4,
+                tables: vec![pwire::EngramTable {
+                    layer: 1,
+                    rows: rows_per_shard * 4,
+                    embedding_width: 256,
+                    scale_block: 32,
+                    encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+                    weights: None,
+                    scales: None,
+                    hash: Some(pwire::EngramHash {
+                        method: pwire::engram_hash::Method::XorModulo as i32,
+                        orders: (2..=4u32).flat_map(|n| [n; 8]).collect(),
+                        multipliers: vec![1, 3, 5, 7],
+                        primes: vec![2; 24],
+                        offsets: vec![0; 24],
+                    }),
+                    weight_buffer: "engram_1_weights".into(),
+                    scale_buffer: "engram_1_scales".into(),
+                    hash_buffer: "engram_1_hashes".into(),
+                    ready_event: "engram_1_ready".into(),
+                    request_buffer: "engram_1_requests".into(),
+                    shards,
+                    ..Default::default()
+                }],
+            };
+
+            let ranks: Vec<PublishRank> = (0..world)
+                .map(|rank| PublishRank {
+                    body: pwire::RankBody {
+                        rank,
+                        deployment_id: dep_id.into(),
+                        context: Some(Default::default()),
+                        allocations: vec![pwire::Allocation {
+                            name: "weights".into(),
+                            nbytes: 32,
+                            alignment: 256,
+                            ..Default::default()
+                        }],
+                        initializers: vec![pwire::Initializer {
+                            allocation: "weights".into(),
+                            destination_offset: 0,
+                            source: Some(pwire::PayloadUse {
+                                slice: Some(pwire::PayloadSlice {
+                                    payload_id: shared_weight_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: 32,
+                                }),
+                                role: pwire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        graphs: vec![pwire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![PublishPayload {
+                        role: pwire::PayloadRole::Weights,
+                        relative: format!("weights/shared/{dep_id}-r{rank}.safetensors"),
+                        source: atom_blob_source(&atom_dir, shared_weight_id, 32).unwrap(),
+                        id: shared_weight_id,
+                        tensor: None,
+                    }],
+                    resources: vec![PublishResource {
+                        kind: pwire::ExecutableKind::Graph,
+                        path: graph_path.clone(),
+                        nbytes: 21,
+                    }],
+                })
+                .collect();
+
+            let req = PublishRequest {
+                core: pwire::CoreBody {
+                    model_identity: "t/engram-lcm".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(runtime::FrontendSettings::default()),
+                    sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                    publisher: Some(pwire::PublisherMetadata {
+                        namespace: "t".into(),
+                        official_source: "https://huggingface.co/t/engram-lcm".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![PublishDeployment {
+                    body: pwire::DeploymentBody {
+                        deployment_id: dep_id.into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: world,
+                        engram: Some(engram),
+                        contract: Some(runtime::ServingContract {
+                            model_id: "t/engram-lcm".into(),
+                            identity: "t/engram-lcm".into(),
+                            max_sequence_tokens: 8,
+                            prefill_chunk_size: 1,
+                            pages: 1,
+                            state_rows: 1,
+                            page_tokens: 1,
+                            model_contract: Some(runtime::ModelContract {
+                                vocabulary: 8,
+                                graphs: vec![runtime::GraphContract {
+                                    graph: "decode".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ranks,
+                    payloads: dep_payloads,
+                }],
+                public_key: publisher.public_key().try_into().unwrap(),
+                core_id: [dep_id.as_bytes()[dep_id.len() - 1]; 32],
+                accepted: "t".into(),
+                no_weights: false,
+            };
+            payload_export::publish(&req, publisher.signing_key(), Destination::Directory(&dir))
+                .unwrap();
+            dir
+        };
+
+        let tp1_dir = publish_tp("sm120-tp1", 1, [0, 0, 0, 0]);
+        let tp2_dir = publish_tp("sm120-tp2", 2, [0, 0, 1, 1]);
+        let tp4_dir = publish_tp("sm120-tp4", 4, [0, 1, 2, 3]);
+
+        let out = scratch.path().join("unified-engram");
+        let report = assemble_lcm_deployments(&LcmAssembleRequest {
+            sources: &[tp1_dir, tp2_dir, tp4_dir],
+            output: &out,
+            publishers: std::slice::from_ref(&pub_info),
+            accepted: "t",
+            target_accepted: "t",
+            key: publisher.signing_key(),
+            fail_on_divergence: true,
+        })
+        .unwrap();
+        assert_eq!(report.deployments, 3);
+
+        // Verify all 8 canonical Engram planes are stored once under weights/shard-00..03/
+        // with zero duplicates under deployments/.
+        let meta = Metadata::open(&out).unwrap();
+        let engram_files: BTreeSet<String> = meta
+            .locations
+            .locations
+            .iter()
+            .filter(|loc| loc.file.contains("engram-0-"))
+            .map(|loc| loc.file.clone())
+            .collect();
+        let expected_files: BTreeSet<String> = (0..4)
+            .flat_map(|pos| {
+                [
+                    format!("weights/shard-{pos:02}/engram-0-weights.safetensors"),
+                    format!("weights/shard-{pos:02}/engram-0-scales.safetensors"),
+                ]
+            })
+            .collect();
+        assert_eq!(engram_files, expected_files);
+        assert_eq!(
+            meta.locations
+                .locations
+                .iter()
+                .filter(|loc| loc.file.contains("engram"))
+                .count(),
+            8
+        );
+        assert!(
+            !meta
+                .locations
+                .locations
+                .iter()
+                .any(|loc| loc.file.starts_with("deployments/") && loc.file.contains("engram"))
+        );
+
+        // Verify each deployment authenticates and every rank's closure references exact canonical shard bytes.
+        for (dep_idx, (expected_world, expected_ranks)) in [
+            (1u32, [0u32, 0, 0, 0]),
+            (2u32, [0u32, 0, 1, 1]),
+            (4u32, [0u32, 1, 2, 3]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for rank in 0..expected_world {
+                let verified = protection::verify_metadata(
+                    &meta,
+                    std::slice::from_ref(&pub_info),
+                    Selection::Deployment {
+                        deployment: dep_idx,
+                        rank: Some(rank),
+                    },
+                )
+                .unwrap();
+                let engram = verified.deployment().unwrap().engram.clone().unwrap();
+                verified.authorize("t").unwrap();
+                let shards = &engram.tables[0].shards;
+                assert_eq!(
+                    shards.iter().map(|s| s.rank).collect::<Vec<_>>(),
+                    expected_ranks
+                );
+                let expected_positions: Vec<usize> = expected_ranks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, &r)| (r == rank).then_some(pos))
+                    .collect();
+                for pos in expected_positions {
+                    let w_slice = shards[pos].weights.as_ref().unwrap().slice.as_ref().unwrap();
+                    let s_slice = shards[pos].scales.as_ref().unwrap().slice.as_ref().unwrap();
+                    assert_eq!(
+                        w_slice.payload_id.as_slice(),
+                        shard_w_ids[pos].as_bytes().as_slice()
+                    );
+                    assert_eq!(
+                        s_slice.payload_id.as_slice(),
+                        shard_s_ids[pos].as_bytes().as_slice()
+                    );
+                }
+            }
+        }
+    }
 }
