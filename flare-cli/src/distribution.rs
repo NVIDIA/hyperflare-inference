@@ -589,11 +589,11 @@ fn peer_on(
     if args.roce_chain && !plan.topology.chain {
         return Err("rank zero did not select --roce-chain".into());
     }
-    let plan_proxy = crate::cluster::Shape::from_flags(
+    let plan_proxy = crate::cluster::Shape::from_persisted(
         plan.topology.ring,
         plan.topology.chain,
-        !plan.topology.hairpin,
-    )
+        plan.topology.hairpin,
+    )?
     .relays();
     if args.roce_proxy && !plan_proxy {
         return Err("rank zero did not select --roce-proxy".into());

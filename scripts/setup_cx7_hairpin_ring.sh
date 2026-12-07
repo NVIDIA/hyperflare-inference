@@ -65,7 +65,7 @@
 
 set -euo pipefail
 
-MODE="dry-run"
+MODE=""
 CONFIG=""
 RANK=""
 PRIO_BASE=""
@@ -75,19 +75,28 @@ usage() {
     awk 'NR == 1 { next } /^set -euo pipefail/ { exit } { sub(/^# ?/, ""); print }' "$0"
 }
 
+set_mode() {
+    if [[ -n "$MODE" && "$MODE" != "$1" ]]; then
+        echo "error: mutually exclusive mode flags (--$MODE and --$1)" >&2
+        exit 2
+    fi
+    MODE="$1"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)            CONFIG="${2:?missing path}"; shift 2 ;;
         --rank)              RANK="${2:?missing rank}"; shift 2 ;;
         --transit-ethertype) TRANSIT_ETHERTYPE_CLI="${2:?missing hex ethertype}"; shift 2 ;;
-        --apply)             MODE="apply"; shift ;;
-        --verify)            MODE="verify"; shift ;;
-        --teardown)          MODE="teardown"; shift ;;
-        --dry-run)           MODE="dry-run"; shift ;;
+        --apply)             set_mode "apply"; shift ;;
+        --verify)            set_mode "verify"; shift ;;
+        --teardown)          set_mode "teardown"; shift ;;
+        --dry-run)           set_mode "dry-run"; shift ;;
         -h|--help)           usage; exit 0 ;;
         *)                   echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+MODE="${MODE:-dry-run}"
 
 if [[ -z "$CONFIG" || -z "$RANK" ]]; then
     echo "error: --config PATH and --rank 0..3 are required" >&2
@@ -336,67 +345,67 @@ verify_route_and_neigh() {
     return 0
 }
 
-if [[ "$MODE" == "verify" ]]; then
-    echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
-    failures=0
-    echo "--- tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> $TR_CW_DEV, dst $TR_CW_DST_IP) ---"
-    verify_tc_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC" || failures=$((failures + 1))
-    echo "--- tc ingress pref $PRIO_BASE ($TR_CW_DEV -> $TR_CCW_DEV, dst $TR_CCW_DST_IP) ---"
-    verify_tc_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC" || failures=$((failures + 1))
-    echo "--- static routes & permanent neighbors to opposite rank $OPP_PEER ---"
-    verify_route_and_neigh "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC" || failures=$((failures + 1))
-    verify_route_and_neigh "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC" || failures=$((failures + 1))
-    warn_plain_ethertype
-    opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
-    opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
-    echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
-    echo "  Use management IP (${opp_mgmt_ip}) for the TCP handshake; RDMA data rides the RoCE hairpin path:"
-    echo "  Rail 0 target RoCE IP: $R0_DST_IP (egress dev $R0_LOC_DEV, GID index $GID_INDEX)"
-    echo "  Rail 1 target RoCE IP: $R1_DST_IP (egress dev $R1_LOC_DEV, GID index $GID_INDEX)"
-    echo "  Server (rank $OPP_PEER): ib_write_lat -d <opp_hca> -x $GID_INDEX -F --report_gbits"
-    echo "  Client (rank $RANK):     ib_write_lat -d <local_hca> -x $GID_INDEX -F --report_gbits ${opp_mgmt_ip}"
-    if (( failures > 0 )); then
-        echo "VERIFICATION FAILED (${failures} check(s) failed)." >&2
-        exit 1
-    fi
-    echo "VERIFICATION PASSED."
-    exit 0
-fi
+case "$MODE" in
+    verify)
+        echo "=== Rank $RANK ConnectX-7 hairpin verification (transit rail $TR_RAIL: $CCW_PEER <-> $CW_PEER) ==="
+        failures=0
+        echo "--- tc ingress pref $PRIO_BASE ($TR_CCW_DEV -> $TR_CW_DEV, dst $TR_CW_DST_IP) ---"
+        verify_tc_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC" || failures=$((failures + 1))
+        echo "--- tc ingress pref $PRIO_BASE ($TR_CW_DEV -> $TR_CCW_DEV, dst $TR_CCW_DST_IP) ---"
+        verify_tc_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC" || failures=$((failures + 1))
+        echo "--- static routes & permanent neighbors to opposite rank $OPP_PEER ---"
+        verify_route_and_neigh "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC" || failures=$((failures + 1))
+        verify_route_and_neigh "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC" || failures=$((failures + 1))
+        warn_plain_ethertype
+        opp_mgmt_var="R${OPP_PEER}_MGMT_IP"
+        opp_mgmt_ip="${!opp_mgmt_var:-<rank_${OPP_PEER}_mgmt_ip>}"
+        echo "--- 2-hop RDMA latency smoke test (server on rank $OPP_PEER, client on rank $RANK) ---"
+        echo "  Use management IP (${opp_mgmt_ip}) for the TCP handshake; RDMA data rides the RoCE hairpin path:"
+        echo "  Rail 0 target RoCE IP: $R0_DST_IP (egress dev $R0_LOC_DEV, GID index $GID_INDEX)"
+        echo "  Rail 1 target RoCE IP: $R1_DST_IP (egress dev $R1_LOC_DEV, GID index $GID_INDEX)"
+        echo "  Server (rank $OPP_PEER): ib_write_lat -d <opp_hca> -x $GID_INDEX -F --report_gbits"
+        echo "  Client (rank $RANK):     ib_write_lat -d <local_hca> -x $GID_INDEX -F --report_gbits ${opp_mgmt_ip}"
+        if (( failures > 0 )); then
+            echo "VERIFICATION FAILED (${failures} check(s) failed)." >&2
+            exit 1
+        fi
+        echo "VERIFICATION PASSED."
+        ;;
+    teardown)
+        echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
+        run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
+        run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
+        run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
+        run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
+        run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
+        run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
+        ;;
+    dry-run|apply)
+        echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
+        echo "# Endpoint routes to opposite rank $OPP_PEER:"
+        echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
+        echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
+        run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
+        run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
+        run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
+        run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
 
-if [[ "$MODE" == "teardown" ]]; then
-    echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
-    run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
-    run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
-    run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
-    run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
-    run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
-    run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
-    exit 0
-fi
+        echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"
+        run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
+        run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
 
-echo "=== Configuring ConnectX-7 ASIC hairpin on rank $RANK (mode: $MODE) ==="
-echo "# Endpoint routes to opposite rank $OPP_PEER:"
-echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
-echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
-run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
-run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
-run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
-run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
+        # Delete existing hairpin priorities down to refcnt = 0 before re-adding so a
+        # port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ.
+        run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
+        run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
 
-echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"
-run_cmd tc qdisc replace dev "$TR_CCW_DEV" clsact
-run_cmd tc qdisc replace dev "$TR_CW_DEV" clsact
+        # Transit CCW -> CW and CW -> CCW
+        install_hairpin_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC"
+        install_hairpin_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC"
 
-# Delete existing hairpin priorities down to refcnt = 0 before re-adding so a
-# port bounce cannot leave mlx5e_hairpin_entry pinned to a stale SQ.
-run_cmd tc filter del dev "$TR_CCW_DEV" ingress pref "$PRIO_BASE" || true
-run_cmd tc filter del dev "$TR_CW_DEV" ingress pref "$PRIO_BASE" || true
-
-# Transit CCW -> CW and CW -> CCW
-install_hairpin_rule "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC"
-install_hairpin_rule "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC"
-
-if [[ "$MODE" == "apply" ]]; then
-    warn_plain_ethertype
-    echo "Applied. Run with --verify to confirm 'in_hw' offload, routes, and permanent neighbors."
-fi
+        if [[ "$MODE" == "apply" ]]; then
+            warn_plain_ethertype
+            echo "Applied. Run with --verify to confirm 'in_hw' offload, routes, and permanent neighbors."
+        fi
+        ;;
+esac

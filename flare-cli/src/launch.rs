@@ -75,6 +75,9 @@ impl Peers {
         for (index, node) in nodes.iter().enumerate() {
             let (mut session, hello) = client.node_session(node)?;
             hello.installed_executable()?;
+            if args.roce_ring || args.roce_chain {
+                hello.require_roce_hairpin()?;
+            }
             let status: Value =
                 serde_json::from_slice(&session.request(frame::STATUS, &json!({}))?)?;
             let mut gpus = Vec::new();

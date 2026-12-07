@@ -62,6 +62,12 @@ pub struct Hello {
     /// behavior instead of receiving frames they do not expect.
     #[serde(default)]
     pub download_progress: bool,
+    /// The sender understands `Grant.roce_hairpin` and emits `--roce-proxy` when launching a
+    /// ring or chain grant with `roce_hairpin == false`. Omitted by pre-hairpin protocol-7
+    /// agents so controllers reject ring/chain launches rather than silently inverting transport
+    /// modes.
+    #[serde(default)]
+    pub roce_hairpin: bool,
 }
 
 impl Hello {
@@ -70,6 +76,17 @@ impl Hello {
             "agent does not advertise an installed Flare executable; update it with `flare agent install`, or supply a node-compatible build with --executable PATH"
                 .into()
         })
+    }
+
+    pub fn require_roce_hairpin(&self) -> Result<(), Failure> {
+        if self.roce_hairpin {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support Grant.roce_hairpin (--roce-ring / --roce-chain); update it with `flare agent install`"
+                    .into(),
+            )
+        }
     }
 }
 
@@ -1082,6 +1099,7 @@ impl Agent {
             free_bytes: free_bytes(&self.core_cache),
             executable: Some(self.executable.clone()),
             download_progress: true,
+            roce_hairpin: true,
         })
     }
 
@@ -3045,6 +3063,7 @@ pub mod tests {
             free_bytes: 0,
             executable: None,
             download_progress: true,
+            roce_hairpin: true,
         }
     }
 
@@ -3276,6 +3295,21 @@ pub mod tests {
         value.as_object_mut().unwrap().remove("download_progress");
         let old: Hello = serde_json::from_value(value).unwrap();
         assert!(!old.download_progress);
+    }
+
+    #[test]
+    fn roce_hairpin_is_negotiated_within_protocol_seven() {
+        let harness = harness(47);
+        let hello = harness.agent.hello().unwrap();
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        assert!(hello.roce_hairpin);
+        hello.require_roce_hairpin().unwrap();
+        let mut value = serde_json::to_value(&hello).unwrap();
+        value.as_object_mut().unwrap().remove("roce_hairpin");
+        let old: Hello = serde_json::from_value(value).unwrap();
+        assert!(!old.roce_hairpin);
+        let err = old.require_roce_hairpin().unwrap_err().to_string();
+        assert!(err.contains("Grant.roce_hairpin"), "{err}");
     }
 
     #[test]

@@ -801,6 +801,7 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
                     free_bytes: 1 << 40,
                     executable: Some("/bin/true".into()),
                     download_progress: false,
+                    roce_hairpin: false,
                 };
                 exchange_hello(&mut session, &hello).unwrap();
                 let (tag, len) = session.read_header().unwrap();

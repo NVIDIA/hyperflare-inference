@@ -677,7 +677,7 @@ with a message; an ERROR closes the session.
 
 | Frame | Direction | Body | Effect |
 | --- | --- | --- | --- |
-| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress |
+| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress`, optional `roce_hairpin` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress; `roce_hairpin` advertises `Grant.roce_hairpin` handling |
 | PAIR | Controller to node | Code proof | Authorizes the controller as described above |
 | HAVE | Controller or node to node | Kind, name, size | Whether the cache holds the entry at that size |
 | PUT | Controller to node | Kind, name, size, optional ranges, then bytes | Stores an executable or core bytes at their offsets in a sparse file of the core's length |
@@ -836,6 +836,13 @@ within one protocol version. A controller sets it only when it can consume progr
 frames; an agent sends DOWNLOAD_PROGRESS only to a controller that set it.
 A peer that omits the field exchanges DOWNLOAD as one request and one reply,
 with no progress frames.
+
+HELLO's optional `roce_hairpin` flag advertises that an agent reads
+`Grant.roce_hairpin` and passes `--roce-proxy` when launching a ring or chain
+grant with `roce_hairpin == false`. Both `flare orbit run` and
+`flare run --hosts` reject `--roce-ring` and `--roce-chain` launches against
+protocol-7 agents that omit `roce_hairpin`, preventing mixed-version launches
+from silently flipping between hardware hairpin and host CPU proxy modes.
 
 ## Limitations
 

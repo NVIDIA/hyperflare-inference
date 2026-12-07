@@ -272,6 +272,19 @@ impl Shape {
         }
     }
 
+    /// The shape recorded by persisted booleans (`ring`, `chain`, `hairpin`) such as Orbit
+    /// grants/specs or distribution topologies. Rejects contradictory combinations (`ring && chain`,
+    /// or `hairpin && !ring && !chain`).
+    pub fn from_persisted(ring: bool, chain: bool, hairpin: bool) -> Result<Self> {
+        if ring && chain {
+            return Err(failure("RoCE topology selects both ring and chain"));
+        }
+        if hairpin && !ring && !chain {
+            return Err(failure("RoCE hardware hairpin requires ring or chain"));
+        }
+        Ok(Self::from_flags(ring, chain, !hairpin))
+    }
+
     /// The command-line flags that round-trip through [`Shape::from_flags`].
     pub fn flags(self) -> &'static [&'static str] {
         match self {
@@ -988,8 +1001,9 @@ pub fn plan_link(
     Planner::new(endpoints, rails, links)?.peer(rank, peer)
 }
 
-/// Per peer of `rank`, whether every rail rides a direct cable: its two devices are LLDP neighbors,
-/// or, with three or more ranks, both ends share a subnet narrower than the world.
+/// Per peer of `rank`, whether every rail rides a direct 1-hop physical cable (not a multi-hop
+/// hardware-hairpin transit route): its two devices are LLDP neighbors, or, with three or more
+/// ranks, both ends share a subnet narrower than the world.
 fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u32)>]) -> Vec<bool> {
     let world = endpoints.len();
     let breadths = breadths(endpoints);
@@ -1027,7 +1041,11 @@ fn hairpin_equal_arc_pair(
     ccw_b: &[u32],
     rails: usize,
 ) -> Result<Vec<(u32, u32)>> {
-    debug_assert!(rails <= 2, "equal-arc hairpin pairing expects at most 2 rails");
+    if rails > 2 {
+        return Err(failure(format!(
+            "equal-arc hairpin pairing supports at most 2 rails, got {rails}"
+        )));
+    }
     if rails == 1 {
         return Ok(vec![(cw_a[0], ccw_b[0])]);
     }
@@ -1194,6 +1212,11 @@ pub fn plan_shape_routes(
     }
     if !(2..=16).contains(&endpoints.len()) || rank >= endpoints.len() {
         return Err(failure("experimental RoCE ring requires 2..16 ranks"));
+    }
+    if shape.is_hairpin() && endpoints.len() > 4 {
+        return Err(failure(
+            "hardware-hairpin RoCE ring/chain supports at most 4 ranks with current per-peer pacing; use --roce-proxy for 5..16 ranks",
+        ));
     }
     if shape == Shape::HairpinRing {
         return plan_hairpin_ring_routes(endpoints, rank, rails, links);
@@ -2505,7 +2528,7 @@ mod tests {
 
     #[test]
     fn variable_size_hairpin_rings_route_all_peers_symmetrically() {
-        for world in [2, 3, 4, 5, 6, 8, 16] {
+        for world in [2, 3, 4] {
             for switched in [false, true] {
                 let endpoints: Vec<Vec<Endpoint>> = (0..world)
                     .map(|rank| {
@@ -2540,6 +2563,27 @@ mod tests {
                     }
                 }
             }
+        }
+        // Per-peer hairpin pacing bounds ConnectX-7 hairpin RQ SRAM safely up to 4 ranks; larger
+        // rings and chains are rejected so operators use --roce-proxy until per-HCA pacing lands.
+        for world in [5, 8] {
+            let switched: Vec<Vec<Endpoint>> = (0..world)
+                .map(|rank| {
+                    vec![
+                        endpoint("f0", &format!("10.1.0.{}/24", rank + 1)),
+                        endpoint("f1", &format!("10.2.0.{}/24", rank + 1)),
+                    ]
+                })
+                .collect();
+            for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+                let err = plan_shape_routes(&switched, 0, 2, shape, Links::All).unwrap_err();
+                assert!(
+                    err.to_string().contains("at most 4 ranks"),
+                    "{shape:?} world={world}: {err}"
+                );
+            }
+            assert!(plan_shape_routes(&switched, 0, 2, Shape::Ring, Links::All).is_ok());
+            assert!(plan_shape_routes(&switched, 0, 2, Shape::Chain, Links::All).is_ok());
         }
         assert!(plan_shape_routes(&[], 0, 2, Shape::HairpinRing, Links::All).is_err());
         let single = vec![vec![endpoint("f0", "10.0.0.1/30")]; 4];
@@ -2600,6 +2644,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("distinct RoCE devices"), "{err}");
+        let err = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            1,
+            &[0, 1, 2],
+            &[0, 1, 2],
+            &[0, 1, 2],
+            &[0, 1, 2],
+            3,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at most 2 rails"), "{err}");
     }
 
     #[test]
@@ -2731,6 +2787,17 @@ mod tests {
                 ),
                 shape
             );
+            assert_eq!(
+                Shape::from_persisted(
+                    flags.contains(&"--roce-ring"),
+                    flags.contains(&"--roce-chain"),
+                    shape.is_hairpin(),
+                )
+                .unwrap(),
+                shape
+            );
         }
+        assert!(Shape::from_persisted(true, true, false).is_err());
+        assert!(Shape::from_persisted(false, false, true).is_err());
     }
 }
