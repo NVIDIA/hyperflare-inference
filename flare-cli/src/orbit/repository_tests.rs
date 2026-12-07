@@ -319,6 +319,7 @@ fn parse_orbit_run_options(
         roce_ring: run.roce_ring,
         transfer_streams: run.transfer_streams,
         roce_chain: run.roce_chain,
+        roce_proxy: run.roce_proxy,
         executable: run.executable.clone(),
         detach: run.detach,
         verify_weights: run.serving.verify_weights,

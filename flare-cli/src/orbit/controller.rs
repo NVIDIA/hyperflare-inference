@@ -4508,6 +4508,7 @@ mod tests {
             roce_ring: false,
             transfer_streams: None,
             roce_chain: false,
+            roce_hairpin: false,
             executable: None,
             publisher_keys: Vec::new(),
             trust_store: None,
@@ -4576,6 +4577,7 @@ mod tests {
             roce_ring: false,
             transfer_streams: None,
             roce_chain: false,
+            roce_hairpin: false,
             executable: None,
             publisher_keys: Vec::new(),
             trust_store: None,
@@ -4988,6 +4990,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: base_now,
             expires: first_expires,
         };
@@ -5142,6 +5145,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: 0,
             expires: 0,
         };
@@ -5316,6 +5320,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: 0,
             expires: 0,
         };
