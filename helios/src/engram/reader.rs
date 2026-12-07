@@ -2724,13 +2724,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn retained_resident_mapping_is_read_only_and_future_seal_rejects_writable_mapping() {
         let file = unsealed_resident_file();
-        let plane = Plane {
-            file: 0,
-            offset: 0,
-            nbytes: BLOCK,
-            row_bytes: 64,
-        };
-        let resident = Resident::load(&file, plane).unwrap();
+        let plane = Plane::single(0, 0, BLOCK, 64);
+        let resident = Resident::load(&file, &plane).unwrap();
         let seals = unsafe { libc::fcntl(resident.file.as_raw_fd(), libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
