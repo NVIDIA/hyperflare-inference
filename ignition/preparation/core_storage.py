@@ -15,6 +15,25 @@ import os
 from .runtime_core import _Cuda
 
 
+def _pool_memory_snapshot(device, pool_id):
+    """Return allocator segments for one CUDA MemPool without passing mempool_id to PyTorch.
+
+    PyTorch's THCPModule_memorySnapshot wraps borrowed PyTuple_GetItem pointers in
+    THPObjectPtr, decrementing the refcount of each tuple element on exit. Passing a
+    mempool_id whose integer exceeds CPython's immortal small-int range (>256) causes
+    a refcount underflow and pymalloc freelist corruption. Querying with mempool_id=None
+    passes immortal zeros and avoids the underflow while filtering yields the same segments.
+    """
+    import torch
+
+    target = tuple(pool_id)
+    return [
+        segment
+        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        if segment["device"] == device and tuple(segment["segment_pool_id"]) == target
+    ]
+
+
 @dataclass
 class Mapping:
     address: int
@@ -283,7 +302,7 @@ class CoreStorage:
         def active_blocks():
             return [
                 (block["address"], block["requested_size"], block["state"])
-                for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+                for segment in _pool_memory_snapshot(self.device, pool_id)
                 for block in segment["blocks"]
                 if block["state"] != "inactive"
             ]
@@ -712,7 +731,7 @@ class ScratchPool:
         torch.cuda.synchronize(self.storage.device)
         mappings = self.storage.mappings
         try:
-            for segment in torch.cuda.memory_snapshot(self.pool_id, include_traces=False):
+            for segment in _pool_memory_snapshot(self.storage.device, self.pool_id):
                 address = segment["address"]
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
