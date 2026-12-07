@@ -38,7 +38,7 @@ weights dominates feed-forward layer latency up to roughly 512–1,024 tokens:
 
 | Layer | Location | Packed Prefill Behavior |
 |---|---|---|
-| Helios manifest & catalog | `helios/src/execution/manifest.rs`, `helios/src/model/catalog.rs`, `helios/src/runtime_core/selection.rs` | Accepts `GraphKind::Prefill` and `GraphKind::TerminalPrefill` with `B >= 2`, `1 <= W_req <= P`, 64-aligned `P` (`max(64, B) <= P <= B * W_req`, `P <= prefill_chunk_size`, `draft_tokens == 0`), keeping `ScoredPrefill` and `B == 1` prefill unchanged and dropping `B >= 2` graphs when `--max-concurrency 1`. |
+| Helios manifest & catalog | `helios/src/execution/manifest.rs`, `helios/src/model/catalog.rs`, `helios/src/runtime_core/selection.rs` | Accepts `GraphKind::Prefill` and `GraphKind::TerminalPrefill` with `B >= 2`, `1 <= W_req <= P`, 64-aligned `P` (`max(64, B) <= P <= B * W_req`, `draft_tokens == 0`; `P <= prefill_chunk_size` enforced in catalog, selection, scheduler, and Ignition while `ExecutionManifest::validate` validates structural geometry with `max_chunk = None`), keeping `ScoredPrefill` and `B == 1` prefill unchanged and dropping `B >= 2` graphs when `--max-concurrency 1`. |
 | Helios input packing | `helios/src/model/packing.rs` | Rejects vision bindings (`ImageFeatureSlot`, `ImageFeatureIndex`, `ImageLeftContext`, `ImageRightContext`) on `B >= 2` prefill graphs, sizes `InputIndexing::PackedToken` inputs to `P`, enforces `lane.tokens <= W_req` and `sum(lane.tokens) <= P`, and packs per-lane `QueryLength` and `SampleEnabled`. |
 | Helios scheduler & cost model | `helios/src/scheduler.rs`, `helios/src/scheduler/cost.rs`, `helios/src/scheduler/policy.rs`, `helios/src/scheduler/checkpoints.rs`, `helios/src/scheduler/cache_memory.rs` | Indexes packed `(kind, B, W_req, P)` shapes with `ReplayTimes` cost tracking, pre-filters unpairable offers (`work + min_partner <= P`) before two-order greedy cohort packing (with `Init`/`Restore` continuation valuation and padding pruning), tracks non-terminal vs. terminal packed steps across checkpoints, and advances a read-only snapshot pool simulation (`SnapshotQuotePool`) across packed lanes for disjoint snapshot reservation and cumulative Anchor waiting. |
 | Ignition graph signatures | `ignition/preparation/execution.py`, `ignition/direct/scheduler.py` | Validates `(B >= 2, W_req, P)` prefill and `terminal_prefill` signatures, forbids vision bindings on packed prefill signatures, and keeps direct-mode solo prefill catalogs isolated from `B >= 2` packed graphs. |
@@ -98,22 +98,27 @@ change.
   loaded `ExecutionManifest`.
 - When two or more admitted text-prefill requests are runnable (no unresolved
   vision prerequisite and no prompt-logprobs requirement), cohort selection
-  (`select_packed_prefill_cohort` in `helios/src/scheduler/policy.rs` and
-  `_select_packed_prefill_lanes` in `scripts/scheduling_sim/scheduler.py`)
-  runs an `O(N)` pairable-partner pre-filter before greedy packing. Each offer
-  with work `w <= W_req` is retained only when `w + min_partner <= P`, where
-  `min_partner` is the smallest work among all other offers (or among
-  non-promoted ready offers when continuation valuation limits promoted lanes
-  to one). Filtering out unpairable offers prevents a high-value offer whose
-  work leaves no room for any partner (such as `w == P`) from claiming the
-  first or seeded slot and blocking valid cohorts. If fewer than two pairable
-  offers remain, the candidate shape is skipped.
+  (`select_packed_prefill_cohort` in `helios/src/scheduler/policy.rs`, mirrored
+  for ready-lane selection by `_select_packed_prefill_lanes` in
+  `scripts/scheduling_sim/scheduler.py`) runs an `O(N)` pairable-partner
+  pre-filter before greedy packing. Each offer with work `w <= W_req` is
+  retained only when `w + min_partner <= P`, where `min_partner` is the
+  smallest work among all other offers—and, in Helios only during
+  `Init`/`Restore` continuation valuation when promoted lanes are capped at
+  one (`promoted_limit == Some(1)`), the smallest work among non-promoted ready
+  offers for promoted candidates. Filtering out unpairable offers prevents a
+  high-value offer whose work leaves no room for any partner (such as `w == P`)
+  from claiming the first or seeded slot and blocking valid cohorts. If fewer
+  than two pairable offers remain, the candidate shape is skipped.
 - Over the pairable set, cohort selection evaluates two greedy passes—by total
   lane value and by value density (`value / work`)—respecting `batch_capacity`
-  (`B`), `lane_work_i <= W_req`, `sum(lane_work_i) <= P`, and any continuation
-  promoted-lane cap (seeding the highest-ranked pairable promoted lane first
-  during `Init`/`Restore` continuation valuation), and selects the higher-value
-  cohort of at least two lanes.
+  (`B`), `lane_work_i <= W_req`, and `sum(lane_work_i) <= P`, and selects the
+  higher-value cohort of at least two lanes. In Helios only, `Init`/`Restore`
+  continuation valuation also enforces the promoted-lane cap and seeds the
+  highest-ranked pairable promoted lane first in each greedy pass;
+  `_select_packed_prefill_lanes` in `scripts/scheduling_sim/scheduler.py`
+  mirrors the `O(N)` pairability filter and two-order greedy passes without
+  continuation promotion state.
 - Packed prefill candidates compete on the same age-priced value-rate objective
   against solo `Prefill(1, C)`, `Decode`/`Speculative`, and `Mixed` candidates.
   Single long prompts continue selecting solo `B == 1` prefill chunks, while
@@ -175,13 +180,38 @@ DeepSeek V4.1 recipe integrates with the shared Helios contract as follows:
   `batch_capacity != 1` prefill descriptors at catalog validation, and models
   without `B >= 2` prefill graphs run single-request prefill unchanged.
 - **Validation coverage:**
-  - Helios manifest, catalog, selection (`--max-concurrency` filtering), input
-    packing (vision binding rejection and multi-lane `QueryLength` /
-    `SampleEnabled` / `PackedToken` layout), and scheduler policy tests
-    (concurrent bursts, solo `B == 1` preservation, mixed finishing and
-    continuing lanes, `B * W_req > P` budget packing, vision and
-    `prompt_logprobs` isolation, unmeasured discovery, and padding pruning).
-  - Ignition `GraphSignature` validation and manifest serialization tests.
-  - Recipe parameter, catalog, `PreparedBatch` / `RotaryBatch` CUDA graph
+  - Helios unit and contract tests: manifest, catalog, selection
+    (`--max-concurrency` filtering), input packing (vision binding rejection
+    and multi-lane `QueryLength` / `SampleEnabled` / `PackedToken` layout),
+    scheduler policy (`helios/src/scheduler/policy_tests.rs`: concurrent
+    bursts, solo `B == 1` preservation, mixed finishing and continuing lanes,
+    `B * W_req > P` budget packing, unpairable-offer filtering, vision and
+    `prompt_logprobs` isolation, unmeasured discovery, and padding pruning),
+    and multi-lane `SnapshotQuotePool` checkpoint captures, simulated victim
+    eviction, aliased backing-page accounting, and cumulative `wait_snapshots`
+    Anchor waiting
+    (`packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting` in
+    `helios/src/scheduler/policy_tests.rs`).
+  - Ignition unit tests (`tests/preparation/test_execution.py`):
+    `GraphSignature` packed-prefill geometry and vision-binding rejection,
+    `PreparedModel` `prefill_chunk_size` enforcement, and manifest
+    serialization.
+  - Scheduling simulator and exact-oracle tests
+    (`tests/test_scheduling_oracle.py`, `scripts/scheduling_sim/`): exact-oracle
+    packed cohort enumeration and transitions, greedy cohort comparison against
+    the exact oracle, unpairable high-density offer skipping, and packed-prefill
+    learning scenarios.
+  - Formal lifecycle conformance and mutation guards: `Lifecycle.tla`
+    packed-prefill trace conformance covering non-terminal and terminal packed
+    steps, mid-step cancellation, and stale packed plans
+    (`packed_prefill_scheduler_matches_lifecycle_model` in
+    `helios/src/scheduler/lifecycle_tests.rs`), plus seven packed-prefill
+    mutation guards in `verification/helios-lifecycle/check.py` (image-lane
+    rejection, aggregate packed-token cap, non-terminal packed classification,
+    sequential `SnapshotQuotePool` advancement, cumulative `wait_snapshots`
+    Anchor waiting, simulated victim eviction, and aliased backing-page
+    accounting).
+  - Companion recipe validation (`local-inference-lab/hyperflare-recipes#153`):
+    recipe parameter, catalog, `PreparedBatch` / `RotaryBatch` CUDA graph
     validation, and NVIDIA GB10 multi-lane numerical parity tests against
     serial solo prefill.
