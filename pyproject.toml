@@ -15,7 +15,7 @@ dependencies = []
 ignition-core = "ignition.__main__:main"
 
 [project.optional-dependencies]
-test = ["pytest>=9,<10", "tiktoken>=0.12,<1"]
+test = ["pytest>=9,<10", "tiktoken>=0.12,<1", "pyyaml>=6,<7"]
 api-test = ["pytest>=9,<10", "openai>=2,<3", "anthropic>=0.70,<1"]
 prepare = [
     "cryptography>=46,<52",

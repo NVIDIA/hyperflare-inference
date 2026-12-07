@@ -15,13 +15,15 @@ version tag is pushed:
 | `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
 | `flare-windows-amd64.zip` | `windows-amd64-cpu16` (desktop launch verified on `windows-2025`) | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
 | `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI), `flare/flare-app.exe` (desktop client) |
+| `flare-inference_VERSION-1_amd64.deb` | `ubuntu-24.04` | `/usr/bin/flare` (Debian package) |
+| `flare-inference_VERSION-1_arm64.deb` | `ubuntu-24.04-arm` | `/usr/bin/flare` (Debian package with RoCE transport) |
 
 Unversioned archive names keep `releases/latest/download/<asset>` stable across
-releases. Each archive ships `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`,
+releases; Debian packages use `flare-inference_VERSION-1_ARCH.deb`. Each
+archive and Debian package ships `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`,
 `licenses/`, and `third_party/` ([third-party notices](../THIRD_PARTY_NOTICES.md)).
-GitHub Releases exclude Debian packages (`#debian-package`), the
-[Selene manager](../selene-manager/README.md), the serving container
-(`#serving-container`), Ignition, Python, and model cores.
+GitHub Releases exclude the [Selene manager](../selene-manager/README.md), the
+serving container (`#serving-container`), Ignition, Python, and model cores.
 
 Every executable loads the host NVIDIA driver at run time without bundling or
 linking CUDA libraries, and embeds no publisher verification profiles
@@ -43,16 +45,38 @@ lockfiles; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
 ancestor of the default branch: each job verifies the `0.0.0` baseline, applies
 the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1
 and `--locked`, and fails publication if any target fails. `workflow_dispatch`
-runs all builds and checks at `0.0.0` and uploads workflow artifacts without
-creating a release. Publication attaches all four archives to a draft release
-before publishing (`gh release create --draft` then `gh release edit
+runs all builds and checks at `0.0.0` and uploads all six workflow artifacts
+(four archives plus both Debian packages) without creating a release.
+Publication attaches all four archives and both Debian packages to a draft
+release before publishing (`gh release create --draft` then `gh release edit
 --draft=false`) to support GitHub immutable releases and `gh release
 verify-asset`; delete a failed draft before rerunning.
 
-See `.github/workflows/release.yml` and `packaging/archive.py` for build and
+See `.github/workflows/release.yml`, `packaging/archive.py`,
+`packaging/debian/package.sh`, and `packaging/apt_repo.py` for build and
 verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
 `DT_NEEDED`, notices, and CLI help in clean `ubuntu:22.04`/`24.04` containers
-without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
+without RDMA packages, then package the verified binary into
+`flare-inference_VERSION-1_ARCH.deb` (requiring `vars.FLARE_DEB_MAINTAINER` on
+tag pushes, or using an `example.invalid` placeholder on unpublished
+`workflow_dispatch` dry-runs) and verify clean `apt-get install` in
+`ubuntu:24.04`. The secret-free `apt-repo` job indexes both `amd64` and `arm64` `.deb`
+packages, signs with an ephemeral verification key, runs `apt_repo.py verify`,
+and tests `apt-get install` for `amd64` in clean `ubuntu:24.04` before
+`publish` (each Linux matrix job also tests local `.deb` installation on its
+native architecture). On tag pushes, serialized `publish-apt` exclusively holds
+`secrets.APT_GPG_PRIVATE_KEY` (plus optional `secrets.APT_GPG_PASSPHRASE`,
+`vars.FLARE_APT_GPG_KEY_ID`, and `vars.FLARE_APT_VALID_DAYS`): if either
+`APT_GPG_PRIVATE_KEY` or `vars.FLARE_APT_BRANCH` is unset, it skips cleanly
+with no hardcoded branch destination; when both are configured, it
+authenticates the existing branch against the active signing key, merges only
+authenticated historical packages plus the new `.deb` files, self-verifies plus
+runs a clean `ubuntu:24.04` `apt-get update` check, and pushes `apt/` to
+`vars.FLARE_APT_BRANCH`. Note that enabling `vars.FLARE_APT_VALID_DAYS`
+requires periodic re-signing before expiry (since `publish-apt` runs only on
+tag pushes), and `GITHUB_TOKEN` pushes do not auto-trigger legacy branch-based
+GitHub Pages builds (serve `apt/` via a Pages deployment workflow or external
+static host/CDN). Windows jobs verify isolated `flare.exe` (`dumpbin
 /dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
 isolated `flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop
 launch runs in a separate `windows-2025` job because NVIDIA self-hosted Windows
@@ -66,7 +90,13 @@ SM120 Linux runners). All four binary release targets and desktop-launch
 verification steps pass in `.github/workflows/release.yml`; GPU serving
 qualification lives in [Windows serving](windows.md),
 [the desktop client](../flare-winui/README.md), and
-[model preparation and serving](model-preparation.md).
+[model preparation and serving](model-preparation.md). Qualified on x86_64
+Linux outside GitHub Actions: `amd64` `.deb` packaging with
+`packaging/debian/package.sh` plus multi-arch GPG-signed APT index generation,
+verification, and clean-container `apt-get install flare-inference` with
+`packaging/apt_repo.py` using ephemeral keys. Not qualified: GitHub Actions
+runner execution of the new `.deb` packaging steps (`amd64` and `arm64`),
+`arm64` `.deb` packaging, or the `apt-repo` and `publish-apt` jobs.
 
 ## Serving container
 
@@ -129,8 +159,45 @@ commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
 Spark). The package name avoids colliding with Ubuntu's `flare` game package;
 the installed command is `flare`.
 
+Download `flare-inference_VERSION-1_amd64.deb` or
+`flare-inference_VERSION-1_arm64.deb` from GitHub Releases (or build from
+source below), then install it for the host architecture:
+
 ```sh
-sudo apt install ./dist/debian/flare-inference_VERSION_ARCH.deb
+sudo apt install ./flare-inference_VERSION-1_ARCH.deb
+flare --help
+```
+
+Replace `VERSION` and `ARCH` with the values in the generated filename.
+
+### Self-hosted signed APT repository
+
+No official Flare APT repository host or release signing key fingerprint is
+published yet. If you host your own signed APT index generated by
+`packaging/apt_repo.py` under `<APT_BASE_URL>`, install your signing keyring
+and configure an APT source entry with `signed-by`:
+
+```sh
+(
+  set -eu
+  EXPECTED_FPR="<40-HEX-PRIMARY-KEY-FINGERPRINT>"
+  tmp_key=$(mktemp)
+  trap 'rm -f "$tmp_key"' EXIT
+  curl -fsSL "<APT_BASE_URL>/flare-archive-keyring.gpg" -o "$tmp_key"
+  # Require gpg inspection to succeed and match exactly one expected primary key BEFORE installing:
+  gpg_out=$(gpg --batch --with-colons --show-keys "$tmp_key")
+  actual_fprs=$(printf '%s\n' "$gpg_out" | awk -F: '$1=="pub"{p=1} $1=="fpr" && p{print $10; p=0}')
+  if [ "$actual_fprs" != "$EXPECTED_FPR" ]; then
+    echo "keyring fingerprint mismatch: got '$actual_fprs'" >&2
+    exit 1
+  fi
+  sudo install -Dm644 "$tmp_key" /etc/apt/keyrings/flare-archive-keyring.gpg
+  printf 'deb [signed-by=/etc/apt/keyrings/flare-archive-keyring.gpg] %s noble main\n' \
+    "<APT_BASE_URL>" | sudo tee /etc/apt/sources.list.d/flare.list >/dev/null
+  sudo apt update
+  sudo apt install flare-inference
+  flare --help
+)
 ```
 Installation and upgrades do not create or restart services and do not update
 `~/.local/lib/flare-agent/flare`. After upgrading, stop groups served by the
@@ -153,3 +220,31 @@ and writes the root-owned `.deb` with license notices under `dist/debian/`
 inside Ubuntu 24.04 prevents host NVIDIA OFED from raising minimum library
 versions; ARM64 adds `ibverbs-providers`. Set `DOCKER_HOST=ssh://HOST` to build
 natively on a remote target architecture while writing the `.deb` locally.
+
+`packaging/apt_repo.py` builds, GPG-signs, and verifies a multi-architecture
+(`amd64`, `arm64`) `noble`/`main` APT repository from `.deb` packages using
+only the Python standard library and `gpg`/`gpgv`:
+
+```sh
+python3 packaging/apt_repo.py build \
+  --output dist/apt \
+  --existing dist/apt-previous \
+  --suite noble --component main --architectures amd64,arm64 \
+  --gpg-private-key-file /path/to/release-signing.key \
+  --gpg-passphrase-env APT_GPG_PASSPHRASE \
+  dist/debian/flare-inference_*_amd64.deb dist/debian/flare-inference_*_arm64.deb
+
+python3 packaging/apt_repo.py verify dist/apt --suite noble --component main
+```
+
+When signing with `--existing`, `build` authenticates the prior repository
+against the active signing key and imports only its indexed `pool/` `.deb`
+files, failing closed on signature mismatch, tampered packages, unindexed
+orphan pool files, or conflicting bytes. It emits deterministic `Packages`, `Packages.gz`, `Packages.xz`, and
+`Release` metadata (when `--source-date-epoch` is set without `--valid-days`)
+plus `Release.gpg`,
+`InRelease`, `flare-archive-keyring.asc`, and `flare-archive-keyring.gpg`,
+self-verifies in a staging directory, and publishes via staged backup-and-swap
+with rollback. Pass `--unsigned` only for local unsigned testing; `verify`
+requires valid `gpgv` signatures unless `--allow-unsigned` is passed (pass
+`--keyring PATH` to pin publisher identity).
