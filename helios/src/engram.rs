@@ -1799,18 +1799,8 @@ mod tests {
         let mut rank_readers = Vec::with_capacity(RANKS);
         let mut rank_stats = Vec::with_capacity(RANKS);
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: ROWS * W_BYTES,
-                row_bytes: W_BYTES,
-            },
-            Plane {
-                file: 0,
-                offset: (ROWS * W_BYTES) as u64,
-                nbytes: ROWS * S_BYTES,
-                row_bytes: S_BYTES,
-            },
+            Plane::single(0, 0, ROWS * W_BYTES, W_BYTES),
+            Plane::single(0, (ROWS * W_BYTES) as u64, ROWS * S_BYTES, S_BYTES),
         );
 
         for rank in 0..RANKS {
@@ -1915,6 +1905,7 @@ mod tests {
                 let ready_ref = &ready[rank];
                 let err_ref = &errors[rank];
                 let (p0, l0, p1, l1) = frame_ptrs[rank];
+                let rank_planes = planes.clone();
                 handles.push(scope.spawn(move || {
                     let frames = [
                         WorkerFrame {
@@ -1930,7 +1921,7 @@ mod tests {
                             error: &err_ref[1],
                         },
                     ];
-                    run_reader_worker(&mut reader, planes, 4, 2, frames, &rx, stop_ref);
+                    run_reader_worker(&mut reader, rank_planes, 4, 2, frames, &rx, stop_ref);
                 }));
             }
             let sender_guard = SenderGuard {

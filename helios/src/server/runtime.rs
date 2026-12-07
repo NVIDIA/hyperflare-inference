@@ -5627,18 +5627,8 @@ mod tests {
                 Index {
                     tables: vec![Table {
                         planes: Planes::two(
-                            Plane {
-                                file: partition.unwrap_or(0),
-                                offset: 0,
-                                nbytes: 2560,
-                                row_bytes: 256,
-                            },
-                            Plane {
-                                file: partition.unwrap_or(0),
-                                offset: 2560,
-                                nbytes: 80,
-                                row_bytes: 8,
-                            },
+                            Plane::single(partition.unwrap_or(0), 0, 2560, 256),
+                            Plane::single(partition.unwrap_or(0), 2560, 80, 8),
                         ),
                         partition,
                         heads: 8,
