@@ -2063,7 +2063,8 @@ mod identity_tests {
                                     0,
                                     payload.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                             }]
                         } else {

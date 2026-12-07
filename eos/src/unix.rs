@@ -913,6 +913,110 @@ pub fn raise_open_file_limit(desired: u64) -> Option<u64> {
     Some(current)
 }
 
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        if hierarchy == "0" || !controllers.split(',').any(|controller| controller == "memory") {
+            return None;
+        }
+        Some(path.trim())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let limit = trimmed.parse::<u64>().ok()?;
+    (limit > 0).then_some(limit)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_descendant(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in Path::new(relative.trim_start_matches('/')).components() {
+        match component {
+            std::path::Component::Normal(part) => path.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cgroup_hierarchy(mut total: u64, root: &Path, relative: &str, filename: &str) -> u64 {
+    let Some(mut current) = cgroup_descendant(root, relative) else {
+        return total;
+    };
+    loop {
+        if let Ok(text) = std::fs::read_to_string(current.join(filename))
+            && let Some(limit) = parse_cgroup_limit_bytes(&text)
+        {
+            total = total.min(limit);
+        }
+        if current == root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_linux_cgroup_total(physical: u64, proc_self_cgroup: &str, cgroup_root: &Path) -> u64 {
+    let mut total = physical;
+    if let Some(rel) = parse_cgroup_v2_path(proc_self_cgroup) {
+        total = clamp_cgroup_hierarchy(total, cgroup_root, rel, "memory.max");
+    }
+    if let Some(rel) = parse_cgroup_v1_memory_path(proc_self_cgroup) {
+        let v1_root = cgroup_root.join("memory");
+        total = clamp_cgroup_hierarchy(total, &v1_root, rel, "memory.limit_in_bytes");
+    }
+    total
+}
+
+/// Total physical host memory in bytes, clamped to active Linux cgroup memory limits when smaller.
+pub fn total_host_memory() -> Option<u64> {
+    // SAFETY: `sysconf` is thread-safe and reads OS configuration constants.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_bytes <= 0 {
+        return None;
+    }
+    let physical = (pages as u64).checked_mul(page_bytes as u64)?;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") {
+            return Some(clamp_linux_cgroup_total(
+                physical,
+                &cgroup_text,
+                Path::new("/sys/fs/cgroup"),
+            ));
+        }
+    }
+    Some(physical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1653,5 +1757,81 @@ VmFlags: rd wr mr mw me ac hg sd
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn total_host_memory_clamps_cgroup_v2_and_v1_hierarchies() {
+        let root = std::env::temp_dir().join(format!("eos-cgroup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let physical = 64u64 << 30;
+
+        // cgroup v2: parent sets 12 GiB, leaf sets "max" -> clamps to parent 12 GiB.
+        let v2_parent = root.join("slice");
+        let v2_leaf = v2_parent.join("leaf");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 12u64 << 30)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, "0::/slice/leaf\n", &root),
+            12u64 << 30
+        );
+
+        // Leaf tighter than parent (8 GiB < 12 GiB) -> clamps to 8 GiB.
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 8u64 << 30)).unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, "0::/slice/leaf\n", &root),
+            8u64 << 30
+        );
+
+        // Limit above physical RAM never exceeds physical RAM.
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 128u64 << 30)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, "0::/slice/leaf\n", &root),
+            physical
+        );
+
+        // cgroup v1: finite memory.limit_in_bytes clamps physical RAM; kernel unlimited sentinel does not.
+        let v1_leaf = root.join("memory/docker/container");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        std::fs::write(
+            root.join("memory/docker/memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        let v1_proc = "5:cpu,cpuacct:/docker/container\n4:memory:/docker/container\n";
+        assert_eq!(clamp_linux_cgroup_total(physical, v1_proc, &root), physical);
+
+        std::fs::write(
+            v1_leaf.join("memory.limit_in_bytes"),
+            format!("{}\n", 10u64 << 30),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, v1_proc, &root),
+            10u64 << 30
+        );
+
+        // Hybrid v1 + v2 takes the tightest limit across both hierarchies.
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 14u64 << 30)).unwrap();
+        let hybrid_proc = "4:memory:/docker/container\n0::/slice/leaf\n";
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, hybrid_proc, &root),
+            10u64 << 30
+        );
+
+        // Traversal path in /proc/self/cgroup is ignored safely.
+        assert_eq!(
+            clamp_linux_cgroup_total(physical, "0::/../../etc\n", &root),
+            physical
+        );
+
+        // Live OS query returns a positive value bounded by physical sysconf RAM.
+        let live = total_host_memory().expect("Linux reports host memory");
+        assert!(live > 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

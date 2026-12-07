@@ -141,10 +141,12 @@ it installs the payload in the output. A source companion that is already the
 payload's deterministic wrapper is hard-linked into the output on the same
 filesystem and hashed through the link; other payloads, and every payload on
 another filesystem, are copied and the written bytes hashed. Up to eight
-payloads install concurrently. `ignition combine`, which merges the deployments
-of several cores signed under one namespace into one signed core
-([signing and local development](cli-design.md#signing-and-local-development)),
-first hashes their payloads with progress, because derivation planning reads them.
+payloads install concurrently. Multi-deployment cores are produced by
+`ignition export --tp N[,N...]` (or multi-variant exports declared by a
+recipe), which extracts content-addressed least-common-multiple
+weight atoms per deployment, packs shared and shard atoms into bounded
+companion groups, and signs the assembled core under the configured publisher
+([Ignition command-line flags](cli-design.md#31-ignition-command-line-flags)).
 Allow disk space for temporary decoded executable resources, and for copied
 payloads when the output is on another filesystem.
 Temporary files reside in a private directory beside the destination and are

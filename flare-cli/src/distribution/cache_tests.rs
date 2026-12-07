@@ -193,7 +193,8 @@ fn fixture_tps_signed(
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                             tensor: None,
                         }];
@@ -206,7 +207,8 @@ fn fixture_tps_signed(
                                     0,
                                     shared_weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id: shared_id,
                                 tensor: None,
                             });

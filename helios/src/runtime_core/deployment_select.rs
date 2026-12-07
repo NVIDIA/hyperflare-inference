@@ -799,7 +799,11 @@ fn check_deployment_feasibility(
             let async_budget = async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
                 ram_avail,
-                dev.memory.total,
+                if host_ram.total > 0 {
+                    host_ram.total
+                } else {
+                    dev.memory.total
+                },
                 1,
                 options.pool_ram_limit,
                 true,
@@ -1705,6 +1709,9 @@ mod tests {
                     destination_stride: 4096,
                     source_offset: 0,
                     nbytes: 4096,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
                 }],
             }],
             ..Default::default()

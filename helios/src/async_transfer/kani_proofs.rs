@@ -273,3 +273,32 @@ fn bounce_pool_geometry_never_exceeds_reserved_bound() {
         assert_eq!(slot_bytes, 0);
     }
 }
+
+#[kani::proof]
+fn bounce_pool_geometry_for_host_never_exceeds_reserved_bound() {
+    let max_extent: u64 = kani::any();
+    let alignment: u32 = kani::any();
+    let total_host_ram: u64 = kani::any();
+
+    let (slots, slot_bytes) =
+        super::worker::bounce_pool_geometry_for_host(max_extent, alignment, total_host_ram);
+    let max_pool = super::worker::max_bounce_pool_bytes_for_host(alignment, total_host_ram);
+    let total = (slots as u128) * (slot_bytes as u128);
+
+    assert!(total <= max_pool as u128);
+    if total_host_ram > 0 && total_host_ram < super::worker::LOW_RAM_THRESHOLD_BYTES {
+        assert!(max_pool <= super::worker::LOW_RAM_MAX_BOUNCE_POOL_BYTES);
+    } else {
+        assert!(max_pool <= super::worker::MAX_BOUNCE_POOL_BYTES);
+    }
+    if slots > 0 {
+        let align = u64::from(alignment);
+        assert!(align > 0 && align.is_power_of_two());
+        assert!(slot_bytes >= max_extent);
+        assert!(slot_bytes % align == 0);
+        assert!(slot_bytes <= super::worker::MAX_BOUNCE_SLOT_BYTES);
+        assert!(slot_bytes <= max_pool);
+    } else {
+        assert_eq!(slot_bytes, 0);
+    }
+}

@@ -244,6 +244,13 @@ pub struct HubOptions {
     )]
     pub tensor_parallel: Vec<u32>,
 
+    /// Fetch only this rank's payload closure for a single --tensor-parallel deployment.
+    /// Parsed by `Download` so flattening `HubOptions` into `Run` does not collide with
+    /// `Run::rank`.
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+
     /// Prepared-model cache root [default: paths.core_cache, else ~/.cache/flare/cores].
     #[arg(aliases = ["model-cache", "package-cache"], long, value_name = "PATH", help_heading = "Download options")]
     #[serde(alias = "model_cache", alias = "package_cache")]
@@ -266,6 +273,7 @@ impl From<&HubOptions> for flare::options::HubOptions {
             token_file: options.token_file.clone(),
             offline: options.offline.clone(),
             tensor_parallel: options.tensor_parallel.clone(),
+            rank: options.rank,
             core_cache: options.core_cache.clone(),
             hub_cache: options.hub_cache.clone(),
         }
@@ -348,30 +356,121 @@ pub struct Doctor {
     pub plain: bool,
 }
 
-#[derive(Debug, Args)]
-#[command(args_override_self = true)]
+#[derive(Debug)]
 pub struct Download {
     /// Hugging Face repository containing prepared Flare cores, optionally ORG/NAME@REVISION.
-    #[arg(value_name = "REPOSITORY")]
     pub repository: String,
+
+    /// GPUs used to detect the hardware revision (first visible GPU when omitted) and default
+    /// tensor-parallel size; unnecessary with --revision.
+    pub gpus: Vec<i32>,
+
+    /// Additional publisher verification profiles (JSON); repeatable.
+    /// Interactive acquisition can review and import a profile from the repository.
+    pub publisher_keys: Vec<PathBuf>,
+
+    /// Persistent trust file whose remembered keys also verify.
+    pub trust_store: Option<PathBuf>,
+
+    pub hub: HubOptions,
+}
+
+#[derive(Debug, Args)]
+#[command(args_override_self = true)]
+struct DownloadCli {
+    /// Hugging Face repository containing prepared Flare cores, optionally ORG/NAME@REVISION.
+    #[arg(value_name = "REPOSITORY")]
+    repository: String,
 
     /// GPUs used to detect the hardware revision (first visible GPU when omitted) and default
     /// tensor-parallel size; unnecessary with --revision.
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',', action = clap::ArgAction::Set,
         value_parser = clap::value_parser!(i32).range(0..))]
-    pub gpus: Vec<i32>,
+    gpus: Vec<i32>,
 
     /// Additional publisher verification profiles (JSON); repeatable.
     /// Interactive acquisition can review and import a profile from the repository.
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
-    pub publisher_keys: Vec<PathBuf>,
+    publisher_keys: Vec<PathBuf>,
 
     /// Persistent trust file whose remembered keys also verify.
     #[arg(long, value_name = "PATH")]
-    pub trust_store: Option<PathBuf>,
+    trust_store: Option<PathBuf>,
+
+    /// Fetch only this rank's payload closure for a single --tensor-parallel deployment.
+    #[arg(long, value_name = "N", help_heading = "Download options")]
+    rank: Option<u32>,
 
     #[command(flatten)]
-    pub hub: HubOptions,
+    hub: HubOptions,
+}
+
+impl From<DownloadCli> for Download {
+    fn from(mut parsed: DownloadCli) -> Self {
+        parsed.hub.rank = parsed.rank;
+        Self {
+            repository: parsed.repository,
+            gpus: parsed.gpus,
+            publisher_keys: parsed.publisher_keys,
+            trust_store: parsed.trust_store,
+            hub: parsed.hub,
+        }
+    }
+}
+
+impl clap::FromArgMatches for Download {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        DownloadCli::from_arg_matches(matches).map(Self::from)
+    }
+
+    fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
+        DownloadCli::from_arg_matches_mut(matches).map(Self::from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        let mut parsed = DownloadCli {
+            repository: std::mem::take(&mut self.repository),
+            gpus: std::mem::take(&mut self.gpus),
+            publisher_keys: std::mem::take(&mut self.publisher_keys),
+            trust_store: self.trust_store.take(),
+            rank: self.hub.rank,
+            hub: std::mem::take(&mut self.hub),
+        };
+        let result = parsed.update_from_arg_matches(matches);
+        *self = Self::from(parsed);
+        result
+    }
+
+    fn update_from_arg_matches_mut(
+        &mut self,
+        matches: &mut clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        let mut parsed = DownloadCli {
+            repository: std::mem::take(&mut self.repository),
+            gpus: std::mem::take(&mut self.gpus),
+            publisher_keys: std::mem::take(&mut self.publisher_keys),
+            trust_store: self.trust_store.take(),
+            rank: self.hub.rank,
+            hub: std::mem::take(&mut self.hub),
+        };
+        let result = parsed.update_from_arg_matches_mut(matches);
+        *self = Self::from(parsed);
+        result
+    }
+}
+
+impl clap::Args for Download {
+    fn group_id() -> Option<clap::Id> {
+        <DownloadCli as clap::Args>::group_id()
+    }
+
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        <DownloadCli as clap::Args>::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        <DownloadCli as clap::Args>::augment_args_for_update(cmd)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -2815,5 +2914,65 @@ mod cache_cli_tests {
             run.rank_options(run_matches),
             vec!["--tensor-parallel", "4"]
         );
+    }
+
+    #[test]
+    fn download_rank_flag_populates_hub_options_without_colliding_with_run_rank() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "download",
+            "owner/model",
+            "--tensor-parallel",
+            "4",
+            "--rank",
+            "1",
+        ])
+        .unwrap();
+        let Command::Download(download) = cli.command else {
+            panic!("expected download");
+        };
+        assert_eq!(download.hub.tensor_parallel, vec![4]);
+        assert_eq!(download.hub.rank, Some(1));
+        let forwarded: flare::options::HubOptions = (&download.hub).into();
+        assert_eq!(forwarded.rank, Some(1));
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "models",
+            "download",
+            "owner/model",
+            "--tensor-parallel",
+            "4",
+            "--rank",
+            "2",
+        ])
+        .unwrap();
+        let Command::Models(models) = cli.command else {
+            panic!("expected models");
+        };
+        let CacheCommand::Download(download) = models.command else {
+            panic!("expected models download");
+        };
+        assert_eq!(download.hub.rank, Some(2));
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--rank",
+            "0",
+            "--rendezvous",
+            "head:29800",
+            "--prestaged",
+        ])
+        .unwrap();
+        let Command::Run(parsed) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(parsed.rank, Some(0));
+        assert_eq!(parsed.hub.rank, None);
     }
 }

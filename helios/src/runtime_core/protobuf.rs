@@ -1544,12 +1544,28 @@ pub(super) fn payload_rank(
         let resource = span_for(format!("strided/{strided_index}"), source_use)?;
         let mut fields = Vec::with_capacity(strided.fields.len());
         for field in &strided.fields {
+            let (inner_count, inner_src_stride, inner_dst_stride) =
+                crate::core::schema::normalize_strided_inner(
+                    field.nbytes,
+                    field.inner_count,
+                    field.inner_source_stride,
+                    field.inner_destination_stride,
+                )
+                .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+            let (inner_source_stride, inner_destination_stride) = if inner_count == 1 {
+                (0, 0)
+            } else {
+                (size(inner_src_stride)?, size(inner_dst_stride)?)
+            };
             fields.push(StridedField {
                 allocation: field.allocation.clone(),
                 destination_offset: size(field.destination_offset)?,
                 destination_stride: size(field.destination_stride)?,
                 source_offset: size(field.source_offset)?,
                 nbytes: size(field.nbytes)?,
+                inner_count: size(inner_count)?,
+                inner_source_stride,
+                inner_destination_stride,
             });
         }
         strided_initializers.push(StridedInitializer {
@@ -2101,5 +2117,86 @@ mod payload_tests {
         let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
         assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
         assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
+    }
+
+    #[test]
+    fn payload_rank_decodes_and_validates_2d_and_3d_strided_initializers() {
+        let mut body = rank();
+        body.initializers.clear();
+        body.strided_initializers = vec![
+            payload::StridedInitializer {
+                source: Some(use_of(1, 0, 2048)),
+                record_stride: 512,
+                record_count: 4,
+                fields: vec![
+                    payload::StridedField {
+                        allocation: "weights".into(),
+                        destination_offset: 0,
+                        destination_stride: 512,
+                        source_offset: 0,
+                        nbytes: 256,
+                        inner_count: 0,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                    payload::StridedField {
+                        allocation: "weights".into(),
+                        destination_offset: 256,
+                        destination_stride: 512,
+                        source_offset: 256,
+                        nbytes: 256,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                ],
+            },
+            payload::StridedInitializer {
+                source: Some(use_of(2, 0, 1024)),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![payload::StridedField {
+                    allocation: "weights".into(),
+                    destination_offset: 2048,
+                    destination_stride: 512,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            },
+        ];
+        let placements = Placements::from([
+            (vec![1u8; 32], placement("weights-a", 0, 4096)),
+            (vec![2u8; 32], placement("weights-b", 0, 4096)),
+            (vec![3u8; 32], placement("graphs", 0, 64)),
+            (vec![4u8; 32], placement("globals", 0, 32)),
+        ]);
+        let core = payload_rank(&body, [12, 0], &placements).unwrap();
+        core.validate().unwrap();
+        assert_eq!(core.strided_initializers.len(), 2);
+        for field in &core.strided_initializers[0].fields {
+            assert_eq!(field.inner_count, 1);
+            assert_eq!(field.inner_source_stride, 0);
+            assert_eq!(field.inner_destination_stride, 0);
+        }
+        let field_3d = &core.strided_initializers[1].fields[0];
+        assert_eq!(field_3d.inner_count, 8);
+        assert_eq!(field_3d.inner_source_stride, 32);
+        assert_eq!(field_3d.inner_destination_stride, 64);
+
+        // Nonzero inner stride with inner_count <= 1 is rejected during decode.
+        for bad_inner_count in [0u64, 1] {
+            let mut bad = body.clone();
+            bad.strided_initializers[0].fields[0].inner_count = bad_inner_count;
+            bad.strided_initializers[0].fields[0].inner_source_stride = 256;
+            assert!(payload_rank(&bad, [12, 0], &placements).is_err());
+        }
+
+        // Inner stride smaller than nbytes for inner_count > 1 is rejected during decode.
+        let mut bad_stride = body;
+        bad_stride.strided_initializers[1].fields[0].inner_destination_stride = 16;
+        assert!(payload_rank(&bad_stride, [12, 0], &placements).is_err());
     }
 }

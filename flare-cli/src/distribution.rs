@@ -1093,6 +1093,18 @@ fn receive_rank(
                 let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
                 verify_plan(&path, plan, rank, Some(&verify))?;
                 verify.finish(format!("rank {rank} verified"));
+                if NativeResources::core_format(&path).map_err(|e| e.to_string())?
+                    == CoreFormat::Payload
+                {
+                    // Staged companions were already authenticated by `verify_plan`. Best-effort
+                    // deduplication into the shared blob store must not block rebuilding a fresh
+                    // rank entry when a pre-existing cached blob was corrupted on disk.
+                    if let Err(error) = root.deduplicate_staged_companions(&staging, &path) {
+                        eprintln!(
+                            "Warning: skipped shared blob deduplication for received rank {rank}: {error}"
+                        );
+                    }
+                }
                 Ok(())
             });
             if let Err(error) = received {

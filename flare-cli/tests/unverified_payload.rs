@@ -208,7 +208,8 @@ fn publish_configured(
                         0,
                         rank_weights.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                     tensor: None,
                 }],
@@ -281,7 +282,8 @@ fn publish_configured(
                 0,
                 tokenizer.len() as u64,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             id: asset_id,
             tensor: Some("tokenizer".into()),
         }],
@@ -976,7 +978,8 @@ fn flare_inspect_json_reports_payload_rebuild_weights() {
                     0,
                     weights_bytes.len() as u64,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
                 id: weights_id,
                 tensor: None,
             }],

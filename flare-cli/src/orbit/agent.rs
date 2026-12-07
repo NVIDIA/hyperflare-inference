@@ -5114,7 +5114,8 @@ pub mod tests {
                                     0,
                                     weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                                 tensor: None,
                             }],

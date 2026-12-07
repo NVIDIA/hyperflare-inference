@@ -965,6 +965,8 @@ pub fn validate_rank_prepared_weights(
 
 /// Maximum fields per `StridedInitializer` record.
 pub const MAX_STRIDED_FIELDS: usize = 64;
+/// Maximum external repository hints in a `LocationSet`.
+pub const MAX_EXTERNAL_REPOSITORIES: usize = 64;
 
 /// Validate fixed-stride source geometry and return the consumed source byte length.
 pub fn validate_strided_source(
@@ -979,7 +981,32 @@ pub fn validate_strided_source(
     (total <= source_slice_nbytes).then_some(total)
 }
 
-/// Validate one `StridedField` against its record stride, record count, and destination
+/// Normalize optional 3D inner repeat dimensions on a `StridedField`.
+///
+/// `inner_count == 0` or `1` represents a single contiguous run per record and requires zero
+/// inner strides. `inner_count > 1` requires both inner strides to be at least `nbytes`.
+pub fn normalize_strided_inner(
+    nbytes: u64,
+    inner_count: u64,
+    inner_source_stride: u64,
+    inner_destination_stride: u64,
+) -> Option<(u64, u64, u64)> {
+    if nbytes == 0 {
+        return None;
+    }
+    if inner_count <= 1 {
+        if inner_source_stride != 0 || inner_destination_stride != 0 {
+            return None;
+        }
+        Some((1, nbytes, nbytes))
+    } else if inner_source_stride >= nbytes && inner_destination_stride >= nbytes {
+        Some((inner_count, inner_source_stride, inner_destination_stride))
+    } else {
+        None
+    }
+}
+
+/// Validate one 2D `StridedField` against its record stride, record count, and destination
 /// allocation extent. Returns the half-open destination envelope `[start, end)`.
 pub fn validate_strided_field(
     record_stride: u64,
@@ -990,20 +1017,213 @@ pub fn validate_strided_field(
     nbytes: u64,
     allocation_extent: u64,
 ) -> Option<(u64, u64)> {
+    validate_strided_field_3d(
+        record_stride,
+        record_count,
+        destination_offset,
+        destination_stride,
+        source_offset,
+        nbytes,
+        1,
+        0,
+        0,
+        allocation_extent,
+    )
+}
+
+/// Validate one 2D or 3D `StridedField` against its record stride, record count, optional inner
+/// repeat geometry, and destination allocation extent. Returns `[start, end)`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_strided_field_3d(
+    record_stride: u64,
+    record_count: u64,
+    destination_offset: u64,
+    destination_stride: u64,
+    source_offset: u64,
+    nbytes: u64,
+    inner_count: u64,
+    inner_source_stride: u64,
+    inner_destination_stride: u64,
+    allocation_extent: u64,
+) -> Option<(u64, u64)> {
     if record_stride == 0 || record_count == 0 || nbytes == 0 {
         return None;
     }
-    if source_offset.checked_add(nbytes)? > record_stride {
+    let (inner_count, inner_src_stride, inner_dst_stride) =
+        normalize_strided_inner(nbytes, inner_count, inner_source_stride, inner_destination_stride)?;
+    let inner_src_span = (inner_count - 1)
+        .checked_mul(inner_src_stride)?
+        .checked_add(nbytes)?;
+    if source_offset.checked_add(inner_src_span)? > record_stride {
         return None;
     }
-    if destination_stride < nbytes {
+    let inner_dst_span = (inner_count - 1)
+        .checked_mul(inner_dst_stride)?
+        .checked_add(nbytes)?;
+    if destination_stride < inner_dst_span {
         return None;
     }
     let span = (record_count - 1)
         .checked_mul(destination_stride)?
-        .checked_add(nbytes)?;
+        .checked_add(inner_dst_span)?;
     let end = destination_offset.checked_add(span)?;
     (end <= allocation_extent).then_some((destination_offset, end))
+}
+
+/// One validated strided write pattern targeting a single allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StridedDestination {
+    pub destination_offset: u64,
+    pub outer_count: u64,
+    pub outer_stride: u64,
+    pub inner_count: u64,
+    pub inner_stride: u64,
+    pub nbytes: u64,
+}
+
+/// Verify that plain contiguous spans and 2D/3D strided writes targeting one allocation are
+/// pairwise byte-disjoint.
+///
+/// Strided fields sharing identical `(outer_count, outer_stride, inner_count, inner_stride)`
+/// whose phases fit within one period are collapsed into a single cluster after proving their
+/// intra-period phase intervals are disjoint, so interleaved column-sharded or 3D slab writes
+/// validate in `O(F log F)` without expanding individual repeats.
+pub(crate) fn validate_allocation_disjointness(
+    plain_spans: &[(u64, u64)],
+    strided: &[StridedDestination],
+) -> bool {
+    let mut envelopes: Vec<(u64, u64)> = Vec::with_capacity(plain_spans.len() + strided.len());
+    envelopes.extend_from_slice(plain_spans);
+
+    // Stage 1: collapse inner-period clusters sharing `(outer_count, outer_stride, inner_count, inner_stride)`.
+    // Each collapsed inner cluster is fed into Stage 2 keyed by `(outer_count, outer_stride)`.
+    let mut inner_groups: BTreeMap<(u64, u64, u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+    let mut outer_groups: BTreeMap<(u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+
+    for item in strided {
+        if item.nbytes == 0 || item.outer_count == 0 || item.inner_count == 0 {
+            return false;
+        }
+        match (item.outer_count, item.inner_count) {
+            (1, 1) => {
+                let Some(end) = item.destination_offset.checked_add(item.nbytes) else {
+                    return false;
+                };
+                envelopes.push((item.destination_offset, end));
+            }
+            (1, ic) => {
+                outer_groups
+                    .entry((ic, item.inner_stride))
+                    .or_default()
+                    .push((item.destination_offset, item.nbytes));
+            }
+            (oc, 1) => {
+                outer_groups
+                    .entry((oc, item.outer_stride))
+                    .or_default()
+                    .push((item.destination_offset, item.nbytes));
+            }
+            (oc, ic) => {
+                inner_groups
+                    .entry((oc, item.outer_stride, ic, item.inner_stride))
+                    .or_default()
+                    .push((item.destination_offset, item.nbytes));
+            }
+        }
+    }
+
+    for ((outer_count, outer_stride, inner_count, inner_stride), mut members) in inner_groups {
+        members.sort_unstable();
+        let Some(inner_repeat_span) = (inner_count - 1).checked_mul(inner_stride) else {
+            return false;
+        };
+        let mut idx = 0usize;
+        while idx < members.len() {
+            let base = members[idx].0;
+            let mut prev_phase_end = 0u64;
+            let mut max_phase_end = 0u64;
+            let mut count_in_cluster = 0usize;
+            while idx < members.len() {
+                let (off, nbytes) = members[idx];
+                let Some(phase) = off.checked_sub(base) else {
+                    return false;
+                };
+                let Some(phase_end) = phase.checked_add(nbytes) else {
+                    return false;
+                };
+                let fits_outer = inner_repeat_span
+                    .checked_add(phase_end)
+                    .is_some_and(|span| span <= outer_stride);
+                if phase_end > inner_stride || !fits_outer {
+                    if count_in_cluster > 0 {
+                        break;
+                    }
+                    return false;
+                }
+                if phase < prev_phase_end {
+                    return false;
+                }
+                prev_phase_end = phase_end;
+                max_phase_end = max_phase_end.max(phase_end);
+                count_in_cluster += 1;
+                idx += 1;
+            }
+            let Some(inner_span) = inner_repeat_span.checked_add(max_phase_end) else {
+                return false;
+            };
+            outer_groups
+                .entry((outer_count, outer_stride))
+                .or_default()
+                .push((base, inner_span));
+        }
+    }
+
+    // Stage 2: collapse outer-period clusters sharing `(outer_count, outer_stride)`.
+    for ((outer_count, outer_stride), mut members) in outer_groups {
+        members.sort_unstable();
+        let Some(outer_repeat_span) = (outer_count - 1).checked_mul(outer_stride) else {
+            return false;
+        };
+        let mut idx = 0usize;
+        while idx < members.len() {
+            let base = members[idx].0;
+            let mut prev_phase_end = 0u64;
+            let mut max_phase_end = 0u64;
+            let mut count_in_cluster = 0usize;
+            while idx < members.len() {
+                let (off, span) = members[idx];
+                let Some(phase) = off.checked_sub(base) else {
+                    return false;
+                };
+                let Some(phase_end) = phase.checked_add(span) else {
+                    return false;
+                };
+                if phase_end > outer_stride {
+                    if count_in_cluster > 0 {
+                        break;
+                    }
+                    return false;
+                }
+                if phase < prev_phase_end {
+                    return false;
+                }
+                prev_phase_end = phase_end;
+                max_phase_end = max_phase_end.max(phase_end);
+                count_in_cluster += 1;
+                idx += 1;
+            }
+            let Some(cluster_span) = outer_repeat_span.checked_add(max_phase_end) else {
+                return false;
+            };
+            let Some(cluster_end) = base.checked_add(cluster_span) else {
+                return false;
+            };
+            envelopes.push((base, cluster_end));
+        }
+    }
+
+    envelopes.sort_unstable();
+    !envelopes.windows(2).any(|pair| pair[1].0 < pair[0].1)
 }
 
 fn validate_initializers(
@@ -1016,7 +1236,8 @@ fn validate_initializers(
         wire::PayloadRole::TunedWeights,
         wire::PayloadRole::InitialState,
     ];
-    let mut ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut plain_ranges: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut strided_ranges: BTreeMap<&str, Vec<StridedDestination>> = BTreeMap::new();
     for initializer in &body.initializers {
         let extent = extents
             .get(initializer.allocation.as_str())
@@ -1039,7 +1260,7 @@ fn validate_initializers(
             .as_ref()
             .ok_or_else(|| invalid("initializer has no source"))?;
         catalog.check_use(source, &roles)?;
-        ranges
+        plain_ranges
             .entry(initializer.allocation.as_str())
             .or_default()
             .push((initializer.destination_offset, end));
@@ -1075,26 +1296,49 @@ fn validate_initializers(
                         "strided initializer cannot target runtime-sized or peer allocations",
                     ));
                 }
-                let (start, end) = validate_strided_field(
+                let (inner_count, _, inner_dst_stride) = normalize_strided_inner(
+                    field.nbytes,
+                    field.inner_count,
+                    field.inner_source_stride,
+                    field.inner_destination_stride,
+                )
+                .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+                validate_strided_field_3d(
                     strided.record_stride,
                     strided.record_count,
                     field.destination_offset,
                     field.destination_stride,
                     field.source_offset,
                     field.nbytes,
+                    field.inner_count,
+                    field.inner_source_stride,
+                    field.inner_destination_stride,
                     *extent,
                 )
                 .ok_or_else(|| invalid("strided initializer field geometry is invalid or out of bounds"))?;
-                ranges
+                strided_ranges
                     .entry(field.allocation.as_str())
                     .or_default()
-                    .push((start, end));
+                    .push(StridedDestination {
+                        destination_offset: field.destination_offset,
+                        outer_count: strided.record_count,
+                        outer_stride: field.destination_stride,
+                        inner_count,
+                        inner_stride: inner_dst_stride,
+                        nbytes: field.nbytes,
+                    });
             }
         }
     }
-    for (name, mut spans) in ranges {
-        spans.sort_unstable();
-        if spans.windows(2).any(|pair| pair[1].0 < pair[0].1) {
+    let all_allocs: BTreeSet<&str> = plain_ranges
+        .keys()
+        .chain(strided_ranges.keys())
+        .copied()
+        .collect();
+    for name in all_allocs {
+        let plain = plain_ranges.get(name).map_or(&[][..], Vec::as_slice);
+        let strided = strided_ranges.get(name).map_or(&[][..], Vec::as_slice);
+        if !validate_allocation_disjointness(plain, strided) {
             return Err(invalid(format!("initializers for {name} overlap")));
         }
     }
@@ -1315,6 +1559,51 @@ fn validate_weight_pieces(source: &wire::WeightSource, view: &wire::PreparedWeig
     Ok(())
 }
 
+/// Whether `id` is a valid Hugging Face `ORG/NAME` repository identifier.
+///
+/// Both segments must be non-empty, at most 128 ASCII bytes, composed of
+/// `[A-Za-z0-9._-]`, free of `..`, and must neither start nor end with `.` or `-`.
+/// Double hyphens such as `org/model--v2` are valid Hugging Face identifiers.
+pub fn is_valid_repository_id(id: &str) -> bool {
+    let Some((org, name)) = id.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') {
+        return false;
+    }
+    [org, name].into_iter().all(|segment| {
+        !segment.is_empty()
+            && segment.len() <= 128
+            && !segment.starts_with(['.', '-'])
+            && !segment.ends_with(['.', '-'])
+            && !segment.contains("..")
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+/// Validate one unsigned external Hugging Face repository hint.
+pub fn validate_external_repository_hint(hint: &wire::ExternalRepositoryHint) -> Result<()> {
+    if hint.id == 0 {
+        return Err(invalid("external repository hint id must be nonzero"));
+    }
+    if !hint.repository.is_empty() && !is_valid_repository_id(&hint.repository) {
+        return Err(invalid("invalid external repository identifier"));
+    }
+    if hint.commit_sha.len() != 40
+        || !hint
+            .commit_sha
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid(
+            "external repository commit_sha must be 40 lowercase hex characters",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate physical locations. These are unsigned hints; a core that omits or misplaces one
 /// fails its payload digest check when the payload is read, never with wrong bytes.
 pub fn validate_locations(set: &wire::LocationSet) -> Result<()> {
@@ -1324,7 +1613,19 @@ pub fn validate_locations(set: &wire::LocationSet) -> Result<()> {
     if set.locations.len() > MAX_LOCATIONS {
         return Err(invalid("too many payload locations"));
     }
+    if set.external_repositories.len() > MAX_EXTERNAL_REPOSITORIES {
+        return Err(invalid("too many external repository hints"));
+    }
+    let mut repo_ids = BTreeSet::new();
+    for hint in &set.external_repositories {
+        validate_external_repository_hint(hint)?;
+        if !repo_ids.insert(hint.id) {
+            return Err(invalid("duplicate external repository hint id"));
+        }
+    }
     let mut seen = BTreeSet::new();
+    let mut seen_file_tensors: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut file_repo_ids: BTreeMap<&str, u32> = BTreeMap::new();
     for location in &set.locations {
         digest(&location.payload_id, "payload id")?;
         if !seen.insert(location.payload_id.as_slice()) {
@@ -1332,6 +1633,38 @@ pub fn validate_locations(set: &wire::LocationSet) -> Result<()> {
         }
         location_path(&location.file)?;
         bounded_name(&location.tensor, 512, "payload tensor name")?;
+        if location.external_repository_id != 0 {
+            if !repo_ids.contains(&location.external_repository_id) {
+                return Err(invalid(
+                    "payload location references an absent external repository hint",
+                ));
+            }
+            if location.file.is_empty() {
+                return Err(invalid(
+                    "external payload location must specify a relative companion path",
+                ));
+            }
+        }
+        if !seen_file_tensors.insert((location.file.as_str(), location.tensor.as_str())) {
+            return Err(invalid(
+                "distinct payloads collide on the same location path and tensor",
+            ));
+        }
+        if !location.file.is_empty() {
+            match file_repo_ids.entry(location.file.as_str()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(location.external_repository_id);
+                }
+                std::collections::btree_map::Entry::Occupied(slot)
+                    if *slot.get() != location.external_repository_id =>
+                {
+                    return Err(invalid(
+                        "distinct payloads collide on the same companion path across repositories",
+                    ));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+        }
     }
     for deployment in &set.available_deployments {
         bounded_name(deployment, 128, "deployment id")?;
@@ -1938,8 +2271,10 @@ mod tests {
                 payload_id: vec![1; 32],
                 file: "weights/layer-000.safetensors".into(),
                 tensor: "flare.payload".into(),
+                external_repository_id: 0,
             }],
             available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![],
         };
         assert!(validate_locations(&set).is_ok());
         for file in [
@@ -1958,6 +2293,132 @@ mod tests {
         duplicate.locations.push(duplicate.locations[0].clone());
         assert!(validate_locations(&duplicate).is_err());
         assert!(location_path("").is_ok());
+    }
+
+    #[test]
+    fn locations_validate_external_repository_hints() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let valid = wire::LocationSet {
+            version: FORMAT_VERSION,
+            locations: vec![
+                wire::PayloadLocation {
+                    payload_id: vec![1; 32],
+                    file: "weights/shard-00/group-000.safetensors".into(),
+                    tensor: "flare.payload".into(),
+                    external_repository_id: 1,
+                },
+                wire::PayloadLocation {
+                    payload_id: vec![2; 32],
+                    file: "weights/shared/group-000.safetensors".into(),
+                    tensor: "flare.payload".into(),
+                    external_repository_id: 2,
+                },
+            ],
+            available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![
+                wire::ExternalRepositoryHint {
+                    id: 1,
+                    repository: String::new(),
+                    commit_sha: sha.into(),
+                },
+                wire::ExternalRepositoryHint {
+                    id: 2,
+                    repository: "hyperflare-models/example-weights".into(),
+                    commit_sha: sha.into(),
+                },
+            ],
+        };
+        assert!(validate_locations(&valid).is_ok());
+
+        // Zero hint id is reserved for the local core repository.
+        let mut zero_id = valid.clone();
+        zero_id.external_repositories[0].id = 0;
+        assert!(validate_locations(&zero_id).is_err());
+
+        // Duplicate hint id is rejected.
+        let mut dup_id = valid.clone();
+        dup_id.external_repositories[1].id = 1;
+        assert!(validate_locations(&dup_id).is_err());
+
+        // Dangling reference to an absent hint id is rejected.
+        let mut dangling = valid.clone();
+        dangling.locations[0].external_repository_id = 99;
+        assert!(validate_locations(&dangling).is_err());
+
+        // External location with empty file (primary) is rejected.
+        let mut empty_file = valid.clone();
+        empty_file.locations[0].file.clear();
+        assert!(validate_locations(&empty_file).is_err());
+
+        // Invalid commit_sha (uppercase or wrong length) is rejected.
+        for bad_sha in [
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "0123456789abcdef",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let mut bad = valid.clone();
+            bad.external_repositories[0].commit_sha = bad_sha.into();
+            assert!(validate_locations(&bad).is_err(), "{bad_sha}");
+        }
+
+        // Valid Hugging Face double-hyphen repository identifiers are accepted.
+        let mut double_hyphen = valid.clone();
+        double_hyphen.external_repositories[1].repository = "my--org/model--v2.1_rc1".into();
+        assert!(validate_locations(&double_hyphen).is_ok());
+
+        // Invalid repository identifiers are rejected.
+        for bad_repo in [
+            "no-slash",
+            "a/b/c",
+            "../escape",
+            "org/..",
+            "org/name with space",
+            "https://huggingface.co/org/name",
+            ".org/model",
+            "org/.model",
+            "-org/model",
+            "org/-model",
+            "org./model",
+            "org/model.",
+            "org-/model",
+            "org/model-",
+            "org/model..v2",
+        ] {
+            let mut bad = valid.clone();
+            bad.external_repositories[1].repository = bad_repo.into();
+            assert!(validate_locations(&bad).is_err(), "{bad_repo}");
+        }
+
+        // Colliding relative file across different external_repository_id values (1 vs 2) is rejected.
+        let mut cross_external = valid.clone();
+        cross_external.locations[1].file = cross_external.locations[0].file.clone();
+        assert!(validate_locations(&cross_external).is_err());
+
+        // Colliding relative file across external_repository_id 1 vs 2 even with distinct tensors is rejected.
+        cross_external.locations[1].tensor = "other.tensor".into();
+        assert!(validate_locations(&cross_external).is_err());
+
+        // Colliding relative file between local (0) and external (1) is rejected.
+        let mut local_vs_external = valid.clone();
+        local_vs_external.locations[1].external_repository_id = 0;
+        local_vs_external.locations[1].file = local_vs_external.locations[0].file.clone();
+        assert!(validate_locations(&local_vs_external).is_err());
+
+        // Distinct payloads sharing the same (file, tensor) in the same repo are rejected.
+        let mut same_file_tensor = valid.clone();
+        same_file_tensor.locations[1].external_repository_id = 1;
+        same_file_tensor.locations[1].file = same_file_tensor.locations[0].file.clone();
+        assert!(validate_locations(&same_file_tensor).is_err());
+
+        // Distinct payloads in a single multi-tensor local companion with distinct tensors remain valid.
+        let mut multi_tensor_local = valid;
+        multi_tensor_local.external_repositories.clear();
+        multi_tensor_local.locations[0].external_repository_id = 0;
+        multi_tensor_local.locations[1].external_repository_id = 0;
+        multi_tensor_local.locations[1].file = multi_tensor_local.locations[0].file.clone();
+        multi_tensor_local.locations[0].tensor = "part0".into();
+        multi_tensor_local.locations[1].tensor = "part1".into();
+        assert!(validate_locations(&multi_tensor_local).is_ok());
     }
 
     #[test]
@@ -2405,6 +2866,9 @@ mod tests {
                 destination_stride: 16,
                 source_offset: 0,
                 nbytes: 16,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
             }],
         });
         rank.external_extents.push(wire::ExternalExtentTable {
@@ -2609,6 +3073,9 @@ mod tests {
                     destination_stride: 32,
                     source_offset: 0,
                     nbytes: 32,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
                 },
                 wire::StridedField {
                     allocation: "w2".into(),
@@ -2616,6 +3083,9 @@ mod tests {
                     destination_stride: 16,
                     source_offset: 32,
                     nbytes: 16,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
                 },
             ],
         });
@@ -2674,11 +3144,421 @@ mod tests {
         bad_sized.strided_initializers[0].fields[0].allocation = "pool".into();
         assert!(validate_rank(&bad_sized, 1, &mut catalog, &mut BTreeSet::new()).is_err());
     }
+
+    #[test]
+    fn validate_3d_strided_and_interleaved_shards() {
+        let (mut rank, mut catalog) = module_rank();
+        // Destination allocation holds 4 experts of a [8 rows, 64 bytes/row] matrix = 2048 bytes,
+        // populated by two interleaved column shards (32 bytes/row each).
+        rank.allocations.push(wire::Allocation {
+            name: "experts".into(),
+            nbytes: 2048,
+            alignment: 64,
+            address: Some(0x2000_0000),
+            memory: runtime::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        let shard0_id = vec![0x91; 32];
+        let shard1_id = vec![0x92; 32];
+        // Each shard has 4 records of 8 * 32 = 256 bytes each = 1024 bytes.
+        for id in [&shard0_id, &shard1_id] {
+            catalog
+                .insert(&wire::PayloadDescriptor {
+                    id: id.clone(),
+                    nbytes: 1024,
+                })
+                .unwrap();
+        }
+        let make_strided = |id: &Vec<u8>, dst_offset: u64| wire::StridedInitializer {
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: id.clone(),
+                    offset: 0,
+                    nbytes: 1024,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            record_stride: 256,
+            record_count: 4,
+            fields: vec![wire::StridedField {
+                allocation: "experts".into(),
+                destination_offset: dst_offset,
+                destination_stride: 512,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 8,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+        };
+        rank.strided_initializers.push(make_strided(&shard0_id, 0));
+        rank.strided_initializers.push(make_strided(&shard1_id, 32));
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+
+        // 1-byte phase overlap between the two interleaved shards must fail.
+        let mut overlap = rank.clone();
+        overlap.strided_initializers[1].fields[0].destination_offset = 31;
+        let err = validate_rank(&overlap, 1, &mut catalog.clone(), &mut BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlap"), "{err}");
+
+        // Inner destination stride smaller than nbytes must fail.
+        let mut bad_inner = rank.clone();
+        bad_inner.strided_initializers[0].fields[0].inner_destination_stride = 16;
+        assert!(validate_rank(&bad_inner, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Nonzero inner stride with inner_count == 0 must fail.
+        let mut stray_stride = rank.clone();
+        stray_stride.strided_initializers[0].fields[0].inner_count = 0;
+        assert!(
+            validate_rank(&stray_stride, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err()
+        );
+
+        // Two-level interleaving: 2 halves per outer record, each half composed of 2 inner shards.
+        let mut two_level = module_rank().0;
+        two_level.allocations.push(wire::Allocation {
+            name: "experts2".into(),
+            nbytes: 4096,
+            alignment: 64,
+            address: Some(0x2000_0000),
+            memory: runtime::Memory::Device as i32,
+            sizing: None,
+            relocations: vec![],
+        });
+        let mut two_level_cat = module_rank().1;
+        for (i, dst_off) in [0u64, 32, 512, 544].into_iter().enumerate() {
+            let id = vec![0xa0 + i as u8; 32];
+            two_level_cat
+                .insert(&wire::PayloadDescriptor {
+                    id: id.clone(),
+                    nbytes: 1024,
+                })
+                .unwrap();
+            two_level.strided_initializers.push(wire::StridedInitializer {
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: id,
+                        offset: 0,
+                        nbytes: 1024,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![wire::StridedField {
+                    allocation: "experts2".into(),
+                    destination_offset: dst_off,
+                    destination_stride: 1024,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            });
+        }
+        validate_rank(&two_level, 1, &mut two_level_cat, &mut BTreeSet::new()).unwrap();
+    }
+
+    #[test]
+    fn periodic_disjointness_matches_brute_force_oracle_on_small_geometries() {
+        let expand = |d: StridedDestination| -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            for o in 0..d.outer_count {
+                for i in 0..d.inner_count {
+                    let start = d.destination_offset + o * d.outer_stride + i * d.inner_stride;
+                    out.push((start, start + d.nbytes));
+                }
+            }
+            out
+        };
+        let brute_disjoint = |items: &[StridedDestination]| -> bool {
+            let mut segs: Vec<(u64, u64)> = items.iter().copied().flat_map(expand).collect();
+            segs.sort_unstable();
+            !segs.windows(2).any(|w| w[1].0 < w[0].1)
+        };
+        // Exhaustively check pairs of small 2D and 3D patterns: our checker must never
+        // accept an overlapping pair (soundness).
+        for o2 in [0u64, 1, 2, 3, 4, 8, 12, 16, 20, 24] {
+            let a = StridedDestination {
+                destination_offset: 0,
+                outer_count: 3,
+                outer_stride: 16,
+                inner_count: 2,
+                inner_stride: 8,
+                nbytes: 4,
+            };
+            let b = StridedDestination {
+                destination_offset: o2,
+                outer_count: 3,
+                outer_stride: 16,
+                inner_count: 2,
+                inner_stride: 8,
+                nbytes: 4,
+            };
+            if validate_allocation_disjointness(&[], &[a, b]) {
+                assert!(brute_disjoint(&[a, b]), "false accept for o2={o2}");
+            }
+        }
+    }
+
+    #[test]
+    fn strided_disjointness_oracle_randomized_and_exhaustive_3_and_4_fields_with_plain_spans() {
+        let expand = |d: StridedDestination| -> Option<Vec<(u64, u64)>> {
+            let mut out = Vec::new();
+            for o in 0..d.outer_count {
+                let ob = d.destination_offset.checked_add(o.checked_mul(d.outer_stride)?)?;
+                for i in 0..d.inner_count {
+                    let start = ob.checked_add(i.checked_mul(d.inner_stride)?)?;
+                    let end = start.checked_add(d.nbytes)?;
+                    out.push((start, end));
+                }
+            }
+            Some(out)
+        };
+        let brute_disjoint = |plain: &[(u64, u64)], items: &[StridedDestination]| -> bool {
+            let mut segs: Vec<(u64, u64)> = plain.to_vec();
+            for &item in items {
+                let Some(expanded) = expand(item) else {
+                    return false;
+                };
+                segs.extend(expanded);
+            }
+            segs.sort_unstable();
+            !segs.windows(2).any(|w| w[1].0 < w[0].1)
+        };
+
+        // Regression 1: cross-period wrap-around (oc=2, os=480, ic=8, is=64, offsets 0 & 32, nbytes=32).
+        // Outer 0 of offset=32 ends at 32 + 7*64 + 32 = 512, colliding with outer 1 of offset=0 at [480..512).
+        let wrap_a = StridedDestination {
+            destination_offset: 0,
+            outer_count: 2,
+            outer_stride: 480,
+            inner_count: 8,
+            inner_stride: 64,
+            nbytes: 32,
+        };
+        let wrap_b = StridedDestination {
+            destination_offset: 32,
+            outer_count: 2,
+            outer_stride: 480,
+            inner_count: 8,
+            inner_stride: 64,
+            nbytes: 32,
+        };
+        assert!(!brute_disjoint(&[], &[wrap_a, wrap_b]));
+        assert!(
+            !validate_allocation_disjointness(&[], &[wrap_a, wrap_b]),
+            "cross-period wrap-around overlap must be rejected"
+        );
+
+        // Regression 2: multi-cluster Stage 1 -> Stage 2 merging and plain-span collision checks.
+        let merged_fields = [0u64, 32, 512, 544].map(|off| StridedDestination {
+            destination_offset: off,
+            outer_count: 4,
+            outer_stride: 1024,
+            inner_count: 8,
+            inner_stride: 64,
+            nbytes: 32,
+        });
+        assert!(validate_allocation_disjointness(&[(4096, 4224)], &merged_fields));
+        assert!(brute_disjoint(&[(4096, 4224)], &merged_fields));
+        // Plain span hitting an interior byte of the merged Stage 2 envelope must fail.
+        assert!(!validate_allocation_disjointness(&[(1568, 1600)], &merged_fields));
+        // Adding a fifth field that overlaps the second Stage 1 cluster must fail.
+        let mut with_overlap = merged_fields.to_vec();
+        with_overlap.push(StridedDestination {
+            destination_offset: 575,
+            outer_count: 4,
+            outer_stride: 1024,
+            inner_count: 8,
+            inner_stride: 64,
+            nbytes: 32,
+        });
+        assert!(!validate_allocation_disjointness(&[], &with_overlap));
+
+        // Regression 3: u64::MAX overflow boundaries in validate_allocation_disjointness and validate_strided_field_3d.
+        let overflow_cases = [
+            // (1, 1) offset + nbytes overflow.
+            StridedDestination {
+                destination_offset: u64::MAX - 4,
+                outer_count: 1,
+                outer_stride: 16,
+                inner_count: 1,
+                inner_stride: 16,
+                nbytes: 8,
+            },
+            // (inner_count - 1) * inner_stride overflow.
+            StridedDestination {
+                destination_offset: 0,
+                outer_count: 2,
+                outer_stride: u64::MAX,
+                inner_count: u64::MAX,
+                inner_stride: 4,
+                nbytes: 4,
+            },
+            // (outer_count - 1) * outer_stride overflow.
+            StridedDestination {
+                destination_offset: 0,
+                outer_count: u64::MAX,
+                outer_stride: 8,
+                inner_count: 1,
+                inner_stride: 4,
+                nbytes: 4,
+            },
+            // base + cluster_span overflow.
+            StridedDestination {
+                destination_offset: u64::MAX - 8,
+                outer_count: 2,
+                outer_stride: 16,
+                inner_count: 2,
+                inner_stride: 8,
+                nbytes: 4,
+            },
+        ];
+        for case in overflow_cases {
+            assert!(
+                !validate_allocation_disjointness(&[], &[case]),
+                "overflow case must be rejected: {case:?}"
+            );
+        }
+        assert!(
+            validate_strided_field_3d(u64::MAX, 2, u64::MAX - 8, 16, 0, 4, 2, 8, 8, u64::MAX)
+                .is_none()
+        );
+        assert!(
+            validate_strided_field_3d(u64::MAX, 1, 0, 16, u64::MAX - 2, 4, 1, 0, 0, u64::MAX)
+                .is_none()
+        );
+
+        // Exhaustive small-grid oracle over 3 fields mixing (1,1), (oc,1), (1,ic), (oc,ic) + a plain span.
+        let modes = [(1u64, 1u64), (3, 1), (1, 3), (2, 2)];
+        let mut exhaustive_accepted = 0usize;
+        let mut exhaustive_rejected = 0usize;
+        for &(oc0, ic0) in &modes {
+            for &(oc1, ic1) in &modes {
+                for off1 in [0u64, 4, 8, 12, 16, 32] {
+                    for off2 in [0u64, 4, 8, 24, 48] {
+                        let items = [
+                            StridedDestination {
+                                destination_offset: 0,
+                                outer_count: oc0,
+                                outer_stride: 16,
+                                inner_count: ic0,
+                                inner_stride: 8,
+                                nbytes: 4,
+                            },
+                            StridedDestination {
+                                destination_offset: off1,
+                                outer_count: oc1,
+                                outer_stride: 16,
+                                inner_count: ic1,
+                                inner_stride: 8,
+                                nbytes: 4,
+                            },
+                            StridedDestination {
+                                destination_offset: off2,
+                                outer_count: 2,
+                                outer_stride: 16,
+                                inner_count: 2,
+                                inner_stride: 8,
+                                nbytes: 4,
+                            },
+                        ];
+                        let plain = [(64u64, 72u64)];
+                        if validate_allocation_disjointness(&plain, &items) {
+                            exhaustive_accepted += 1;
+                            assert!(
+                                brute_disjoint(&plain, &items),
+                                "false accept in exhaustive grid: items={items:?}"
+                            );
+                        } else {
+                            exhaustive_rejected += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(exhaustive_accepted > 0 && exhaustive_rejected > 0);
+
+        // Deterministic randomized oracle over 3 and 4 fields mixing all dimension modes + plain spans.
+        let mut seed = 0x51a7_9c3d_8e2f_104bu64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut rand_accepted = 0usize;
+        let mut rand_rejected = 0usize;
+        for trial in 0..3000usize {
+            let field_count = if trial % 2 == 0 { 3 } else { 4 };
+            let shared_os = [16u64, 24, 32, 48][(next_u64() as usize) % 4];
+            let shared_is = [4u64, 8, 12, 16][(next_u64() as usize) % 4];
+            let mut items = Vec::with_capacity(field_count);
+            for _ in 0..field_count {
+                let (oc, ic) = match (next_u64() % 4) as u8 {
+                    0 => (1, 1),
+                    1 => ((next_u64() % 3) + 2, 1),
+                    2 => (1, (next_u64() % 3) + 2),
+                    _ => ((next_u64() % 3) + 2, (next_u64() % 3) + 2),
+                };
+                let nbytes = ((next_u64() % 4) + 1) * 2;
+                let inner_stride = if ic == 1 {
+                    nbytes
+                } else if next_u64() % 3 != 0 {
+                    shared_is.max(nbytes)
+                } else {
+                    nbytes + (next_u64() % 4) * 2
+                };
+                let min_outer = (ic - 1) * inner_stride + nbytes;
+                let outer_stride = if oc == 1 {
+                    min_outer
+                } else if next_u64() % 3 != 0 {
+                    shared_os.max(min_outer)
+                } else {
+                    min_outer + (next_u64() % 4) * 4
+                };
+                let destination_offset = (next_u64() % 40) * 2;
+                items.push(StridedDestination {
+                    destination_offset,
+                    outer_count: oc,
+                    outer_stride,
+                    inner_count: ic,
+                    inner_stride,
+                    nbytes,
+                });
+            }
+            let plain_count = (next_u64() % 3) as usize;
+            let mut plain = Vec::with_capacity(plain_count);
+            for _ in 0..plain_count {
+                let start = (next_u64() % 64) * 2;
+                let len = ((next_u64() % 4) + 1) * 2;
+                plain.push((start, start + len));
+            }
+            if validate_allocation_disjointness(&plain, &items) {
+                rand_accepted += 1;
+                assert!(
+                    brute_disjoint(&plain, &items),
+                    "false accept on trial {trial}: plain={plain:?}, items={items:?}"
+                );
+            } else {
+                rand_rejected += 1;
+            }
+        }
+        assert!(rand_accepted > 50, "expected nontrivial accepted cases, got {rand_accepted}");
+        assert!(rand_rejected > 50, "expected nontrivial rejected cases, got {rand_rejected}");
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::{align_up_product, validate_strided_field, validate_strided_source};
+    use super::{
+        StridedDestination, align_up_product, validate_allocation_disjointness,
+        validate_strided_field, validate_strided_field_3d, validate_strided_source,
+    };
 
     #[kani::proof]
     fn align_up_product_matches_u128_oracle() {
@@ -2777,6 +3657,119 @@ mod kani_proofs {
             None => {
                 assert!(!expected);
             }
+        }
+    }
+
+    #[kani::proof]
+    fn strided_field_3d_matches_u128_oracle() {
+        let record_stride: u64 = kani::any();
+        let record_count: u64 = kani::any();
+        let dst_offset: u64 = kani::any();
+        let dst_stride: u64 = kani::any();
+        let src_offset: u64 = kani::any();
+        let nbytes: u64 = kani::any();
+        let inner_count: u64 = kani::any();
+        let inner_src_stride: u64 = kani::any();
+        let inner_dst_stride: u64 = kani::any();
+        let alloc_extent: u64 = kani::any();
+
+        let got = validate_strided_field_3d(
+            record_stride,
+            record_count,
+            dst_offset,
+            dst_stride,
+            src_offset,
+            nbytes,
+            inner_count,
+            inner_src_stride,
+            inner_dst_stride,
+            alloc_extent,
+        );
+
+        let (norm_ok, ic, iss, ids) = if inner_count <= 1 {
+            (
+                inner_src_stride == 0 && inner_dst_stride == 0,
+                1u128,
+                nbytes as u128,
+                nbytes as u128,
+            )
+        } else {
+            (
+                inner_src_stride >= nbytes && inner_dst_stride >= nbytes,
+                inner_count as u128,
+                inner_src_stride as u128,
+                inner_dst_stride as u128,
+            )
+        };
+        let inner_src_span = (ic - 1) * iss + (nbytes as u128);
+        let inner_dst_span = (ic - 1) * ids + (nbytes as u128);
+        let src_end = (src_offset as u128) + inner_src_span;
+        let span_end = if record_count > 0 {
+            (dst_offset as u128) + ((record_count - 1) as u128) * (dst_stride as u128) + inner_dst_span
+        } else {
+            0
+        };
+        let expected = record_stride > 0
+            && record_count > 0
+            && nbytes > 0
+            && norm_ok
+            && src_end <= (record_stride as u128)
+            && (dst_stride as u128) >= inner_dst_span
+            && span_end <= (alloc_extent as u128);
+
+        match got {
+            Some((start, end)) => {
+                assert!(expected);
+                assert_eq!(start, dst_offset);
+                assert_eq!(end as u128, span_end);
+            }
+            None => {
+                assert!(!expected);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn periodic_interleave_disjointness_sound() {
+        let make_item = || {
+            let item = StridedDestination {
+                destination_offset: kani::any::<u8>() as u64,
+                outer_count: (kani::any::<u8>() % 3 + 1) as u64,
+                outer_stride: (kani::any::<u8>() % 32 + 1) as u64,
+                inner_count: (kani::any::<u8>() % 3 + 1) as u64,
+                inner_stride: (kani::any::<u8>() % 16 + 1) as u64,
+                nbytes: (kani::any::<u8>() % 8 + 1) as u64,
+            };
+            kani::assume(item.inner_stride >= item.nbytes);
+            kani::assume(
+                item.outer_stride >= (item.inner_count - 1) * item.inner_stride + item.nbytes,
+            );
+            item
+        };
+        let items = [make_item(), make_item(), make_item()];
+        let plain_start = kani::any::<u8>() as u64;
+        let plain_len = (kani::any::<u8>() % 16 + 1) as u64;
+        let plain_spans = [(plain_start, plain_start + plain_len)];
+
+        if validate_allocation_disjointness(&plain_spans, &items) {
+            let p_idx: usize = kani::any();
+            let q_idx: usize = kani::any();
+            kani::assume(p_idx < items.len() && q_idx < items.len() && p_idx != q_idx);
+            let a = items[p_idx];
+            let b = items[q_idx];
+            let oa: u64 = kani::any();
+            let ia: u64 = kani::any();
+            let ob: u64 = kani::any();
+            let ib: u64 = kani::any();
+            kani::assume(oa < a.outer_count && ia < a.inner_count);
+            kani::assume(ob < b.outer_count && ib < b.inner_count);
+            let sa = a.destination_offset + oa * a.outer_stride + ia * a.inner_stride;
+            let ea = sa + a.nbytes;
+            let sb = b.destination_offset + ob * b.outer_stride + ib * b.inner_stride;
+            let eb = sb + b.nbytes;
+            assert!(ea <= sb || eb <= sa);
+            assert!(ea <= plain_spans[0].0 || plain_spans[0].1 <= sa);
         }
     }
 }

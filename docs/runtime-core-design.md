@@ -386,8 +386,9 @@ Canonical payload cores do not use logical filenames, layout segments, or
 key-free conversion of signed logical ranges: they use signed content ids,
 payload-relative initializer slices, and unsigned `LocationSet` entries, with
 a signing key required only when payload partitioning or signed semantics
-change: `ignition sign` and `ignition combine` sign with a publisher key, and
-`ignition edit` signs its output with the development key.
+change: `ignition sign` signs with a publisher key, `ignition edit` signs its
+output with the development key, and `ignition relocate-weights` rewrites only
+unsigned `flare.locations` without a key.
 See [payload cores](core-format-design.md) for the present-state rules on
 canonical forms, packing, publication, locations, and conversion.
 
