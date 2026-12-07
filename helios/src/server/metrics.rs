@@ -265,8 +265,8 @@ pub(super) struct Metrics {
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
     cached_pages: AtomicU64,
-    request_pages: AtomicU64,
-    reserved_pages: AtomicU64,
+    /// Packed `(request_pages << 32) | reserved_pages` so scrapes observe one consistent pair.
+    request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -523,11 +523,13 @@ impl Metrics {
             ),
             (&self.cached_checkpoints, stats.cached_checkpoints as u64),
             (&self.cached_pages, stats.cached_pages as u64),
-            (&self.request_pages, stats.request_pages as u64),
-            (&self.reserved_pages, stats.reserved_pages as u64),
         ] {
             target.store(value, Ordering::Relaxed);
         }
+        let packed = ((stats.request_pages as u64) << 32)
+            | (stats.reserved_pages as u64 & 0xffff_ffff);
+        self.request_and_reserved_pages
+            .store(packed, Ordering::Relaxed);
     }
 
     pub(super) fn host_lookup_outcome(&self, outcome: crate::offload::LookupOutcome) {
@@ -1359,16 +1361,6 @@ impl Metrics {
                 &self.cached_pages,
             ),
             (
-                "request_kv_pages",
-                "Distinct KV pages referenced by requests owning a model slot: private pages plus pinned prefix-checkpoint pages, each counted once.",
-                &self.request_pages,
-            ),
-            (
-                "reserved_kv_pages",
-                "KV pages set aside for upcoming prefill, decode, and draft writes of requests owning a model slot: not yet held by a request and not counted in flare_cached_kv_pages.",
-                &self.reserved_pages,
-            ),
-            (
                 "pending_requests",
                 "Requests waiting inside the model scheduler, excluding its ingress channel.",
                 &self.pending,
@@ -1457,6 +1449,23 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        let packed = self.request_and_reserved_pages.load(Ordering::Relaxed);
+        let request_pages = packed >> 32;
+        let reserved_pages = packed & 0xffff_ffff;
+        metric(
+            &mut text,
+            "request_kv_pages",
+            "gauge",
+            "Distinct KV pages referenced by requests owning a model slot: private pages plus pinned prefix-checkpoint pages, each counted once.",
+            request_pages,
+        );
+        metric(
+            &mut text,
+            "reserved_kv_pages",
+            "gauge",
+            "KV pages set aside for upcoming prefill, decode, and draft writes of requests owning a model slot: not yet held by a request and not counted in flare_cached_kv_pages.",
+            reserved_pages,
+        );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,

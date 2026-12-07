@@ -10,8 +10,9 @@ Initial == [done |-> 0, cursor |-> 0, need |-> <<0, 0, 0>>,
 Init == state = Initial
 
 \* Node fields are status, parent, original parent, page mask, readiness fence,
-\* last-use fence, direct pins, and retirement fence. Status 0 is unused,
-\* 1 pending, 2 ready, 3 retired, and 4 reclaimed. Page IDs are node minus one.
+\* last-use fence, direct pin kind (0 = none, 1 = plain, 2 = request), and
+\* retirement fence. Status 0 is unused, 1 pending, 2 ready, 3 retired, and
+\* 4 reclaimed. Page IDs are node minus one.
 S(st, n) == st.nodes[n][1]
 P(st, n) == st.nodes[n][2]
 O(st, n) == st.nodes[n][3]
@@ -50,11 +51,12 @@ Publish(before, after, n, encoded) ==
           !.nodes[n] = <<IF fence <= before.done THEN 2 ELSE 1,
                         parent, parent, 2 ^ (n - 1), fence, fence, 0, 0>>]
 
-Pin(before, after, n) ==
-    /\ S(before, n) = 2 /\ D(before, n) = 0
-    /\ after = [before EXCEPT !.nodes[n][7] = 1]
-Unpin(before, after, n) ==
-    /\ n \in Live(before) /\ D(before, n) = 1
+Pin(before, after, n, kind) ==
+    /\ S(before, n) = 2 /\ D(before, n) = 0 /\ kind \in {0, 1}
+    /\ after = [before EXCEPT !.nodes[n][7] = IF kind = 0 THEN 1 ELSE 2]
+Unpin(before, after, n, kind) ==
+    /\ n \in Live(before) /\ kind \in {0, 1}
+    /\ D(before, n) = IF kind = 0 THEN 1 ELSE 2
     /\ after = [before EXCEPT !.nodes[n][7] = 0]
 Use(before, after, n, fence) ==
     /\ S(before, n) = 2 /\ fence \in 0..2
@@ -91,15 +93,15 @@ Complete(before, after, fence) ==
 
 Step(before, after) ==
     (\E n \in Nodes, encoded \in 0..5 : Publish(before, after, n, encoded))
-    \/ (\E n \in Nodes : Pin(before, after, n) \/ Unpin(before, after, n)
-                         \/ Cancel(before, after, n) \/ Evict(before, after, n))
+    \/ (\E n \in Nodes, kind \in {0, 1} : Pin(before, after, n, kind) \/ Unpin(before, after, n, kind))
+    \/ (\E n \in Nodes : Cancel(before, after, n) \/ Evict(before, after, n))
     \/ (\E n \in Nodes, fence \in 0..2 : Use(before, after, n, fence)
                                             \/ Duplicate(before, after, n, fence))
     \/ (\E fence \in 0..2 : Complete(before, after, fence))
 Next == Step(state, state')
 
 WellTyped(st) == /\ st.done \in 0..2 /\ st.cursor \in 0..3
-          /\ \A n \in Nodes : /\ S(st, n) \in 0..4 /\ D(st, n) \in 0..1
+          /\ \A n \in Nodes : /\ S(st, n) \in 0..4 /\ D(st, n) \in 0..2
              /\ P(st, n) \in 0..(n - 1) /\ O(st, n) \in 0..(n - 1)
              /\ M(st, n) \in 0..7 /\ R(st, n) \in 0..2 /\ U(st, n) \in 0..2
              /\ T(st, n) \in 0..2 /\ st.need[n] \in 0..2
@@ -142,8 +144,8 @@ AllowedEdge(edge) ==
     IN /\ Projection(before) = edge[1] /\ Projection(after) = edge[3]
        /\ ObservedSafe(before) /\ ObservedSafe(after)
        /\ CASE action[1] = 1 -> Publish(before, after, action[2], action[3])
-            [] action[1] = 2 -> Pin(before, after, action[2])
-            [] action[1] = 3 -> Unpin(before, after, action[2])
+            [] action[1] = 2 -> Pin(before, after, action[2], action[3])
+            [] action[1] = 3 -> Unpin(before, after, action[2], action[3])
             [] action[1] = 4 -> Use(before, after, action[2], action[3])
             [] action[1] = 5 -> Cancel(before, after, action[2])
             [] action[1] = 6 -> Evict(before, after, action[2])

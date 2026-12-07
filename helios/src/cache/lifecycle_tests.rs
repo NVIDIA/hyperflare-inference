@@ -186,10 +186,14 @@ impl Fixture {
                 self.created += 1;
             }
             2 => {
-                self.cache.pin(self.ids[node - 1].unwrap()).unwrap();
+                self.cache
+                    .pin_with(self.ids[node - 1].unwrap(), value != 0)
+                    .unwrap();
             }
             3 => {
-                self.cache.unpin(self.ids[node - 1].unwrap()).unwrap();
+                self.cache
+                    .unpin_with(self.ids[node - 1].unwrap(), value != 0)
+                    .unwrap();
             }
             4 => {
                 let pages = self.pages(node);
@@ -324,6 +328,13 @@ impl Fixture {
         for i in 0..NODES {
             let original = self.original_parent[i] as u64;
             if let Some(checkpoint) = self.ids[i].and_then(|id| self.cache.nodes.get(&id)) {
+                let pin_kind = if checkpoint.direct_pins == 0 {
+                    0
+                } else if checkpoint.direct_request_pins > 0 {
+                    2
+                } else {
+                    1
+                };
                 out.extend([
                     if checkpoint.ready { 2 } else { 1 },
                     checkpoint.parent.map_or(0, |id| self.semantic(id) as u64),
@@ -331,7 +342,7 @@ impl Fixture {
                     mask(&checkpoint.tail_pages),
                     checkpoint.ready_after.0,
                     checkpoint.last_use.0,
-                    checkpoint.direct_pins,
+                    pin_kind,
                     0,
                 ]);
             } else if let Some(retired) = &self.retired[i] {
@@ -395,7 +406,20 @@ impl Fixture {
                 })
                 .map(|descendant| descendant.direct_pins)
                 .sum();
+            let request_direct_sum: u64 = self
+                .cache
+                .nodes
+                .values()
+                .filter(|descendant| {
+                    self.cache
+                        .chain(descendant.id)
+                        .unwrap()
+                        .contains(&checkpoint.id)
+                })
+                .map(|descendant| descendant.direct_request_pins)
+                .sum();
             assert_eq!(checkpoint.pins, direct_sum);
+            assert_eq!(checkpoint.request_pins, request_direct_sum);
             assert_eq!(
                 checkpoint.child_count,
                 self.cache
@@ -436,13 +460,15 @@ impl Fixture {
         let pages = fixture.cache.owned_pages.clone();
         let snapshots = fixture.cache.owned_snapshots.clone();
         let retirement = fixture.cache.retirement.clone();
+        let request_pinned_pages = fixture.cache.request_pinned_pages;
         let references: Vec<_> = fixture
             .cache
             .nodes
             .values()
-            .map(|node| (node.id, node.pins, node.child_count))
+            .map(|node| (node.id, node.pins, node.request_pins, node.child_count))
             .collect();
         assert!(fixture.cache.pin(CheckpointId::new(99)).is_err());
+        assert!(fixture.cache.pin_request(CheckpointId::new(99)).is_err());
         assert!(
             fixture
                 .cache
@@ -460,18 +486,24 @@ impl Fixture {
         for id in fixture.ids.into_iter().flatten() {
             if let Ok(node) = fixture.cache.checkpoint(id) {
                 let ready = node.ready;
-                let direct = node.direct_pins;
+                let plain_direct = node.direct_pins - node.direct_request_pins;
+                let request_direct = node.direct_request_pins;
                 if !ready {
                     assert!(fixture.cache.pin(id).is_err());
+                    assert!(fixture.cache.pin_request(id).is_err());
                     assert!(fixture.cache.mark_used(id, Fence(2)).is_err());
                 } else {
                     assert!(fixture.cache.cancel_publication(id).is_err());
                 }
-                if direct == 0 {
+                if plain_direct == 0 {
                     assert!(fixture.cache.unpin(id).is_err());
+                }
+                if request_direct == 0 {
+                    assert!(fixture.cache.unpin_request(id).is_err());
                 }
             } else {
                 assert!(fixture.cache.unpin(id).is_err());
+                assert!(fixture.cache.unpin_request(id).is_err());
                 assert!(fixture.cache.cancel_publication(id).is_err());
             }
         }
@@ -495,12 +527,13 @@ impl Fixture {
         assert_eq!(fixture.cache.owned_pages, pages);
         assert_eq!(fixture.cache.owned_snapshots, snapshots);
         assert_eq!(fixture.cache.retirement, retirement);
+        assert_eq!(fixture.cache.request_pinned_pages, request_pinned_pages);
         assert_eq!(
             fixture
                 .cache
                 .nodes
                 .values()
-                .map(|node| (node.id, node.pins, node.child_count))
+                .map(|node| (node.id, node.pins, node.request_pins, node.child_count))
                 .collect::<Vec<_>>(),
             references
         );
@@ -575,6 +608,9 @@ impl Fixture {
             if checkpoint.ready {
                 if checkpoint.direct_pins == 0 {
                     actions.push([2, node, 0]);
+                    actions.push([2, node, 1]);
+                } else if checkpoint.direct_request_pins > 0 {
+                    actions.push([3, node, 1]);
                 } else {
                     actions.push([3, node, 0]);
                 }

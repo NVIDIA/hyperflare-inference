@@ -614,7 +614,7 @@ impl PrefixCheckpointCache {
         Ok(pages)
     }
 
-    fn pin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
+    pub(crate) fn pin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
         if !self.checkpoint(id)?.ready {
             return Err("cannot pin a checkpoint before GPU readiness".into());
         }
@@ -643,7 +643,7 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
-    fn unpin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
+    pub(crate) fn unpin_with(&mut self, id: CheckpointId, request: bool) -> Result<()> {
         if request {
             self.ensure_request_pin(id)?;
         } else {

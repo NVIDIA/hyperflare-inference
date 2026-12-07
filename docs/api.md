@@ -152,40 +152,22 @@ state only:
   deserializes JSON (including `first_response`, input/image metrics, and
   optional `persistent_worker`); `flare_helios::server::view` keeps rate history.
 
-<<<<<<< HEAD
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
-=======
-`flare_request_kv_pages` counts the distinct KV pages that requests owning a
-model slot reference: their private pages plus the tail pages of the prefix
-checkpoints they pin, each page counted once even when several requests
-reference it. It is not disjoint from `flare_cached_kv_pages`: a pinned
-checkpoint stays published, so its tail pages count in both gauges.
-`flare_reserved_kv_pages` counts pages set aside for those requests' upcoming
-prefill, decode, and draft writes that no request holds a page for yet, and
-which are not counted in `flare_cached_kv_pages`.
-`(flare_request_kv_pages + flare_reserved_kv_pages)` over
-`flare_total_kv_pages` is the share comparable to vLLM's `kv_cache_usage_perc`;
-idle cached prefixes and snapshot backing pages are outside it.
->>>>>>> f02b8bf7 (Fix KV-page docs ratio and fold duplicated page tests)
 
 - **Active-request KV pages.** `flare_request_kv_pages` counts the distinct KV
-  pages that active requests reference: their private pages plus the tail pages
-  of the prefix checkpoints they pin, each page counted once even when several
-  requests reference it. `flare_reserved_kv_pages` counts pages reserved for
-  active requests' future growth that are neither free, cached, nor written yet.
-  The worker publishes both on every scheduler pass and a scrape reads the last
-  published values. Pages of request-pinned checkpoints also appear in
-  `flare_cached_kv_pages` because those checkpoints stay cached; the request
-  gauge adds the requests' private pages to them. Neither gauge counts pages
-  still draining through retirement or an admission ticket's in-flight restore.
-  Reserved pages are outside the request gauge, so `flare_request_kv_pages +
-  flare_reserved_kv_pages` is the figure comparable to another runtime's used KV
-  cache. Dividing either gauge by `flare_total_kv_pages` excludes idle cached
-  prefixes and snapshot backing pages, and the test-only assertion in
-  `Cache::stats` compares the maintained request-pinned count with a full scan
-  of every checkpoint on each read.
+  pages referenced by requests owning a model slot (their private pages plus the
+  tail pages of prefix checkpoints they pin, each counted once; pinned
+  checkpoints also remain in `flare_cached_kv_pages`). `flare_reserved_kv_pages`
+  counts pages set aside for those requests' upcoming prefill, decode, and draft
+  writes that are not yet held by a request or in `flare_cached_kv_pages`. Both
+  gauges are published and read atomically as one pair.
+  `(flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages` is
+  the live-slot KV share: it excludes idle cached prefixes, snapshot backing
+  pages, restore-ticket destination pages during host restore, and pages
+  awaiting GPU retirement (whereas vLLM's `kv_cache_usage_perc` includes
+  allocated asynchronous-load destinations).
 
 - **Histograms.** Four host prefix-cache histograms:
   `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,

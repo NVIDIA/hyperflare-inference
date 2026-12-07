@@ -1024,6 +1024,13 @@ fn branching_requests_own_distinct_tail_pages_and_terminal_snapshots() {
     scheduler.finish(seed).unwrap();
     let first = scheduler.admit(spec(65, 4)).unwrap();
     let second = scheduler.admit(spec(65, 4)).unwrap();
+    let admitted_stats = scheduler.stats();
+    assert!(admitted_stats.reserved_pages > 0);
+    assert_eq!(
+        admitted_stats.reserved_pages,
+        scheduler.request(first).unwrap().reserved_pages.len()
+            + scheduler.request(second).unwrap().reserved_pages.len()
+    );
     init(&mut scheduler, 4);
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(5)).unwrap();
@@ -2651,22 +2658,57 @@ fn disabled_publication_tracking_keeps_gpu_reuse_without_allocating_a_notificati
 
 #[test]
 fn retire_rejects_a_missing_request_pin_before_recording_the_retired_prefix() {
-    let mut scheduler = host_scheduler(1, 4, 2);
+    let mut scheduler = host_scheduler(1, 8, 4);
     let checkpoint = seed_checkpoint(&mut scheduler, 1);
     scheduler.take_publications();
-    let hit = scheduler.admit(spec(64, 2)).unwrap();
+    // Drive a prefix-hit request to a ready terminal snapshot with a distinct
+    // unpublished tail so `finish` exercises terminal publication.
+    let hit = scheduler.admit(spec(65, 2)).unwrap();
     assert_eq!(scheduler.request(hit).unwrap().prefix(), Some(checkpoint));
+    init(&mut scheduler, 4);
+    let step = scheduler.plan().unwrap();
+    assert_eq!(step.kind, GraphKind::Prefill);
+    scheduler.commit(&step, Fence(5)).unwrap();
+    scheduler
+        .complete(
+            Fence(5),
+            &records(hit, 5, 65, 1, 77, 1),
+            Default::default(),
+        )
+        .unwrap();
+    retain_prompt(&mut scheduler, 6);
+    let decode = scheduler.plan().unwrap();
+    assert_eq!(decode.kind, GraphKind::Decode);
+    scheduler.commit(&decode, Fence(7)).unwrap();
+    scheduler
+        .complete(
+            Fence(7),
+            &records(hit, 7, 66, 2, 78, 2),
+            Default::default(),
+        )
+        .unwrap();
+    freeze(&mut scheduler, hit, 8);
+    scheduler.take_publications();
+    let active_prefix = scheduler.request(hit).unwrap().prefix().unwrap();
+    assert!(scheduler.request(hit).unwrap().terminal_snapshot.is_some());
+    assert!(scheduler.request(hit).unwrap().terminal_snapshot_ready);
+    assert!(!scheduler.request(hit).unwrap().private_pages.is_empty());
     // Drop the pin the request took, so the release has nothing to settle.
-    scheduler.cache.unpin_request(checkpoint).unwrap();
+    scheduler.cache.unpin_request(active_prefix).unwrap();
     let before = scheduler.cache().stats();
-    assert!(scheduler.cancel(hit).is_err());
+    assert!(scheduler.finish(hit).is_err());
     assert_eq!(scheduler.cache().stats(), before);
     assert!(scheduler.take_publications().is_empty());
-    // Restoring the pin lets the same request retire.
-    scheduler.cache.pin_request(checkpoint).unwrap();
-    scheduler.cancel(hit).unwrap();
+    // Rejection must leave the tail and terminal snapshot with the live request.
+    assert!(scheduler.request(hit).unwrap().terminal_snapshot.is_some());
+    assert!(!scheduler.request(hit).unwrap().private_pages.is_empty());
+    // Restoring the pin lets the same request finish and publish its tail.
+    scheduler.cache.pin_request(active_prefix).unwrap();
+    let published = scheduler.finish(hit).unwrap();
+    assert!(published.is_some());
+    assert_ne!(published, Some(active_prefix));
     assert_eq!(
-        scheduler.cache().checkpoint(checkpoint).unwrap().pin_count(),
+        scheduler.cache().checkpoint(active_prefix).unwrap().pin_count(),
         0
     );
 }

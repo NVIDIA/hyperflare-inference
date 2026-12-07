@@ -1919,7 +1919,7 @@ impl RequestScheduler {
         };
         let request_pin = inbound.is_none();
         if let Some(id) = pinned {
-            if request_pin { self.cache.pin_request(id)? } else { self.cache.pin(id)? }
+            self.cache.pin_with(id, request_pin)?;
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
         let reserved_count = self.admission_pages(
@@ -1930,7 +1930,7 @@ impl RequestScheduler {
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
             if let Some(id) = pinned {
-                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
+                self.cache.unpin_with(id, request_pin)?;
             }
             return Err(crate::Error::admission(
                 crate::AdmissionError::Context,
@@ -1952,7 +1952,7 @@ impl RequestScheduler {
             self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
         } {
             if let Some(id) = pinned {
-                if request_pin { self.cache.unpin_request(id)? } else { self.cache.unpin(id)? }
+                self.cache.unpin_with(id, request_pin)?;
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
