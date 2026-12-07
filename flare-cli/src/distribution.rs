@@ -170,10 +170,12 @@ fn negotiate_cluster_deployment(
     world: usize,
     rank_capabilities: &[runtime_core::RankCapability],
 ) -> Result<(AuthorizedCore, Option<runtime_core::SelectedDeployment>), Failure> {
-    if !matches!(
-        NativeResources::core_format(primary),
-        Ok(CoreFormat::Payload)
-    ) {
+    if args.deployment.is_some()
+        || !matches!(
+            NativeResources::core_format(primary),
+            Ok(CoreFormat::Payload)
+        )
+    {
         return Ok((core, None));
     }
     let candidates = runtime_core::VerifiedCore::deployment_capabilities(
@@ -549,6 +551,23 @@ fn select_plan_tensor_parallel(args: &mut Run, tensor_parallel: u32) -> Result<(
     }
 }
 
+/// Validate an explicit peer `--deployment` against rank zero's distribution plan.
+fn select_plan_deployment(args: &Run, plan_deployment_id: &str) -> Result<(), Failure> {
+    let Some(requested) = args.serving.deployment.as_deref() else {
+        return Ok(());
+    };
+    if plan_deployment_id.is_empty() {
+        return Err("--deployment applies only to payload-format cores".into());
+    }
+    if requested != plan_deployment_id {
+        return Err(format!(
+            "requested deployment {requested:?} differs from rank zero's plan {plan_deployment_id:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
     let local_capability = probe_local_rank_capability();
     peer_on(args, progress, endpoint()?, local_capability)
@@ -638,6 +657,7 @@ fn peer_on(
     args.serving.roce_switch_only = plan.topology.switch_only;
     args.stage_only = plan.stage_only;
     select_plan_tensor_parallel(args, plan.tensor_parallel)?;
+    select_plan_deployment(args, &plan.deployment_id)?;
     let relay = if plan.prestaged {
         None
     } else {
@@ -2296,6 +2316,82 @@ mod tests {
                 "expected {extra:?} to be admitted on 6 ranks"
             );
         }
+    }
+
+    #[test]
+    fn explicit_deployment_skips_cluster_renegotiation_and_validates_peer_plan() {
+        use clap::Parser as _;
+        let parse_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model.safetensors",
+                "--rank",
+                "1",
+                "--rendezvous",
+                "127.0.0.1:29800",
+            ];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        // Omitted --deployment accepts any plan deployment ID.
+        assert!(select_plan_deployment(&parse_run(&[]), "sm120-tp2-pooled").is_ok());
+        assert!(select_plan_deployment(&parse_run(&[]), "").is_ok());
+
+        // Matching --deployment succeeds; mismatched or legacy empty plan rejects cleanly.
+        let pinned = parse_run(&["--deployment", "sm120-tp2-pooled"]);
+        assert!(select_plan_deployment(&pinned, "sm120-tp2-pooled").is_ok());
+        let mismatch = select_plan_deployment(&pinned, "sm120-tp2-fixed")
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch.contains("differs from rank zero's plan"), "{mismatch}");
+        let legacy = select_plan_deployment(&pinned, "")
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("payload-format cores"), "{legacy}");
+
+        // On rank zero, explicit `--deployment` skips `negotiate_cluster_deployment` rather than
+        // reopening a different deployment.
+        let temp = tempfile::tempdir().unwrap();
+        let (files, _, plan) = cache_tests::fixture_tps(temp.path(), "pin-dep", &[2]);
+        let core_dir = files
+            .iter()
+            .find(|path| path.ends_with("model.safetensors"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        let primary = core_dir.join("model.safetensors");
+        let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+            core_dir,
+            std::slice::from_ref(&plan.publisher),
+            2,
+            None,
+        )
+        .unwrap()
+        .authorize(&plan.publisher.namespace, true)
+        .unwrap();
+        let dep_id = authorized.deployment_id().unwrap().to_owned();
+        let args = parse_run(&["--deployment", &dep_id]);
+        let progress = StartupProgress::silent();
+        let (kept, selected) = negotiate_cluster_deployment(
+            authorized,
+            &plan.publisher,
+            &primary,
+            &args,
+            &progress,
+            2,
+            &[
+                runtime_core::RankCapability::default(),
+                runtime_core::RankCapability::default(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(kept.deployment_id(), Some(dep_id.as_str()));
+        assert!(selected.is_none());
     }
 }
 

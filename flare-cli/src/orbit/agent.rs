@@ -2266,6 +2266,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         return Err("grant hardware hairpin requires ring or chain".into());
     }
     let strip_tp = grant.core.tensor_parallel.is_some();
+    let strip_deployment = grant.core.deployment_id.is_some();
     let mut skip_next = false;
     for arg in &grant.serving {
         if skip_next {
@@ -2288,10 +2289,22 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 continue;
             }
         }
+        if strip_deployment {
+            if arg == "--deployment" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--deployment=") {
+                continue;
+            }
+        }
         command.arg(arg);
     }
     if let Some(tp) = grant.core.tensor_parallel {
         command.arg("--tensor-parallel").arg(tp.to_string());
+    }
+    if let Some(deployment_id) = &grant.core.deployment_id {
+        command.arg("--deployment").arg(deployment_id);
     }
     if rank == 0 {
         command.args(&grant.rank_zero);
@@ -5616,5 +5629,95 @@ exit 0
         let tp_count = args.matches("--tensor-parallel").count();
         assert_eq!(tp_count, 1, "expected exactly one --tensor-parallel: {args}");
         assert!(args.contains("--tensor-parallel 2"), "{args}");
+        assert!(
+            !args.contains("--deployment"),
+            "omitted grant.core.deployment_id must not pass --deployment: {args}"
+        );
+
+        // 3. When grant.core.deployment_id is set, RUN forwards `--deployment <ID>` exactly once
+        //    and strips any stale `--deployment` / `--deployment=` values from `grant.serving`.
+        let pinned_grant = Signed::sign(
+            &zero.controller,
+            &Grant {
+                group: "multi-pinned".into(),
+                name: "multi-pinned".into(),
+                core: Core {
+                    export: "multi-export".into(),
+                    length: files[0].1,
+                    files: files.iter().map(|(n, _)| n.clone()).collect(),
+                    source: Some(Source {
+                        public_key: zero.agent.key.public().to_hex(),
+                        path: primary.display().to_string(),
+                    }),
+                    envelope_digest: envelope,
+                    tensor_parallel: Some(2),
+                    deployment_id: Some("sm120-tp2".into()),
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: "zero".into(),
+                        public_key: zero.agent.key.public().to_hex(),
+                        address: zero.address.clone(),
+                        gpus: vec![],
+                    },
+                    Member {
+                        rank: 1,
+                        name: "peer".into(),
+                        public_key: peer.agent.key.public().to_hex(),
+                        address: peer.address.clone(),
+                        gpus: vec![],
+                    },
+                ],
+                rendezvous: "127.0.0.1:29801".into(),
+                serving: vec![
+                    "--tensor-parallel=1".into(),
+                    "--deployment".into(),
+                    "stale-dep".into(),
+                    "--deployment=other-stale".into(),
+                    "--max-concurrency".into(),
+                    "8".into(),
+                ],
+                rank_zero: vec!["--port".into(), "8012".into()],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let mut pinned_session = connect(&zero, &zero.controller);
+        pinned_session
+            .request(
+                frame::RUN,
+                &json!({"grant": pinned_grant, "rank": 0, "binary": Value::Null, "publisher": publisher}),
+            )
+            .unwrap();
+        let (lines, code) = collect(&mut pinned_session);
+        assert_eq!(code, 0, "{lines:?}");
+        let pinned_args = lines.join(" ");
+        assert_eq!(
+            pinned_args.matches("--deployment").count(),
+            1,
+            "expected exactly one --deployment: {pinned_args}"
+        );
+        assert!(
+            pinned_args.contains("--deployment sm120-tp2"),
+            "{pinned_args}"
+        );
+        assert!(
+            !pinned_args.contains("stale-dep") && !pinned_args.contains("other-stale"),
+            "{pinned_args}"
+        );
+        assert_eq!(
+            pinned_args.matches("--tensor-parallel").count(),
+            1,
+            "expected exactly one --tensor-parallel: {pinned_args}"
+        );
+        assert!(pinned_args.contains("--tensor-parallel 2"), "{pinned_args}");
+        assert!(pinned_args.contains("--max-concurrency 8"), "{pinned_args}");
     }
 }

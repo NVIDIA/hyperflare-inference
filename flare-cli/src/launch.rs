@@ -155,7 +155,10 @@ impl Peers {
                     .ok()
                     .map(|id| id.tensor_parallel)
                     .filter(|&tp| tp > 0),
-                deployment_id: core.deployment_id().map(str::to_owned),
+                // Only pin the peer grant when the caller explicitly requested `--deployment`;
+                // otherwise leave peer launch unpinned so rank zero can renegotiate a deployment
+                // across heterogeneous peer capabilities during cluster bootstrap.
+                deployment_id: args.deployment.clone(),
             },
             members,
             rendezvous,

@@ -764,6 +764,7 @@ Help exits with status 0; usage errors go to stderr with status 2. Its options a
 | `--served-model-name ALIAS` | Replace the core's serving aliases with this nonblank alias | Core aliases |
 | `--api-key-file PATH` | File containing the serving API key; an empty file disables authentication | `[server] api_key`, otherwise no authentication |
 | `--no-advertise` | Do not advertise the HTTP endpoint over mDNS | `[server] advertise`, otherwise a non-loopback listener is advertised |
+| `--deployment ID` | Select one authenticated deployment directly by its signed `deployment_id` from a payload-format core (rejected on legacy cores or with a conflicting `--tensor-parallel` size); skips automatic capability selection and cluster re-negotiation | Automatic capability-based selection among deployments matching topology |
 | `--max-concurrency N` | Reduce concurrency within captured batch capacities | Model/default configuration, otherwise core default |
 | `--kv-cache-limit concurrency\|context\|memory` | Bound shared KV history by prepared context times selected concurrency, one prepared context, or available memory | `memory` |
 | `--memory-limit LIMIT` | Per-GPU occupied size (`30G`), free-memory reserve (`-30G`, including `-0G`), or fraction of total memory (`0.8`) | `[memory] reserve`, otherwise core serving reserve |
@@ -1662,8 +1663,11 @@ deployment). `--deployment ID` selects one deployment directly by its signed
 unique for that size. With no selector, a single-deployment core selects its one
 deployment and a multi-deployment core fails listing the available deployment IDs
 and sizes. `--rank` selects a rank within the chosen deployment.
-`flare run` does not accept `--deployment`; it chooses among same-TP deployments
-automatically from hardware memory and serving flags.
+`flare run`, `flare orbit run`, and `flare orbit push` also accept `--deployment ID`
+to select one signed deployment directly from a payload-format core (rejecting
+legacy cores and conflicting `--tensor-parallel` sizes); omitting `--deployment`
+chooses among same-TP deployments automatically from hardware memory and serving
+flags.
 
 Detail flags are additive:
 

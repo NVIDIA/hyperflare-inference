@@ -741,14 +741,24 @@ threads nor early `cuInit(0)` driver state enter the launcher process before
 
 When a payload core contains multiple deployments for the selected tensor-parallel
 size (for example, a fixed-residency deployment and a runtime-sized `DEVICE_POOL` /
-`ExternalExtentTable` deployment sharing weight payloads), `deployment_select::select_deployment`
-selects one deployment purely from structural capabilities, pre-context GPU memory
+`ExternalExtentTable` deployment sharing weight payloads), callers may select one
+deployment directly with `--deployment ID` (bypassing automatic selection and
+multi-host cluster re-negotiation) or let `deployment_select::select_deployment`
+select one purely from structural capabilities, pre-context GPU memory
 probes (`NativeResources::visible_device_capabilities`), host RAM, and configured options
-(`--memory-limit`, `--pool-vram`, `--pool-ram`, `--prefix-cache-memory`),
-without interpreting `deployment_id` names. Multi-host serving distribution negotiates
+(`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`, `--max-concurrency`,
+`--mtp-draft-tokens`, `--embedding-table-*`, and `--prefix-cache-*`),
+without interpreting `deployment_id` names. Pre-context feasibility shares
+sizing helpers with `helios/src/runtime_core/memory.rs`: per-KV-plane alignment
+with `(draft_page_offset + 1) * active` minimum pages for `context` and
+`concurrency` KV limits, Engram host and unified-DRAM accounting
+(`plan_engram_host_memory`), prefix-cache offload and vision input-window
+overhead (`plan_prefix_cache_overhead`), sequential `DEVICE_POOL` floor checks,
+and a 3688 MiB SM120 TMA driver reserve above the 512 MiB base pre-context
+allowance on SM120 ranks that declare TMA tensor-map descriptors or kernels. Multi-host serving distribution negotiates
 across every participating rank's probed GPU capability and host RAM through
 `deployment_select::select_cluster_deployment` before starting core transfer or sending
-rank plans, reopening rank zero's authorized deployment when cluster-wide feasibility
+rank plans (unless `--deployment ID` pins the deployment), reopening rank zero's authorized deployment when cluster-wide feasibility
 differs from rank zero's local-only selection. Candidates are ranked by
 `(has_external_extents, has_async_transfers, has_device_pool, has_mapped_host_weights, deployment_id)`
 ascending so pure-VRAM fixed-residency deployments are preferred first, followed
@@ -1219,8 +1229,10 @@ restored image.
   relocations, but the model exporter preserves addresses for opaque resources,
   so a core loads only at its recorded addresses.
 - The sm_120 TMA tile path links against driver-provided code and reserves
-  about 3.6 GiB of device memory per context when loaded. The memory plan does
-  not account for that reservation.
+  about 3.6 GiB of device memory per context when loaded. Pre-context
+  deployment selection reserves 3688 MiB beyond the 512 MiB base pre-context
+  allowance on SM120 ranks that declare TMA descriptors or kernels; post-context
+  cache sizing measures the actual driver memory drop after context creation.
 - Logical-resource cores written from allocator segments pack weights in
   address order, so a change in allocation order or size renames later blobs of
   a rank, and each exported tensor-parallel size stores a complete copy of its

@@ -536,7 +536,7 @@ fn load_core_with_config(
         trust_store: args.trust_store.clone(),
         rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
         tensor_parallel: None,
-        deployment_id: None,
+        deployment_id: args.deployment.clone(),
         capability_selection: None,
     };
     if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {

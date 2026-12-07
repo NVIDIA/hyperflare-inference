@@ -401,7 +401,13 @@ the saved group specifies `--memory-limit`, `orbit run` inherits `[memory]
 reserve` from the controller's Flare configuration at launch without writing
 it into the saved `serving` list, so later `[memory] reserve` edits take effect
 automatically while a saved explicit `--memory-limit` still takes precedence
-over configuration (and a CLI `--memory-limit` overrides both). An existing
+over configuration (and a CLI `--memory-limit` overrides both). Merged saved
+serving options, CLI overrides (including `--deployment ID`), and any inherited
+`[memory] reserve` are normalized into the effective serving `LoadOptions`
+before pool deployment selection and placement planning. When a grant carries a
+selected `deployment_id`, agents verify that deployment and forward
+`--deployment ID` to the child `flare run` process on every rank, replacing any
+stale `--deployment` argument in `grant.serving`. An existing
 running group with the same saved name on the candidate nodes prevents another
 launch.
 
@@ -475,7 +481,9 @@ and whether the node already holds its rank, before transferring payloads.
 `--dry-run` stops there after metadata verification and node queries. The planner
 does not set `--memory-limit`; groups on disjoint GPUs keep their own explicit
 or saved serving memory settings (inheriting the controller's `[memory] reserve`
-when neither specifies `--memory-limit`). Placement does not check ring adjacency; routing follows the
+when neither specifies `--memory-limit`), and placement applies those memory
+limits and integrated-GPU host reserves to both payload-format and legacy
+single-deployment cores. Placement does not check ring adjacency; routing follows the
 selected rank order.
 
 ## Core caching
