@@ -928,6 +928,45 @@ def main():
                      "missing packed-prefill lifecycle coverage"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("packed prefill cumulative snapshot pool advance bypass",
+                     "                if let Some(committed) = committed_quote {\n"
+                     "                    pool.apply_quote(&committed);\n"
+                     "                }",
+                     "                let _ = committed_quote;",
+                     "packed prefill lanes must reserve disjoint snapshots without storage skips"),
+                    ("packed prefill anchor wait_snapshots bypass",
+                     "                    && self.pending_resources(self.decode_growth_pages(), plan.wait_snapshots)",
+                     "                    && self.pending_resources(self.decode_growth_pages(), 1)",
+                     "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("snapshot quote pool eviction advance bypass",
+                     "        for &id in &quote.victims {\n"
+                     "            let _ = self.cache.evict_checkpoint(id);\n"
+                     "        }",
+                     "        let _ = &quote.victims;",
+                     "self.free_snapshots.remove(&id)"),
+                    ("snapshot quote pool alias backing accounting bypass",
+                     "                    if let Some(slot) = self.backing.get_mut(page as usize)\n"
+                     "                        && *slot\n"
+                     "                    {\n"
+                     "                        *slot = false;\n"
+                     "                        self.available_pages -= 1;\n"
+                     "                    }",
+                     "                    let _ = page;",
+                     "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

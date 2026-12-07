@@ -10302,6 +10302,60 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
         assert_eq!(choice.selected(), 2);
     }
+
+    // 8. Unpairable lanes (`work + min_other_work > packed`, including `W == P` and `B * W > P`)
+    //    must not poison both greedy passes or steal the continuation seed slot.
+    {
+        // B * W > P: shape (2, 256, 320); A has highest total value AND highest density,
+        // yet cannot pair with B or C (`256 + 160 > 320`).
+        let offers_bw_gt_p = [
+            (0, 256, 384.0, false),
+            (1, 160, 160.0, false),
+            (2, 160, 160.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_bw_gt_p, 2, 320, None)
+            .expect("pairable cohort {1, 2} must be selected when slot 0 is unpairable");
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 320);
+
+        // W == P: shape (2, 256, 256); A fills the entire packed budget by itself (`work == packed`).
+        let offers_w_eq_p = [
+            (0, 256, 384.0, false),
+            (1, 100, 100.0, false),
+            (2, 100, 100.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_w_eq_p, 2, 256, None)
+            .expect("pairable cohort {1, 2} must be selected when slot 0 equals packed budget");
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 200);
+
+        // Continuation mode (`promoted_limit = Some(1)`): a promoted lane that can only fit with
+        // another promoted lane (not any ready lane) must not steal the seed slot from a promoted
+        // lane that pairs with a ready lane.
+        let offers_cont = [
+            (0, 200, 1000.0, true),
+            (1, 50, 50.0, true),
+            (2, 100, 100.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont, 2, 256, Some(1))
+            .expect("pairable promoted lane 1 must seed cohort with ready lane 2");
+        assert_eq!(choice.promoted_mask, 1u64 << 1);
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 150);
+
+        // Continuation mode (`promoted_limit = Some(2)`): an unpairable promoted lane (`work == P`)
+        // must not steal the seed slot from a pairable promoted lane.
+        let offers_cont2 = [
+            (0, 256, 512.0, true),
+            (1, 160, 160.0, true),
+            (2, 160, 160.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont2, 2, 320, Some(2))
+            .expect("pairable promoted lane 1 must seed cohort when promoted lane 0 is unpairable");
+        assert_eq!(choice.promoted_mask, 1u64 << 1);
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 320);
+    }
 }
 
 #[test]
@@ -10612,8 +10666,8 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             };
             s.costs.set_measured(&step, ns);
         };
-    let build_scheduler = |snapshots: u32| {
-        let mut s = super::tests::scheduler(4, 512, snapshots);
+    let build_scheduler_with_pages = |pages: u32, snapshots: u32| {
+        let mut s = super::tests::scheduler(4, pages, snapshots);
         let terminal_caps = [64usize, 128, 256, 512];
         s.prefill_graphs(&terminal_caps).unwrap();
         s.terminal_prefill_graphs(&terminal_caps).unwrap();
@@ -10664,6 +10718,28 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         }
         set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 128, 256, 2 * MS);
         s
+    };
+    let build_scheduler = |snapshots: u32| build_scheduler_with_pages(512, snapshots);
+    let publish_evictable = |s: &mut RequestScheduler, snap: SnapshotId, token: u32| {
+        s.reserve_snapshot_id(snap);
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&[token], &[]).unwrap();
+        s.cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 1,
+                    tail_pages: Vec::new(),
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: 1,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id()
     };
 
     // Case 1: Multi-lane Endpoint captures (anchor=100 < prompt_tokens=200) arm disjoint
@@ -10718,7 +10794,11 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         assert!(endpoint_step.lanes.iter().all(|l| l.tokens == 100));
         let f2 = Fence(s.submitted.0 + 1);
         s.commit(&endpoint_step, f2).unwrap();
-        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        assert_eq!(
+            s.stats().checkpoint_skip_storage,
+            0,
+            "packed prefill lanes must reserve disjoint snapshots without storage skips"
+        );
         let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 endpoint capture armed");
         let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 endpoint capture armed");
         assert_eq!(c0.role, crate::cache::RetentionRole::Endpoint);
@@ -10839,5 +10919,143 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         );
         assert!(s.request(h0).unwrap().anchor_guard.is_some());
         assert_eq!(s.stats().checkpoint_skip_storage, 1);
+    }
+
+    // Case 4: Multi-lane packed checkpoint quoting with non-empty `quote.victims` on lane 0
+    // advances `SnapshotQuotePool::cache` so lane 1 evicts disjoint victims and commits cleanly.
+    {
+        let mut s = build_scheduler(4);
+        for i in 0..4u32 {
+            publish_evictable(&mut s, SnapshotId(i), 9000 + i);
+        }
+        assert_eq!(s.free_snapshot_count(), 0);
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (7000..7200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 2);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 100));
+
+        let plans = s.plan_checkpoints(&plan.step);
+        assert_eq!(plans.len(), 2);
+        let q0 = plans[0].quote().expect("lane 0 must quote via eviction");
+        let q1 = plans[1].quote().expect("lane 1 must quote via disjoint eviction");
+        assert!(!q0.victims.is_empty());
+        assert!(!q1.victims.is_empty());
+        let v0: std::collections::BTreeSet<_> = q0.victims.iter().copied().collect();
+        let v1: std::collections::BTreeSet<_> = q1.victims.iter().copied().collect();
+        assert!(v0.is_disjoint(&v1), "packed lanes must evict disjoint checkpoint victims");
+        let s0: std::collections::BTreeSet<_> = q0.snapshots.iter().copied().collect();
+        let s1: std::collections::BTreeSet<_> = q1.snapshots.iter().copied().collect();
+        assert!(s0.is_disjoint(&s1), "packed lanes must reserve disjoint evicted snapshots");
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        assert_eq!(s.stats().snapshot_evictions, 4);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+        let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 anchor guard reserved");
+        let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 anchor guard reserved");
+        let reserved: std::collections::BTreeSet<_> = [c0.snapshot, c1.snapshot, g0, g1].into();
+        assert_eq!(reserved.len(), 4);
+    }
+
+    // Case 5: Multi-lane packed checkpoint quoting with `share_snapshot_pages(...)` aliased
+    // backing under `decode_growth_pages` pressure tracks overlapping alias refcounts and
+    // cumulative `available_pages` across both lanes.
+    for (target_growth, expect_lane1_message) in [(4usize, true), (6usize, false)] {
+        let mut s = build_scheduler_with_pages(26, 5);
+        // Overlapping alias geometry on pages 14..26:
+        // - S0 (14..18): held by evictable cp0; shares 16..18 with pinned S1 and free S4.
+        // - S1 (16..20): held by pinned cp1; keeps refs[16..18] >= 1 even when cp0 evicts.
+        // - S2 (20..24): free, costs 4 fresh backing pages.
+        // - S3 (24..26): free, costs 2 fresh backing pages.
+        // - S4 (16..18): free, costs 0 fresh backing pages (covered by pinned S1).
+        s.share_snapshot_pages(&[14..18, 16..20, 20..24, 24..26, 16..18])
+            .unwrap();
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (8000..8200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let mut spec_dec = super::tests::spec(60, 512);
+        spec_dec.prompt = (8500..8560).collect();
+        spec_dec.growable_output = true;
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        let h_dec = s.admit(spec_dec).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        initialize(&mut s, h_dec);
+        {
+            let reserved = s.request(h_dec).unwrap().reserved_pages.len();
+            let req = s.request_mut(h_dec).unwrap();
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = 60;
+            req.scheduled_consumed = ((reserved + target_growth - 1) * 64) as u64;
+            req.generated_tokens = 1;
+        }
+        assert_eq!(s.decode_growth_pages(), target_growth);
+
+        let _cp0 = publish_evictable(&mut s, SnapshotId(0), 9200);
+        let cp1 = publish_evictable(&mut s, SnapshotId(1), 9201);
+        s.cache.pin(cp1).unwrap();
+        // Pages 0..10 are held by h0/h1/h_dec and 14..20 by cp0/cp1, leaving 10 free pages.
+        assert_eq!(s.free_page_count(), 10);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 2);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 100));
+
+        let plans = s.plan_checkpoints(&plan.step);
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].quote().is_some());
+        if expect_lane1_message {
+            let q1 = plans[1]
+                .quote()
+                .expect("lane 1 must fit after evicting cp0 when growth pressure is 4");
+            assert!(!q1.victims.is_empty());
+        } else {
+            assert!(
+                plans[1].quote().is_none(),
+                "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"
+            );
+        }
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert!(
+            s.free_page_count() >= s.decode_growth_pages(),
+            "committed packed quotes must preserve decode_growth_pages headroom"
+        );
+        if expect_lane1_message {
+            assert_eq!(s.stats().checkpoint_skip_storage, 0);
+            assert_eq!(s.stats().snapshot_evictions, 1);
+            assert_eq!(s.free_page_count(), target_growth);
+            let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+            let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+            let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 guard reserved");
+            let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 guard reserved");
+            let reserved: std::collections::BTreeSet<_> =
+                [c0.snapshot, c1.snapshot, g0, g1].into();
+            assert_eq!(reserved.len(), 4);
+        } else {
+            assert_eq!(s.stats().checkpoint_skip_storage, 1);
+            assert!(s.request(h0).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h1).unwrap().checkpoint_capture.is_none());
+            assert!(s.request(h1).unwrap().anchor_guard.is_some());
+        }
     }
 }

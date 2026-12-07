@@ -26,10 +26,29 @@ def _select_packed_prefill_lanes(
         offers.append((view, lane, reward(lane, graph)))
     if len(offers) < 2:
         return None
+    min1_tokens = 0
+    min1_index = -1
+    min2_tokens = 0
+    for index, (_, lane, _) in enumerate(offers):
+        tokens = lane.prefill
+        if min1_index < 0 or tokens < min1_tokens:
+            min2_tokens = min1_tokens if min1_index >= 0 else 0
+            min1_tokens = tokens
+            min1_index = index
+        elif min2_tokens == 0 or tokens < min2_tokens:
+            min2_tokens = tokens
+    pairable = [
+        offer
+        for index, offer in enumerate(offers)
+        if offer[1].prefill + (min2_tokens if index == min1_index else min1_tokens)
+        <= graph.packed_token_capacity
+    ]
+    if len(pairable) < 2:
+        return None
     best: tuple[float, int, int, tuple[str, ...], tuple[Lane, ...]] | None = None
     for by_density in (False, True):
         ordered = sorted(
-            offers,
+            pairable,
             key=lambda item: (
                 -(item[2] / item[1].prefill) if by_density else -item[2],
                 -item[2],
@@ -52,8 +71,8 @@ def _select_packed_prefill_lanes(
         if len(chosen) < 2:
             continue
         names = tuple(lane.name for lane in chosen)
-        key = (total_val, len(chosen), total_tokens, tuple(reversed(names)))
-        if best is None or key[:3] > best[:3] or (key[:3] == best[:3] and names < best[3]):
+        key = (total_val, len(chosen), total_tokens)
+        if best is None or key > best[:3] or (key == best[:3] and names < best[3]):
             best = (total_val, len(chosen), total_tokens, names, tuple(chosen))
     return None if best is None else best[4]
 

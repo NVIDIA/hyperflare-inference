@@ -62,7 +62,7 @@ fn fill_projection_prefixes(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SnapshotQuote {
     pub(super) snapshots: Vec<SnapshotId>,
-    victims: Vec<CheckpointId>,
+    pub(super) victims: Vec<CheckpointId>,
     planned_rows: usize,
     witness: Vec<SnapshotId>,
     keep_pages: usize,
@@ -597,7 +597,7 @@ impl RequestScheduler {
         .and_then(|ids| ids.first().copied())
     }
 
-    fn reserve_snapshot_id(&mut self, id: SnapshotId) {
+    pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {

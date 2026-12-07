@@ -400,3 +400,36 @@ def test_greedy_packed_prefill_selector_compared_against_exact_oracle():
     assert greedy.first is not None
     assert (optimal.first.graph.prefill_batch_capacity == 2
             or greedy.first.graph.prefill_batch_capacity == 2)
+
+
+def test_packed_prefill_selector_skips_unpairable_high_density_lane():
+    from scripts.scheduling_sim.model import Value, View
+    from scripts.scheduling_sim.scheduler import candidates
+
+    value = Value(64.0)
+    # B * W > P: shape (2, 256, 320); lane "a" (256 tokens, weight 2.0 -> val 640, density 2.5)
+    # dominates both total value and density over "b"/"c" (val 224, density 1.4) yet cannot
+    # pair with either (256 + 160 > 320).
+    bw_gt_p = Graph("packed-b2-w256-p320", 6.0, prefill_capacity=256,
+                    prefill_batch_capacity=2, packed_token_capacity=320)
+    views_bw_gt_p = [
+        View("a", 256, 1, (), weight=2.0),
+        View("b", 160, 1, (), weight=1.0),
+        View("c", 160, 1, (), weight=1.0),
+    ]
+    actions = candidates(views_bw_gt_p, (bw_gt_p,), value)
+    assert len(actions) == 1
+    assert tuple(lane.name for lane in actions[0].lanes) == ("b", "c")
+
+    # W == P: shape (2, 256, 256); lane "a" (density 2.5) consumes the full packed budget alone,
+    # beating "b"/"c" (val 164, density 1.64) in both greedy passes if not filtered out.
+    w_eq_p = Graph("packed-b2-w256-p256", 5.0, prefill_capacity=256,
+                   prefill_batch_capacity=2, packed_token_capacity=256)
+    views_w_eq_p = [
+        View("a", 256, 1, (), weight=2.0),
+        View("b", 100, 1, (), weight=1.0),
+        View("c", 100, 1, (), weight=1.0),
+    ]
+    actions = candidates(views_w_eq_p, (w_eq_p,), value)
+    assert len(actions) == 1
+    assert tuple(lane.name for lane in actions[0].lanes) == ("b", "c")

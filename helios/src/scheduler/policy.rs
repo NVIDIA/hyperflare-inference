@@ -1771,16 +1771,48 @@ impl RequestScheduler {
         promoted_limit: Option<usize>,
     ) -> Option<PackedCohort> {
         let count = offers.len();
-        if count < 2 || promoted_limit == Some(0) {
+        if count < 2 || batch < 2 || promoted_limit == Some(0) {
+            return None;
+        }
+        // Compute each offer's smallest legal partner in O(N) so unpairable offers
+        // (`work + min_partner > packed`, including `work == packed`) cannot claim the
+        // first or seeded slot and poison both greedy passes when valid cohorts exist.
+        let mut min1 = (usize::MAX, usize::MAX);
+        let mut min2_work = usize::MAX;
+        let mut min_ready_work = usize::MAX;
+        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+            if work < min1.0 {
+                min2_work = min1.0;
+                min1 = (work, i);
+            } else if work < min2_work {
+                min2_work = work;
+            }
+            if !promoted && work < min_ready_work {
+                min_ready_work = work;
+            }
+        }
+        let mut base = [0usize; REQUEST_LANES];
+        let mut pairable = 0usize;
+        for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
+            let min_partner = if promoted && promoted_limit == Some(1) {
+                min_ready_work
+            } else if i == min1.1 {
+                min2_work
+            } else {
+                min1.0
+            };
+            if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
+                base[pairable] = i;
+                pairable += 1;
+            }
+        }
+        if pairable < 2 {
             return None;
         }
         let mut best: Option<PackedCohort> = None;
         for by_density in [false, true] {
-            let mut order = [0usize; REQUEST_LANES];
-            for (i, item) in order[..count].iter_mut().enumerate() {
-                *item = i;
-            }
-            order[..count].sort_unstable_by(|&a, &b| {
+            let mut order = base;
+            order[..pairable].sort_unstable_by(|&a, &b| {
                 let (sa, wa, va, _) = offers[a];
                 let (sb, wb, vb, _) = offers[b];
                 let primary = if by_density {
@@ -1798,14 +1830,11 @@ impl RequestScheduler {
             let mut total_work = 0usize;
             let mut total_value = 0.0f64;
 
-            // In continuation valuation, seed the best fitting promoted lane first so ready lanes
+            // In continuation valuation, seed the best pairable promoted lane first so ready lanes
             // cannot crowd out all promoted lanes and spuriously reject a valid cohort.
             let mut seeded: Option<usize> = None;
             if promoted_limit.is_some() {
-                if let Some(&idx) = order[..count]
-                    .iter()
-                    .find(|&&i| offers[i].3 && offers[i].1 <= packed)
-                {
+                if let Some(&idx) = order[..pairable].iter().find(|&&i| offers[i].3) {
                     let (slot, work, val, _) = offers[idx];
                     mask |= 1u64 << slot;
                     promoted_mask |= 1u64 << slot;
@@ -1814,10 +1843,10 @@ impl RequestScheduler {
                     total_value = val;
                     seeded = Some(idx);
                 } else {
-                    continue;
+                    return None;
                 }
             }
-            for &idx in &order[..count] {
+            for &idx in &order[..pairable] {
                 if mask.count_ones() as usize == batch {
                     break;
                 }

@@ -88,6 +88,11 @@ impl CapturePlan {
     pub(super) fn requires_feedback(&self) -> bool {
         self.cut.is_some() || self.reserve_guard
     }
+
+    #[cfg(test)]
+    pub(super) fn quote(&self) -> Option<&cache_memory::SnapshotQuote> {
+        self.quote.as_ref()
+    }
 }
 
 fn allowance(work: u64, fraction: f64) -> u64 {
