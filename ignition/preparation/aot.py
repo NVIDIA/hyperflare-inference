@@ -812,26 +812,49 @@ def _execute_stage(forward, args):
     return forward(*args)
 
 
+def _describe_guard_failure(error):
+    """Attach the rejected guard's source without retaining guarded values."""
+    trace = error.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        if (frame.f_code.co_name == "serialize_guards"
+                and frame.f_globals.get("__name__") == "torch._dynamo.guards"):
+            guard = frame.f_locals.get("guard")
+            if guard is not None:
+                name = str(guard.name)[:512]
+                source = str(guard.source)[:256]
+                create = str(guard.create_fn_name())[:128]
+                code = repr((guard.code_list or [])[:4])[:1024]
+                error.add_note(f"Rejected compiled guard: name={name!r}, source={source}, "
+                               f"create_fn={create}, code_list={code}")
+                return
+        trace = trace.tb_next
+
+
 def aot_forward(forward, *, options=None, example_args=None):
     runtime_patches.apply()
     options = _compile_options(options)
     sources = r'.*\.(?:[A-Za-z0-9_]*handle|launch_order|(?:plans|quantizers)\[\d+\])$'
     with _guard_serialization(), torch.compiler.config.patch(unbacked_sources=sources):
-        if example_args is None:
-            return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
-                                 dynamic=False).aot_compile(((forward,), {}))
-        args = tuple(example_args)
-        if any(isinstance(item, StageTensorSpec) for item in args):
-            from .forward_metadata import dumps, loads
+        try:
+            if example_args is None:
+                return torch.compile(_execute, backend=partial(StorageBackend, options=options), fullgraph=True,
+                                     dynamic=False).aot_compile(((forward,), {}))
+            args = tuple(example_args)
+            if any(isinstance(item, StageTensorSpec) for item in args):
+                from .forward_metadata import dumps, loads
 
-            spec_device = next(item.device for item in args if isinstance(item, StageTensorSpec))
-            with bind_device(spec_device):
-                loaded = loads(dumps(_StageCompilePayload(forward, args)))
-            forward, args = loaded.forward, loaded.example_args
-        else:
-            args = _rebase_carry(args)
-        return torch.compile(_execute_stage, backend=partial(StorageBackend, options=options), fullgraph=True,
-                             dynamic=False).aot_compile(((forward, args), {}))
+                spec_device = next(item.device for item in args if isinstance(item, StageTensorSpec))
+                with bind_device(spec_device):
+                    loaded = loads(dumps(_StageCompilePayload(forward, args)))
+                forward, args = loaded.forward, loaded.example_args
+            else:
+                args = _rebase_carry(args)
+            return torch.compile(_execute_stage, backend=partial(StorageBackend, options=options), fullgraph=True,
+                                 dynamic=False).aot_compile(((forward, args), {}))
+        except torch._dynamo.exc.PackageError as error:
+            _describe_guard_failure(error)
+            raise
 
 
 @dataclass

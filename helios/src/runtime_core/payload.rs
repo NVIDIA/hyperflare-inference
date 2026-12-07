@@ -2304,6 +2304,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [major, minor],
@@ -2670,6 +2671,7 @@ mod tests {
         );
 
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [12, 0],
@@ -3179,6 +3181,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [12, 0],
@@ -3419,6 +3422,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [major, minor],
@@ -3597,6 +3601,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [major, minor],
@@ -3806,6 +3811,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [major, minor],
@@ -4279,6 +4285,7 @@ mod tests {
         );
 
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [12, 0],
@@ -4505,6 +4512,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [12, 0],
@@ -4629,6 +4637,7 @@ mod tests {
             },
         );
         let core = Core {
+            tensor_contract: None,
             resources,
             events: vec![],
             architecture: [12, 0],
@@ -4790,6 +4799,7 @@ mod tests {
             },
         );
         let hole_core = Core {
+            tensor_contract: None,
             resources: hole_resources,
             events: vec![],
             architecture: [12, 0],
@@ -4956,6 +4966,7 @@ mod tests {
             },
         );
         let mixed_core = Core {
+            tensor_contract: None,
             resources: mixed_resources,
             events: vec![],
             architecture: [12, 0],
@@ -5117,6 +5128,7 @@ mod tests {
             },
         );
         let wide_core = Core {
+            tensor_contract: None,
             resources: wide_resources,
             events: vec![],
             architecture: [12, 0],

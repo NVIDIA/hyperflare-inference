@@ -3160,6 +3160,7 @@ mod tests {
         assert_eq!(cap.ranks[0].kv_planes.len(), PLANES);
 
         let core = Core {
+            tensor_contract: None,
             resources: std::collections::HashMap::new(),
             events: vec![],
             architecture: [12, 0],

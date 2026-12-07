@@ -229,6 +229,7 @@ mod tests {
 
     fn empty_core(reservations: Vec<Reservation>, allocations: Vec<Allocation>) -> Core {
         Core {
+            tensor_contract: None,
             resources: std::collections::HashMap::new(),
             architecture: [12, 0],
             context: Context {

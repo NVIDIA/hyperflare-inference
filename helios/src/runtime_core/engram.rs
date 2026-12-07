@@ -762,6 +762,7 @@ mod tests {
             });
         }
         let core = Core {
+            tensor_contract: None,
             resources: Default::default(),
             architecture: [12, 0],
             allocations,
@@ -993,6 +994,7 @@ mod tests {
                 tables: vec![table],
             };
             let core = Core {
+                tensor_contract: None,
                 resources: Default::default(),
                 architecture: [12, 0],
                 allocations: vec![

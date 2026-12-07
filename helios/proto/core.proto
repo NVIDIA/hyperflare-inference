@@ -189,6 +189,7 @@ message RankBody {
   repeated ExternalExtentTable external_extents = 18;
   // Fixed-stride records scattered from authenticated payloads into destination allocations.
   repeated StridedInitializer strided_initializers = 19;
+  flare.runtime.TensorContract tensor_contract = 20;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
