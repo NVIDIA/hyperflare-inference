@@ -947,6 +947,40 @@ mod tests {
         (store, entry_id)
     }
 
+    #[cfg(unix)]
+    fn create_dir_alias(target: &Path, alias: &Path) {
+        std::os::unix::fs::symlink(target, alias).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn remove_dir_alias(alias: &Path) {
+        std::fs::remove_file(alias).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn create_dir_alias(target: &Path, alias: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(alias)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J {} {} failed ({}): stdout={} stderr={}",
+            alias.display(),
+            target.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(windows)]
+    fn remove_dir_alias(alias: &Path) {
+        std::fs::remove_dir(alias).unwrap();
+    }
+
     #[test]
     fn actual_load_core_resolves_local_defaults_and_pinned_versions_before_hub() {
         let temp = tempfile::tempdir().unwrap();
@@ -980,6 +1014,41 @@ mod tests {
             );
             assert!(store.evict(&model, &expected).is_err());
             assert_eq!(store.resolve(&model).unwrap().unwrap().id(), second);
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let aliased_root = temp.path().join("models-link");
+            create_dir_alias(&model_root, &aliased_root);
+            let aliased_args = run_args(
+                Path::new("owner/offline"),
+                &profile,
+                &aliased_root,
+                &temp.path().join("trust.toml"),
+                Some(&publisher),
+            );
+            let mut progress = flare_helios::startup::StartupProgress::silent();
+            let (path, origin, lease) =
+                super::resolve_core_path(&aliased_args, &mut progress).unwrap();
+            let canonical_model_root = model_root.canonicalize().unwrap();
+            assert_eq!(
+                path,
+                lease.as_ref().unwrap().directory().canonicalize().unwrap()
+            );
+            assert!(path.starts_with(&canonical_model_root));
+            // Redirect the cache-root symlink or Windows directory junction to an
+            // empty directory between selection and verification; the resolved load
+            // path must keep reaching the leased core.
+            let moved_root = temp.path().join("other-models");
+            std::fs::create_dir_all(&moved_root).unwrap();
+            remove_dir_alias(&aliased_root);
+            create_dir_alias(&moved_root, &aliased_root);
+            assert!(!lease.as_ref().unwrap().directory().exists());
+            assert!(std::fs::File::open(path.join("model.safetensors")).is_ok());
+            crate::trust::load_for_run(&path, &aliased_args, &mut progress, origin.as_deref())
+                .unwrap();
+            assert!(store.evict(&model, &second).is_err());
+            drop(lease);
+            remove_dir_alias(&aliased_root);
         }
         let args = run_args(
             Path::new("owner/offline@absent"),
