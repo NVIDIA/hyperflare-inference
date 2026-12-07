@@ -523,14 +523,41 @@ Pure prefill exploration restricts unmeasured graphs (`PREFILL`,
 active age-priced streams exist: the smallest registered catalog capacity that
 achieves the maximum single-step token work through the next checkpoint cut,
 atomic span, or prompt endpoint (respecting terminal-completion requirements).
-Smaller unmeasured prefill shapes do not preempt larger fitting graphs during
-cold discovery, and larger padded unmeasured shapes that consume no additional
-tokens are excluded. When active age-priced streams (decoding, resume, or
-terminal cleanup) exist and a measured sibling (`PREFILL` or `TERMINAL_PREFILL`)
-or strictly larger measured peer plus a positive lower floor (a smaller measured
-prefill peer or the fastest measured decode step) is available, unmeasured
-pure-prefill capacities up to the natural fit compete by `ValueRate` using that
-positive interpolated GPU estimate instead of zero-duration discovery priority.
+Except for the active-age cold-seed rule below, smaller unmeasured prefill
+shapes do not preempt larger fitting graphs during cold discovery, and larger
+padded unmeasured shapes that consume no additional tokens are excluded. When
+active age-priced streams (decoding, resume, or terminal cleanup, including
+under the throughput preset while terminal cleanup carries `terminal_age_price > 0`)
+exist and a full forward-pass decode step (`Decode` or `Speculative`) is
+measured before any pure-prefill peer of that family is measured, cold prefill
+discovery seeds from the smallest eligible legal catalog capacity—covering both
+solo `B == 1` shapes and packed `B >= 2` shapes by aggregate token capacity,
+preferring solo shapes on ties and respecting atomic spans and terminal or
+deferred-prefill constraints—instead of jumping directly to the natural fit or
+an oversized packed shape. If an active-age cold-seed discovery prefill
+completes with missing or zero usable GPU timing while that family still has no
+measured peer, the family backs off while an emitted age-priced service
+candidate (`Decode`, `Speculative`, `Resume`, `Mixed` carrying at least one
+decode/speculative/resume lane, or terminal-cleanup `Snapshot` including
+terminal boundary captures) is available, yielding until such a service step
+completes (prompt-only `Mixed`, `Init`, `Restore`, `Vision`, and
+interior-anchor `Snapshot` steps neither trigger yield nor clear backoff); when
+no such service candidate is emitted, the seed remains runnable. After two
+consecutive unmeasured cold-seed failures in a family, the seed yields once more
+to any emitted service candidate and then falls back to natural-fit (and packed)
+discovery so persistently missing timings cannot trap prefill at seed-sized
+chunks indefinitely; any positive pure-prefill GPU sample (solo or packed)
+resets both backoff and the failure counter.
+Once at least one pure-prefill peer (solo or packed) is measured, unmeasured
+solo pure-prefill capacities up to the natural fit and unmeasured packed
+multi-request prefill shapes compete by `ValueRate` using a positive
+GPU-derived estimate instead of zero-duration discovery priority: first a
+measured equal-capacity peer (preferring same batch class, then same graph
+kind), else linear interpolation between the nearest smaller peer (or the
+fastest measured decode step) and the nearest strictly larger peer, else upward
+secant extrapolation from two smaller measured anchors (the two largest smaller
+peers, or the decode floor and the largest smaller peer) whenever the larger
+anchor is strictly slower.
 Their first execution still drains the queue (`!is_fresh`), commits as
 `TimingOrigin::Discovery` without earning refresh credit, and records the actual
 GPU replay duration in `ActionCosts`. On `TERMINAL_PREFILL` catalogs, requests

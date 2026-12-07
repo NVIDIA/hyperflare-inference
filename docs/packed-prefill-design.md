@@ -123,7 +123,11 @@ change.
   against solo `Prefill(1, C)`, `Decode`/`Speculative`, and `Mixed` candidates.
   Single long prompts continue selecting solo `B == 1` prefill chunks, while
   concurrent short or warm-prefix bursts coalesce into packed `(B, W_req, P)`
-  replays.
+  replays. While active age-priced streams wait (`age_price > 0`), unmeasured
+  packed prefill shapes follow the same cold-seed, backoff, and peer
+  interpolation/upward-secant extrapolation guard as solo prefill shapes (using
+  aggregate token capacity `P`), preventing an unmeasured large packed replay
+  from stalling active decoders before prefill timing is known.
 - KV page reservation, continuation state-row reservation, prefix-cache lookup,
   preemption, and partial cancellation apply identically across every
   participating lane and every supported cache scheme.

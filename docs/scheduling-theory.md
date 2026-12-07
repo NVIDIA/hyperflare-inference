@@ -561,15 +561,42 @@ subsequent remeasurement policy.
 
 The `initial_discovery = "interpolated"` alternative preserves `native` discovery
 whenever `age_price == 0` or no active decoding stream is resident. When
-`age_price > 0` with active decoding streams, it estimates unmeasured pure-prefill
-capacities at or below natural fit by linear interpolation between the nearest
-measured smaller pure-prefill peer (or the fastest measured decode duration as a
-zero-token floor) and the nearest strictly larger measured pure-prefill peer,
-clamping non-monotonic timings to the larger peer. Interpolated unmeasured prefill
-candidates compete on value rate without polluting measured service-price
-normalizers, execute as bootstrap when selected (never displaced by funded stale
-refresh and neither earning nor spending exploration allowance), and match the
-Helios interpolated prefill-discovery rule in
+`age_price > 0` with active decoding streams, if a decode graph is measured before
+any pure-prefill peer (solo or packed) is measured, cold discovery admits only
+the smallest eligible pure-prefill token capacity (preferring solo over packed on
+ties) as a bounded seed instead of jumping directly to the natural fit or an
+oversized packed shape. If that cold seed completes with missing or zero GPU
+timing while no pure-prefill peer is measured, it arms backoff and yields
+whenever an incumbent decoding action (`decode_capacity > 0`) is eligible until
+a decoding action completes so waiting decoders receive service before retrying
+the seed; after two consecutive unmeasured cold-seed failures, it yields once
+more and then falls back to natural-fit (and packed) discovery so persistently
+missing timings cannot trap prefill at seed-sized chunks indefinitely. Once at
+least one pure-prefill peer (solo or packed) is measured, unmeasured solo
+pure-prefill capacities at or below natural fit and unmeasured packed
+multi-request prefill shapes are estimated from measured peers: an
+equal-capacity peer (preferring same batch class), linear interpolation between
+the nearest measured smaller pure-prefill peer (or the fastest measured decode
+duration as a zero-token floor) and the nearest strictly larger measured
+pure-prefill peer (clamping non-monotonic timings to the larger peer), or upward
+secant extrapolation from two smaller measured anchors (the two largest strictly
+smaller pure-prefill peers, or the decode floor and the largest smaller peer)
+whenever the larger anchor is strictly slower; if no positive slope exists,
+discovery falls back to natural fit. Interpolated unmeasured prefill candidates
+compete on value rate without polluting measured service-price normalizers and
+execute as bootstrap when selected (never displaced by funded stale refresh and
+neither earning nor spending exploration allowance). For `ttl` and `jitter`,
+default `initial_discovery = "productive"` is unchanged, while
+`initial_discovery` in `("native", "interpolated")` governs never-measured first
+discoveries and preserves expiry re-probing for previously observed graphs.
+Exploratory policies configured with `initial_discovery = "interpolated"` exclude
+unmeasured pure-prefill graphs suppressed by cold-seed or backoff guards from
+discretionary nomination while active age-priced streams wait.
+The simulator models graph capacities and speculative width (so its backoff yields
+to a measured `decode_capacity > 0` incumbent and clears on `decode_capacity > 0`
+completion); native resolved prefill kinds, atomic spans, checkpoint cuts, `Resume`,
+prompt-only versus decode-bearing `Mixed` steps, and terminal-cleanup `Snapshot`
+lanes are exercised in the Helios runtime rules documented in
 [the scheduling runtime design](scheduling-runtime-design.md).
 
 Funded policies start with zero credit. A valid ordinary completion earns
