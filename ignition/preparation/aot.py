@@ -175,6 +175,33 @@ def _guard_object(cls):
     return object.__new__(cls)
 
 
+def _module_binding(cls):
+    """The attribute that pickle resolves for `cls` through its module-qualified name, or None."""
+    module = sys.modules.get(cls.__module__)
+    if module is None:
+        return None
+    for part in cls.__qualname__.split('.'):
+        module = getattr(module, part, None)
+        if module is None:
+            return None
+    return module
+
+
+def _is_unbound_namedtuple_class(value):
+    """A namedtuple class that pickle cannot resolve through its module-qualified name.
+
+    Pickle stores a namedtuple instance through its class, which it looks up by module and
+    qualified name. Triton builds `KernelMetadata` with `namedtuple(...)` inside
+    `CompiledKernel.__init__`, so the class reports `triton.compiler.compiler.KernelMetadata`
+    while that module binds no such attribute; every instance reachable from a prepared
+    forward then fails guard serialization. Torch rebuilds namedtuples defined in local
+    scope, recognized by a qualified name that differs from the name; this covers the
+    module-level name that does not resolve to the class it was built from.
+    """
+    return (isinstance(value, type) and issubclass(value, tuple) and hasattr(value, '_fields')
+            and _module_binding(value) is not value)
+
+
 class _GuardPickler(GuardsStatePickler):
     """Exclude unguarded kernel resources from prepared Python objects."""
 
@@ -235,6 +262,8 @@ class _GuardPickler(GuardsStatePickler):
                 "AOT forward guard cannot serialize a compiled Triton kernel; "
                 "guard on a pickleable flag instead of a CompiledKernel attribute"
             )
+        if _is_unbound_namedtuple_class(obj):
+            return type(self)._unpickle_named_tuple_type, (obj.__name__, tuple(obj._fields))
         from .forward_metadata import _uses_custom_object_state
 
         if _uses_custom_object_state(obj):
