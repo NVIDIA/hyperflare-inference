@@ -141,14 +141,13 @@ def render_entry(pref, entry):
     elif offload == "not_in_hw":
         lines.append("  not_in_hw")
     if entry.get("dst_mac_set") and entry.get("src_mac_set"):
-        lines.append("        action order 1: pedit action pipe keys 4")
-        lines.extend(
-            mac_pedit_lines(
-                entry["dst_mac_set"],
-                entry["src_mac_set"],
-                entry.get("eth_type_restore", False),
-            )
+        pedit_lines = mac_pedit_lines(
+            entry["dst_mac_set"],
+            entry["src_mac_set"],
+            entry.get("eth_type_restore", False),
         )
+        lines.append(f"        action order 1: pedit action pipe keys {len(pedit_lines)}")
+        lines.extend(pedit_lines)
     if entry.get("redirect_dev"):
         lines.append(
             f"        action order 2: mirred (Egress Redirect to device {entry['redirect_dev']}) stolen"
@@ -331,6 +330,11 @@ def main(argv):
     rest = argv[2:]
     state = load_state()
 
+    for prefix in state.get("fail_ip_ops", []):
+        if argv[: len(prefix)] == prefix:
+            print(f"RTNETLINK answers: Operation not permitted (injected failure: {argv})", file=sys.stderr)
+            sys.exit(2)
+
     if obj == "route" and action == "replace":
         dst = rest[0].removesuffix("/32")
         dev = rest[rest.index("dev") + 1]
@@ -358,6 +362,10 @@ def main(argv):
 
     if obj == "route" and action == "get":
         dst = rest[0]
+        override = state.get("route_get", {}).get(dst)
+        if override is not None:
+            print(override)
+            return
         route = state["routes"].get(dst)
         dev = route["dev"] if isinstance(route, dict) else route
         if not dev:
@@ -758,3 +766,336 @@ def test_preserves_preexisting_routes_and_neighbors_and_rejects_mac_conflict(
     assert state["neighs"] == {
         "enp1s0f0np0:10.3.0.2": {"lladdr": "aa:bb:cc:dd:02:03", "nud": "PERMANENT"}
     }
+
+
+def test_narrower_operator_filter_and_unexpected_actions_are_preserved(tmp_path: Path) -> None:
+    run_helper, read_state, write_state = _make_harness(tmp_path)
+
+    # Plain-IP rule with all expected match keys, pedit rewrites, and mirred redirect,
+    # PLUS an extra operator-owned `src_ip` restriction. Must not be classified as owned.
+    narrower_plain_ip = {
+        "chain": 0,
+        "proto": "ip",
+        "kind": "flower",
+        "handle": "0x1",
+        "raw_body": [
+            "  eth_type ipv4",
+            "  ip_proto udp",
+            "  src_ip 10.1.0.99",
+            "  dst_ip 10.2.0.2",
+            "  dst_port 4791",
+            "  skip_sw",
+            "  in_hw in_hw_count 1",
+            "        action order 1: pedit action pipe keys 4",
+            "         key #0  at eth+0: val aabbccdd mask 00000000",
+            "         key #1  at eth+4: val 02030000 mask 0000ffff",
+            "         key #2  at eth+4: val 0000aabb mask ffff0000",
+            "         key #3  at eth+8: val ccdd0101 mask 00000000",
+            "        action order 2: mirred (Egress Redirect to device enp1s0f0np0) stolen",
+        ],
+    }
+    # Same rule with an extra trailing action (order 3).
+    extra_action_rule = {
+        "chain": 0,
+        "proto": "ip",
+        "kind": "flower",
+        "handle": "0x1",
+        "raw_body": [
+            "  eth_type ipv4",
+            "  ip_proto udp",
+            "  dst_ip 10.2.0.2",
+            "  dst_port 4791",
+            "  skip_sw",
+            "  in_hw in_hw_count 1",
+            "        action order 1: pedit action pipe keys 4",
+            "         key #0  at eth+0: val aabbccdd mask 00000000",
+            "         key #1  at eth+4: val 02030000 mask 0000ffff",
+            "         key #2  at eth+4: val 0000aabb mask ffff0000",
+            "         key #3  at eth+8: val ccdd0101 mask 00000000",
+            "        action order 2: mirred (Egress Redirect to device enp1s0f0np0) stolen",
+            "        action order 3: gact action pass",
+        ],
+    }
+    # Same actions in reversed order (mirred before pedit).
+    reordered_action_rule = {
+        "chain": 0,
+        "proto": "ip",
+        "kind": "flower",
+        "handle": "0x1",
+        "raw_body": [
+            "  eth_type ipv4",
+            "  ip_proto udp",
+            "  dst_ip 10.2.0.2",
+            "  dst_port 4791",
+            "  skip_sw",
+            "  in_hw in_hw_count 1",
+            "        action order 1: mirred (Egress Redirect to device enp1s0f0np0) pipe",
+            "        action order 2: pedit action pipe keys 4",
+            "         key #0  at eth+0: val aabbccdd mask 00000000",
+            "         key #1  at eth+4: val 02030000 mask 0000ffff",
+            "         key #2  at eth+4: val 0000aabb mask ffff0000",
+            "         key #3  at eth+8: val ccdd0101 mask 00000000",
+        ],
+    }
+
+    for rule in (narrower_plain_ip, extra_action_rule, reordered_action_rule):
+        initial = {
+            "qdiscs": {"enp1s0f1np1": "clsact"},
+            "filters": {"enp1s0f1np1": {"100": [rule]}},
+            "routes": {},
+            "neighs": {},
+            "mutations": [],
+        }
+        write_state(initial)
+        for mode in ("--teardown", "--apply"):
+            res = run_helper(mode)
+            assert res.returncode != 0, f"{mode} unexpectedly succeeded: {res.stdout}"
+            assert "conflicting tc ingress filter" in res.stderr
+            assert read_state() == initial
+        assert run_helper("--verify").returncode != 0
+
+    # Tagged Ethertype rule with an extra `src_mac` match must also be preserved.
+    narrower_tagged = {
+        "chain": 0,
+        "proto": "0x88b5",
+        "kind": "flower",
+        "handle": "0x1",
+        "raw_body": [
+            "  eth_type 88b5",
+            "  dst_mac aa:bb:cc:dd:01:03",
+            "  src_mac 11:22:33:44:55:66",
+            "  skip_sw",
+            "  in_hw in_hw_count 1",
+            "        action order 1: pedit action pipe keys 5",
+            "         key #0  at eth+12: val 08000000 mask 0000ffff",
+            "         key #1  at eth+0: val aabbccdd mask 00000000",
+            "         key #2  at eth+4: val 02030000 mask 0000ffff",
+            "         key #3  at eth+4: val 0000aabb mask ffff0000",
+            "         key #4  at eth+8: val ccdd0101 mask 00000000",
+            "        action order 2: mirred (Egress Redirect to device enp1s0f0np0) stolen",
+        ],
+    }
+    initial_tagged = {
+        "qdiscs": {"enp1s0f1np1": "clsact"},
+        "filters": {"enp1s0f1np1": {"100": [narrower_tagged]}},
+        "routes": {},
+        "neighs": {},
+        "mutations": [],
+    }
+    write_state(initial_tagged)
+    for mode in ("--teardown", "--apply"):
+        res = run_helper("--transit-ethertype", "0x88b5", mode)
+        assert res.returncode != 0
+        assert "conflicting tc ingress filter" in res.stderr
+        assert read_state() == initial_tagged
+
+
+def test_reconfigured_rank_sharing_state_file_cannot_transfer_ownership(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in [("tc", MOCK_TC), ("ip", MOCK_IP)]:
+        tool = bin_dir / name
+        tool.write_text(body, encoding="utf-8")
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+    config_a = tmp_path / "ring4_a.env"
+    _write_ring4_config(config_a)
+    config_b = tmp_path / "ring4_b.env"
+    config_b.write_text(
+        config_a.read_text(encoding="utf-8")
+        .replace("enp1s0f0np0", "enp9s0f0np0")
+        .replace("enP2p1s0f0np0", "enP9p1s0f0np0")
+        .replace("enp1s0f1np1", "enp9s0f1np1")
+        .replace("enP2p1s0f1np1", "enP9p1s0f1np1")
+        .replace("10.1.", "10.11.")
+        .replace("10.2.", "10.12.")
+        .replace("10.3.", "10.13.")
+        .replace("10.4.", "10.14."),
+        encoding="utf-8",
+    )
+
+    state_path = tmp_path / "state.json"
+    ownership_path = tmp_path / "rank1.state"
+
+    def run_with(cfg: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env['PATH']}"
+        env["MOCK_NET_STATE"] = str(state_path)
+        return subprocess.run(
+            [
+                "bash",
+                str(SCRIPT),
+                "--config",
+                str(cfg),
+                "--rank",
+                "1",
+                "--state-file",
+                str(ownership_path),
+                *extra_args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Pre-existing operator routes & permanent neighbors on Config B's interfaces.
+    preexisting_b_routes = {
+        "10.13.0.2": "enp9s0f0np0",
+        "10.14.1.1": "enP9p1s0f1np1",
+    }
+    preexisting_b_neighs = {
+        "enp9s0f0np0:10.13.0.2": {"lladdr": "aa:bb:cc:dd:02:03", "nud": "PERMANENT"},
+        "enP9p1s0f1np1:10.14.1.1": {"lladdr": "aa:bb:cc:dd:00:02", "nud": "PERMANENT"},
+    }
+    state_path.write_text(
+        json.dumps(
+            {
+                "qdiscs": {},
+                "filters": {},
+                "routes": dict(preexisting_b_routes),
+                "neighs": dict(preexisting_b_neighs),
+                "mutations": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Apply Config A: creates Config A's routes/neighbors and writes rank1.state.
+    res = run_with(config_a, "--apply")
+    assert res.returncode == 0, res.stderr
+    assert ownership_path.exists()
+    after_apply_a = json.loads(state_path.read_text(encoding="utf-8"))
+    saved_state_text = ownership_path.read_text(encoding="utf-8")
+
+    # Running --teardown or --apply with Config B sharing the same rank & state file must fail
+    # before any mutation, preserving Config B's pre-existing entries, Config A's entries, and state.
+    for mode in ("--teardown", "--apply"):
+        res = run_with(config_b, mode)
+        assert res.returncode != 0, f"{mode} unexpectedly succeeded with mismatched config"
+        assert "different rank 1 configuration" in res.stderr
+        assert json.loads(state_path.read_text(encoding="utf-8")) == after_apply_a
+        assert ownership_path.read_text(encoding="utf-8") == saved_state_text
+
+    # Running --teardown with the matching Config A cleans up ONLY Config A's owned entries and
+    # removes the state file, leaving Config B's pre-existing entries intact.
+    res = run_with(config_a, "--teardown")
+    assert res.returncode == 0, res.stderr
+    assert not ownership_path.exists()
+    final_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert final_state["routes"] == preexisting_b_routes
+    assert final_state["neighs"] == preexisting_b_neighs
+    assert all(not prefs for prefs in final_state["filters"].values())
+
+    # A legacy boolean-only v1 state file must also be rejected before any mutation.
+    ownership_path.write_text(
+        "OWNED_R0_ROUTE=1\nOWNED_R0_NEIGH=1\nOWNED_R1_ROUTE=1\nOWNED_R1_NEIGH=1\n",
+        encoding="utf-8",
+    )
+    snapshot = json.loads(state_path.read_text(encoding="utf-8"))
+    for mode in ("--teardown", "--apply"):
+        res = run_with(config_b, mode)
+        assert res.returncode != 0
+        assert "legacy format" in res.stderr
+        assert json.loads(state_path.read_text(encoding="utf-8")) == snapshot
+
+
+def test_partial_apply_and_teardown_failures_preserve_ownership(tmp_path: Path) -> None:
+    run_helper, read_state, write_state = _make_harness(tmp_path)
+    ownership_path = tmp_path / "hairpin.state"
+
+    # 1. Partial --apply failure on the second operation (`ip neigh replace` for R0):
+    #    R0 route succeeds and must be journaled immediately so teardown cleans it up.
+    write_state(
+        {
+            "qdiscs": {},
+            "filters": {},
+            "routes": {},
+            "neighs": {},
+            "mutations": [],
+            "fail_ip_ops": [["neigh", "replace", "10.3.0.2"]],
+        }
+    )
+    res = run_helper("--apply")
+    assert res.returncode != 0
+    state = read_state()
+    assert state["routes"] == {"10.3.0.2": "enp1s0f0np0"}
+    assert state["neighs"] == {}
+    assert ownership_path.exists()
+    state_text = ownership_path.read_text(encoding="utf-8")
+    assert "OWNED_R0_ROUTE=10.3.0.2 enp1s0f0np0" in state_text
+    assert "OWNED_R0_NEIGH=\n" in state_text
+
+    # Clearing the failure and retrying --apply must retain ownership of the already-created R0
+    # route so subsequent --teardown removes all four helper-created entries.
+    state["fail_ip_ops"] = []
+    write_state(state)
+    res = run_helper("--apply")
+    assert res.returncode == 0, res.stderr
+    assert run_helper("--verify").returncode == 0
+
+    # 2. Partial --teardown failure on one deletion (`ip route del` for R0):
+    #    --teardown must exit non-zero, delete the other entries, and retain ONLY the failed
+    #    route in the ownership state file until a retry succeeds.
+    state = read_state()
+    state["fail_ip_ops"] = [["route", "del", "10.3.0.2/32"]]
+    write_state(state)
+    res = run_helper("--teardown")
+    assert res.returncode != 0
+    assert "TEARDOWN INCOMPLETE" in res.stderr
+    state = read_state()
+    assert state["routes"] == {"10.3.0.2": "enp1s0f0np0"}
+    assert state["neighs"] == {}
+    assert all(not prefs for prefs in state["filters"].values())
+    assert ownership_path.exists()
+    remaining_text = ownership_path.read_text(encoding="utf-8")
+    assert "OWNED_R0_ROUTE=10.3.0.2 enp1s0f0np0" in remaining_text
+    assert "OWNED_R0_NEIGH=\n" in remaining_text
+    assert "OWNED_R1_ROUTE=\n" in remaining_text
+    assert "OWNED_R1_NEIGH=\n" in remaining_text
+
+    # Clearing the failure and re-running --teardown removes the remaining route and state file.
+    state["fail_ip_ops"] = []
+    write_state(state)
+    res = run_helper("--teardown")
+    assert res.returncode == 0, res.stderr
+    state = read_state()
+    assert state["routes"] == {}
+    assert state["neighs"] == {}
+    assert not ownership_path.exists()
+
+
+def test_verify_rejects_gateway_route_and_missing_exact_host_route(tmp_path: Path) -> None:
+    run_helper, read_state, write_state = _make_harness(tmp_path)
+    assert run_helper("--apply").returncode == 0
+    assert run_helper("--verify").returncode == 0
+    good_state = read_state()
+
+    # 1. Route to opposite peer via a gateway on the expected egress device must fail --verify.
+    via_gateway = json.loads(json.dumps(good_state))
+    via_gateway["routes"]["10.3.0.2"] = {"dev": "enp1s0f0np0", "via": "10.2.0.254"}
+    write_state(via_gateway)
+    res = run_helper("--verify")
+    assert res.returncode != 0
+    assert "conflicting route" in res.stderr
+
+    # 2. Exact direct /32 exists, but `ip route get` selects a gateway route (e.g. policy rule).
+    policy_gateway = json.loads(json.dumps(good_state))
+    policy_gateway["route_get"] = {
+        "10.3.0.2": "10.3.0.2 via 10.2.0.254 dev enp1s0f0np0 src 10.0.0.1 uid 0"
+    }
+    write_state(policy_gateway)
+    res = run_helper("--verify")
+    assert res.returncode != 0
+    assert "without a gateway" in res.stderr
+
+    # 3. Missing exact /32 host route even though `ip route get` falls back to a direct device.
+    missing_exact = json.loads(json.dumps(good_state))
+    missing_exact["routes"].pop("10.3.0.2")
+    missing_exact["route_get"] = {
+        "10.3.0.2": "10.3.0.2 dev enp1s0f0np0 src 10.0.0.1 uid 0"
+    }
+    write_state(missing_exact)
+    res = run_helper("--verify")
+    assert res.returncode != 0
+    assert "missing exact direct host route" in res.stderr

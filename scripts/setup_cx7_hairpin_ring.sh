@@ -304,7 +304,10 @@ extract_handle1_stanza() {
     '
 }
 
-# Validate one handle 0x1 stanza against the expected hairpin match and actions.
+# Validate one handle 0x1 stanza against the complete expected hairpin match keys
+# and ordered actions (pedit pipe + mirred egress redirect stolen). Rejects any
+# narrower or broader foreign rule (for example extra match keys such as src_ip,
+# extra/reordered actions, or unexpected pedit keys).
 # When require_in_hw=1 (--verify), also require hardware offload (`in_hw` without `not_in_hw`).
 check_tc_rule_stanza() {
     local dev="$1"
@@ -316,51 +319,8 @@ check_tc_rule_stanza() {
     local expected_src_mac="$7"
     local require_in_hw="$8"
     local emit_errors="$9"
-    local header in_mac_re dst_ip_re out_dev_re dst_hex src_hex dst_w0 dst_w1 src_w0 src_w1
+    local dst_hex src_hex dst_w0 dst_w1 src_w0 src_w1 expected_desc awk_err
 
-    header=$(head -n 1 <<<"$stanza")
-    if ! tc_header_matches_classifier "$header"; then
-        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 has unexpected protocol or classifier: ${header}" >&2
-        return 1
-    fi
-    if ! grep -qw 'skip_sw' <<<"$stanza"; then
-        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing skip_sw" >&2
-        return 1
-    fi
-    if (( require_in_hw )); then
-        if grep -qw 'not_in_hw' <<<"$stanza" || ! grep -qw 'in_hw' <<<"$stanza"; then
-            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 is not offloaded in_hw" >&2
-            return 1
-        fi
-    fi
-    if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
-        in_mac_re=$(escape_ere "$expected_in_mac")
-        if ! grep -qiE "(^|[[:space:]])eth_type[[:space:]]+(0x)?${TC_PROTO_HEX}([[:space:]]|$)" <<<"$stanza"; then
-            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing eth_type ${TRANSIT_ETHERTYPE}" >&2
-            return 1
-        fi
-        if ! grep -qiE "(^|[[:space:]])dst_mac[[:space:]]+${in_mac_re}([[:space:]]|$)" <<<"$stanza"; then
-            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing dst_mac ${expected_in_mac}" >&2
-            return 1
-        fi
-        if ! grep -qiE 'at eth\+12:[[:space:]]*val 08000000 mask 0000ffff' <<<"$stanza"; then
-            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing pedit eth type restore to 0x0800 (at eth+12)" >&2
-            return 1
-        fi
-    else
-        dst_ip_re=$(escape_ere "$expected_ip")
-        if ! grep -qiE '(^|[[:space:]])ip_proto[[:space:]]+udp([[:space:]]|$)' <<<"$stanza" \
-            || ! grep -qiE "(^|[[:space:]])dst_port[[:space:]]+${ROCE_UDP_PORT}([[:space:]]|$)" <<<"$stanza" \
-            || ! grep -qiE "(^|[[:space:]])dst_ip[[:space:]]+${dst_ip_re}(/32)?([[:space:]]|$)" <<<"$stanza"; then
-            (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing udp/${ROCE_UDP_PORT} dst_ip ${expected_ip}/32" >&2
-            return 1
-        fi
-    fi
-    out_dev_re=$(escape_ere "$out_dev")
-    if ! grep -qiE "Egress Redirect to device ${out_dev_re}\)" <<<"$stanza"; then
-        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing mirred Egress Redirect to device ${out_dev}" >&2
-        return 1
-    fi
     # Standard iproute2 renders `pedit ex munge eth dst/src set <mac>` as raw
     # 32-bit offset/val/mask keys at eth+0, eth+4, and eth+8.
     dst_hex="${expected_dst_mac//:/}"
@@ -371,11 +331,210 @@ check_tc_rule_stanza() {
     dst_w1="${dst_hex:8:4}0000"
     src_w0="0000${src_hex:0:4}"
     src_w1="${src_hex:4:8}"
-    if ! grep -qiE "at eth\+0:[[:space:]]*val ${dst_w0} mask 00000000" <<<"$stanza" \
-        || ! grep -qiE "at eth\+4:[[:space:]]*val ${dst_w1} mask 0000ffff" <<<"$stanza" \
-        || ! grep -qiE "at eth\+4:[[:space:]]*val ${src_w0} mask ffff0000" <<<"$stanza" \
-        || ! grep -qiE "at eth\+8:[[:space:]]*val ${src_w1} mask 00000000" <<<"$stanza"; then
-        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 missing pedit eth dst/src MAC rewrites (${expected_dst_mac}, ${expected_src_mac})" >&2
+
+    if [[ -n "$TRANSIT_ETHERTYPE" ]]; then
+        expected_desc="eth_type ${TRANSIT_ETHERTYPE} dst_mac ${expected_in_mac} -> ${out_dev}"
+    else
+        expected_desc="udp/${ROCE_UDP_PORT} dst_ip ${expected_ip}/32 -> ${out_dev}"
+    fi
+
+    if ! awk_err=$(awk \
+        -v transit_eth="$TRANSIT_ETHERTYPE" \
+        -v tc_proto_hex="$TC_PROTO_HEX" \
+        -v tc_proto_dec="$TC_PROTO_DEC" \
+        -v prio_base="$PRIO_BASE" \
+        -v roce_udp_port="$ROCE_UDP_PORT" \
+        -v expected_in_mac="${expected_in_mac,,}" \
+        -v expected_ip="${expected_ip,,}" \
+        -v out_dev="$out_dev" \
+        -v dst_w0="$dst_w0" \
+        -v dst_w1="$dst_w1" \
+        -v src_w0="$src_w0" \
+        -v src_w1="$src_w1" \
+        -v require_in_hw="$require_in_hw" \
+        '
+        BEGIN {
+            section = "match"
+            cur_action = 0
+            action_count = 0
+            pedit_keys = 0
+            seen_eth_type = 0
+            seen_ip_proto = 0
+            seen_dst_ip = 0
+            seen_dst_port = 0
+            seen_dst_mac = 0
+            seen_skip_sw = 0
+            seen_in_hw = 0
+            seen_not_in_hw = 0
+            err = ""
+            if (transit_eth != "") {
+                expected_key_count = 5
+                expected_pedit_key[0] = "key #0 at eth+12: val 08000000 mask 0000ffff"
+                expected_pedit_key[1] = "key #1 at eth+0: val " dst_w0 " mask 00000000"
+                expected_pedit_key[2] = "key #2 at eth+4: val " dst_w1 " mask 0000ffff"
+                expected_pedit_key[3] = "key #3 at eth+4: val " src_w0 " mask ffff0000"
+                expected_pedit_key[4] = "key #4 at eth+8: val " src_w1 " mask 00000000"
+            } else {
+                expected_key_count = 4
+                expected_pedit_key[0] = "key #0 at eth+0: val " dst_w0 " mask 00000000"
+                expected_pedit_key[1] = "key #1 at eth+4: val " dst_w1 " mask 0000ffff"
+                expected_pedit_key[2] = "key #2 at eth+4: val " src_w0 " mask ffff0000"
+                expected_pedit_key[3] = "key #3 at eth+8: val " src_w1 " mask 00000000"
+            }
+        }
+        function fail(msg) {
+            if (err == "") {
+                err = msg
+            }
+            exit 1
+        }
+        NR == 1 {
+            line = tolower($0)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            gsub(/[[:space:]]+/, " ", line)
+            nf = split(line, f, " ")
+            if (nf != 10 || f[1] != "filter" || f[2] != "protocol" || f[4] != "pref" \
+                || f[5] != prio_base || f[6] != "flower" || f[7] != "chain" || f[8] != "0" \
+                || f[9] != "handle" || f[10] !~ /^(0x0*1|1)$/) {
+                fail("unexpected filter header: " $0)
+            }
+            if (transit_eth != "") {
+                hex = tolower(tc_proto_hex)
+                if (f[3] != hex && f[3] != ("0x" hex) && f[3] != ("[" tc_proto_dec "]")) {
+                    fail("unexpected filter protocol: " f[3])
+                }
+            } else {
+                if (f[3] != "ip" && f[3] != "0x0800" && f[3] != "0x800" && f[3] != "[2048]") {
+                    fail("unexpected filter protocol: " f[3])
+                }
+            }
+            next
+        }
+        {
+            line = $0
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            gsub(/[[:space:]]+/, " ", line)
+            if (line == "") {
+                next
+            }
+            low = tolower(line)
+            if (low ~ /^action order [0-9]+:/) {
+                section = "action"
+                action_count++
+                if (action_count == 1) {
+                    cur_action = 1
+                    expected_pedit = "action order 1: pedit action pipe keys " expected_key_count
+                    if (low != expected_pedit) {
+                        fail("unexpected first action: " line)
+                    }
+                } else if (action_count == 2) {
+                    if (pedit_keys != expected_key_count) {
+                        fail("pedit action had " pedit_keys " keys, expected " expected_key_count)
+                    }
+                    cur_action = 2
+                    expected_mirred = "action order 2: mirred (Egress Redirect to device " out_dev ") stolen"
+                    if (line != expected_mirred) {
+                        fail("unexpected second action: " line)
+                    }
+                } else {
+                    fail("unexpected extra action: " line)
+                }
+                next
+            }
+            if (section == "match") {
+                if (low == "skip_sw") {
+                    if (seen_skip_sw++) fail("duplicate skip_sw flag")
+                    next
+                }
+                if (low ~ /^in_hw( in_hw_count [0-9]+)?$/) {
+                    if (seen_in_hw++ || seen_not_in_hw) fail("duplicate offload flag: " line)
+                    next
+                }
+                if (low == "not_in_hw") {
+                    if (seen_not_in_hw++ || seen_in_hw) fail("duplicate offload flag: " line)
+                    next
+                }
+                if (transit_eth != "") {
+                    hex = tolower(tc_proto_hex)
+                    if (low == ("eth_type " hex) || low == ("eth_type 0x" hex)) {
+                        if (seen_eth_type++) fail("duplicate eth_type match")
+                        next
+                    }
+                    if (low == ("dst_mac " expected_in_mac)) {
+                        if (seen_dst_mac++) fail("duplicate dst_mac match")
+                        next
+                    }
+                } else {
+                    if (low == "eth_type ipv4") {
+                        if (seen_eth_type++) fail("duplicate eth_type match")
+                        next
+                    }
+                    if (low == "ip_proto udp") {
+                        if (seen_ip_proto++) fail("duplicate ip_proto match")
+                        next
+                    }
+                    if (low == ("dst_ip " expected_ip) || low == ("dst_ip " expected_ip "/32")) {
+                        if (seen_dst_ip++) fail("duplicate dst_ip match")
+                        next
+                    }
+                    if (low == ("dst_port " roce_udp_port)) {
+                        if (seen_dst_port++) fail("duplicate dst_port match")
+                        next
+                    }
+                }
+                fail("unexpected match key or flag: " line)
+            }
+            if (cur_action == 1 && low ~ /^key #[0-9]+ /) {
+                if (pedit_keys >= expected_key_count || low != expected_pedit_key[pedit_keys]) {
+                    fail("unexpected pedit key: " line)
+                }
+                pedit_keys++
+                next
+            }
+            if (low ~ /^index [0-9]+ ref [0-9]+ bind [0-9]+([[:space:]]|$)/ \
+                || low ~ /^installed [0-9]+ sec([[:space:]]|$)/ \
+                || low == "action statistics:" \
+                || low ~ /^sent ([a-z]+ )?[0-9]+ bytes [0-9]+ pkt([[:space:]]|$)/ \
+                || low ~ /^backlog [0-9]+[a-z]* [0-9]+p([[:space:]]|$)/ \
+                || low == "no_percpu" \
+                || low ~ /^used_hw_stats [a-z_]+$/) {
+                next
+            }
+            fail("unexpected action line in action " cur_action ": " line)
+        }
+        END {
+            if (err != "") {
+                print err
+                exit 1
+            }
+            if (!seen_skip_sw) {
+                print "missing skip_sw"
+                exit 1
+            }
+            if (require_in_hw && (seen_not_in_hw || !seen_in_hw)) {
+                print "filter is not offloaded in_hw"
+                exit 1
+            }
+            if (transit_eth != "") {
+                if (!seen_eth_type) { print "missing eth_type " transit_eth; exit 1 }
+                if (!seen_dst_mac) { print "missing dst_mac " expected_in_mac; exit 1 }
+            } else {
+                if (!seen_ip_proto || !seen_dst_ip || !seen_dst_port) {
+                    print "missing udp/" roce_udp_port " dst_ip " expected_ip "/32"
+                    exit 1
+                }
+            }
+            if (action_count != 2) {
+                print "expected 2 actions (pedit pipe + mirred redirect), found " action_count
+                exit 1
+            }
+            if (pedit_keys != expected_key_count) {
+                print "pedit action had " pedit_keys " keys, expected " expected_key_count
+                exit 1
+            }
+        }
+        ' <<<"$stanza"); then
+        (( emit_errors )) && echo "FAIL: tc ingress filter on ${dev} pref ${PRIO_BASE} handle 0x1 failed validation (${awk_err}; expected ${expected_desc})" >&2
         return 1
     fi
     return 0
@@ -492,45 +651,118 @@ inspect_neigh_slot() {
     return 0
 }
 
-HAS_OWNERSHIP_STATE=0
-OWNED_R0_ROUTE=0
-OWNED_R0_NEIGH=0
-OWNED_R1_ROUTE=0
-OWNED_R1_NEIGH=0
+EXPECTED_R0_ROUTE="${R0_DST_IP} ${R0_LOC_DEV}"
+EXPECTED_R0_NEIGH="${R0_DST_IP} ${R0_LOC_DEV} ${R0_NH_MAC,,}"
+EXPECTED_R1_ROUTE="${R1_DST_IP} ${R1_LOC_DEV}"
+EXPECTED_R1_NEIGH="${R1_DST_IP} ${R1_LOC_DEV} ${R1_NH_MAC,,}"
 
+HAS_OWNERSHIP_STATE=0
+OWNED_R0_ROUTE=""
+OWNED_R0_NEIGH=""
+OWNED_R1_ROUTE=""
+OWNED_R1_NEIGH=""
+
+normalize_neigh_spec() {
+    local dst="" dev="" mac="" extra=""
+    read -r dst dev mac extra <<<"$1"
+    if [[ -z "$dst" || -z "$dev" || -z "$mac" || -n "$extra" ]]; then
+        printf '%s' "$1"
+        return 0
+    fi
+    printf '%s %s %s' "$dst" "$dev" "${mac,,}"
+}
+
+# Load and validate ownership records from STATE_FILE. Each owned route/neighbor
+# records its exact identity (destination IP, egress device, and neighbor MAC).
+# Fails non-zero if STATE_FILE belongs to a different rank, uses an incompatible
+# format, or records a configuration/owned entry that does not match this config.
 load_ownership_state() {
     HAS_OWNERSHIP_STATE=0
-    OWNED_R0_ROUTE=0
-    OWNED_R0_NEIGH=0
-    OWNED_R1_ROUTE=0
-    OWNED_R1_NEIGH=0
+    OWNED_R0_ROUTE=""
+    OWNED_R0_NEIGH=""
+    OWNED_R1_ROUTE=""
+    OWNED_R1_NEIGH=""
     if [[ ! -f "$STATE_FILE" ]]; then
         return 0
     fi
     HAS_OWNERSHIP_STATE=1
+    local state_version="" state_rank=""
+    local cfg_r0_route="" cfg_r0_neigh="" cfg_r1_route="" cfg_r1_neigh=""
     local key val
     while IFS='=' read -r key val; do
+        [[ -n "$key" ]] || continue
         case "$key" in
-            OWNED_R0_ROUTE) OWNED_R0_ROUTE="${val:-0}" ;;
-            OWNED_R0_NEIGH) OWNED_R0_NEIGH="${val:-0}" ;;
-            OWNED_R1_ROUTE) OWNED_R1_ROUTE="${val:-0}" ;;
-            OWNED_R1_NEIGH) OWNED_R1_NEIGH="${val:-0}" ;;
+            STATE_VERSION)   state_version="$val" ;;
+            RANK)            state_rank="$val" ;;
+            CONFIG_R0_ROUTE) cfg_r0_route="$val" ;;
+            CONFIG_R0_NEIGH) cfg_r0_neigh=$(normalize_neigh_spec "$val") ;;
+            CONFIG_R1_ROUTE) cfg_r1_route="$val" ;;
+            CONFIG_R1_NEIGH) cfg_r1_neigh=$(normalize_neigh_spec "$val") ;;
+            OWNED_R0_ROUTE)  OWNED_R0_ROUTE="$val" ;;
+            OWNED_R0_NEIGH)  OWNED_R0_NEIGH=$(normalize_neigh_spec "$val") ;;
+            OWNED_R1_ROUTE)  OWNED_R1_ROUTE="$val" ;;
+            OWNED_R1_NEIGH)  OWNED_R1_NEIGH=$(normalize_neigh_spec "$val") ;;
         esac
     done <"$STATE_FILE"
+
+    if [[ "$state_version" != "2" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} uses an unsupported or legacy format without entry identities; verify host routes/neighbors and remove it before retrying" >&2
+        return 1
+    fi
+    if [[ "$state_rank" != "$RANK" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} belongs to rank '${state_rank}', not rank '${RANK}'; refusing to transfer ownership across configurations" >&2
+        return 1
+    fi
+    if [[ "$cfg_r0_route" != "$EXPECTED_R0_ROUTE" \
+        || "$cfg_r0_neigh" != "$EXPECTED_R0_NEIGH" \
+        || "$cfg_r1_route" != "$EXPECTED_R1_ROUTE" \
+        || "$cfg_r1_neigh" != "$EXPECTED_R1_NEIGH" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} belongs to a different rank ${RANK} configuration (recorded R0='${cfg_r0_neigh}', R1='${cfg_r1_neigh}'; supplied R0='${EXPECTED_R0_NEIGH}', R1='${EXPECTED_R1_NEIGH}'); run --teardown with the original config or use a distinct --state-file" >&2
+        return 1
+    fi
+    if [[ -n "$OWNED_R0_ROUTE" && "$OWNED_R0_ROUTE" != "$EXPECTED_R0_ROUTE" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} records owned R0 route '${OWNED_R0_ROUTE}' which does not match '${EXPECTED_R0_ROUTE}'" >&2
+        return 1
+    fi
+    if [[ -n "$OWNED_R0_NEIGH" && "$OWNED_R0_NEIGH" != "$EXPECTED_R0_NEIGH" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} records owned R0 neighbor '${OWNED_R0_NEIGH}' which does not match '${EXPECTED_R0_NEIGH}'" >&2
+        return 1
+    fi
+    if [[ -n "$OWNED_R1_ROUTE" && "$OWNED_R1_ROUTE" != "$EXPECTED_R1_ROUTE" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} records owned R1 route '${OWNED_R1_ROUTE}' which does not match '${EXPECTED_R1_ROUTE}'" >&2
+        return 1
+    fi
+    if [[ -n "$OWNED_R1_NEIGH" && "$OWNED_R1_NEIGH" != "$EXPECTED_R1_NEIGH" ]]; then
+        echo "FAIL: ownership state file ${STATE_FILE} records owned R1 neighbor '${OWNED_R1_NEIGH}' which does not match '${EXPECTED_R1_NEIGH}'" >&2
+        return 1
+    fi
+    return 0
 }
 
 save_ownership_state() {
+    if [[ -z "$OWNED_R0_ROUTE" && -z "$OWNED_R0_NEIGH" && -z "$OWNED_R1_ROUTE" && -z "$OWNED_R1_NEIGH" ]]; then
+        rm -f "$STATE_FILE"
+        HAS_OWNERSHIP_STATE=0
+        return 0
+    fi
     local state_dir tmp_file
     state_dir=$(dirname "$STATE_FILE")
     mkdir -p "$state_dir"
     tmp_file="${STATE_FILE}.tmp.$$"
     cat >"$tmp_file" <<EOF
+STATE_VERSION=2
+RANK=${RANK}
+CONFIG_R0_ROUTE=${EXPECTED_R0_ROUTE}
+CONFIG_R0_NEIGH=${EXPECTED_R0_NEIGH}
+CONFIG_R1_ROUTE=${EXPECTED_R1_ROUTE}
+CONFIG_R1_NEIGH=${EXPECTED_R1_NEIGH}
 OWNED_R0_ROUTE=${OWNED_R0_ROUTE}
 OWNED_R0_NEIGH=${OWNED_R0_NEIGH}
 OWNED_R1_ROUTE=${OWNED_R1_ROUTE}
 OWNED_R1_NEIGH=${OWNED_R1_NEIGH}
 EOF
     mv -f "$tmp_file" "$STATE_FILE"
+    HAS_OWNERSHIP_STATE=1
 }
 
 verify_tc_rule() {
@@ -561,14 +793,21 @@ verify_route_and_neigh() {
     local dst_ip="$1"
     local loc_dev="$2"
     local nh_mac="$3"
-    local route_out neigh_out
+    local route_slot route_out neigh_slot neigh_out dev_re
+    route_slot=$(inspect_route_slot "$dst_ip" "$loc_dev") || return 1
+    if [[ "$route_slot" != "matches" ]]; then
+        echo "FAIL: missing exact direct host route ${dst_ip}/32 dev ${loc_dev}" >&2
+        return 1
+    fi
     route_out=$(ip route get "$dst_ip" 2>&1) || {
         echo "FAIL: ip route get ${dst_ip} failed: ${route_out}" >&2
         return 1
     }
     echo "$route_out"
-    if ! grep -qw "dev ${loc_dev}" <<<"$route_out"; then
-        echo "FAIL: route to ${dst_ip} does not egress via dev ${loc_dev}" >&2
+    dev_re=$(escape_ere "$loc_dev")
+    if ! grep -qE "(^|[[:space:]])dev[[:space:]]+${dev_re}([[:space:]]|$)" <<<"$route_out" \
+        || grep -qw 'via' <<<"$route_out"; then
+        echo "FAIL: selected route lookup for ${dst_ip} is not a direct egress via dev ${loc_dev} without a gateway: ${route_out}" >&2
         return 1
     fi
     neigh_out=$(ip neigh show to "$dst_ip" dev "$loc_dev" 2>&1) || {
@@ -576,7 +815,8 @@ verify_route_and_neigh() {
         return 1
     }
     echo "$neigh_out"
-    if [[ -z "$neigh_out" ]] || ! grep -qi "lladdr ${nh_mac}" <<<"$neigh_out" || ! grep -qw 'PERMANENT' <<<"$neigh_out"; then
+    neigh_slot=$(inspect_neigh_slot "$dst_ip" "$loc_dev" "$nh_mac") || return 1
+    if [[ "$neigh_slot" != "matches_permanent" ]]; then
         echo "FAIL: missing PERMANENT neighbor ${dst_ip} lladdr ${nh_mac} on ${loc_dev}" >&2
         return 1
     fi
@@ -611,45 +851,97 @@ case "$MODE" in
         ;;
     teardown)
         echo "=== Tearing down ConnectX-7 hairpin rules on rank $RANK ==="
+        load_ownership_state
         ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
         cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
-        load_ownership_state
         r0_route="untracked"
         r0_neigh="untracked"
         r1_route="untracked"
         r1_neigh="untracked"
-        if (( OWNED_R0_ROUTE )); then
+        if [[ -n "$OWNED_R0_ROUTE" ]]; then
             r0_route=$(inspect_route_slot "$R0_DST_IP" "$R0_LOC_DEV")
         fi
-        if (( OWNED_R0_NEIGH )); then
+        if [[ -n "$OWNED_R0_NEIGH" ]]; then
             r0_neigh=$(inspect_neigh_slot "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC")
         fi
-        if (( OWNED_R1_ROUTE )); then
+        if [[ -n "$OWNED_R1_ROUTE" ]]; then
             r1_route=$(inspect_route_slot "$R1_DST_IP" "$R1_LOC_DEV")
         fi
-        if (( OWNED_R1_NEIGH )); then
+        if [[ -n "$OWNED_R1_NEIGH" ]]; then
             r1_neigh=$(inspect_neigh_slot "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC")
         fi
+        teardown_failures=0
         if [[ "$ccw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CCW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            if ! run_cmd tc filter del dev "$TR_CCW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower; then
+                echo "FAIL: failed to delete tc ingress filter on ${TR_CCW_DEV} chain 0 pref ${PRIO_BASE} handle 1" >&2
+                teardown_failures=$((teardown_failures + 1))
+            fi
         fi
         if [[ "$cw_slot" == "owned" ]]; then
-            run_cmd tc filter del dev "$TR_CW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower
+            if ! run_cmd tc filter del dev "$TR_CW_DEV" ingress chain 0 protocol "$TC_PROTO" pref "$PRIO_BASE" handle 1 flower; then
+                echo "FAIL: failed to delete tc ingress filter on ${TR_CW_DEV} chain 0 pref ${PRIO_BASE} handle 1" >&2
+                teardown_failures=$((teardown_failures + 1))
+            fi
         fi
-        if [[ "$r0_route" == "matches" ]]; then
-            run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV" || true
+        if [[ -n "$OWNED_R0_ROUTE" ]]; then
+            if [[ "$r0_route" == "matches" ]]; then
+                if run_cmd ip route del "${R0_DST_IP}/32" dev "$R0_LOC_DEV"; then
+                    OWNED_R0_ROUTE=""
+                    save_ownership_state
+                else
+                    echo "FAIL: failed to delete owned route ${R0_DST_IP}/32 dev ${R0_LOC_DEV}; retaining ownership record" >&2
+                    teardown_failures=$((teardown_failures + 1))
+                fi
+            elif [[ "$r0_route" == "absent" ]]; then
+                OWNED_R0_ROUTE=""
+                save_ownership_state
+            fi
         fi
-        if [[ "$r0_neigh" == "matches_permanent" ]]; then
-            run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV" || true
+        if [[ -n "$OWNED_R0_NEIGH" ]]; then
+            if [[ "$r0_neigh" == "matches_permanent" ]]; then
+                if run_cmd ip neigh del "$R0_DST_IP" dev "$R0_LOC_DEV"; then
+                    OWNED_R0_NEIGH=""
+                    save_ownership_state
+                else
+                    echo "FAIL: failed to delete owned permanent neighbor ${R0_DST_IP} dev ${R0_LOC_DEV}; retaining ownership record" >&2
+                    teardown_failures=$((teardown_failures + 1))
+                fi
+            elif [[ "$r0_neigh" == "absent" || "$r0_neigh" == "dynamic" ]]; then
+                OWNED_R0_NEIGH=""
+                save_ownership_state
+            fi
         fi
-        if [[ "$r1_route" == "matches" ]]; then
-            run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV" || true
+        if [[ -n "$OWNED_R1_ROUTE" ]]; then
+            if [[ "$r1_route" == "matches" ]]; then
+                if run_cmd ip route del "${R1_DST_IP}/32" dev "$R1_LOC_DEV"; then
+                    OWNED_R1_ROUTE=""
+                    save_ownership_state
+                else
+                    echo "FAIL: failed to delete owned route ${R1_DST_IP}/32 dev ${R1_LOC_DEV}; retaining ownership record" >&2
+                    teardown_failures=$((teardown_failures + 1))
+                fi
+            elif [[ "$r1_route" == "absent" ]]; then
+                OWNED_R1_ROUTE=""
+                save_ownership_state
+            fi
         fi
-        if [[ "$r1_neigh" == "matches_permanent" ]]; then
-            run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV" || true
+        if [[ -n "$OWNED_R1_NEIGH" ]]; then
+            if [[ "$r1_neigh" == "matches_permanent" ]]; then
+                if run_cmd ip neigh del "$R1_DST_IP" dev "$R1_LOC_DEV"; then
+                    OWNED_R1_NEIGH=""
+                    save_ownership_state
+                else
+                    echo "FAIL: failed to delete owned permanent neighbor ${R1_DST_IP} dev ${R1_LOC_DEV}; retaining ownership record" >&2
+                    teardown_failures=$((teardown_failures + 1))
+                fi
+            elif [[ "$r1_neigh" == "absent" || "$r1_neigh" == "dynamic" ]]; then
+                OWNED_R1_NEIGH=""
+                save_ownership_state
+            fi
         fi
-        if (( HAS_OWNERSHIP_STATE )); then
-            rm -f "$STATE_FILE"
+        if (( teardown_failures > 0 )); then
+            echo "TEARDOWN INCOMPLETE (${teardown_failures} deletion(s) failed)." >&2
+            exit 1
         fi
         ;;
     dry-run|apply)
@@ -661,43 +953,44 @@ case "$MODE" in
         r1_route="absent"
         r1_neigh="absent"
         if [[ "$MODE" == "apply" ]]; then
+            load_ownership_state
             ccw_slot=$(inspect_hairpin_slot "$TR_CCW_DEV" "$TR_CCW_MAC" "$TR_CW_DST_IP" "$TR_CW_DEV" "$TR_CW_NH_MAC" "$TR_CW_MAC")
             cw_slot=$(inspect_hairpin_slot "$TR_CW_DEV" "$TR_CW_MAC" "$TR_CCW_DST_IP" "$TR_CCW_DEV" "$TR_CCW_NH_MAC" "$TR_CCW_MAC")
             r0_route=$(inspect_route_slot "$R0_DST_IP" "$R0_LOC_DEV")
             r0_neigh=$(inspect_neigh_slot "$R0_DST_IP" "$R0_LOC_DEV" "$R0_NH_MAC")
             r1_route=$(inspect_route_slot "$R1_DST_IP" "$R1_LOC_DEV")
             r1_neigh=$(inspect_neigh_slot "$R1_DST_IP" "$R1_LOC_DEV" "$R1_NH_MAC")
-            load_ownership_state
-            if [[ "$r0_route" == "absent" ]]; then
-                OWNED_R0_ROUTE=1
-            fi
-            if [[ "$r0_neigh" == "absent" || "$r0_neigh" == "dynamic" ]]; then
-                OWNED_R0_NEIGH=1
-            fi
-            if [[ "$r1_route" == "absent" ]]; then
-                OWNED_R1_ROUTE=1
-            fi
-            if [[ "$r1_neigh" == "absent" || "$r1_neigh" == "dynamic" ]]; then
-                OWNED_R1_NEIGH=1
-            fi
         fi
         echo "# Endpoint routes to opposite rank $OPP_PEER:"
         echo "#   Rail 0: $R0_LOC_DEV -> $R0_DST_IP (next-hop MAC $R0_NH_MAC)"
         echo "#   Rail 1: $R1_LOC_DEV -> $R1_DST_IP (next-hop MAC $R1_NH_MAC)"
         if [[ "$r0_route" != "matches" ]]; then
             run_cmd ip route replace "${R0_DST_IP}/32" dev "$R0_LOC_DEV"
+            if [[ "$MODE" == "apply" ]]; then
+                OWNED_R0_ROUTE="$EXPECTED_R0_ROUTE"
+                save_ownership_state
+            fi
         fi
         if [[ "$r0_neigh" != "matches_permanent" ]]; then
             run_cmd ip neigh replace "$R0_DST_IP" lladdr "$R0_NH_MAC" dev "$R0_LOC_DEV" nud permanent
+            if [[ "$MODE" == "apply" ]]; then
+                OWNED_R0_NEIGH="$EXPECTED_R0_NEIGH"
+                save_ownership_state
+            fi
         fi
         if [[ "$r1_route" != "matches" ]]; then
             run_cmd ip route replace "${R1_DST_IP}/32" dev "$R1_LOC_DEV"
+            if [[ "$MODE" == "apply" ]]; then
+                OWNED_R1_ROUTE="$EXPECTED_R1_ROUTE"
+                save_ownership_state
+            fi
         fi
         if [[ "$r1_neigh" != "matches_permanent" ]]; then
             run_cmd ip neigh replace "$R1_DST_IP" lladdr "$R1_NH_MAC" dev "$R1_LOC_DEV" nud permanent
-        fi
-        if [[ "$MODE" == "apply" ]]; then
-            save_ownership_state
+            if [[ "$MODE" == "apply" ]]; then
+                OWNED_R1_NEIGH="$EXPECTED_R1_NEIGH"
+                save_ownership_state
+            fi
         fi
 
         echo "# Hardware-offloaded (skip_sw) transit hairpin on rail $TR_RAIL ($CCW_PEER <-> $CW_PEER):"

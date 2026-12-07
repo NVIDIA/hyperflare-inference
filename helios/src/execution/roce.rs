@@ -150,11 +150,11 @@ impl RoceTransport {
                 "core RoCE region differs from the proxy's layout for its geometry",
             ));
         }
+        topology.shape.validate_serving_world(spec.world)?;
         topology
             .shape
             .validate_serving_collectives(spec.requires_closed_ring_proxy)?;
-        if (topology.shape.relays() && !(2..=16).contains(&spec.world))
-            || topology.routes.len() != spec.world
+        if topology.routes.len() != spec.world
             || !(1..=super::roce_fabric::MAX_RAILS).contains(&topology.rails)
         {
             return Err(failure(format!(
@@ -630,88 +630,82 @@ mod tests {
     }
 
     #[test]
-    fn closed_ring_collective_core_rejected_for_hairpin_and_allowed_for_ring_proxy_at_same_abi() {
-        let (region, mut spec, mut topology) = specification();
-        // Same PROXY_ABI (14) for both a core emitting closed-ring 1-hop collectives
-        // (KIND_RING2_STEP1/2, KIND_RING_RS/AG/RSAG) and a mesh-compatible core.
-        assert_eq!(spec.proxy_abi, PROXY_ABI);
-        spec.requires_closed_ring_proxy = true;
-
-        // Every non-Ring shape must be rejected before modifying the live region, directing
-        // operators to `--roce-ring --roce-proxy`.
-        for (shape, routes) in [
-            (
-                Shape::HairpinRing,
-                vec![
-                    vec![],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                ],
-            ),
-            (
-                Shape::HairpinChain,
-                vec![
-                    vec![],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                ],
-            ),
-            (
-                Shape::Mesh,
-                vec![
-                    vec![],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                    vec![(0, 0), (1, 1)],
-                ],
-            ),
-            (
-                Shape::Chain,
-                vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![]],
-            ),
-        ] {
-            let mut topo = topology.clone();
-            topo.shape = shape;
-            topo.routes = routes;
-            // SAFETY: Collective validation fails before touching the live region.
-            let err = unsafe { RoceTransport::open(&spec, &topo) }
-                .err()
-                .expect("closed-ring core must not open without CPU ring proxy")
-                .to_string();
-            assert!(
-                err.contains("--roce-ring --roce-proxy"),
-                "{shape:?}: {err}"
-            );
-            assert!(region.iter().all(|byte| *byte == 0x5a));
-        }
-
-        // Under Shape::Ring (`--roce-ring --roce-proxy`), collective validation passes and
-        // subsequent null-address preflight runs instead.
-        let mut ring_spec = spec.clone();
-        ring_spec.region_address = 0;
-        let err = unsafe { RoceTransport::open(&ring_spec, &topology) }
-            .err()
-            .expect("null address must fail after collective check")
-            .to_string();
-        assert!(err.contains("region address is null"), "{err}");
-
-        // A mesh-compatible core at the SAME ABI (14) passes collective validation under
-        // Shape::HairpinRing and reaches null-address preflight instead.
-        let mut mesh_spec = spec;
-        mesh_spec.requires_closed_ring_proxy = false;
-        mesh_spec.region_address = 0;
-        topology.shape = Shape::HairpinRing;
-        topology.routes = vec![
+    fn hairpin_open_rejects_more_than_four_ranks_before_modifying_region() {
+        let mut layout = [0; 17];
+        // SAFETY: The C layout function writes exactly seventeen words and opens no devices.
+        assert_eq!(
+            unsafe { roce_layout(6, 4096, 4096, 4096, layout.as_mut_ptr()) },
+            0
+        );
+        let mut region = vec![0x5a; layout[4] as usize];
+        let spec = RoceSpec {
+            proxy_abi: PROXY_ABI,
+            world: 6,
+            rank: 0,
+            region_address: region.as_mut_ptr() as u64,
+            region_bytes: layout[4],
+            counters_address: 0,
+            counters_bytes: 0,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            varlen_bytes: 4096,
+            ctrl_offset: layout[3],
+            requires_closed_ring_proxy: false,
+        };
+        let full_routes = vec![
             vec![],
             vec![(0, 0), (1, 1)],
             vec![(0, 0), (1, 1)],
             vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
         ];
-        let err = unsafe { RoceTransport::open(&mesh_spec, &topology) }
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            let topology = Topology {
+                hcas: vec!["rail0".into(), "rail1".into()],
+                gid_indices: vec![3, 3],
+                traffic_class: 0,
+                rails: 2,
+                routes: full_routes.clone(),
+                direct: vec![false; 6],
+                hairpin_transit: vec![false, false, true, true, true, false],
+                shape,
+                links: super::super::roce_fabric::Links::All,
+            };
+            // SAFETY: World-size validation fails before touching the live region.
+            let err = unsafe { RoceTransport::open(&spec, &topology) }
+                .err()
+                .expect("6-rank hairpin transport must be rejected")
+                .to_string();
+            assert!(err.contains("at most 4 ranks"), "{shape:?}: {err}");
+            assert!(err.contains("--roce-proxy"), "{shape:?}: {err}");
+            assert!(region.iter().all(|byte| *byte == 0x5a));
+        }
+
+        // CPU-proxy ring with 6 ranks passes world validation and reaches the null-address check.
+        let mut ring_spec = spec;
+        ring_spec.region_address = 0;
+        let ring_topology = Topology {
+            hcas: vec!["rail0".into(), "rail1".into()],
+            gid_indices: vec![3, 3],
+            traffic_class: 0,
+            rails: 2,
+            routes: vec![
+                vec![],
+                vec![(0, 0), (1, 1)],
+                vec![],
+                vec![],
+                vec![],
+                vec![(0, 0), (1, 1)],
+            ],
+            direct: vec![false; 6],
+            hairpin_transit: vec![false; 6],
+            shape: Shape::Ring,
+            links: super::super::roce_fabric::Links::All,
+        };
+        let err = unsafe { RoceTransport::open(&ring_spec, &ring_topology) }
             .err()
-            .expect("null address must fail after collective check")
+            .expect("null address must fail after world validation")
             .to_string();
         assert!(err.contains("region address is null"), "{err}");
     }
