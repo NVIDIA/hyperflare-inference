@@ -40,6 +40,7 @@ impl Fixture {
                 receive_profiles: Vec::new(),
                 async_host_codec: None,
                 layout: Layout::new(&[geometry(64, &[("k", 8192)], 4096)]).unwrap(),
+                has_copy_gate: false,
                 ranks,
                 receiver,
                 pending: HashMap::new(),
@@ -290,6 +291,8 @@ fn offload_transfers_match_model() {
                                         },
                                         bytes: if failed { 0 } else { rank as u64 + 1 },
                                         active_elapsed: Duration::ZERO,
+                                        gate_wait: Duration::ZERO,
+                                        gated_batches: 0,
                                     };
                                     if index % 2 == 0 {
                                         fixture.replies.send(reply).unwrap();
@@ -411,6 +414,8 @@ fn a_failed_packed_decode_fences_the_other_two_ranks_before_release() {
                 },
                 bytes: 0,
                 active_elapsed: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut replies,
         );

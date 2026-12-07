@@ -42,7 +42,9 @@ pub mod store;
 pub mod testing;
 mod vocab;
 
-pub use copier::{CLOSE_TIMEOUT, Direction, Job, PageCopier, QUEUE_DEPTH, Reply, SharedCopier};
+pub use copier::{
+    CLOSE_TIMEOUT, Direction, Job, PageCopier, QUEUE_DEPTH, RankTiming, Reply, SharedCopier,
+};
 pub use error::{Error, Result};
 pub use geometry::{CacheGeometry, Layout, Plane};
 pub use registrar::{HostRegistrar, Registration, SplitMapping};

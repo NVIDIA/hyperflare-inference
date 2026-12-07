@@ -112,6 +112,7 @@ impl FakeCopier {
                 bytes: 0,
                 elapsed: Duration::ZERO,
                 active_elapsed: self.active_elapsed,
+                rank_timing: Vec::new(),
             });
         }
     }
@@ -2241,7 +2242,7 @@ fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
     );
 
     // Once peer rank 1 finishes draining, window 1 is released.
-    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO, Duration::ZERO, 0);
     let out = rig.engine.take_out();
     let released = pick!(out, WindowReleased);
     assert_eq!(released.len(), 1);
@@ -2289,6 +2290,7 @@ fn pool_restore_reports_excluded_copier_wait_across_claim_windows() {
                 id: 1,
                 result: Ok(_),
                 excluded_wait,
+                ..
             } => Some(*excluded_wait),
             _ => None,
         })
@@ -2332,7 +2334,7 @@ fn engine_shared_peer_window_lifecycle_and_terminal_delay_do_not_inflate_wait() 
     let big_wait = Duration::from_millis(500);
     rig.engine.on_peer_window_done(1, 1, 0, Ok(()), big_wait);
     rig.engine.on_peer_window_done(1, 1, 1, Ok(()), big_wait);
-    rig.engine.on_peer_done(1, 1, Ok(()), false, big_wait);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, big_wait, Duration::ZERO, 0);
     let drain_wall = start.elapsed();
     assert_eq!(rig.engine.claim_collective_in_flight_for_test(1), 0);
     let pre_terminal = rig.engine.claim_collective_excluded_for_test(1);
@@ -2359,6 +2361,7 @@ fn engine_shared_peer_window_lifecycle_and_terminal_delay_do_not_inflate_wait() 
                 id: 1,
                 result: Ok(_),
                 excluded_wait,
+                ..
             } => Some(*excluded_wait),
             _ => None,
         })
@@ -2406,7 +2409,7 @@ fn backpressured_pending_window_preserves_collective_excluded_wait() {
         .on_peer_window_done(1, 1, 0, Ok(()), Duration::ZERO);
     rig.engine
         .on_peer_window_done(1, 1, 1, Ok(()), Duration::ZERO);
-    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO, Duration::ZERO, 0);
 
     // Hold the copier gate for 60 ms while window 1 sits in `self.pending`.
     std::thread::sleep(Duration::from_millis(60));
@@ -2430,6 +2433,7 @@ fn backpressured_pending_window_preserves_collective_excluded_wait() {
                 id: 1,
                 result: Ok(_),
                 excluded_wait,
+                ..
             } => Some(*excluded_wait),
             _ => None,
         })

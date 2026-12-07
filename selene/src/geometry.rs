@@ -234,6 +234,77 @@ impl Layout {
     pub fn record_bytes_for(&self, pages: u64, row: bool) -> u64 {
         pages * self.page_record_bytes + if row { self.row_record_bytes } else { 0 }
     }
+
+    /// Maximum per-rank unpadded page payload bytes across all ranks.
+    #[cfg(test)]
+    pub(crate) fn max_rank_page_bytes(&self) -> u64 {
+        self.ranks
+            .iter()
+            .map(|r| r.plane_bytes.iter().copied().sum::<u64>())
+            .max()
+            .unwrap_or(self.page_record_bytes)
+    }
+
+    /// Expected number of `CopyEngineGate` batch acquisitions on the slowest rank
+    /// for one record segment of `pages` pages (plus optional trailing row),
+    /// split into transfer windows of at most [`crate::slab::WINDOW_PAGES`] pages.
+    pub(crate) fn segment_gate_batches(
+        &self,
+        pages: usize,
+        has_row: bool,
+        per_rank_batch_bytes: Option<u64>,
+    ) -> u32 {
+        let Some(batch) = per_rank_batch_bytes.filter(|&b| b > 0) else {
+            return 1;
+        };
+        let win_max = |win_pages: usize, include_row: bool| -> u64 {
+            if self.ranks.is_empty() {
+                let bytes = (win_pages as u64)
+                    .saturating_mul(self.page_record_bytes)
+                    .saturating_add(if include_row { self.row_record_bytes } else { 0 });
+                return bytes.div_ceil(batch).max(1);
+            }
+            self.ranks
+                .iter()
+                .map(|r| {
+                    let page_b = r.plane_bytes.iter().copied().sum::<u64>();
+                    let row_b = if include_row { r.row_bytes } else { 0 };
+                    (win_pages as u64)
+                        .saturating_mul(page_b)
+                        .saturating_add(row_b)
+                        .div_ceil(batch)
+                        .max(1)
+                })
+                .max()
+                .unwrap_or(1)
+        };
+        if pages == 0 {
+            return if has_row {
+                win_max(0, true).min(u64::from(u32::MAX)) as u32
+            } else {
+                0
+            };
+        }
+        let wp = crate::slab::WINDOW_PAGES.max(1);
+        let full = pages / wp;
+        let tail = pages % wp;
+        let total = if tail > 0 {
+            let full_total = if full > 0 {
+                (full as u64).saturating_mul(win_max(wp, false))
+            } else {
+                0
+            };
+            full_total.saturating_add(win_max(tail, has_row))
+        } else {
+            let prefix_full = if full > 1 {
+                ((full - 1) as u64).saturating_mul(win_max(wp, false))
+            } else {
+                0
+            };
+            prefix_full.saturating_add(win_max(wp, has_row))
+        };
+        total.max(1).min(u64::from(u32::MAX)) as u32
+    }
 }
 
 /// 16-byte BLAKE2b digest over the rank count, page token count, and every
@@ -352,5 +423,15 @@ mod tests {
         let mut zero = a;
         zero.row.unit_bytes = 0;
         assert!(Layout::new(&[zero]).is_err());
+    }
+
+    #[test]
+    fn segment_gate_batches_computes_last_window_per_rank_before_max() {
+        // Complementary uneven ranks: (15 MiB page, 1 MiB row) and (1 MiB page, 15 MiB row)
+        // each total 16 MiB in the last window and fit within one 16 MiB batch.
+        let r0 = geometry(16, &[("k", 15 << 20)], 1 << 20);
+        let r1 = geometry(16, &[("k", 1 << 20)], 15 << 20);
+        let layout = Layout::new(&[r0, r1]).unwrap();
+        assert_eq!(layout.segment_gate_batches(1, true, Some(16 << 20)), 1);
     }
 }

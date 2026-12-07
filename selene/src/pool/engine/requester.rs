@@ -103,11 +103,15 @@ impl State {
         window: u32,
         ok: bool,
         active_elapsed: Option<Duration>,
+        rank_timing: &[crate::copier::RankTiming],
     ) {
         if let Some(claim) = self.claims.get_mut(&claim_id) {
-            claim.copier_wait.on_reply(ok, active_elapsed);
+            claim
+                .copier_wait
+                .on_reply_timing(ok, active_elapsed, rank_timing);
             if let Some(w) = claim.windows.get_mut(&window) {
-                w.local_copier_wait.on_reply(ok, active_elapsed);
+                w.local_copier_wait
+                    .on_reply_timing(ok, active_elapsed, rank_timing);
             }
         }
     }
@@ -250,8 +254,110 @@ impl Claim {
         window.dispatched_at = Some(now);
     }
 
-    fn collective_excluded_wait(&self) -> Duration {
-        self.collective_excluded_wait_with(self.copier_wait.excluded_wait())
+    fn collective_wait_summary(&self) -> crate::copier::CopierWaitSummary {
+        self.collective_wait_summary_with(self.copier_wait.summary())
+    }
+
+    fn collective_wait_summary_with(
+        &self,
+        local: crate::copier::CopierWaitSummary,
+    ) -> crate::copier::CopierWaitSummary {
+        let excluded_wait = self.collective_excluded_wait_with(local.excluded_wait);
+        if excluded_wait.is_zero() {
+            return crate::copier::CopierWaitSummary::default();
+        }
+        if self.peers.is_empty() {
+            return crate::copier::CopierWaitSummary {
+                excluded_wait,
+                gate_wait: local.gate_wait.min(excluded_wait),
+                gated_batches: if local.gate_wait.is_zero() {
+                    0
+                } else {
+                    local.gated_batches
+                },
+            };
+        }
+        let use_shared_wall = !self.via_channel && self.peers.iter().any(|p| p.shared);
+        let mut max_batches = local.gated_batches;
+        for peer in &self.peers {
+            max_batches = max_batches.max(peer.gated_batches);
+        }
+        let Some(started) = self.started else {
+            let mut raw_gate = local.gate_wait.min(excluded_wait);
+            for peer in &self.peers {
+                raw_gate = raw_gate.max(peer.gate_wait.min(excluded_wait));
+            }
+            return crate::copier::CopierWaitSummary {
+                excluded_wait,
+                gate_wait: raw_gate,
+                gated_batches: max_batches,
+            };
+        };
+        let now = Instant::now();
+        let local_elapsed = self.local_done_at.unwrap_or(now).saturating_duration_since(started);
+        let local_ex = local.excluded_wait.min(local_elapsed);
+        let local_gate = local.gate_wait.min(local_ex);
+        let shared_cap = if use_shared_wall {
+            let mut shared_done_at = self.local_done_at.unwrap_or(now);
+            for peer in self.peers.iter().filter(|p| p.shared) {
+                if let Some(at) = peer.done_at {
+                    shared_done_at = shared_done_at.max(at);
+                }
+            }
+            let shared_elapsed = shared_done_at.saturating_duration_since(started);
+            Some(
+                shared_elapsed
+                    .saturating_sub(self.collective_window_wall.excluded_budget.min(shared_elapsed)),
+            )
+        } else {
+            None
+        };
+        let local_active = match shared_cap {
+            Some(cap) => local_elapsed.saturating_sub(local_ex).min(cap),
+            None => local_elapsed.saturating_sub(local_ex),
+        };
+        let mut max_active = shared_cap.unwrap_or(local_active).max(local_active);
+        for peer in &self.peers {
+            let peer_elapsed = peer.done_at.unwrap_or(now).saturating_duration_since(started);
+            let clamped = peer.excluded_wait.min(peer_elapsed);
+            let raw_active = peer_elapsed.saturating_sub(clamped);
+            let peer_active = if use_shared_wall && peer.shared {
+                raw_active.min(shared_cap.unwrap_or(raw_active))
+            } else {
+                raw_active
+            };
+            max_active = max_active.max(peer_active);
+        }
+        // Only gate wait that actually pushed a rank's `active + gate_wait` past
+        // the collective active critical path is attributed as recurring gate
+        // delay; host poll lag on any rank stays fixed wait.
+        let mut best_gate = local_active
+            .saturating_add(local_gate)
+            .saturating_sub(max_active)
+            .min(local_gate)
+            .min(excluded_wait);
+        for peer in &self.peers {
+            let peer_elapsed = peer.done_at.unwrap_or(now).saturating_duration_since(started);
+            let clamped = peer.excluded_wait.min(peer_elapsed);
+            let raw_active = peer_elapsed.saturating_sub(clamped);
+            let peer_active = if use_shared_wall && peer.shared {
+                raw_active.min(shared_cap.unwrap_or(raw_active))
+            } else {
+                raw_active
+            };
+            let peer_gate = peer.gate_wait.min(clamped);
+            let peer_excess = peer_active
+                .saturating_add(peer_gate)
+                .saturating_sub(max_active)
+                .min(peer_gate)
+                .min(excluded_wait);
+            best_gate = best_gate.max(peer_excess);
+        }
+        crate::copier::CopierWaitSummary {
+            excluded_wait,
+            gate_wait: best_gate,
+            gated_batches: max_batches,
+        }
     }
 
     fn collective_excluded_wait_with(&self, local_excluded_wait: Duration) -> Duration {
@@ -338,6 +444,8 @@ impl Engine {
                     no_headroom: false,
                 }),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             }),
         }
     }
@@ -384,6 +492,8 @@ impl Engine {
                         no_headroom: false,
                     }),
                     excluded_wait: Duration::ZERO,
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
                 }),
             }
         }
@@ -940,6 +1050,8 @@ impl Engine {
         result: std::result::Result<(), String>,
         quarantined: bool,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
     ) {
         let now = Instant::now();
         let Some(claim) = self.requester.claims.get_mut(&claim_id) else {
@@ -955,11 +1067,15 @@ impl Engine {
         };
         peer.done = Some(result.clone());
         peer.done_at = Some(now);
-        peer.excluded_wait = if result.is_ok() {
-            excluded_wait
+        if result.is_ok() {
+            peer.excluded_wait = excluded_wait;
+            peer.gate_wait = gate_wait.min(excluded_wait);
+            peer.gated_batches = gated_batches;
         } else {
-            Duration::ZERO
-        };
+            peer.excluded_wait = Duration::ZERO;
+            peer.gate_wait = Duration::ZERO;
+            peer.gated_batches = 0;
+        }
         peer.quarantined = quarantined;
         if quarantined {
             // The rank cannot show its copies stopped: nothing it may write is released.
@@ -1264,13 +1380,13 @@ impl Engine {
                     || c.channel_open
                     || c.peers.iter().any(|p| p.done.is_none()))
         });
-        let (result, excluded_wait) = if restore.failure.is_some() {
+        let (result, wait) = if restore.failure.is_some() {
             if !drained {
                 return;
             }
             (
                 Err(restore.failure.clone().expect("checked")),
-                Duration::ZERO,
+                crate::copier::CopierWaitSummary::default(),
             )
         } else if drained
             && let Some(claim) = restore
@@ -1285,7 +1401,7 @@ impl Engine {
                             .is_some_and(|t| t.state == wire::ClaimState::Copied as i32)
                 })
         {
-            (Ok(restore.bytes), claim.collective_excluded_wait())
+            (Ok(restore.bytes), claim.collective_wait_summary())
         } else {
             return;
         };
@@ -1293,7 +1409,9 @@ impl Engine {
         self.event(PoolEvent::Fetched {
             id,
             result,
-            excluded_wait,
+            excluded_wait: wait.excluded_wait,
+            gate_wait: wait.gate_wait,
+            gated_batches: wait.gated_batches,
         });
         self.admit_waiting(Instant::now());
     }
@@ -1387,6 +1505,8 @@ impl Engine {
             done: None,
             done_at: None,
             excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 0,
             quarantined: false,
         });
         self.attach_shared_peer_window_for_test(claim_id, window, rank);
@@ -1418,7 +1538,9 @@ impl Engine {
 
     #[cfg(test)]
     pub(super) fn claim_collective_excluded_for_test(&self, claim_id: u64) -> Duration {
-        self.requester.claims[&claim_id].collective_excluded_wait()
+        self.requester.claims[&claim_id]
+            .collective_wait_summary()
+            .excluded_wait
     }
 
     /// Withdraw the claim's copies that were queued but never submitted.
@@ -1502,6 +1624,8 @@ impl Engine {
                     no_headroom: false,
                 }),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             });
         }
         let ids: Vec<u64> = self.requester.restores.keys().copied().collect();
@@ -1612,6 +1736,8 @@ mod tests {
                         done: None,
                         done_at: None,
                         excluded_wait: Duration::ZERO,
+                        gate_wait: Duration::ZERO,
+                        gated_batches: 0,
                         quarantined: false,
                         cancelled: false,
                     });
@@ -1632,6 +1758,8 @@ mod tests {
                     Err("the rank stopped".into()),
                     quarantined,
                     Duration::ZERO,
+                    Duration::ZERO,
+                    0,
                 );
                 let out = rig.engine.take_out();
                 let fences: Vec<_> = out
@@ -1694,6 +1822,8 @@ mod tests {
                 done: Some(Ok(())),
                 done_at: Some(done_at),
                 excluded_wait,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
                 quarantined: false,
                 cancelled: false,
             });
@@ -1998,4 +2128,97 @@ mod tests {
         );
         assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
     }
+
+    #[test]
+    fn collective_wait_summary_propagates_peer_only_gate_wait_and_ignores_masked_peer() {
+        let ms = Duration::from_millis;
+        let base = Instant::now();
+        let mut claim = synthetic_claim(
+            base,
+            base + ms(10),
+            &[],
+            &[(1, false, ms(40), base + ms(50))],
+        );
+        claim.via_channel = true;
+        claim.peers[0].gate_wait = ms(40);
+        claim.peers[0].gated_batches = 2;
+        let summary =
+            claim.collective_wait_summary_with(crate::copier::CopierWaitSummary::default());
+        assert_eq!(summary.excluded_wait, ms(40));
+        assert_eq!(summary.gate_wait, ms(40));
+        assert_eq!(summary.gated_batches, 2);
+
+        let mut cost = crate::levels::RestoreCost::new(20e9, Some(16 << 20));
+        cost.observe(
+            16 << 20,
+            ms(10),
+            summary.excluded_wait.saturating_sub(summary.gate_wait),
+            summary.gate_wait,
+            summary.gated_batches,
+            2,
+        );
+        let ten_batch = cost.estimate_seconds(160 << 20, 10);
+        assert!(
+            ten_batch >= 0.190,
+            "peer-only gate wait must scale across 10 batches, got {ten_batch:.4}s"
+        );
+
+        // Rank 0 finished at 100ms (100ms active, 0 wait); Rank 1 finished at 150ms with
+        // 1ms active + 80ms gate + 69ms fixed poll lag (excluded_wait = 149ms). Rank 1's
+        // active+gate path (81ms) is completely masked by Rank 0's 100ms active path, so
+        // the 50ms collective wait must stay fixed (gate_wait == 0).
+        let mut masked = synthetic_claim(
+            base,
+            base + ms(100),
+            &[],
+            &[(1, false, ms(149), base + ms(150))],
+        );
+        masked.via_channel = true;
+        masked.peers[0].gate_wait = ms(80);
+        masked.peers[0].gated_batches = 2;
+        let masked_summary =
+            masked.collective_wait_summary_with(crate::copier::CopierWaitSummary::default());
+        assert_eq!(masked_summary.excluded_wait, ms(50));
+        assert_eq!(masked_summary.gate_wait, Duration::ZERO);
+        assert_eq!(masked_summary.gated_batches, 2);
+
+        // All-shared peers: 10-batch uncontended local rank + 1-batch 40ms gated peer must
+        // normalize across max_batches == 10 (not 1), and a masked shared peer's gate wait
+        // must not reclassify poll lag as recurring gate wait.
+        let mut shared_claim = synthetic_claim(
+            base,
+            base + ms(50),
+            &[(base, base + ms(50), ms(10))],
+            &[(1, true, ms(40), base + ms(50))],
+        );
+        shared_claim.peers[0].gate_wait = ms(40);
+        shared_claim.peers[0].gated_batches = 1;
+        let shared_sum = shared_claim.collective_wait_summary_with(crate::copier::CopierWaitSummary {
+            excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 10,
+        });
+        assert_eq!(shared_sum.excluded_wait, ms(40));
+        assert_eq!(shared_sum.gate_wait, ms(40));
+        assert_eq!(shared_sum.gated_batches, 10);
+
+        let mut shared_masked = synthetic_claim(
+            base,
+            base + ms(150),
+            &[(base, base + ms(150), ms(100))],
+            &[(1, true, ms(149), base + ms(150))],
+        );
+        shared_masked.peers[0].gate_wait = ms(80);
+        shared_masked.peers[0].gated_batches = 1;
+        let shared_masked_sum =
+            shared_masked.collective_wait_summary_with(crate::copier::CopierWaitSummary {
+                excluded_wait: ms(50),
+                gate_wait: Duration::ZERO,
+                gated_batches: 4,
+            });
+        assert_eq!(shared_masked_sum.excluded_wait, ms(50));
+        assert_eq!(shared_masked_sum.gate_wait, Duration::ZERO);
+        assert_eq!(shared_masked_sum.gated_batches, 4);
+    }
+
 }

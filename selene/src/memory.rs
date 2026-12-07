@@ -41,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::levels::Rate;
+use crate::levels::{Latency, Rate, RestoreCost};
 use crate::{
     CheckpointId, Error, ExportRefusal, History, PageId, PrefixKey, Result, StateSlotId,
     index::{NodeEvent, NodeNotice},
@@ -323,7 +323,93 @@ struct Inbound {
     tokens: u64,
     /// KV pages transferred by this restore (`0` for a row-only restore).
     pages: usize,
+    /// Expected slowest-rank `CopyEngineGate` batch count for this restore.
+    expected_batches: u32,
+    /// Timestamp when the restore entered `Core`.
+    started: Instant,
+    /// Timestamp when the latest successful window reply was absorbed (avoids
+    /// counting delayed `settle()` lag as transfer wait).
+    last_reply: Option<Instant>,
+    /// When the current contiguous in-flight window burst began.
+    burst_started: Option<Instant>,
+    /// When the latest reply in the current contiguous burst arrived.
+    burst_last_reply: Option<Instant>,
+    /// Largest single-window copier wall `elapsed` in the current burst.
+    burst_max_window_elapsed: Duration,
+    /// Accumulated critical-path active time across flushed disjoint bursts.
+    total_active: Duration,
+    /// Accumulated `CopyEngineGate` wait across flushed disjoint bursts.
+    total_gate_wait: Duration,
+    /// Accumulated slowest-rank gated batch count across flushed disjoint bursts.
+    total_gated_batches: u32,
+    /// Sum of per-window `Reply::active_elapsed` in the current burst.
+    burst_active: Duration,
+    /// Per-rank cumulative active transfer time within the current overlapping burst.
+    burst_rank_active: Vec<Duration>,
+    /// Per-rank cumulative `CopyEngineGate` wait within the current overlapping burst.
+    burst_rank_gate_wait: Vec<Duration>,
+    /// Sum of per-window slowest-rank gated copy batches within the current burst.
+    burst_gated_batches: u32,
+    /// Whether any successful window in the current burst omitted per-rank timing.
+    burst_missing_rank_timing: bool,
+    /// Whether any successful window across the restore had per-rank timing.
+    saw_rank_timing: bool,
+    /// Whether any successful window omitted per-rank timing.
+    missing_rank_timing: bool,
+    /// Whether any successful window omitted `active_elapsed` (`None`).
+    missing_active: bool,
+    /// Largest single-window copier wall `elapsed` seen on this restore.
+    max_window_elapsed: Duration,
     pending: Pending,
+}
+
+impl Inbound {
+    fn flush_burst(&mut self) {
+        let Some(b_start) = self.burst_started.take() else {
+            return;
+        };
+        let b_end = self.burst_last_reply.take().unwrap_or_else(Instant::now);
+        let burst_wall = b_end
+            .saturating_duration_since(b_start)
+            .max(self.burst_max_window_elapsed);
+        let raw_active = if !self.burst_missing_rank_timing && !self.burst_rank_active.is_empty() {
+            self.burst_rank_active
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(Duration::ZERO)
+        } else {
+            self.burst_active
+        };
+        let clamped_active = raw_active.min(burst_wall);
+        let burst_wait = burst_wall.saturating_sub(clamped_active);
+        let (burst_gate, burst_batches) =
+            if !self.burst_missing_rank_timing && !self.burst_rank_active.is_empty() {
+                let mut best_gate = Duration::ZERO;
+                for r in 0..self.burst_rank_active.len() {
+                    let r_active = self.burst_rank_active[r];
+                    let r_gate = self.burst_rank_gate_wait[r];
+                    let r_total = r_active.saturating_add(r_gate);
+                    let excess = r_total
+                        .saturating_sub(clamped_active)
+                        .min(r_gate)
+                        .min(burst_wait);
+                    best_gate = best_gate.max(excess);
+                }
+                (best_gate, self.burst_gated_batches)
+            } else {
+                (Duration::ZERO, 0)
+            };
+        self.total_active = self.total_active.saturating_add(clamped_active);
+        self.total_gate_wait = self.total_gate_wait.saturating_add(burst_gate);
+        self.total_gated_batches = self.total_gated_batches.saturating_add(burst_batches);
+        self.burst_max_window_elapsed = Duration::ZERO;
+        self.burst_active = Duration::ZERO;
+        self.burst_rank_active.clear();
+        self.burst_rank_gate_wait.clear();
+        self.burst_gated_batches = 0;
+        self.burst_missing_rank_timing = false;
+    }
 }
 
 /// Shape and role acknowledged by the pool manager when a DRAM record completed
@@ -385,6 +471,9 @@ struct Core {
     outbound_rate: Rate,
     inbound_rate: Rate,
     active_inbound_rate: Rate,
+    inbound_wait: Latency,
+    restore_cost: RestoreCost,
+    gate_batch_bytes: Option<u64>,
     next_job: u64,
     /// Eviction hands records to the pool's manager instead of dropping them.
     spill: bool,
@@ -457,6 +546,9 @@ impl Core {
             outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
             inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
             active_inbound_rate: Rate::new(INITIAL_MEMORY_RATE),
+            inbound_wait: Latency::default(),
+            restore_cost: RestoreCost::new(INITIAL_MEMORY_RATE, None),
+            gate_batch_bytes: None,
             next_job: 1,
             spill: false,
             retiring: Vec::new(),
@@ -2177,6 +2269,50 @@ impl Core {
         Ok(())
     }
 
+    fn set_gate_batch_bytes(&mut self, gate_batch_bytes: Option<u64>) {
+        self.gate_batch_bytes = gate_batch_bytes;
+        self.restore_cost.set_gate_batch_bytes(gate_batch_bytes);
+    }
+
+    /// Expected slowest-rank `CopyEngineGate` batch count for `chain`, matching
+    /// `fetch_chain`'s per-record `WINDOW_PAGES` windowing.
+    fn chain_gate_batches(&self, chain: &Match) -> u32 {
+        if self.gate_batch_bytes.is_none() {
+            return 1;
+        }
+        let last = chain.nodes.len().saturating_sub(1);
+        let mut total = 0u64;
+        for (position, key) in chain.nodes.iter().enumerate() {
+            let Some(node) = self.index.node(key) else {
+                continue;
+            };
+            let skip = if position == 0 { chain.skip_pages } else { 0 };
+            let seg_pages = node.tail_pages.saturating_sub(skip);
+            let batches = self.layout.segment_gate_batches(
+                seg_pages,
+                position == last,
+                self.gate_batch_bytes,
+            );
+            total = total.saturating_add(u64::from(batches));
+        }
+        total.max(1).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Batch-aware paired Hockney restore duration estimate for admission pricing.
+    fn estimate_inbound_seconds(&self, bytes: u64, candidate_batches: u32) -> f64 {
+        self.restore_cost.estimate_seconds(bytes, candidate_batches)
+    }
+
+    #[cfg(test)]
+    fn observe_contended_inbound_for_test(&mut self, bytes: u64, wall: Duration, active: Duration) {
+        let wait = wall.saturating_sub(active);
+        self.inbound_rate.observe(bytes, wall);
+        self.active_inbound_rate.observe(bytes, active);
+        self.inbound_wait.observe(wait);
+        self.restore_cost
+            .observe(bytes, active, wait, Duration::ZERO, 0, 1);
+    }
+
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
         if self.flat {
             return None;
@@ -2187,6 +2323,7 @@ impl Core {
             .lookup_below(history, resident, before, |node| node.ready)?;
         self.stats.hits += 1;
         let bytes = self.layout.record_bytes(chain.pages as u64);
+        let candidate_batches = self.chain_gate_batches(&chain);
         Some(HostHit {
             key: chain.key,
             consumed_tokens: chain.consumed_tokens,
@@ -2195,7 +2332,7 @@ impl Core {
             bytes,
             tier: Tier::Dram,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: self.estimate_inbound_seconds(bytes, candidate_batches),
             chain,
         })
     }
@@ -2306,6 +2443,8 @@ impl Core {
         if chain.pages > 0 {
             self.inbound_rate.started();
             self.active_inbound_rate.started();
+            self.inbound_wait.started();
+            self.restore_cost.started();
         }
         self.inbound.insert(
             id,
@@ -2314,6 +2453,24 @@ impl Core {
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
+                expected_batches: self.chain_gate_batches(chain),
+                started: Instant::now(),
+                last_reply: None,
+                burst_started: None,
+                burst_last_reply: None,
+                burst_max_window_elapsed: Duration::ZERO,
+                total_active: Duration::ZERO,
+                total_gate_wait: Duration::ZERO,
+                total_gated_batches: 0,
+                burst_active: Duration::ZERO,
+                burst_rank_active: Vec::new(),
+                burst_rank_gate_wait: Vec::new(),
+                burst_gated_batches: 0,
+                burst_missing_rank_timing: false,
+                saw_rank_timing: false,
+                missing_rank_timing: false,
+                missing_active: false,
+                max_window_elapsed: Duration::ZERO,
                 pending: Pending::new(queued),
             },
         );
@@ -2463,6 +2620,8 @@ impl Core {
         if chain.pages > 0 {
             self.inbound_rate.started();
             self.active_inbound_rate.started();
+            self.inbound_wait.started();
+            self.restore_cost.started();
         }
         self.inbound.insert(
             id,
@@ -2471,6 +2630,24 @@ impl Core {
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
+                expected_batches: self.chain_gate_batches(chain),
+                started: Instant::now(),
+                last_reply: None,
+                burst_started: None,
+                burst_last_reply: None,
+                burst_max_window_elapsed: Duration::ZERO,
+                total_active: Duration::ZERO,
+                total_gate_wait: Duration::ZERO,
+                total_gated_batches: 0,
+                burst_active: Duration::ZERO,
+                burst_rank_active: Vec::new(),
+                burst_rank_gate_wait: Vec::new(),
+                burst_gated_batches: 0,
+                burst_missing_rank_timing: false,
+                saw_rank_timing: false,
+                missing_rank_timing: false,
+                missing_active: false,
+                max_window_elapsed: Duration::ZERO,
                 pending: Pending::new(queued),
             },
         );
@@ -2485,11 +2662,52 @@ impl Core {
             outbound.pending.absorb(reply);
         } else if let Some(inbound) = self.inbound.get_mut(&reply.id) {
             if inbound.pages > 0 && reply.result.is_ok() {
-                self.inbound_rate.observe(reply.bytes, reply.elapsed);
-                self.active_inbound_rate
-                    .observe(reply.bytes, reply.active_elapsed());
+                let now = Instant::now();
+                inbound.last_reply = Some(now);
+                inbound.burst_started.get_or_insert(inbound.started);
+                inbound.burst_last_reply = Some(now);
+                inbound.burst_max_window_elapsed =
+                    inbound.burst_max_window_elapsed.max(reply.elapsed);
+                match reply.active_elapsed {
+                    Some(active) => {
+                        inbound.burst_active = inbound.burst_active.saturating_add(active);
+                        if reply.rank_timing.is_empty() {
+                            inbound.missing_rank_timing = true;
+                            inbound.burst_missing_rank_timing = true;
+                        } else {
+                            inbound.saw_rank_timing = true;
+                            if inbound.burst_rank_active.len() < reply.rank_timing.len() {
+                                inbound
+                                    .burst_rank_active
+                                    .resize(reply.rank_timing.len(), Duration::ZERO);
+                                inbound
+                                    .burst_rank_gate_wait
+                                    .resize(reply.rank_timing.len(), Duration::ZERO);
+                            }
+                            let mut win_max_batches = 0u32;
+                            for (r, rt) in reply.rank_timing.iter().enumerate() {
+                                inbound.burst_rank_active[r] =
+                                    inbound.burst_rank_active[r].saturating_add(rt.active);
+                                inbound.burst_rank_gate_wait[r] =
+                                    inbound.burst_rank_gate_wait[r].saturating_add(rt.gate_wait);
+                                win_max_batches = win_max_batches.max(rt.gated_batches);
+                            }
+                            inbound.burst_gated_batches =
+                                inbound.burst_gated_batches.saturating_add(win_max_batches);
+                        }
+                    }
+                    None => {
+                        inbound.missing_active = true;
+                        inbound.missing_rank_timing = true;
+                        inbound.burst_missing_rank_timing = true;
+                    }
+                }
+                inbound.max_window_elapsed = inbound.max_window_elapsed.max(reply.elapsed);
             }
             inbound.pending.absorb(reply);
+            if inbound.pending.in_flight == 0 {
+                inbound.flush_burst();
+            }
         }
     }
 
@@ -2499,10 +2717,14 @@ impl Core {
     fn pump(&mut self, submit: &mut impl FnMut(Job) -> Result<()>) {
         let ids: Vec<JobId> = self.inbound.keys().copied().collect();
         for id in ids {
-            let refused = self
-                .inbound
-                .get_mut(&id)
-                .and_then(|inbound| inbound.pending.pump(submit));
+            let refused = self.inbound.get_mut(&id).and_then(|inbound| {
+                let was_idle = inbound.pending.in_flight == 0;
+                let err = inbound.pending.pump(submit);
+                if was_idle && inbound.pending.in_flight > 0 && inbound.burst_started.is_none() {
+                    inbound.burst_started = Some(Instant::now());
+                }
+                err
+            });
             if let Some(error) = refused
                 && self.in_flight_jobs() == 0
                 && let Some(inbound) = self.inbound.get_mut(&id)
@@ -2785,20 +3007,80 @@ impl Core {
         }
     }
 
-    fn finish_inbound(&mut self, inbound: Inbound, events: &mut Vec<StoreEvent>) {
+    fn finish_inbound(&mut self, mut inbound: Inbound, events: &mut Vec<StoreEvent>) {
         self.stats.progress += 1;
+        inbound.flush_burst();
         let Inbound {
             key,
             nodes,
             tokens,
+            pages,
+            expected_batches,
+            started,
+            last_reply,
+            total_active,
+            total_gate_wait,
+            total_gated_batches,
+            saw_rank_timing,
+            missing_rank_timing,
+            missing_active,
+            max_window_elapsed,
             pending,
-            pages: _,
+            ..
         } = inbound;
         for node in &nodes {
             let _ = self.unpin_record(node);
         }
         let result = match pending.error {
             None => {
+                if pages > 0 && pending.bytes > 0 {
+                    // Observe once per completed bulk restore while still holding
+                    // the in-flight freeze (so busy restore time never decays prior
+                    // samples), then release the hold below.
+                    let has_active = !missing_active;
+                    let has_rank_timing = !missing_rank_timing && saw_rank_timing;
+                    let span = last_reply
+                        .unwrap_or_else(Instant::now)
+                        .saturating_duration_since(started);
+                    let observed_wall = span.max(max_window_elapsed);
+                    if !observed_wall.is_zero() {
+                        let (effective_active, observed_wait, fixed_wait, gate_wait, gated_batches) =
+                            if has_active {
+                                let clamped_active = total_active.min(observed_wall);
+                                let total_wait = observed_wall.saturating_sub(clamped_active);
+                                let (fixed_w, gate_w, batches) = if has_rank_timing {
+                                    let gw = total_gate_wait.min(total_wait);
+                                    (total_wait.saturating_sub(gw), gw, total_gated_batches)
+                                } else {
+                                    // Without measured per-rank gate timing, treat non-copy
+                                    // wait as fixed queue/poll delay rather than fabricating
+                                    // recurring per-batch gate contention.
+                                    (total_wait, Duration::ZERO, 0)
+                                };
+                                (clamped_active, total_wait, fixed_w, gate_w, batches)
+                            } else {
+                                (
+                                    observed_wall,
+                                    Duration::ZERO,
+                                    Duration::ZERO,
+                                    Duration::ZERO,
+                                    0,
+                                )
+                            };
+                        self.inbound_rate.observe(pending.bytes, observed_wall);
+                        self.active_inbound_rate
+                            .observe(pending.bytes, effective_active);
+                        self.inbound_wait.observe(observed_wait);
+                        self.restore_cost.observe(
+                            pending.bytes,
+                            effective_active,
+                            fixed_wait,
+                            gate_wait,
+                            gated_batches,
+                            expected_batches,
+                        );
+                    }
+                }
                 for node in &nodes {
                     self.index.access(node);
                 }
@@ -2816,6 +3098,10 @@ impl Core {
                 Err(error)
             }
         };
+        if pages > 0 {
+            self.inbound_wait.finished();
+            self.restore_cost.finished();
+        }
         events.push(StoreEvent::Fetched { key, result });
     }
 
@@ -2830,6 +3116,10 @@ impl Core {
         }
         let inbound = std::mem::take(&mut self.inbound);
         for (_, inbound) in inbound {
+            if inbound.pages > 0 {
+                self.inbound_wait.finished();
+                self.restore_cost.finished();
+            }
             for node in &inbound.nodes {
                 let _ = self.unpin_record(node);
             }
@@ -2867,6 +3157,8 @@ impl Core {
             memory_bytes: self.resident_bytes(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
+            inbound_wait_seconds: self.inbound_wait.get(),
             ..self.stats
         }
     }
@@ -3351,7 +3643,7 @@ impl MemoryStore {
         pass_through: bool,
     ) -> Result<Self> {
         #[cfg(feature = "codec")]
-        let (layout, codec_enabled, async_encoder) = {
+        let (layout, codec_enabled, gate_batch_bytes, async_encoder) = {
             let guard = transfers.lock().unwrap_or_else(PoisonError::into_inner);
             let async_encoder = if pool.rank_parts().is_none() {
                 guard.async_host_codec()
@@ -3361,13 +3653,18 @@ impl MemoryStore {
             (
                 guard.layout().clone(),
                 guard.codec_profile().is_some(),
+                guard.gate_batch_bytes(),
                 async_encoder,
             )
         };
         #[cfg(not(feature = "codec"))]
-        let (layout, codec_enabled) = {
+        let (layout, codec_enabled, gate_batch_bytes) = {
             let guard = transfers.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.layout().clone(), guard.codec_profile().is_some())
+            (
+                guard.layout().clone(),
+                guard.codec_profile().is_some(),
+                guard.gate_batch_bytes(),
+            )
         };
         if pool.page_bytes() as u64 != layout.page_record_bytes {
             return Err(invalid("slot size disagrees with the record layout"));
@@ -3375,6 +3672,7 @@ impl MemoryStore {
         let mut core = Core::new(identity, pool, layout, flat);
         core.pass_through = pass_through;
         core.codec_enabled = codec_enabled;
+        core.set_gate_batch_bytes(gate_batch_bytes);
         #[cfg(feature = "codec")]
         let compressor = {
             let slab_bytes = core.pool.page_bytes();
@@ -3561,6 +3859,27 @@ impl MemoryStore {
     /// execution-gate wait, and host poll delay when reported by the copier).
     pub(crate) fn active_inbound_rate(&self) -> f64 {
         self.core.active_inbound_rate.get()
+    }
+
+    /// Per-rank `CopyEngineGate` batch cap configured for this memory copier, if gated.
+    pub(crate) fn gate_batch_bytes(&self) -> Option<u64> {
+        self.core.gate_batch_bytes
+    }
+
+    /// Batch-aware paired Hockney restore time estimate for `bytes` uploaded from DRAM.
+    pub(crate) fn estimate_seconds(&self, bytes: u64, candidate_batches: u32) -> f64 {
+        self.core.estimate_inbound_seconds(bytes, candidate_batches)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_contended_inbound_for_test(
+        &mut self,
+        bytes: u64,
+        wall: Duration,
+        active: Duration,
+    ) {
+        self.core
+            .observe_contended_inbound_for_test(bytes, wall, active);
     }
 
     pub(crate) fn shortfall(&self, slots: usize) -> usize {
@@ -4502,6 +4821,7 @@ mod tests {
             bytes,
             elapsed: Duration::from_millis(1),
             active_elapsed: None,
+            rank_timing: Vec::new(),
         }
     }
 
@@ -8170,6 +8490,7 @@ mod tests {
             bytes: ROW,
             elapsed: Duration::from_millis(50),
             active_elapsed: Some(Duration::from_millis(1)),
+            rank_timing: Vec::new(),
         });
         let mut events = Vec::new();
         core.settle(&mut events);
@@ -8211,6 +8532,7 @@ mod tests {
             bytes: 2 * PAGE + ROW,
             elapsed: Duration::from_millis(50),
             active_elapsed: Some(Duration::from_micros(50)),
+            rank_timing: Vec::new(),
         });
         events.clear();
         core.settle(&mut events);
@@ -8221,7 +8543,7 @@ mod tests {
             active_rate > wall_rate * 100.0,
             "active_inbound_rate ({active_rate}) should track active_elapsed independently of wall inbound_rate ({wall_rate})"
         );
-        // Online hit pricing still uses wall-clock inbound_rate (not active_inbound_rate).
+        // At the observed restore size, Hockney pricing (wait + bytes / active_rate) matches wall-clock time.
         let priced_hit = core.lookup(&full, 0, u64::MAX).unwrap();
         let expected_wall_seconds = priced_hit.bytes as f64 / wall_rate.max(1.0);
         let active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
@@ -8233,6 +8555,573 @@ mod tests {
             priced_hit.estimated_seconds,
             expected_wall_seconds,
             active_seconds
+        );
+    }
+
+    #[test]
+    fn multi_window_contended_restore_uses_one_median_slot_and_hockney_prices_large_hits() {
+        let large_pages = 3 * WINDOW_PAGES + 4;
+        let mut core = store_core(large_pages + 16, 8, false);
+        let mut events = Vec::new();
+
+        // Store a small 2-page record and a large 4-window record.
+        let small_hist = history(2 * PT, 1);
+        let small_cp = published(&small_hist, 2 * PT, None, 0, 1);
+        assert!(core.store(&small_cp).unwrap());
+        let drain_ok = |c: &mut Core, evs: &mut Vec<StoreEvent>| {
+            let mut batch = Vec::new();
+            loop {
+                pump_into(c, &mut batch);
+                if batch.is_empty() {
+                    break;
+                }
+                for job in batch.drain(..) {
+                    c.absorb(reply(&job, Ok(())));
+                }
+            }
+            c.settle(evs);
+            evs.clear();
+        };
+        drain_ok(&mut core, &mut events);
+
+        let large_hist = history(large_pages as u64 * PT, 2);
+        let large_cp = published(&large_hist, large_pages as u64 * PT, None, 100, 2);
+        assert!(core.store(&large_cp).unwrap());
+        drain_ok(&mut core, &mut events);
+        let mut jobs = Vec::new();
+
+        // 1. Small 2-page contended restore: 50 ms wall, 50 us active -> ~49.95 ms additive wait.
+        let small_hit = core.lookup(&small_hist, 0, u64::MAX).unwrap();
+        let small_bytes = small_hit.bytes;
+        let small_ticket = InboundTicket {
+            key: small_cp.key,
+            pages: (0..2).map(PageId).collect(),
+            slot: StateSlotId(10),
+        };
+        core.fetch_chain(&small_hit.chain, small_ticket).unwrap();
+        pump_into(&mut core, &mut jobs);
+        assert_eq!(jobs.len(), 1);
+        core.absorb(Reply {
+            id: jobs[0].id,
+            window: jobs[0].window,
+            direction: Direction::In,
+            result: Ok(()),
+            bytes: small_bytes,
+            elapsed: Duration::from_millis(50),
+            active_elapsed: Some(Duration::from_micros(50)),
+            rank_timing: Vec::new(),
+        });
+        jobs.clear();
+        core.settle(&mut events);
+        events.clear();
+
+        // Same-size hit retains the ~50 ms wait (#628).
+        let small_priced = core.lookup(&small_hist, 0, u64::MAX).unwrap();
+        assert!(
+            small_priced.estimated_seconds >= 0.048 && small_priced.estimated_seconds <= 0.055,
+            "same-size hit should retain ~50 ms wait, got {}s",
+            small_priced.estimated_seconds
+        );
+        // Large 4-window hit pays the ~50 ms wait ONCE + linear active time, NOT 50x * 50 ms = 2.5 s.
+        let large_priced = core.lookup(&large_hist, 0, u64::MAX).unwrap();
+        let active_only = large_priced.bytes as f64 / core.stats().active_inbound_rate.max(1.0);
+        assert!(
+            large_priced.estimated_seconds >= 0.048
+                && large_priced.estimated_seconds <= 0.055 + active_only * 1.2
+                && large_priced.estimated_seconds < 0.250,
+            "large hit must not multiply fixed wait by size ratio: estimated={}s active_only={}s",
+            large_priced.estimated_seconds,
+            active_only
+        );
+        assert!(core.stats().inbound_wait_seconds >= 0.048);
+
+        // 2. Single 4-window contended restore occupies ONLY ONE median slot (not all 3).
+        let mut core2 = store_core(large_pages + 16, 8, false);
+        assert!(core2.store(&large_cp).unwrap());
+        drain_ok(&mut core2, &mut events);
+
+        // First: one slow 4-window restore (each window reports 80 ms wall, 200 us active).
+        let hit1 = core2.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core2
+            .fetch_chain(
+                &hit1.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(11),
+                },
+            )
+            .unwrap();
+        let mut windows_seen = 0usize;
+        loop {
+            pump_into(&mut core2, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                windows_seen += 1;
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                core2.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(80),
+                    active_elapsed: Some(Duration::from_micros(200)),
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        assert!(
+            windows_seen >= 4,
+            "expected >=4 windows, got {windows_seen}"
+        );
+        core2.settle(&mut events);
+        events.clear();
+        assert!(
+            core2.stats().inbound_wait_seconds >= 0.075,
+            "single 4-window contended restore should record ~80 ms wait, got {}s",
+            core2.stats().inbound_wait_seconds
+        );
+
+        // Second: ONE clean zero-wait restore immediately clears the 1-slot spike via
+        // lower-median-on-even-count (impossible if the 4-window restore had filled all 3 slots).
+        let hit2 = core2.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core2
+            .fetch_chain(
+                &hit2.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(12),
+                },
+            )
+            .unwrap();
+        loop {
+            pump_into(&mut core2, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                core2.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(2),
+                    active_elapsed: Some(Duration::from_millis(2)),
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core2.settle(&mut events);
+        events.clear();
+        assert!(
+            core2.stats().inbound_wait_seconds < 0.010,
+            "one uncontended restore must outvote a single 4-window spike, got wait={}s",
+            core2.stats().inbound_wait_seconds
+        );
+
+        // 3. When a copier omits active_elapsed (None), wait conservatively stays zero
+        // and multi-window restores do not double-count queued window elapsed times.
+        let mut core3 = store_core(large_pages + 16, 8, false);
+        assert!(core3.store(&large_cp).unwrap());
+        drain_ok(&mut core3, &mut events);
+        let hit3 = core3.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core3
+            .fetch_chain(
+                &hit3.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(13),
+                },
+            )
+            .unwrap();
+        loop {
+            pump_into(&mut core3, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                core3.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(20),
+                    active_elapsed: None,
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core3.settle(&mut events);
+        let s3 = core3.stats();
+        assert_eq!(s3.inbound_wait_seconds, 0.0);
+        assert!(
+            ((s3.inbound_rate - s3.active_inbound_rate) / s3.active_inbound_rate.max(1.0)).abs()
+                < 1e-4,
+            "missing active_elapsed must keep inbound_rate ({}) ~= active_inbound_rate ({})",
+            s3.inbound_rate,
+            s3.active_inbound_rate
+        );
+
+        // 4. Mixed Some/None active_elapsed across windows conservatively sets wait to zero.
+        let mut core4 = store_core(large_pages + 16, 8, false);
+        assert!(core4.store(&large_cp).unwrap());
+        drain_ok(&mut core4, &mut events);
+        let hit4 = core4.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core4
+            .fetch_chain(
+                &hit4.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(14),
+                },
+            )
+            .unwrap();
+        let mut idx = 0usize;
+        loop {
+            pump_into(&mut core4, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                let active = if idx == 0 {
+                    Some(Duration::from_micros(200))
+                } else {
+                    None
+                };
+                idx += 1;
+                core4.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(40),
+                    active_elapsed: active,
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core4.settle(&mut events);
+        events.clear();
+        assert_eq!(core4.stats().inbound_wait_seconds, 0.0);
+
+        // 5. Failed multi-window restore after an earlier successful window does not pollute
+        // wait/rate estimators and releases its in-flight hold.
+        let before_fail = core2.stats();
+        let hit_fail = core2.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core2
+            .fetch_chain(
+                &hit_fail.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(15),
+                },
+            )
+            .unwrap();
+        let mut first = true;
+        loop {
+            pump_into(&mut core2, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                let res = if first {
+                    first = false;
+                    Ok(())
+                } else {
+                    Err(Error::new("injected window failure"))
+                };
+                core2.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: res,
+                    bytes,
+                    elapsed: Duration::from_millis(250),
+                    active_elapsed: Some(Duration::from_micros(50)),
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core2.settle(&mut events);
+        events.clear();
+        assert!(
+            core2.stats().inbound_wait_seconds <= before_fail.inbound_wait_seconds + 0.001,
+            "failed restore must not record wait sample"
+        );
+        // Verify failed restore released its in-flight hold (wait decays on age).
+        core2.inbound_wait.observe(Duration::from_millis(100));
+        core2.inbound_wait.age(Duration::from_secs(20));
+        assert!(
+            core2.stats().inbound_wait_seconds < 0.040,
+            "failed restore leaked in_flight hold: wait={}",
+            core2.stats().inbound_wait_seconds
+        );
+
+        // 6. Delayed settle() after absorb() does not attribute settle lag to inbound_wait,
+        // and active_elapsed = Some(Duration::ZERO) preserves active_inbound_rate cleanly.
+        let mut core5 = store_core(16, 4, false);
+        assert!(core5.store(&small_cp).unwrap());
+        drain_ok(&mut core5, &mut events);
+        let h5 = core5.lookup(&small_hist, 0, u64::MAX).unwrap();
+        core5
+            .fetch_chain(
+                &h5.chain,
+                InboundTicket {
+                    key: small_cp.key,
+                    pages: (0..2).map(PageId).collect(),
+                    slot: StateSlotId(16),
+                },
+            )
+            .unwrap();
+        pump_into(&mut core5, &mut jobs);
+        let j5 = jobs.pop().unwrap();
+        core5.absorb(Reply {
+            id: j5.id,
+            window: j5.window,
+            direction: Direction::In,
+            result: Ok(()),
+            bytes: h5.bytes,
+            elapsed: Duration::from_millis(2),
+            active_elapsed: Some(Duration::from_millis(2)),
+            rank_timing: Vec::new(),
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        core5.settle(&mut events);
+        events.clear();
+        assert!(
+            core5.stats().inbound_wait_seconds < 0.015,
+            "delayed settle() lag leaked into inbound_wait_seconds: {}s",
+            core5.stats().inbound_wait_seconds
+        );
+
+        let h5b = core5.lookup(&small_hist, 0, u64::MAX).unwrap();
+        let active_before_zero = core5.stats().active_inbound_rate;
+        core5
+            .fetch_chain(
+                &h5b.chain,
+                InboundTicket {
+                    key: small_cp.key,
+                    pages: (0..2).map(PageId).collect(),
+                    slot: StateSlotId(17),
+                },
+            )
+            .unwrap();
+        pump_into(&mut core5, &mut jobs);
+        let j5b = jobs.pop().unwrap();
+        core5.absorb(Reply {
+            id: j5b.id,
+            window: j5b.window,
+            direction: Direction::In,
+            result: Ok(()),
+            bytes: h5b.bytes,
+            elapsed: Duration::from_millis(30),
+            active_elapsed: Some(Duration::ZERO),
+            rank_timing: Vec::new(),
+        });
+        core5.settle(&mut events);
+        assert!(core5.stats().active_inbound_rate.is_finite());
+        assert!(core5.stats().active_inbound_rate >= active_before_zero * 0.5);
+
+        // 7. Asymmetric multi-rank overlap: summed per-window slowest-rank active_elapsed
+        // exceeding real wall span must clamp to observed_wall (never fabricate 2x wall
+        // duration or halve learned active_inbound_rate).
+        let mut core6 = store_core(large_pages + 16, 8, false);
+        assert!(core6.store(&large_cp).unwrap());
+        drain_ok(&mut core6, &mut events);
+        let h6 = core6.lookup(&large_hist, 0, u64::MAX).unwrap();
+        let total_large_bytes = h6.bytes;
+        core6
+            .fetch_chain(
+                &h6.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(18),
+                },
+            )
+            .unwrap();
+        loop {
+            pump_into(&mut core6, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                core6.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(100),
+                    active_elapsed: Some(Duration::from_millis(100)),
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core6.settle(&mut events);
+        events.clear();
+        let s6 = core6.stats();
+        assert_eq!(s6.inbound_wait_seconds, 0.0);
+        // Observed wall is ~100 ms (not 4 * 100 ms = 400 ms), so rate is ~bytes / 0.1s.
+        let expected_floor = total_large_bytes as f64 / 0.150;
+        assert!(
+            s6.inbound_rate >= expected_floor && s6.active_inbound_rate >= expected_floor,
+            "overlapping active_elapsed fabricated wall time: wall_rate={} active_rate={} floor={expected_floor}",
+            s6.inbound_rate,
+            s6.active_inbound_rate
+        );
+
+        // 7b. Blocker #1 paired-observation median on Core: (1ms, 159ms), (160ms, 0ms),
+        // (1ms, 0ms) must price the same byte count at ~160 ms (rejecting a 50 ms cutoff),
+        // never mixing independent medians into 1 ms.
+        let mut core_paired = store_core(16, 4, false);
+        assert!(core_paired.store(&small_cp).unwrap());
+        drain_ok(&mut core_paired, &mut events);
+        let hp = core_paired.lookup(&small_hist, 0, u64::MAX).unwrap();
+        core_paired.observe_contended_inbound_for_test(
+            hp.bytes,
+            Duration::from_millis(160),
+            Duration::from_millis(1),
+        );
+        core_paired.observe_contended_inbound_for_test(
+            hp.bytes,
+            Duration::from_millis(160),
+            Duration::from_millis(160),
+        );
+        core_paired.observe_contended_inbound_for_test(
+            hp.bytes,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        let hp_after = core_paired.lookup(&small_hist, 0, u64::MAX).unwrap();
+        assert!(
+            (hp_after.estimated_seconds - 0.160).abs() < 0.005,
+            "paired median on MemoryStore must predict ~160 ms, got {}s",
+            hp_after.estimated_seconds
+        );
+        assert!(!crate::worth_restore(hp_after.estimated_seconds, 0.050));
+
+        // 7c. Should Fix #1 alternating slow ranks with shared 100 ms gate wait:
+        // Window 0 has rank A=100ms, rank B=1ms; Window 1 has rank A=1ms, rank B=100ms;
+        // both waited 100ms at the gate (total wall = 201ms). Per-rank critical path is
+        // max(101ms, 101ms) = 101ms, preserving 100ms wait and accurate active_inbound_rate
+        // rather than collapsing wait to 1ms and halving active_inbound_rate.
+        let mut core_alt = store_core(large_pages + 16, 8, false);
+        assert!(core_alt.store(&large_cp).unwrap());
+        drain_ok(&mut core_alt, &mut events);
+        let ha = core_alt.lookup(&large_hist, 0, u64::MAX).unwrap();
+        core_alt
+            .fetch_chain(
+                &ha.chain,
+                InboundTicket {
+                    key: large_cp.key,
+                    pages: (0..large_pages as u32).map(PageId).collect(),
+                    slot: StateSlotId(20),
+                },
+            )
+            .unwrap();
+        let mut alt_windows = Vec::new();
+        loop {
+            pump_into(&mut core_alt, &mut jobs);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs.drain(..) {
+                let idx = alt_windows.len();
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                let (r0_active, r1_active, gate_w) = if idx == 0 {
+                    (
+                        Duration::from_millis(100),
+                        Duration::from_millis(1),
+                        Duration::from_millis(100),
+                    )
+                } else if idx == 1 {
+                    (
+                        Duration::from_millis(1),
+                        Duration::from_millis(100),
+                        Duration::ZERO,
+                    )
+                } else {
+                    (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+                };
+                core_alt.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::In,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(201),
+                    active_elapsed: Some(r0_active.max(r1_active)),
+                    rank_timing: vec![
+                        crate::copier::RankTiming {
+                            active: r0_active,
+                            gate_wait: gate_w,
+                            gated_batches: u32::from(!gate_w.is_zero()),
+                        },
+                        crate::copier::RankTiming {
+                            active: r1_active,
+                            gate_wait: gate_w,
+                            gated_batches: u32::from(!gate_w.is_zero()),
+                        },
+                    ],
+                });
+                alt_windows.push(idx);
+            }
+        }
+        assert!(alt_windows.len() >= 2);
+        core_alt.settle(&mut events);
+        events.clear();
+        let sa = core_alt.stats();
+        assert!(
+            sa.inbound_wait_seconds >= 0.095 && sa.inbound_wait_seconds <= 0.110,
+            "alternating slow ranks must preserve ~100ms gate wait, got {}s",
+            sa.inbound_wait_seconds
+        );
+        let expected_alt_active = ha.bytes as f64 / 0.101;
+        assert!(
+            sa.active_inbound_rate >= expected_alt_active * 0.85,
+            "alternating slow ranks must not depress active_inbound_rate: got {} expected ~{}",
+            sa.active_inbound_rate,
+            expected_alt_active
+        );
+
+        // 8. Core::abandon() with an in-flight restore releases Latency::in_flight cleanly.
+        let mut core7 = store_core(16, 4, false);
+        assert!(core7.store(&small_cp).unwrap());
+        drain_ok(&mut core7, &mut events);
+        core7.inbound_wait.observe(Duration::from_millis(120));
+        let h7 = core7.lookup(&small_hist, 0, u64::MAX).unwrap();
+        core7
+            .fetch_chain(
+                &h7.chain,
+                InboundTicket {
+                    key: small_cp.key,
+                    pages: (0..2).map(PageId).collect(),
+                    slot: StateSlotId(19),
+                },
+            )
+            .unwrap();
+        core7.abandon();
+        core7.inbound_wait.age(Duration::from_secs(20));
+        assert!(
+            core7.stats().inbound_wait_seconds < 0.050,
+            "abandon() leaked Latency::in_flight hold: wait={}",
+            core7.stats().inbound_wait_seconds
         );
     }
 
@@ -9208,6 +10097,7 @@ mod tests {
                     bytes,
                     elapsed: Duration::from_micros(1),
                     active_elapsed: None,
+                    rank_timing: Vec::new(),
                 });
                 Ok(())
             }
@@ -9274,5 +10164,175 @@ mod tests {
         drop(pin);
         assert_clean_slots(&store.core);
         store.close().unwrap();
+    }
+
+    #[test]
+    fn sequential_alternating_ranks_sub_batch_windows_and_uneven_rank_batches() {
+        let mut tracker = crate::copier::CopierWaitTracker::default();
+        tracker.on_submit();
+        std::thread::sleep(Duration::from_millis(100));
+        tracker.on_reply_timing(
+            true,
+            Some(Duration::from_millis(100)),
+            &[
+                crate::RankTiming {
+                    active: Duration::from_millis(100),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
+                },
+                crate::RankTiming {
+                    active: Duration::from_millis(1),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
+                },
+            ],
+        );
+        tracker.on_submit();
+        std::thread::sleep(Duration::from_millis(100));
+        tracker.on_reply_timing(
+            true,
+            Some(Duration::from_millis(100)),
+            &[
+                crate::RankTiming {
+                    active: Duration::from_millis(1),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
+                },
+                crate::RankTiming {
+                    active: Duration::from_millis(100),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
+                },
+            ],
+        );
+        let seq_summary = tracker.summary();
+        assert!(
+            seq_summary.excluded_wait < Duration::from_millis(35),
+            "sequential alternating-rank windows must not fabricate ~99ms wait, got {:?}",
+            seq_summary.excluded_wait
+        );
+
+        let mut concurrent = crate::copier::CopierWaitTracker::default();
+        concurrent.on_submit();
+        concurrent.on_submit();
+        std::thread::sleep(Duration::from_millis(201));
+        concurrent.on_reply_timing(
+            true,
+            Some(Duration::from_millis(100)),
+            &[
+                crate::RankTiming {
+                    active: Duration::from_millis(100),
+                    gate_wait: Duration::from_millis(100),
+                    gated_batches: 1,
+                },
+                crate::RankTiming {
+                    active: Duration::from_millis(1),
+                    gate_wait: Duration::from_millis(100),
+                    gated_batches: 1,
+                },
+            ],
+        );
+        concurrent.on_reply_timing(
+            true,
+            Some(Duration::from_millis(100)),
+            &[
+                crate::RankTiming {
+                    active: Duration::from_millis(1),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 1,
+                },
+                crate::RankTiming {
+                    active: Duration::from_millis(100),
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 1,
+                },
+            ],
+        );
+        let conc_summary = concurrent.summary();
+        assert!(
+            conc_summary.excluded_wait >= Duration::from_millis(85)
+                && conc_summary.gate_wait >= Duration::from_millis(85),
+            "concurrent alternating-rank windows must preserve ~100ms shared gate wait: {conc_summary:?}"
+        );
+
+        let uneven_geom = vec![
+            geometry(64, &[("kv", 160 * 1024 * 1024)], 4096),
+            geometry(64, &[("kv", 40 * 1024)], 4096),
+        ];
+        let uneven_layout = crate::Layout::new(&uneven_geom).unwrap();
+        assert_eq!(
+            uneven_layout.segment_gate_batches(1, false, Some(16 * 1024 * 1024)),
+            10,
+            "uneven rank layout must count 10 batches on the 160 MiB slowest rank"
+        );
+
+        let mut core = store_core(2 * WINDOW_PAGES + 8, 8, false);
+        core.set_gate_batch_bytes(Some(16 * 1024 * 1024));
+        let pages_2win = WINDOW_PAGES + 4;
+        let h_2win = history(PT * pages_2win as u64, 701);
+        let cp_2win = published(&h_2win, PT * pages_2win as u64, None, 0, pages_2win as u32);
+        let mut events = Vec::new();
+        assert!(core.store(&cp_2win).unwrap());
+        let mut store_jobs = Vec::new();
+        loop {
+            pump_into(&mut core, &mut store_jobs);
+            if store_jobs.is_empty() {
+                break;
+            }
+            for job in store_jobs.drain(..) {
+                let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+                core.absorb(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: Direction::Out,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_millis(1),
+                    active_elapsed: Some(Duration::from_millis(1)),
+                    rank_timing: Vec::new(),
+                });
+            }
+        }
+        core.settle(&mut events);
+        events.clear();
+        let hit = core.lookup(&h_2win, 0, u64::MAX).unwrap();
+        core.fetch_chain(
+            &hit.chain,
+            InboundTicket {
+                key: cp_2win.key,
+                pages: (0..pages_2win as u32).map(PageId).collect(),
+                slot: StateSlotId(1),
+            },
+        )
+        .unwrap();
+        let mut jobs = Vec::new();
+        pump_into(&mut core, &mut jobs);
+        assert_eq!(jobs.len(), 2, "expected 2 transfer windows");
+        std::thread::sleep(Duration::from_millis(82));
+        for job in jobs.drain(..) {
+            let bytes = job.pages.len() as u64 * PAGE + if job.row.is_some() { ROW } else { 0 };
+            core.absorb(Reply {
+                id: job.id,
+                window: job.window,
+                direction: Direction::In,
+                result: Ok(()),
+                bytes,
+                elapsed: Duration::from_millis(41),
+                active_elapsed: Some(Duration::from_millis(1)),
+                rank_timing: vec![crate::RankTiming {
+                    active: Duration::from_millis(1),
+                    gate_wait: Duration::from_millis(40),
+                    gated_batches: 1,
+                }],
+            });
+        }
+        core.settle(&mut events);
+        let re_hit = core.lookup(&h_2win, 0, u64::MAX).unwrap();
+        assert!(
+            re_hit.estimated_seconds >= 0.075,
+            "2-window sub-16 MiB gated lookup must preserve ~82ms cost (rejecting 50ms), got {:.4}s",
+            re_hit.estimated_seconds
+        );
+        assert!(!crate::worth_restore(re_hit.estimated_seconds, 0.050));
     }
 }

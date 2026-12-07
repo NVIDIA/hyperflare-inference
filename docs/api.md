@@ -158,6 +158,19 @@ offload, and async-transfer series. Key invariants:
   `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
   `flare_host_cache_estimated_transfer_ns`, and
   `flare_host_cache_estimated_prefill_ns`.
+- **Host cache rate and wait gauges.** Alongside wall-clock
+  `flare_host_cache_inbound_bytes_per_second` (bytes per second) and
+  `flare_host_cache_outbound_bytes_per_second` (bytes per second), host cache
+  metrics export `flare_host_cache_active_inbound_bytes_per_second` (bytes per
+  second, excluding copier queue wait, `CopyEngineGate` wait, and host poll
+  lag) and `flare_host_cache_inbound_wait_microseconds` (integer microseconds
+  matching the server `AtomicU64` gauge convention). `MemoryStore` and
+  `DiskStore` report their own tier; `CompositeStore` reports whichever tier
+  completed the most recent store or restore so streamed NVMe transfers surface
+  live disk measurements rather than DRAM seeds; `PooledStore` forwards its
+  configured local inner store (zero without a local tier) while continuing to
+  export wall-clock `flare_host_cache_pool_inbound_bytes_per_second{level}`
+  gauges for pool source ranking and degradation checks.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.

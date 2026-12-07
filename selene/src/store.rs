@@ -263,6 +263,10 @@ pub struct StoreStats {
     pub disk_reserved_bytes: u64,
     pub outbound_rate: f64,
     pub inbound_rate: f64,
+    /// Active inbound transfer rate excluding blocking copy-engine/queue wait (B/s).
+    pub active_inbound_rate: f64,
+    /// Observed additive non-copy wait latency for inbound restores (seconds).
+    pub inbound_wait_seconds: f64,
     /// Pool restore rate estimates used for source ranking by source level:
     /// `[NeighbourGpu, HostDram, HostNvme, RemoteNvme]`. `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,

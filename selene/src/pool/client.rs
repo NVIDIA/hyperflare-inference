@@ -81,6 +81,7 @@ pub struct PoolClient {
     thread: Option<JoinHandle<Result<()>>>,
     next_fetch: u64,
     next_put: u64,
+    gate_batch_bytes: Option<u64>,
     registered: Vec<RegisteredRegion>,
 }
 
@@ -112,6 +113,7 @@ impl PoolClient {
     ) -> Result<PoolClient> {
         let geometry = &config.scope.geometry;
         let slices = Arc::new(super::slice::SliceLayout::new(geometry)?);
+        let gate_batch_bytes = copier.lock().unwrap().gate_batch_bytes();
         {
             let layout = copier.lock().unwrap().layout().clone();
             // A rank of a multi-process instance copies only its own slice.
@@ -200,6 +202,7 @@ impl PoolClient {
             thread: Some(thread),
             next_fetch: 0,
             next_put: 0,
+            gate_batch_bytes,
             registered: Vec::new(),
         };
         client.registered = match startup.wait(wait) {
@@ -327,6 +330,11 @@ impl PoolClient {
     pub fn export_refused(&mut self, export: ExportId, reason: ExportRefusal) {
         self.shared
             .push_command(Command::ExportRefused { export, reason }, true);
+    }
+
+    /// Per-rank `CopyEngineGate` batch cap reported by the pool's copier, if gated.
+    pub fn gate_batch_bytes(&self) -> Option<u64> {
+        self.gate_batch_bytes
     }
 
     /// Stop submitting, drain, release pins and staging, and say Goodbye

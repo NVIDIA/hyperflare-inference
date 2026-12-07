@@ -147,6 +147,7 @@ use std::net::TcpListener;
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now(),
             },
@@ -157,7 +158,9 @@ use std::net::TcpListener;
             1,
             Err(invalid("no space")),
             Duration::ZERO,
-        );
+                Duration::ZERO,
+        0,
+    );
         match events(&mut transport, 1).as_slice() {
             [
                 TransportEvent::StoreInvalidated {
@@ -184,11 +187,12 @@ use std::net::TcpListener;
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(4), 1, Ok(8192), Duration::ZERO);
+        transport.record(Kind::Stored, JobId(4), 1, Ok(8192), Duration::ZERO, Duration::ZERO, 0);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -223,11 +227,12 @@ use std::net::TcpListener;
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(6), 1, Ok(8192), Duration::ZERO);
+        transport.record(Kind::Stored, JobId(6), 1, Ok(8192), Duration::ZERO, Duration::ZERO, 0);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -265,6 +270,7 @@ use std::net::TcpListener;
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now(),
             },
@@ -275,7 +281,9 @@ use std::net::TcpListener;
             1,
             Err(invalid("disk full")),
             Duration::ZERO,
-        );
+                Duration::ZERO,
+        0,
+    );
         assert!(matches!(
             events(&mut transport, 1).as_slice(),
             [TransportEvent::Stored {
@@ -484,6 +492,7 @@ use std::net::TcpListener;
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now() - JOB_TIMEOUT - Duration::from_secs(1),
             },
@@ -635,12 +644,12 @@ use std::net::TcpListener;
             id: JobId(11),
             error: invalid("partial store"),
         };
-        let (kind, id, result, excluded_wait) = Kind::of(&event);
-        let frame = encode_event_with_wait(kind, id, &result, excluded_wait);
-        let (kind, id, result, decoded_wait) = decode_event_with_wait(&frame[5..]).unwrap();
+        let (kind, id, result, excluded_wait, gate_wait, gated_batches) = Kind::of(&event);
+        let frame = encode_event_with_wait(kind, id, &result, excluded_wait, gate_wait, gated_batches);
+        let (kind, id, result, decoded_wait, decoded_gate, decoded_batches) = decode_event_with_wait(&frame[5..]).unwrap();
         assert_eq!(decoded_wait, Duration::ZERO);
         assert!(matches!(
-            kind.event(id, result, decoded_wait),
+            kind.event(id, result, decoded_wait, decoded_gate, decoded_batches),
             TransportEvent::StoreInvalidated { id: JobId(11), .. }
         ));
         let fetched_frame = encode_event_with_wait(
@@ -648,8 +657,11 @@ use std::net::TcpListener;
             JobId(12),
             &Ok(4096),
             Duration::from_millis(123),
+            Duration::ZERO,
+            0,
         );
-        let (fkind, fid, fresult, fwait) = decode_event_with_wait(&fetched_frame[5..]).unwrap();
+        let (fkind, fid, fresult, fwait, _, _) =
+            decode_event_with_wait(&fetched_frame[5..]).unwrap();
         assert_eq!((fkind, fid, fresult.unwrap(), fwait), (Kind::Fetched, JobId(12), 4096, Duration::from_millis(123)));
         for result in [
             Ok(42u64),
@@ -717,6 +729,7 @@ fn record_read_failure_survives_rank_events_and_aggregation() {
             cleanup: None,
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
+            rank_gates: Vec::new(),
             header: None,
             started: Instant::now(),
         },
@@ -750,6 +763,7 @@ fn space_pressure_survives_rank_events_and_aggregation() {
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now(),
             },
@@ -874,6 +888,7 @@ fn insert_pending_store(
             cleanup: None,
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
+            rank_gates: Vec::new(),
             header: None,
             started: Instant::now(),
         },
@@ -996,6 +1011,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 header: None,
                 started: Instant::now() - elapsed,
             },
@@ -1006,7 +1022,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
     // waits 140 ms at CopyEngineGate (150 ms wall, 10 ms active). Collective excluded_wait must
     // preserve rank 0's gate wait instead of collapsing to zero.
     insert_pending_fetch(&mut transport, JobId(101), Duration::from_millis(10));
-    transport.record(Kind::Fetched, JobId(101), 1, Ok(4096), Duration::ZERO);
+    transport.record(Kind::Fetched, JobId(101), 1, Ok(4096), Duration::ZERO, Duration::ZERO, 0);
     transport
         .pending
         .get_mut(&(Kind::Fetched, JobId(101)))
@@ -1018,12 +1034,15 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         0,
         Ok(4096),
         Duration::from_millis(140),
+            Duration::ZERO,
+        0,
     );
     match transport.events.pop() {
         Some(TransportEvent::Fetched {
             id: JobId(101),
             result: Ok(4096),
             excluded_wait,
+            ..
         }) => {
             assert!(
                 excluded_wait >= Duration::from_millis(120)
@@ -1037,20 +1056,19 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
     // Case 2: Rank 1 finishes fast (10 ms wall, 0 ms wait) while rank 0 has a slow disk
     // (150 ms wall, 0 ms wait). No rank waited at a gate, so collective excluded_wait is zero.
     insert_pending_fetch(&mut transport, JobId(102), Duration::from_millis(10));
-    transport.record(Kind::Fetched, JobId(102), 1, Ok(4096), Duration::ZERO);
+    transport.record(Kind::Fetched, JobId(102), 1, Ok(4096), Duration::ZERO, Duration::ZERO, 0);
     transport
         .pending
         .get_mut(&(Kind::Fetched, JobId(102)))
         .unwrap()
         .started -= Duration::from_millis(140);
-    transport.record(Kind::Fetched, JobId(102), 0, Ok(4096), Duration::ZERO);
+    transport.record(Kind::Fetched, JobId(102), 0, Ok(4096), Duration::ZERO, Duration::ZERO, 0);
     assert!(matches!(
         transport.events.pop(),
         Some(TransportEvent::Fetched {
             id: JobId(102),
             result: Ok(4096),
-            excluded_wait,
-        }) if excluded_wait.is_zero()
+            excluded_wait, .. }) if excluded_wait.is_zero()
     ));
 
     // Case 3: Rank 1 waited 50 ms at a gate (60 ms wall, 10 ms active) while rank 0 has a slow
@@ -1063,18 +1081,21 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         1,
         Ok(4096),
         Duration::from_millis(50),
+            Duration::ZERO,
+        0,
     );
     transport
         .pending
         .get_mut(&(Kind::Fetched, JobId(103)))
         .unwrap()
         .started -= Duration::from_millis(90);
-    transport.record(Kind::Fetched, JobId(103), 0, Ok(4096), Duration::ZERO);
+    transport.record(Kind::Fetched, JobId(103), 0, Ok(4096), Duration::ZERO, Duration::ZERO, 0);
     match transport.events.pop() {
         Some(TransportEvent::Fetched {
             id: JobId(103),
             result: Ok(4096),
             excluded_wait,
+            ..
         }) => {
             assert!(
                 excluded_wait <= Duration::from_millis(10),
@@ -1084,6 +1105,113 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         other => panic!("unexpected event for case 3: {other:?}"),
     }
 
+    drop(peer);
+    let _ = transport.close();
+}
+
+#[test]
+fn sharded_event_wire_roundtrips_gate_wait_and_batches() {
+    let encoded = encode_event_with_wait(
+        Kind::Fetched,
+        JobId(99),
+        &Ok(4096),
+        Duration::from_millis(55),
+        Duration::from_millis(40),
+        2,
+    );
+    let (kind, id, res, excluded, gate, batches) = decode_event_with_wait(&encoded[5..]).unwrap();
+    assert_eq!(kind, Kind::Fetched);
+    assert_eq!(id, JobId(99));
+    assert_eq!(res.unwrap(), 4096);
+    assert_eq!(excluded, Duration::from_millis(55));
+    assert_eq!(gate, Duration::from_millis(40));
+    assert_eq!(batches, 2);
+
+    let legacy = encode_event_with_wait(
+        Kind::Fetched,
+        JobId(100),
+        &Ok(1024),
+        Duration::from_millis(12),
+        Duration::ZERO,
+        0,
+    );
+    let (_, _, _, ex2, gw2, gb2) = decode_event_with_wait(&legacy[5..]).unwrap();
+    assert_eq!(ex2, Duration::from_millis(12));
+    assert_eq!(gw2, Duration::ZERO);
+    assert_eq!(gb2, 0);
+}
+
+#[test]
+fn sharded_collective_fetch_preserves_peer_only_gate_wait_and_scales_batches() {
+    let (zero, peer) = connected();
+    let mut transport = Sharded::new(staged(), vec![Link::new(zero).unwrap()]).unwrap();
+    transport.pending.insert(
+        (Kind::Fetched, JobId(201)),
+        Pending {
+            kind: Kind::Fetched,
+            results: vec![None, None],
+            invalidated: false,
+            header: None,
+            path: None,
+            cleanup: None,
+            max_active: Duration::ZERO,
+            saw_excluded_wait: false,
+            rank_gates: Vec::new(),
+            started: Instant::now() - Duration::from_millis(50),
+        },
+    );
+    transport.record(
+        Kind::Fetched,
+        JobId(201),
+        0,
+        Ok(4096),
+        Duration::from_millis(40),
+        Duration::ZERO,
+        0,
+    );
+    transport.record(
+        Kind::Fetched,
+        JobId(201),
+        1,
+        Ok(4096),
+        Duration::from_millis(40),
+        Duration::from_millis(40),
+        2,
+    );
+    let event = transport.events.pop().expect("collective fetched event");
+    let TransportEvent::Fetched {
+        excluded_wait,
+        gate_wait,
+        gated_batches,
+        ..
+    } = event
+    else {
+        panic!("expected Fetched event");
+    };
+    assert!(
+        excluded_wait >= Duration::from_millis(35),
+        "expected collective excluded_wait >= 35ms, got {excluded_wait:?}"
+    );
+    assert!(
+        gate_wait >= Duration::from_millis(35),
+        "peer-only gate_wait must survive Sharded aggregation, got {gate_wait:?}"
+    );
+    assert_eq!(gated_batches, 2);
+
+    let mut cost = crate::levels::RestoreCost::new(20e9, Some(16 << 20));
+    cost.observe(
+        16 << 20,
+        Duration::from_millis(10),
+        excluded_wait.saturating_sub(gate_wait),
+        gate_wait,
+        gated_batches,
+        2,
+    );
+    let ten_batch = cost.estimate_seconds(160 << 20, 10);
+    assert!(
+        ten_batch >= 0.175,
+        "sharded peer-only gate wait must price 10 batches conservatively, got {ten_batch:.4}s"
+    );
     drop(peer);
     let _ = transport.close();
 }

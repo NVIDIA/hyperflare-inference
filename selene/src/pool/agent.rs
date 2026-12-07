@@ -882,6 +882,8 @@ impl Agent {
             error: why.into(),
             quarantined: false,
             excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 0,
         });
     }
 
@@ -1460,13 +1462,17 @@ impl Agent {
     }
 
     fn poll_copier(&mut self) {
-        for (owner, result, active_elapsed) in engine::poll_jobs(&self.copier, &mut self.jobs) {
+        for (owner, result, active_elapsed, rank_timing) in
+            engine::poll_jobs(&self.copier, &mut self.jobs)
+        {
             if let Some(run) = self.xfers.get_mut(&owner.0)
                 && !run.out
             {
-                run.copier_wait.on_reply(result.is_ok(), active_elapsed);
+                run.copier_wait
+                    .on_reply_timing(result.is_ok(), active_elapsed, &rank_timing);
                 if let Some(win) = run.windows.get_mut(&owner.1) {
-                    win.copier_wait.on_reply(result.is_ok(), active_elapsed);
+                    win.copier_wait
+                        .on_reply_timing(result.is_ok(), active_elapsed, &rank_timing);
                 }
             }
             self.job_done(owner, result.map_err(|e| e.to_string()));
@@ -1685,17 +1691,19 @@ impl Agent {
             (None, false) if !ok => "the transfer did not cover its records".into(),
             _ => String::new(),
         };
-        let excluded_wait = if ok && !run.out {
-            run.copier_wait.excluded_wait()
+        let wait = if ok && !run.out {
+            run.copier_wait.summary()
         } else {
-            Duration::ZERO
+            crate::copier::CopierWaitSummary::default()
         };
         self.end.send_rank(Msg::Done {
             xfer,
             ok,
             error,
             quarantined: false,
-            excluded_wait,
+            excluded_wait: wait.excluded_wait,
+            gate_wait: wait.gate_wait,
+            gated_batches: wait.gated_batches,
         });
         self.attest(run.kind, run.fence_id, true);
     }
@@ -1767,6 +1775,8 @@ impl Agent {
                     error: "the agent could not drain".into(),
                     quarantined: true,
                     excluded_wait: Duration::ZERO,
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
                 });
                 self.owed.push((run.kind, run.fence_id, false));
                 std::mem::forget(run);
@@ -2202,6 +2212,7 @@ mod tests {
                         bytes: 4096,
                         elapsed: self.active_elapsed,
                         active_elapsed: Some(self.active_elapsed),
+                        rank_timing: Vec::new(),
                     });
                 }
             }

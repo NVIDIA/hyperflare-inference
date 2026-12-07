@@ -81,6 +81,10 @@ pub enum PoolEvent {
         /// Non-overlapping copier wait excluded from active transfer pricing
         /// (worker queue wait, execution-gate wait, and host poll delay).
         excluded_wait: Duration,
+        /// Subset of `excluded_wait` spent blocked on `CopyEngineGate`.
+        gate_wait: Duration,
+        /// Slowest-rank gated copy batch count reported on this restore.
+        gated_batches: u32,
     },
     /// No copy still reads this export's pages: release its pin, once. Never
     /// produced for an export that is quarantined.

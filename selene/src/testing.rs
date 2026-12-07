@@ -358,6 +358,7 @@ impl PageCopier for SimulatedGpu {
                 + u64::from(job.row.is_some()) * self.layout.row_record_bytes,
             elapsed: std::time::Duration::from_micros(1),
             active_elapsed: None,
+            rank_timing: Vec::new(),
         });
         Ok(())
     }
@@ -773,6 +774,7 @@ impl PageCopier for CodecCopier {
             bytes,
             elapsed: std::time::Duration::from_micros(1),
             active_elapsed: None,
+            rank_timing: Vec::new(),
         });
         Ok(())
     }

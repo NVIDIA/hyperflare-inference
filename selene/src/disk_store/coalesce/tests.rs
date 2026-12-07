@@ -272,6 +272,7 @@ impl PageCopier for NoopInCopier {
             bytes,
             elapsed: Duration::from_micros(1),
             active_elapsed: None,
+            rank_timing: Vec::new(),
         });
         Ok(())
     }

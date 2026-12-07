@@ -550,9 +550,11 @@ impl DeviceCoalescer {
             return;
         };
         active.upload_done = true;
-        record
-            .copier_wait
-            .on_reply(reply.result.is_ok(), reply.active_elapsed);
+        record.copier_wait.on_reply_timing(
+            reply.result.is_ok(),
+            reply.active_elapsed,
+            &reply.rank_timing,
+        );
         let shared_id = active.shared;
         let mut packed_has_buf = false;
         if let Some(win) = self.shared_windows.get_mut(&shared_id) {
@@ -1374,15 +1376,17 @@ impl DeviceCoalescer {
                     self.remove_shared_segment(seg_id, owners);
                 }
             }
-            let excluded_wait = if outcome.is_ok() {
-                record.copier_wait.excluded_wait()
+            let wait = if outcome.is_ok() {
+                record.copier_wait.summary()
             } else {
-                std::time::Duration::ZERO
+                crate::copier::CopierWaitSummary::default()
             };
             events.push(TransportEvent::Fetched {
                 id,
                 result: outcome,
-                excluded_wait,
+                excluded_wait: wait.excluded_wait,
+                gate_wait: wait.gate_wait,
+                gated_batches: wait.gated_batches,
             });
         }
 

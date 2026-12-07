@@ -39,6 +39,8 @@ pub(crate) enum RankEvent {
         result: std::result::Result<(), String>,
         quarantined: bool,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
     },
     /// The rank's agent will not use the pool (for instance its registration was not
     /// approved).
@@ -63,6 +65,8 @@ pub(crate) struct PeerPart {
     pub(crate) done_at: Option<std::time::Instant>,
     /// Copier wait reported by this peer on successful `Done`.
     pub(crate) excluded_wait: std::time::Duration,
+    pub(crate) gate_wait: std::time::Duration,
+    pub(crate) gated_batches: u32,
     /// The agent could not prove it drained.
     pub(crate) quarantined: bool,
     pub(crate) cancelled: bool,
@@ -218,6 +222,8 @@ impl Ranks {
                 done: None,
                 done_at: None,
                 excluded_wait: std::time::Duration::ZERO,
+                gate_wait: std::time::Duration::ZERO,
+                gated_batches: 0,
                 quarantined: false,
                 cancelled: false,
             });
@@ -491,6 +497,8 @@ impl Ranks {
                 error,
                 quarantined,
                 excluded_wait,
+                gate_wait,
+                gated_batches,
             } => {
                 events.push(RankEvent::Done {
                     rank,
@@ -498,6 +506,8 @@ impl Ranks {
                     result: if ok { Ok(()) } else { Err(error) },
                     quarantined,
                     excluded_wait,
+                    gate_wait,
+                    gated_batches,
                 });
             }
             _ => self.lose(

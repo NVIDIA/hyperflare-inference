@@ -486,30 +486,61 @@ impl Kind {
         })
     }
 
-    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>, Duration) {
+    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>, Duration, Duration, u32) {
         match event {
             TransportEvent::Stored { id, result, header } => {
                 debug_assert!(header.as_ref().is_none_or(|h| !h.replicated()));
-                (Self::Stored, *id, copy(result), Duration::ZERO)
+                (Self::Stored, *id, copy(result), Duration::ZERO, Duration::ZERO, 0)
             }
-            TransportEvent::StoreInvalidated { id, error } => {
-                (Self::StoreInvalidated, *id, Err(error.clone()), Duration::ZERO)
-            }
+            TransportEvent::StoreInvalidated { id, error } => (
+                Self::StoreInvalidated,
+                *id,
+                Err(error.clone()),
+                Duration::ZERO,
+                Duration::ZERO,
+                0,
+            ),
             TransportEvent::Fetched {
                 id,
                 result,
                 excluded_wait,
-            } => (Self::Fetched, *id, copy(result), *excluded_wait),
-            TransportEvent::Truncated { id, result } => {
-                (Self::Truncated, *id, copy(result).map(|()| 0), Duration::ZERO)
-            }
-            TransportEvent::Unlinked { id, result } => {
-                (Self::Unlinked, *id, copy(result).map(|()| 0), Duration::ZERO)
-            }
+                gate_wait,
+                gated_batches,
+            } => (
+                Self::Fetched,
+                *id,
+                copy(result),
+                *excluded_wait,
+                *gate_wait,
+                *gated_batches,
+            ),
+            TransportEvent::Truncated { id, result } => (
+                Self::Truncated,
+                *id,
+                copy(result).map(|()| 0),
+                Duration::ZERO,
+                Duration::ZERO,
+                0,
+            ),
+            TransportEvent::Unlinked { id, result } => (
+                Self::Unlinked,
+                *id,
+                copy(result).map(|()| 0),
+                Duration::ZERO,
+                Duration::ZERO,
+                0,
+            ),
         }
     }
 
-    fn event(self, id: JobId, result: Result<u64>, excluded_wait: Duration) -> TransportEvent {
+    fn event(
+        self,
+        id: JobId,
+        result: Result<u64>,
+        excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
+    ) -> TransportEvent {
         match self {
             Self::Stored => TransportEvent::Stored {
                 id,
@@ -526,6 +557,8 @@ impl Kind {
                 id,
                 result,
                 excluded_wait,
+                gate_wait,
+                gated_batches,
             },
             Self::Truncated => TransportEvent::Truncated {
                 id,
@@ -587,6 +620,9 @@ struct Pending {
     max_active: Duration,
     /// True when at least one rank reported nonzero `excluded_wait` on a fetch.
     saw_excluded_wait: bool,
+    /// Per-rank `(elapsed_at_reply, gate_wait, gated_batches)` for critical-rank
+    /// recurring gate attribution at collective completion.
+    rank_gates: Vec<(Duration, Duration, u32)>,
     started: Instant,
 }
 
@@ -649,6 +685,7 @@ impl Sharded {
                 cleanup: None,
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
+                rank_gates: Vec::new(),
                 started: Instant::now(),
             },
         );
@@ -662,6 +699,8 @@ impl Sharded {
         result: Result<u64>,
         header: Option<Box<Header>>,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
     ) {
         if self.poison.is_some() {
             return;
@@ -679,9 +718,17 @@ impl Sharded {
         if pending.results[rank].is_none() {
             pending.invalidated |= invalidated;
             if pending_kind == Kind::Fetched && result.is_ok() {
-                let rank_active = pending.started.elapsed().saturating_sub(excluded_wait);
+                let rank_elapsed = pending.started.elapsed();
+                let rank_active = rank_elapsed.saturating_sub(excluded_wait);
                 pending.max_active = pending.max_active.max(rank_active);
                 pending.saw_excluded_wait |= !excluded_wait.is_zero();
+                let r_gate = gate_wait.min(excluded_wait);
+                if !r_gate.is_zero() || gated_batches > 0 {
+                    let active_plus_gate = rank_active.saturating_add(r_gate);
+                    pending
+                        .rank_gates
+                        .push((active_plus_gate, r_gate, gated_batches));
+                }
             }
             pending.results[rank] = Some(result);
         }
@@ -698,8 +745,19 @@ impl Sharded {
         rank: usize,
         result: Result<u64>,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
     ) {
-        self.record_with_header(kind, id, rank, result, None, excluded_wait);
+        self.record_with_header(
+            kind,
+            id,
+            rank,
+            result,
+            None,
+            excluded_wait,
+            gate_wait,
+            gated_batches,
+        );
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -739,13 +797,29 @@ impl Sharded {
             } else {
                 Duration::ZERO
             };
+            let (gate_wait, gated_batches) =
+                if pending.kind == Kind::Fetched && !excluded_wait.is_zero() {
+                    let mut best_gate = Duration::ZERO;
+                    let mut max_batches = 0u32;
+                    for &(active_plus_gate, r_gate, r_batches) in &pending.rank_gates {
+                        let excess = active_plus_gate
+                            .saturating_sub(pending.max_active)
+                            .min(r_gate)
+                            .min(excluded_wait);
+                        best_gate = best_gate.max(excess);
+                        max_batches = max_batches.max(r_batches);
+                    }
+                    (best_gate, max_batches)
+                } else {
+                    (Duration::ZERO, 0)
+                };
             let event = match pending.kind {
                 Kind::Stored => TransportEvent::Stored {
                     id,
                     result,
                     header: pending.header,
                 },
-                kind => kind.event(id, result, excluded_wait),
+                kind => kind.event(id, result, excluded_wait, gate_wait, gated_batches),
             };
             self.events.push(event);
             return;
@@ -763,7 +837,9 @@ impl Sharded {
                 self.events
                     .push(TransportEvent::StoreInvalidated { id, error });
             }
-            (kind, _) => self.events.push(kind.event(id, Err(error), Duration::ZERO)),
+            (kind, _) => self
+                .events
+                .push(kind.event(id, Err(error), Duration::ZERO, Duration::ZERO, 0)),
         }
     }
 
@@ -801,6 +877,7 @@ impl Sharded {
             cleanup: Some((store, error)),
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
+            rank_gates: Vec::new(),
             started: Instant::now(),
         };
         if pending.results.iter().all(Option::is_some) {
@@ -814,12 +891,21 @@ impl Sharded {
         let mut events = Vec::new();
         let _ = self.local.poll(&mut events);
         for event in events {
-            let (kind, id, result, excluded_wait) = Kind::of(&event);
+            let (kind, id, result, excluded_wait, gate_wait, gated_batches) = Kind::of(&event);
             let header = match event {
                 TransportEvent::Stored { header, .. } => header,
                 _ => None,
             };
-            self.record_with_header(kind, id, 0, result, header, excluded_wait);
+            self.record_with_header(
+                kind,
+                id,
+                0,
+                result,
+                header,
+                excluded_wait,
+                gate_wait,
+                gated_batches,
+            );
         }
     }
 
@@ -831,9 +917,15 @@ impl Sharded {
                 match received {
                     Ok(None) => break,
                     Ok(Some((EVENT, payload))) => match decode_event_with_wait(&payload) {
-                        Ok((kind, id, result, excluded_wait)) => {
-                            self.record(kind, id, rank, result, excluded_wait)
-                        }
+                        Ok((kind, id, result, excluded_wait, gate_wait, gated_batches)) => self.record(
+                            kind,
+                            id,
+                            rank,
+                            result,
+                            excluded_wait,
+                            gate_wait,
+                            gated_batches,
+                        ),
                         Err(error) => {
                             self.peers[index].fail(error);
                         }
@@ -895,7 +987,7 @@ impl Sharded {
 }
 
 fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
-    encode_event_with_wait(kind, id, result, Duration::ZERO)
+    encode_event_with_wait(kind, id, result, Duration::ZERO, Duration::ZERO, 0)
 }
 
 fn encode_event_with_wait(
@@ -903,15 +995,23 @@ fn encode_event_with_wait(
     id: JobId,
     result: &Result<u64>,
     excluded_wait: Duration,
+    gate_wait: Duration,
+    gated_batches: u32,
 ) -> Vec<u8> {
     let mut writer = Writer::new(EVENT);
     writer.u8(kind.code()).u64(id.0);
     match result {
         Ok(value) => {
             writer.u8(1).u64(*value);
-            if kind == Kind::Fetched && !excluded_wait.is_zero() {
+            if kind == Kind::Fetched
+                && (!excluded_wait.is_zero() || !gate_wait.is_zero() || gated_batches > 0)
+            {
                 let nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
                 writer.u64(nanos);
+                if !gate_wait.is_zero() || gated_batches > 0 {
+                    let gate_nanos = u64::try_from(gate_wait.as_nanos()).unwrap_or(u64::MAX);
+                    writer.u64(gate_nanos).u32(gated_batches);
+                }
             }
         }
         Err(error) => {
@@ -930,20 +1030,28 @@ fn encode_event_with_wait(
 
 #[cfg(test)]
 fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
-    let (kind, id, result, _) = decode_event_with_wait(payload)?;
+    let (kind, id, result, _, _, _) = decode_event_with_wait(payload)?;
     Ok((kind, id, result))
 }
 
-fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, Duration)> {
+fn decode_event_with_wait(
+    payload: &[u8],
+) -> Result<(Kind, JobId, Result<u64>, Duration, Duration, u32)> {
     let mut reader = Reader(payload);
     let kind = Kind::decode(reader.u8()?)?;
     let id = JobId(reader.u64()?);
     let mut excluded_wait = Duration::ZERO;
+    let mut gate_wait = Duration::ZERO;
+    let mut gated_batches = 0u32;
     let result = match reader.u8()? {
         1 => {
             let value = reader.u64()?;
             if kind == Kind::Fetched && !reader.0.is_empty() {
                 excluded_wait = Duration::from_nanos(reader.u64()?);
+                if !reader.0.is_empty() {
+                    gate_wait = Duration::from_nanos(reader.u64()?);
+                    gated_batches = reader.u32()?;
+                }
             }
             Ok(value)
         }
@@ -956,12 +1064,16 @@ fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, D
         _ => return Err(invalid("invalid prefix record event result")),
     };
     reader.end()?;
-    Ok((kind, id, result, excluded_wait))
+    Ok((kind, id, result, excluded_wait, gate_wait, gated_batches))
 }
 
 impl DiskTransport for Sharded {
     fn staged(&self) -> Option<&Staged> {
         Some(&self.local)
+    }
+
+    fn gate_batch_bytes(&self) -> Option<u64> {
+        self.local.gate_batch_bytes()
     }
 
     fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
@@ -1130,8 +1242,16 @@ impl DiskTransport for Sharded {
                     Ok(Some((EVENT, payload))) => {
                         progressed = true;
                         match decode_event_with_wait(&payload) {
-                            Ok((kind, id, result, excluded_wait)) => {
-                                self.record(kind, id, rank, result, excluded_wait);
+                            Ok((kind, id, result, excluded_wait, gate_wait, gated_batches)) => {
+                                self.record(
+                                    kind,
+                                    id,
+                                    rank,
+                                    result,
+                                    excluded_wait,
+                                    gate_wait,
+                                    gated_batches,
+                                );
                                 None
                             }
                             Err(error) => Some(Err(self.peers[index].fail(error))),
@@ -1361,9 +1481,15 @@ impl Peer {
         let mut events = Vec::new();
         self.staged.poll(&mut events)?;
         for event in &events {
-            let (kind, id, result, excluded_wait) = Kind::of(event);
-            self.link
-                .send(&encode_event_with_wait(kind, id, &result, excluded_wait))?;
+            let (kind, id, result, excluded_wait, gate_wait, gated_batches) = Kind::of(event);
+            self.link.send(&encode_event_with_wait(
+                kind,
+                id,
+                &result,
+                excluded_wait,
+                gate_wait,
+                gated_batches,
+            ))?;
         }
         Ok(())
     }

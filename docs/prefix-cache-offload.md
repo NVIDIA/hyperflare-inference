@@ -792,6 +792,46 @@ pipelined windows remains in estimated excluded wait). Genuine storage,
 decode, or uncontended network slowdowns stay in active time and still
 suppress unprofitable spills.
 
+Across all four host offload tiers (`MemoryStore`, `CompositeStore`, standalone
+`DiskStore`, and `PooledStore`), online restore cost estimation
+(`HostHit::estimated_seconds`, consumed by `worth_restore` and
+`RestoreWait::defer`) uses a batch-aware paired Hockney model (`RestoreCost` /
+`RestoreCostRanking`) over the last three completed bulk restores:
+
+    pred_i(bytes, batches) = fixed_wait_i + batches * batch_wait_i + bytes * seconds_per_byte_i
+    estimated_seconds(bytes, batches) = lower_median(pred_i(bytes, batches))
+
+where `batches` is the candidate restore expected slowest-rank `CopyEngineGate`
+acquisition count summed across its `WINDOW_PAGES` transfer windows (each
+window paying `ceil(window_max_rank_bytes / BATCH_BYTES).max(1)` acquisitions
+against the 16 MiB per-rank `BATCH_BYTES` cap when the copier is gated, and `1`
+when ungated). Pairing active transfer slope (never zeroed by sub-clock
+`Duration::ZERO` reports), one-time non-copy wait (`fixed_wait`: copier queue
+and host poll delay), and per-batch `CopyEngineGate` wait (`batch_wait =
+gate_wait / observed_batches`) inside each observation prevents independent
+medians from combining a fast copy from one restore with zero wait from
+another, accounts for recurring gate waits on multi-window, multi-batch, and
+uneven-rank restores, and stops fixed queue or poll delays from multiplying
+linearly across size or batches. Samples decay smoothly toward the tier seed
+rate (from both slower and faster slopes) and zero wait by half every
+`RECOVERY` interval while idle, record completions while still under the
+start-time decayed in-flight hold (never aging prior history across busy
+restore time), and enforce global curve monotonicity across all lookup sizes
+and batch counts for coalesced disk followers. `CompositeStore::hit` keeps
+`disk_bytes / disk_inbound_rate` for NVMe-to-DRAM staging and applies
+`MemoryStore`'s paired window-aware estimator to the DRAM-to-GPU upload leg.
+`MemoryStore` and `CopierWaitTracker` accumulate per-rank active time, gate
+wait, and gated batch counts from `Reply::rank_timing` per contiguous in-flight
+burst (`max_r(sum_{w in burst} active[w][r])` within overlapping bursts, summed
+across disjoint sequential bursts) so alternating slow ranks neither mask
+shared gate wait during concurrent windows nor fabricate wait across sequential
+windows, and record one observation per completed bulk restore. `StoreStats`
+retains wall-clock `inbound_rate` and `pool_inbound_rates`, adds
+`active_inbound_rate` and `inbound_wait_seconds`, tracks the most recent
+successful tier in `CompositeStore::stats()` so streamed NVMe restores surface
+disk gauges rather than DRAM seeds, and forwards the local inner store in
+`PooledStore::stats()`.
+
 ## 5. Known limitations
 
 - Disk compaction does not propagate to a memory copy; its row slots stay

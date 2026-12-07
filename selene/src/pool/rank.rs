@@ -90,6 +90,8 @@ pub(crate) enum Msg {
         error: String,
         quarantined: bool,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
     },
     Disabled {
         reason: String,
@@ -209,13 +211,18 @@ fn encode(message: Msg) -> Vec<u8> {
             error,
             quarantined,
             excluded_wait,
+            gate_wait,
+            gated_batches,
         } => {
             let excluded_wait_nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
+            let gate_wait_nanos = u64::try_from(gate_wait.as_nanos()).unwrap_or(u64::MAX);
             w.u64(xfer)
                 .u8(ok as u8)
                 .text(&error)
                 .u8(quarantined as u8)
-                .u64(excluded_wait_nanos);
+                .u64(excluded_wait_nanos)
+                .u64(gate_wait_nanos)
+                .u32(gated_batches);
         }
     }
     w.finish()
@@ -332,6 +339,8 @@ fn decode(tag: u8, bytes: &[u8]) -> Result<Msg> {
             error: r.text()?.into(),
             quarantined: r.boolean()?,
             excluded_wait: Duration::from_nanos(r.u64()?),
+            gate_wait: Duration::from_nanos(r.u64()?),
+            gated_batches: r.u32()?,
         },
         23 => Msg::Disabled {
             reason: r.text()?.into(),
@@ -506,6 +515,8 @@ mod tests {
                 error: "undrained".into(),
                 quarantined: true,
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             Msg::Done {
                 xfer: 35,
@@ -513,6 +524,8 @@ mod tests {
                 error: String::new(),
                 quarantined: false,
                 excluded_wait: Duration::from_millis(42),
+                gate_wait: Duration::from_millis(25),
+                gated_batches: 3,
             },
             Msg::Disabled {
                 reason: "disabled".into(),
@@ -586,6 +599,8 @@ mod tests {
                 error: String::new(),
                 quarantined: false,
                 excluded_wait: Duration::MAX,
+                gate_wait: Duration::MAX,
+                gated_batches: 7,
             },
             Msg::WindowDone {
                 xfer: 2,
@@ -605,7 +620,17 @@ mod tests {
             assert!(decode(frame[0], &extra).is_err());
             let decoded = decode(frame[0], payload).unwrap();
             match decoded {
-                Msg::Done { excluded_wait, .. } | Msg::WindowDone { excluded_wait, .. } => {
+                Msg::Done {
+                    excluded_wait,
+                    gate_wait,
+                    gated_batches,
+                    ..
+                } => {
+                    assert_eq!(excluded_wait, Duration::from_nanos(u64::MAX));
+                    assert_eq!(gate_wait, Duration::from_nanos(u64::MAX));
+                    assert_eq!(gated_batches, 7);
+                }
+                Msg::WindowDone { excluded_wait, .. } => {
                     assert_eq!(excluded_wait, Duration::from_nanos(u64::MAX));
                 }
                 other => panic!("unexpected {other:?}"),

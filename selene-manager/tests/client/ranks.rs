@@ -2129,6 +2129,7 @@ fn peer_rank_copier_wait_is_forwarded_in_shared_channel_and_mixed_restores() {
                 id: got,
                 result,
                 excluded_wait,
+                ..
             } if *got == id => Some((result.clone(), *excluded_wait)),
             _ => None,
         });
@@ -2187,6 +2188,7 @@ fn peer_rank_without_active_elapsed_does_not_fabricate_excluded_wait() {
             id: got,
             result,
             excluded_wait,
+            ..
         } if *got == id => Some((result.clone(), *excluded_wait)),
         _ => None,
     });
@@ -2247,6 +2249,7 @@ fn unattributed_peer_delay_is_not_masked_by_rank_zero_copier_wait() {
             id: got,
             result,
             excluded_wait,
+            ..
         } if *got == id => Some((result.clone(), *excluded_wait)),
         _ => None,
     });

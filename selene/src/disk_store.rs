@@ -40,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::levels::Rate;
+use crate::levels::{Latency, Rate, RestoreCost};
 use crate::{
     CheckpointId, Error, ExportRefusal, History, PageId, PrefixKey, Result, StateSlotId,
     index::NodeEvent,
@@ -103,6 +103,11 @@ pub enum TransportEvent {
         /// Non-overlapping copier wait excluded from active transfer pricing
         /// (worker queue wait, execution-gate wait, and host poll delay).
         excluded_wait: Duration,
+        /// Subset of `excluded_wait` spent blocked on `CopyEngineGate` (zero
+        /// when the copier did not report per-rank gate timing).
+        gate_wait: Duration,
+        /// Slowest-rank gated copy batch count reported on this restore.
+        gated_batches: u32,
     },
     Truncated {
         id: super::JobId,
@@ -162,6 +167,11 @@ pub trait DiskTransport {
     /// The staged transport behind this handle, for the composite store's
     /// transfers between files and its memory slots.
     fn staged_mut(&mut self) -> Option<&mut Staged> {
+        None
+    }
+    /// Per-rank byte cap per gated Copy Engine batch when the transport's
+    /// copier reacquires a shared execution gate between batches.
+    fn gate_batch_bytes(&self) -> Option<u64> {
         None
     }
     fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
@@ -1786,6 +1796,8 @@ impl Staged {
                 id,
                 result,
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             });
         }
     }
@@ -1976,6 +1988,14 @@ impl DiskTransport for Staged {
         Some(self)
     }
 
+    fn gate_batch_bytes(&self) -> Option<u64> {
+        self.resources
+            .transfers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .gate_batch_bytes()
+    }
+
     fn store(
         &mut self,
         id: super::JobId,
@@ -2150,6 +2170,8 @@ struct Inbound {
     /// end-to-end fetch wall time so `worth_fetching` prices raw and v4 packed
     /// restores in the same units as `HostHit::estimated_seconds`.
     logical_bytes: u64,
+    /// Expected slowest-rank `CopyEngineGate` batch count for this restore.
+    expected_batches: u32,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     started: Instant,
@@ -2226,6 +2248,9 @@ pub struct DiskStore {
     outbound_rate: Rate,
     inbound_rate: Rate,
     active_inbound_rate: Rate,
+    inbound_wait: Latency,
+    restore_cost: RestoreCost,
+    gate_batch_bytes: Option<u64>,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
@@ -2390,6 +2415,7 @@ impl DiskStore {
             let node = index.node_mut(&record.header.key).unwrap();
             node.last_used = record.modified;
         }
+        let gate_batch_bytes = transport.gate_batch_bytes();
         Ok(Self {
             index,
             identity,
@@ -2414,6 +2440,9 @@ impl DiskStore {
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            inbound_wait: Latency::default(),
+            restore_cost: RestoreCost::new(INITIAL_STAGED_DISK_RATE, gate_batch_bytes),
+            gate_batch_bytes,
             announce: None,
             spill: false,
             preserve_committed: false,
@@ -3887,9 +3916,32 @@ impl DiskStore {
         Ok(plan)
     }
 
+    fn chain_gate_batches(&self, chain: &Match) -> u32 {
+        if self.gate_batch_bytes.is_none() {
+            return 1;
+        }
+        let last = chain.nodes.len().saturating_sub(1);
+        let mut total = 0u64;
+        for (position, key) in chain.nodes.iter().enumerate() {
+            let Some(node) = self.index.node(key) else {
+                continue;
+            };
+            let skip = if position == 0 { chain.skip_pages } else { 0 };
+            let seg_pages = node.tail_pages.saturating_sub(skip);
+            let batches = self.layout.segment_gate_batches(
+                seg_pages,
+                position == last,
+                self.gate_batch_bytes,
+            );
+            total = total.saturating_add(u64::from(batches));
+        }
+        total.max(1).min(u64::from(u32::MAX)) as u32
+    }
+
     /// A hit for `chain` priced at this store's measured inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
+        let candidate_batches = self.chain_gate_batches(&chain);
         HostHit {
             key: chain.key,
             consumed_tokens: chain.consumed_tokens,
@@ -3898,7 +3950,7 @@ impl DiskStore {
             bytes,
             tier: Tier::Nvme,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: self.restore_cost.estimate_seconds(bytes, candidate_batches),
             chain,
         }
     }
@@ -3924,6 +3976,8 @@ impl DiskStore {
                 id,
                 result,
                 excluded_wait,
+                gate_wait,
+                gated_batches,
             } => {
                 let Some(job) = self.inbound.remove(&id) else {
                     return;
@@ -3945,6 +3999,10 @@ impl DiskStore {
                         self.stats.reused_tokens += job.tokens;
                         if *bytes > 0 && job.has_pages {
                             let elapsed = job.started.elapsed();
+                            let active = elapsed.saturating_sub(excluded_wait);
+                            let wait = elapsed.saturating_sub(active);
+                            let measured_gate = gate_wait.min(wait);
+                            let fixed_wait = wait.saturating_sub(measured_gate);
                             observe_inbound_rate(
                                 &mut self.inbound_rate,
                                 job.logical_bytes,
@@ -3954,9 +4012,33 @@ impl DiskStore {
                             observe_inbound_rate(
                                 &mut self.active_inbound_rate,
                                 job.logical_bytes,
-                                elapsed.saturating_sub(excluded_wait),
+                                active,
                                 job.rode_preexisting,
                             );
+                            observe_inbound_wait(
+                                &mut self.inbound_wait,
+                                wait,
+                                job.rode_preexisting,
+                            );
+                            if job.rode_preexisting {
+                                self.restore_cost.observe_upward(
+                                    job.logical_bytes,
+                                    job.expected_batches,
+                                    active,
+                                    fixed_wait,
+                                    measured_gate,
+                                    gated_batches,
+                                );
+                            } else {
+                                self.restore_cost.observe(
+                                    job.logical_bytes,
+                                    active,
+                                    fixed_wait,
+                                    measured_gate,
+                                    gated_batches,
+                                    job.expected_batches,
+                                );
+                            }
                         }
                     }
                     Err(error) => {
@@ -3971,6 +4053,10 @@ impl DiskStore {
                             self.index.drop_row(endpoint);
                         }
                     }
+                }
+                if job.has_pages && !job.rode_preexisting {
+                    self.inbound_wait.finished();
+                    self.restore_cost.finished();
                 }
                 events.push(StoreEvent::Fetched {
                     key: job.key,
@@ -4123,6 +4209,16 @@ fn observe_inbound_rate(
     }
 }
 
+fn observe_inbound_wait(wait: &mut Latency, sample: Duration, rode_preexisting: bool) {
+    // Followers that rode a pre-existing transfer may only push the wait
+    // estimate upward (never erode an active primary hold or stored median).
+    if rode_preexisting {
+        wait.observe_upward(sample);
+    } else {
+        wait.observe(sample);
+    }
+}
+
 impl HostStore for DiskStore {
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
@@ -4193,7 +4289,10 @@ impl HostStore for DiskStore {
         if has_pages && !rode_preexisting {
             self.inbound_rate.started();
             self.active_inbound_rate.started();
+            self.inbound_wait.started();
+            self.restore_cost.started();
         }
+        let expected_batches = self.chain_gate_batches(&chain);
         self.inbound.insert(
             id,
             Inbound {
@@ -4201,6 +4300,7 @@ impl HostStore for DiskStore {
                 nodes: chain.nodes,
                 read_nodes,
                 logical_bytes: self.layout.record_bytes(chain.pages as u64),
+                expected_batches,
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 started,
                 has_pages,
@@ -4250,6 +4350,8 @@ impl HostStore for DiskStore {
                 + self.budget.as_ref().map_or(0, |budget| budget.progress()),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
+            inbound_wait_seconds: self.inbound_wait.get(),
             ..self.stats
         }
     }
@@ -5014,6 +5116,8 @@ mod tests {
             id: JobId(1),
             result: Ok(hit.bytes),
             excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 0,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -5973,6 +6077,8 @@ mod tests {
                 id: JobId(1),
                 result: Err(invalid("copy cancelled")),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -6011,6 +6117,8 @@ mod tests {
             id: JobId(1),
             result: Err(invalid("page checksum mismatch").with_record_read()),
             excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 0,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -6149,6 +6257,8 @@ mod tests {
                 id: JobId(1),
                 result: Ok(bytes),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -6174,6 +6284,8 @@ mod tests {
                 id: JobId(2),
                 result: Err("checksum".into()),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -9864,6 +9976,8 @@ mod tests {
                 id: row_fetch_id,
                 result: Ok(store.layout().row_record_bytes),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -9895,6 +10009,8 @@ mod tests {
                 id: page_fetch_id,
                 result: Ok(logical_bytes),
                 excluded_wait: Duration::ZERO,
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -10726,6 +10842,8 @@ mod tests {
                 id: fetch_id,
                 result: Ok(bytes),
                 excluded_wait: Duration::from_millis(199),
+                gate_wait: Duration::ZERO,
+                gated_batches: 0,
             },
             &mut store,
         );
@@ -10757,6 +10875,49 @@ mod tests {
             store.active_inbound_rate.get(),
             store.stats().inbound_rate
         );
+        // Hockney pricing: same-size 2-page hit retains the ~199 ms gate wait (#628), while a
+        // 10x larger hit pays the wait ONCE instead of 10 * 200 ms = 2.0 s (#741).
+        let stats = store.stats();
+        assert!(stats.inbound_wait_seconds >= 0.180);
+        let small_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let small_est = small_hit.estimated_seconds;
+        let mut large_chain = small_hit.chain;
+        large_chain.pages = 20;
+        let large_est = store.hit(large_chain).estimated_seconds;
+        assert!(
+            small_est >= 0.180 && large_est >= 0.180 && large_est < 0.350,
+            "small={small_est}s large={large_est}s"
+        );
+        // Follower upward-only guard (Should Fix #2): while a primary is active and
+        // holding 120 ms after 10 s, the FIRST qualifying follower (250 ms) must not
+        // decay the hold to 60 ms; a second qualifying follower raises it to ~250 ms.
+        let mut active_hold = Latency::default();
+        active_hold.observe(Duration::from_millis(120));
+        active_hold.started();
+        active_hold.age(Duration::from_secs(10));
+        assert!((active_hold.get() - 0.120).abs() < 0.005);
+        observe_inbound_wait(&mut active_hold, Duration::from_millis(250), true);
+        assert!(
+            active_hold.get() >= 0.119 && active_hold.median() >= 0.119,
+            "first follower lowered active primary hold: get={} median={}",
+            active_hold.get(),
+            active_hold.median()
+        );
+        observe_inbound_wait(&mut active_hold, Duration::from_millis(260), true);
+        assert!(active_hold.get() >= 0.245 && active_hold.median() >= 0.245);
+        active_hold.finished();
+
+        // After idle decay with no primary active, smaller follower waits cannot lower
+        // the stored median, while strictly larger follower waits raise it.
+        let mut follower_wait = Latency::default();
+        follower_wait.observe(Duration::from_millis(120));
+        follower_wait.age(Duration::from_secs(30));
+        assert!(follower_wait.get() < 0.030);
+        observe_inbound_wait(&mut follower_wait, Duration::from_millis(40), true);
+        assert!((follower_wait.median() - 0.120).abs() < 0.005);
+        observe_inbound_wait(&mut follower_wait, Duration::from_millis(250), true);
+        observe_inbound_wait(&mut follower_wait, Duration::from_millis(260), true);
+        assert!(follower_wait.median() >= 0.240);
 
         // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
         for seq in 0..3u32 {
@@ -10781,6 +10942,8 @@ mod tests {
                     id,
                     result: Ok(b),
                     excluded_wait: Duration::ZERO,
+                    gate_wait: Duration::ZERO,
+                    gated_batches: 0,
                 },
                 &mut store,
             );
@@ -10790,6 +10953,114 @@ mod tests {
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
             store.active_inbound_rate.get()
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gated_disk_restore_distinguishes_fixed_queue_wait_from_recurring_gate_wait() {
+        let dir = crate::testing::test_directory("disk", "gated-queue-vs-gate").unwrap();
+        let geom = vec![crate::testing::geometry(
+            PAGE_TOKENS,
+            &[("k", 4096), ("v", 4096)],
+            4096,
+        )];
+        let layout = Layout::new(&geom).unwrap();
+        let batch = layout.max_rank_page_bytes();
+
+        let full = history(10 * PAGE_TOKENS);
+        let h_small = endpoint_header(&geom, &full, PAGE_TOKENS, None);
+        let h_large = endpoint_header(&geom, &full, 10 * PAGE_TOKENS, None);
+
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut store = DiskStore::new(
+            crate::testing::directory_lock(&dir).unwrap(),
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom,
+            vec![
+                scanned(&dir, h_small.clone(), 2, true),
+                scanned(&dir, h_large.clone(), 1, true),
+            ],
+            Box::new(Recorder(log.clone())),
+        )
+        .unwrap();
+        store.gate_batch_bytes = Some(batch);
+        store.restore_cost.set_gate_batch_bytes(Some(batch));
+
+        // 1-batch standalone disk restore with 160 ms fixed copier queue delay and ZERO gate_wait:
+        // 10-batch lookup must stay ~170 ms (paying queue wait once), NOT ~1,610 ms.
+        let hit_s = store.lookup(&full, 0, PAGE_TOKENS + 1).unwrap();
+        let b_s = hit_s.bytes;
+        store
+            .fetch(
+                hit_s,
+                InboundTicket {
+                    key: h_small.key,
+                    pages: pages(20..21),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        let fid1 = last_job_id(&log);
+        store.inbound.get_mut(&fid1).unwrap().started = Instant::now() - Duration::from_millis(161);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fid1,
+                result: Ok(b_s),
+                excluded_wait: Duration::from_millis(160),
+                gate_wait: Duration::ZERO,
+                gated_batches: 1,
+            },
+            &mut store,
+        );
+        let h_large_queue = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            h_large_queue.estimated_seconds >= 0.160 && h_large_queue.estimated_seconds < 0.250,
+            "gated disk fixed queue wait must not multiply across 10 batches, got {:.4}s",
+            h_large_queue.estimated_seconds
+        );
+
+        // Now record two 1-batch restores with 40 ms measured gate_wait (gated_batches = 1):
+        // 10-batch lookup must price recurring gate waits (~410 ms) and reject a 100 ms cutoff.
+        for seq in 0..2u32 {
+            let h = store.lookup(&full, 0, PAGE_TOKENS + 1).unwrap();
+            let b = h.bytes;
+            store
+                .fetch(
+                    h,
+                    InboundTicket {
+                        key: h_small.key,
+                        pages: pages(22 + seq..23 + seq),
+                        slot: StateSlotId(3 + seq),
+                    },
+                )
+                .unwrap();
+            let fid = last_job_id(&log);
+            store.inbound.get_mut(&fid).unwrap().started =
+                Instant::now() - Duration::from_millis(41);
+            complete(
+                &log,
+                TransportEvent::Fetched {
+                    id: fid,
+                    result: Ok(b),
+                    excluded_wait: Duration::from_millis(40),
+                    gate_wait: Duration::from_millis(40),
+                    gated_batches: 1,
+                },
+                &mut store,
+            );
+        }
+        let h_large_gate = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            h_large_gate.estimated_seconds >= 0.350,
+            "gated disk recurring gate wait must price 10 batches conservatively (~410ms), got {:.4}s",
+            h_large_gate.estimated_seconds
+        );
+        assert!(!crate::worth_restore(h_large_gate.estimated_seconds, 0.100));
 
         drop(store);
         let _ = fs::remove_dir_all(dir);

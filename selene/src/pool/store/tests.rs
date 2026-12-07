@@ -236,6 +236,7 @@ struct PoolState {
     event_ready: Option<Arc<Condvar>>,
     /// Optional channel notified with each submitted put id for async test drivers.
     put_tx: Option<std::sync::mpsc::Sender<u64>>,
+    gate_batch_bytes: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -327,6 +328,9 @@ impl PoolPort for FakePool {
             return false;
         }
         !state.events.is_empty()
+    }
+    fn gate_batch_bytes(&self) -> Option<u64> {
+        self.0.lock().unwrap().gate_batch_bytes
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -516,6 +520,8 @@ fn only_successful_pool_restores_refine_the_level_bandwidth() {
                 ))
             },
             excluded_wait: Duration::ZERO,
+            gate_wait: Duration::ZERO,
+            gated_batches: 0,
         });
         assert_eq!(fetched(&rig.poll()), [(rig.key(800), success)]);
         assert_eq!(rig.store.rates != before, success);
@@ -581,6 +587,8 @@ fn a_failed_pool_source_is_not_replanned_and_reports_once_after_drain() {
             false,
         )),
         excluded_wait: Duration::ZERO,
+        gate_wait: Duration::ZERO,
+        gated_batches: 0,
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(1600), false)]);
     assert!(rig.poll().is_empty());
@@ -612,6 +620,8 @@ fn a_source_without_headroom_is_skipped_on_the_next_lookup() {
         id: 1,
         result: Err(failure(source, true)),
         excluded_wait: Duration::ZERO,
+        gate_wait: Duration::ZERO,
+        gated_batches: 0,
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(1600), false)]);
     assert!(rig.lookup().is_none());
@@ -633,6 +643,8 @@ fn a_failed_pool_restore_falls_back_to_the_local_copy_of_the_same_endpoint() {
         id: 1,
         result: Err(failure(refused, false)),
         excluded_wait: Duration::ZERO,
+        gate_wait: Duration::ZERO,
+        gated_batches: 0,
     });
     assert!(
         fetched(&rig.poll()).is_empty(),
@@ -1909,6 +1921,8 @@ fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() 
         id: 1,
         result: Ok(bytes),
         excluded_wait: Duration::from_millis(199),
+        gate_wait: Duration::ZERO,
+        gated_batches: 0,
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(800), true)]);
 
@@ -1923,8 +1937,25 @@ fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() 
     let contended_hit = rig.lookup().unwrap();
     assert!(
         contended_hit.estimated_seconds >= 0.150,
-        "PooledStore::lookup must keep wall-clock rate pricing: estimated={}s",
+        "PooledStore::lookup must retain additive gate wait on same-size hit: estimated={}s",
         contended_hit.estimated_seconds
+    );
+    // A 10x larger pooled hit pays the ~200 ms wait ONCE + 10x active copy (~10 ms), NOT ~2.0 s.
+    rig.history
+        .append(&(2000..8000).collect::<Vec<u32>>(), &[])
+        .unwrap();
+    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[8000], 0)]);
+    let large_hit = rig.lookup().unwrap();
+    assert!(
+        large_hit.bytes > contended_hit.bytes * 8,
+        "expected ~10x larger pooled hit, got large={} small={}",
+        large_hit.bytes,
+        contended_hit.bytes
+    );
+    assert!(
+        large_hit.estimated_seconds >= 0.150 && large_hit.estimated_seconds < 0.400,
+        "large pooled hit must not scale gate wait linearly by 10x: estimated={}s",
+        large_hit.estimated_seconds
     );
 
     // Write-side `pool_spill_policy` uses `active_rates` (~1 ms active -> >> wall rate).
@@ -2062,4 +2093,160 @@ fn shutdown_drain_parks_in_wait_events_and_wakes_on_delayed_put() {
         elapsed < Duration::from_secs(2),
         "delayed put wakeups should finish promptly (elapsed={elapsed:?})"
     );
+}
+
+#[test]
+fn pool_equal_prefix_tiebreak_ignores_sub_ms_wait_and_triggers_on_contention() {
+    let mut rig = rig();
+    rig.local_hit(800, Tier::Nvme);
+    // Pool HostDram outranks local NVMe on equal prefix when healthy.
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)]);
+
+    // Sub-1ms jitter on a non-degraded pool level does NOT trigger local override.
+    const SAMPLE_BYTES: u64 = 1 << 20;
+    rig.store
+        .waits
+        .observe(Level::HostDram, Duration::from_micros(200));
+    rig.store.restore_costs.observe(
+        Level::HostDram,
+        SAMPLE_BYTES,
+        Duration::from_micros(50),
+        Duration::from_micros(200),
+        Duration::ZERO,
+        0,
+        1,
+    );
+    let healthy = rig.lookup().unwrap();
+    assert!(
+        healthy.pooled,
+        "sub-1ms wait jitter must not override healthy pool ranking"
+    );
+
+    // Significant contention (>= 1 ms) triggers equal-prefix local tie-break even when
+    // active_rates itself is not degraded, picking the faster local hit (0.001 s).
+    for _ in 0..2 {
+        rig.store
+            .waits
+            .observe(Level::HostDram, Duration::from_millis(50));
+        rig.store.restore_costs.observe(
+            Level::HostDram,
+            SAMPLE_BYTES,
+            Duration::from_micros(50),
+            Duration::from_millis(50),
+            Duration::ZERO,
+            0,
+            1,
+        );
+    }
+    let contended = rig.lookup().unwrap();
+    assert!(
+        !contended.pooled,
+        "50 ms pool wait must prefer faster equal-prefix local hit"
+    );
+
+    // Once idle recovery decays wait below 1 ms, pool source ranking resumes.
+    rig.store
+        .waits
+        .age(Level::HostDram, Duration::from_secs(70));
+    rig.store
+        .restore_costs
+        .age(Level::HostDram, Duration::from_secs(70));
+    let recovered = rig.lookup().unwrap();
+    assert!(
+        recovered.pooled,
+        "pool ranking must resume once wait decays below 1 ms floor"
+    );
+}
+
+#[test]
+fn pool_gated_restore_distinguishes_fixed_queue_wait_from_recurring_gate_wait() {
+    let layout = layout();
+    let batch = layout.max_rank_page_bytes();
+    let mut rig_queue = rig();
+    rig_queue.store.gate_batch_bytes = Some(batch);
+    rig_queue.store.restore_costs =
+        crate::levels::RestoreCostRanking::from_ranking(&rig_queue.store.active_rates, Some(batch));
+    rig_queue.answer(vec![rig_queue.candidate(
+        Level::HostDram,
+        1,
+        0,
+        0,
+        &[800],
+        0,
+    )]);
+    let hit1 = rig_queue.lookup().unwrap();
+    let ticket1 = rig_queue.ticket(&hit1);
+    rig_queue.store.fetch(hit1, ticket1).unwrap();
+    rig_queue
+        .store
+        .restores
+        .values_mut()
+        .next()
+        .unwrap()
+        .started = Instant::now() - Duration::from_millis(41);
+    rig_queue
+        .pool
+        .lock()
+        .unwrap()
+        .events
+        .push(PoolEvent::Fetched {
+            id: 1,
+            result: Ok(layout.record_bytes(1)),
+            excluded_wait: Duration::from_millis(40),
+            gate_wait: Duration::ZERO,
+            gated_batches: 1,
+        });
+    let mut events = Vec::new();
+    rig_queue.store.poll(&mut events).unwrap();
+    let est_10_queue = rig_queue.store.restore_costs.estimate_seconds(
+        Level::HostDram,
+        layout.record_bytes(10),
+        layout.segment_gate_batches(10, true, Some(batch)),
+    );
+    assert!(
+        est_10_queue >= 0.040 && est_10_queue < 0.090,
+        "pooled fixed queue wait must stay additive across 10 batches (~50ms), got {est_10_queue:.4}s"
+    );
+
+    let mut rig_gate = rig();
+    rig_gate.store.gate_batch_bytes = Some(batch);
+    rig_gate.store.restore_costs =
+        crate::levels::RestoreCostRanking::from_ranking(&rig_gate.store.active_rates, Some(batch));
+    rig_gate.answer(vec![rig_gate.candidate(
+        Level::HostDram,
+        1,
+        0,
+        0,
+        &[800],
+        0,
+    )]);
+    let hit2 = rig_gate.lookup().unwrap();
+    let ticket2 = rig_gate.ticket(&hit2);
+    rig_gate.store.fetch(hit2, ticket2).unwrap();
+    rig_gate.store.restores.values_mut().next().unwrap().started =
+        Instant::now() - Duration::from_millis(41);
+    rig_gate
+        .pool
+        .lock()
+        .unwrap()
+        .events
+        .push(PoolEvent::Fetched {
+            id: 1,
+            result: Ok(layout.record_bytes(1)),
+            excluded_wait: Duration::from_millis(40),
+            gate_wait: Duration::from_millis(40),
+            gated_batches: 1,
+        });
+    events.clear();
+    rig_gate.store.poll(&mut events).unwrap();
+    let est_10_gate = rig_gate.store.restore_costs.estimate_seconds(
+        Level::HostDram,
+        layout.record_bytes(10),
+        layout.segment_gate_batches(10, true, Some(batch)),
+    );
+    assert!(
+        est_10_gate >= 0.350,
+        "pooled recurring CopyEngineGate wait must scale across 10 batches (~410ms), got {est_10_gate:.4}s"
+    );
+    assert!(!crate::worth_restore(est_10_gate, 0.100));
 }

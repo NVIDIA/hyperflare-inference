@@ -593,13 +593,15 @@ impl Engine {
         self.collect_net();
         self.collect_ranks();
         self.collect_outbound_fills();
-        for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
+        for (owner, result, active_elapsed, rank_timing) in poll_jobs(&self.copier, &mut self.jobs)
+        {
             if let Owner::Claim { claim, window } = owner {
                 self.requester.note_claim_job_replied(
                     claim,
                     window,
                     result.is_ok(),
                     active_elapsed,
+                    &rank_timing,
                 );
             }
             self.copy_done(owner, result);
@@ -615,7 +617,7 @@ impl Engine {
         for (owner, result) in failed {
             if let Owner::Claim { claim, window } = owner {
                 self.requester
-                    .note_claim_job_replied(claim, window, false, None);
+                    .note_claim_job_replied(claim, window, false, None, &[]);
             }
             self.copy_done(owner, result);
         }
@@ -741,6 +743,8 @@ impl Engine {
                     result,
                     quarantined,
                     excluded_wait,
+                    gate_wait,
+                    gated_batches,
                 } => {
                     let owner = self.ranks.as_mut().and_then(|r| {
                         let owner = r.owner(xfer);
@@ -748,9 +752,15 @@ impl Engine {
                         owner
                     });
                     match owner {
-                        Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_done(claim, rank, result, quarantined, excluded_wait)
-                        }
+                        Some((XferOwner::Claim(claim), _)) => self.on_peer_done(
+                            claim,
+                            rank,
+                            result,
+                            quarantined,
+                            excluded_wait,
+                            gate_wait,
+                            gated_batches,
+                        ),
                         Some((owner, _)) => {
                             if let Some(out) = self.outbound(owner) {
                                 out.peers.done(rank, &result, quarantined);
@@ -894,14 +904,19 @@ pub(crate) fn submit_pending<O>(
 pub(crate) fn poll_jobs<O>(
     copier: &SharedCopier,
     jobs: &mut HashMap<JobId, O>,
-) -> Vec<(O, crate::Result<()>, Option<Duration>)> {
+) -> Vec<(
+    O,
+    crate::Result<()>,
+    Option<Duration>,
+    Vec<crate::copier::RankTiming>,
+)> {
     let mut replies = Vec::new();
     copier.lock().unwrap().poll(&mut replies);
     replies
         .into_iter()
         .filter_map(|reply| {
             jobs.remove(&reply.id)
-                .map(|owner| (owner, reply.result, reply.active_elapsed))
+                .map(|owner| (owner, reply.result, reply.active_elapsed, reply.rank_timing))
         })
         .collect()
 }

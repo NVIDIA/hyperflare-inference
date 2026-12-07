@@ -318,6 +318,8 @@ pub(super) struct Metrics {
     host_disk_reserved_bytes: AtomicU64,
     host_outbound_rate: AtomicU64,
     host_inbound_rate: AtomicU64,
+    host_active_inbound_rate: AtomicU64,
+    host_inbound_wait_us: AtomicU64,
     host_pool_rates_present: AtomicBool,
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
@@ -678,6 +680,14 @@ impl Metrics {
                 stats.outbound_rate.max(0.0) as u64,
             ),
             (&self.host_inbound_rate, stats.inbound_rate.max(0.0) as u64),
+            (
+                &self.host_active_inbound_rate,
+                stats.active_inbound_rate.max(0.0) as u64,
+            ),
+            (
+                &self.host_inbound_wait_us,
+                (stats.inbound_wait_seconds.max(0.0) * 1e6).round() as u64,
+            ),
         ] {
             target.store(value, Ordering::Relaxed);
         }
@@ -1430,8 +1440,18 @@ impl Metrics {
             ),
             (
                 "host_cache_inbound_bytes_per_second",
-                "Measured restore rate of the host store's most recent transfers.",
+                "Measured wall-clock restore rate of the host store's most recent transfers.",
                 &self.host_inbound_rate,
+            ),
+            (
+                "host_cache_active_inbound_bytes_per_second",
+                "Measured active restore transfer rate excluding blocking gate and queue wait.",
+                &self.host_active_inbound_rate,
+            ),
+            (
+                "host_cache_inbound_wait_microseconds",
+                "Observed additive non-copy wait latency for host cache restores, exported in integer microseconds.",
+                &self.host_inbound_wait_us,
             ),
         ] {
             metric(
@@ -1965,6 +1985,9 @@ mod tests {
             disk_reserved_records: 2,
             disk_reserved_bytes: 2048,
             outbound_rate: 2.5e9,
+            inbound_rate: 5.0e8,
+            active_inbound_rate: 1.2e10,
+            inbound_wait_seconds: 0.0425,
             ..StoreStats::default()
         });
         let text = metrics.render();
@@ -1983,6 +2006,12 @@ mod tests {
             ("host_cache_disk_bytes", 4096),
             ("host_cache_disk_reserved_records", 2),
             ("host_cache_disk_reserved_bytes", 2048),
+            ("host_cache_inbound_bytes_per_second", 500_000_000),
+            (
+                "host_cache_active_inbound_bytes_per_second",
+                12_000_000_000u64,
+            ),
+            ("host_cache_inbound_wait_microseconds", 42_500),
         ] {
             assert!(text.contains(&format!("# TYPE flare_{name} gauge\n")));
             assert!(text.contains(&format!("\nflare_{name} {value}\n")));

@@ -14,6 +14,7 @@
 //! A restore uses one source. A failed pool copy may use this host's own copy
 //! of the same endpoint, after the pool's writes have drained.
 
+use crate::levels::{LatencyRanking, RestoreCostRanking};
 use crate::shared::Tier;
 use std::{
     collections::HashMap,
@@ -68,6 +69,11 @@ pub trait PoolPort {
     fn remote_manager(&self) -> bool {
         false
     }
+    /// Per-rank `CopyEngineGate` batch cap for the pool's copier, or `None`
+    /// when ungated.
+    fn gate_batch_bytes(&self) -> Option<u64> {
+        None
+    }
     fn close(&mut self) -> Result<()>;
 }
 
@@ -119,6 +125,9 @@ impl PoolPort for PoolClient {
             .iter()
             .any(|region| region.name == "data-staging")
     }
+    fn gate_batch_bytes(&self) -> Option<u64> {
+        PoolClient::gate_batch_bytes(self)
+    }
     fn close(&mut self) -> Result<()> {
         PoolClient::close(self)
     }
@@ -151,6 +160,8 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     inner: S,
     pool: P,
     identity: Identity,
+    layout: crate::Layout,
+    gate_batch_bytes: Option<u64>,
     page_tokens: u64,
     page_record_bytes: u64,
     row_record_bytes: u64,
@@ -158,6 +169,8 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     restores: HashMap<PrefixKey, Restore>,
     rates: Ranking,
     active_rates: Ranking,
+    waits: LatencyRanking,
+    restore_costs: RestoreCostRanking,
     skip: HashMap<(SourceRef, Tier), Instant>,
     inner_events: Vec<StoreEvent>,
     pool_events: Vec<PoolEvent>,
@@ -231,17 +244,22 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         let rates = Ranking::default();
         let active_rates = Ranking::default();
         let initial_policy = pool_spill_policy_for(pool.remote_manager(), &active_rates);
+        let gate_batch_bytes = pool.gate_batch_bytes();
         let mut store = Self {
             inner,
             pool,
             identity,
+            layout: layout.clone(),
+            gate_batch_bytes,
             page_tokens: layout.page_tokens,
             page_record_bytes: layout.page_record_bytes,
             row_record_bytes: layout.row_record_bytes,
             plans: HashMap::new(),
             restores: HashMap::new(),
+            restore_costs: RestoreCostRanking::from_ranking(&active_rates, gate_batch_bytes),
             rates,
             active_rates,
+            waits: LatencyRanking::default(),
             skip: HashMap::new(),
             inner_events: Vec::new(),
             pool_events: Vec::new(),
@@ -451,6 +469,8 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
         id: u64,
         result: std::result::Result<u64, super::shared::FetchFailure>,
         excluded_wait: Duration,
+        gate_wait: Duration,
+        gated_batches: u32,
         events: &mut Vec<StoreEvent>,
     ) {
         let Some(key) = self
@@ -462,16 +482,38 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             return;
         };
         let mut restore = self.restores.remove(&key).expect("found");
+        let has_pages = !restore.ticket.pages.is_empty();
+        let restore_level = restore.level;
         match result {
             Ok(bytes) => {
-                if !restore.ticket.pages.is_empty() {
+                if has_pages {
                     let elapsed = restore.started.elapsed();
-                    self.rates.observe(restore.level, restore.bytes, elapsed);
-                    self.active_rates.observe(
-                        restore.level,
-                        restore.bytes,
-                        elapsed.saturating_sub(excluded_wait),
+                    let active = elapsed.saturating_sub(excluded_wait);
+                    let wait = elapsed.saturating_sub(active);
+                    let measured_gate = gate_wait.min(wait);
+                    let fixed_wait = wait.saturating_sub(measured_gate);
+                    let expected_batches = self.layout.segment_gate_batches(
+                        restore.ticket.pages.len(),
+                        true,
+                        self.gate_batch_bytes,
                     );
+                    self.rates.observe(restore_level, restore.bytes, elapsed);
+                    self.active_rates
+                        .observe(restore_level, restore.bytes, active);
+                    self.waits.observe(restore_level, wait);
+                    self.restore_costs.observe(
+                        restore_level,
+                        restore.bytes,
+                        active,
+                        fixed_wait,
+                        measured_gate,
+                        gated_batches,
+                        expected_batches,
+                    );
+                }
+                if has_pages {
+                    self.waits.finished(restore_level);
+                    self.restore_costs.finished(restore_level);
                 }
                 self.pool_fetched[restore.tier as usize] += 1;
                 self.pool_bytes_in += bytes;
@@ -481,6 +523,10 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
                 });
             }
             Err(failure) => {
+                if has_pages {
+                    self.waits.finished(restore_level);
+                    self.restore_costs.finished(restore_level);
+                }
                 self.pool_fetch_failed += 1;
                 if failure.no_headroom
                     && let Some(source) = failure.source
@@ -558,8 +604,20 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .into_iter()
             .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
-        let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
-        if self.rates.is_degraded(plan.part.level)
+        // Minimum observed additive wait before equal-prefix local tie-breaking
+        // engages on a non-degraded pool level (avoids sub-ms jitter overriding
+        // healthy pool source ranking).
+        const WAIT_TIEBREAK_FLOOR_SECONDS: f64 = 1e-3;
+        let wait_seconds = self.waits.get(plan.part.level);
+        let candidate_batches =
+            self.layout
+                .segment_gate_batches(plan.pages(), true, self.gate_batch_bytes);
+        let estimated_seconds =
+            self.restore_costs
+                .estimate_seconds(plan.part.level, bytes, candidate_batches);
+        if (self.rates.is_degraded(plan.part.level)
+            || self.active_rates.is_degraded(plan.part.level)
+            || wait_seconds >= WAIT_TIEBREAK_FLOOR_SECONDS)
             && let Some(local_hit) = local.as_ref()
             && local_hit.consumed_tokens == plan.endpoint().consumed_tokens
             && local_hit.estimated_seconds < estimated_seconds
@@ -634,6 +692,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         if !ticket.pages.is_empty() {
             self.rates.started(level);
             self.active_rates.started(level);
+            self.waits.started(level);
+            self.restore_costs.started(level);
         }
         self.restores.insert(
             hit.key,
@@ -697,7 +757,11 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
                     id,
                     result,
                     excluded_wait,
-                } => self.pool_finished(id, result, excluded_wait, events),
+                    gate_wait,
+                    gated_batches,
+                } => {
+                    self.pool_finished(id, result, excluded_wait, gate_wait, gated_batches, events)
+                }
                 PoolEvent::Put { id, outcome } => {
                     if !self.cascade.ended(&mut self.inner, id, &outcome) || self.collect_cascade_puts {
                         self.puts.push((id, outcome));

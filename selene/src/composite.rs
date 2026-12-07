@@ -124,6 +124,8 @@ pub struct CompositeStore {
     stale: HashSet<PrefixKey>,
     disk_outbound_rate: Rate,
     disk_inbound_rate: Rate,
+    last_outbound_tier: Tier,
+    last_inbound_tier: Tier,
     pub drain_on_shutdown: Duration,
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
@@ -217,6 +219,8 @@ impl CompositeStore {
             stale: HashSet::new(),
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             disk_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            last_outbound_tier: Tier::Dram,
+            last_inbound_tier: Tier::Dram,
             drain_on_shutdown: Duration::ZERO,
             parked: HashMap::new(),
             memory_events: Vec::new(),
@@ -416,6 +420,7 @@ impl CompositeStore {
         let vote_allowed = stored_key.is_some_and(|key| !self.suppressed_fork_votes.remove(&key));
         if after.stored > before.stored {
             self.stats.outbound_rate = after.outbound_rate;
+            self.last_outbound_tier = Tier::Nvme;
             if vote_allowed
                 && let Some(key) = stored_key
                 && let Some((parent, ancestors)) = self
@@ -429,6 +434,7 @@ impl CompositeStore {
         }
         if after.fetched > before.fetched {
             self.stats.inbound_rate = after.inbound_rate;
+            self.last_inbound_tier = Tier::Nvme;
         }
     }
 
@@ -437,19 +443,32 @@ impl CompositeStore {
     fn hit(&self, chain: Match) -> HostHit {
         let layout = self.disk.layout();
         let last = chain.nodes.len().saturating_sub(1);
+        let gate_batch_bytes = self.memory.gate_batch_bytes();
         let mut disk_bytes = 0u64;
+        let mut candidate_batches = 0u64;
         for (position, key) in chain.nodes.iter().enumerate() {
             let Some(node) = self.disk.index().node(key) else {
                 continue;
             };
             let row = position == last;
+            let skip = if position == 0 { chain.skip_pages } else { 0 };
+            let seg_pages = node.tail_pages.saturating_sub(skip);
+            if gate_batch_bytes.is_some() {
+                candidate_batches = candidate_batches.saturating_add(u64::from(
+                    layout.segment_gate_batches(seg_pages, row, gate_batch_bytes),
+                ));
+            }
             if !self.resident(key, node.tail_pages, row) {
                 disk_bytes += node.tail_pages as u64 * layout.page_record_bytes
                     + if row { layout.row_record_bytes } else { 0 };
             }
         }
+        let candidate_batches = if gate_batch_bytes.is_some() {
+            candidate_batches.max(1).min(u64::from(u32::MAX)) as u32
+        } else {
+            1
+        };
         let bytes = layout.record_bytes(chain.pages as u64);
-        let memory_rate = self.memory.stats().inbound_rate.max(1.0);
         HostHit {
             key: chain.key,
             consumed_tokens: chain.consumed_tokens,
@@ -463,7 +482,7 @@ impl CompositeStore {
             },
             pooled: false,
             estimated_seconds: disk_bytes as f64 / self.disk_inbound_rate.get().max(1.0)
-                + bytes as f64 / memory_rate,
+                + self.memory.estimate_seconds(bytes, candidate_batches),
             chain,
         }
     }
@@ -1007,7 +1026,6 @@ impl CompositeStore {
             }
         };
         self.stats.bytes_out += bytes;
-        self.stats.outbound_rate = self.memory.stats().outbound_rate;
         if outbound.parent_failed {
             self.stats.dropped[2] += 1;
             self.remove_copy(key);
@@ -1021,6 +1039,8 @@ impl CompositeStore {
             });
             return;
         }
+        self.stats.outbound_rate = self.memory.stats().outbound_rate;
+        self.last_outbound_tier = Tier::Dram;
         let record = &self.memory.index().node(&key).unwrap().location;
         let role = record.capture_role;
         let row = record.row.is_some();
@@ -1885,6 +1905,7 @@ impl CompositeStore {
                 self.stats.bytes_in += bytes;
                 self.stats.reused_tokens += inbound.tokens;
                 self.stats.inbound_rate = self.memory.stats().inbound_rate;
+                self.last_inbound_tier = Tier::Dram;
             }
             Err(_) => {
                 self.stats.fetch_failed += 1;
@@ -2460,6 +2481,22 @@ impl HostStore for CompositeStore {
                     + disk.spill_skipped_unprofitable_bytes[i]
                     + memory.spill_skipped_unprofitable_bytes[i]
             }),
+            outbound_rate: match self.last_outbound_tier {
+                Tier::Nvme => disk.outbound_rate,
+                _ => memory.outbound_rate,
+            },
+            inbound_rate: match self.last_inbound_tier {
+                Tier::Nvme => disk.inbound_rate,
+                _ => memory.inbound_rate,
+            },
+            active_inbound_rate: match self.last_inbound_tier {
+                Tier::Nvme => disk.active_inbound_rate,
+                _ => memory.active_inbound_rate,
+            },
+            inbound_wait_seconds: match self.last_inbound_tier {
+                Tier::Nvme => disk.inbound_wait_seconds,
+                _ => memory.inbound_wait_seconds,
+            },
             progress: disk.progress + memory.progress + self.stats.progress,
             ..self.stats
         }
@@ -3801,6 +3838,7 @@ mod tests {
                 intake_slots: store.memory.pool().intake_slots(),
                 outbound_rate: INITIAL_MEMORY_RATE,
                 inbound_rate: INITIAL_MEMORY_RATE,
+                active_inbound_rate: INITIAL_MEMORY_RATE,
                 ..StoreStats::default()
             }
         );
@@ -10357,5 +10395,277 @@ mod tests {
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn small_contended_dram_restore_does_not_scale_wait_linearly_to_large_composite_hit() {
+        let Some(directory) = test_directory("composite", "hockney-large-hit") else {
+            return;
+        };
+        let mut store = composite(&directory, 64, 4, 1 << 30);
+        let mut ids = Ids::new();
+        let small_hist = history(2 * PAGE_TOKENS);
+        let small_cp = checkpoint(
+            &mut ids,
+            &small_hist,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        let large_hist = history(20 * PAGE_TOKENS);
+        let large_cp = checkpoint(
+            &mut ids,
+            &large_hist,
+            20 * PAGE_TOKENS,
+            None,
+            pages(10..30),
+            20,
+            StateSlotId(2),
+        );
+        written(&mut store, &small_cp, None, 1);
+        written(&mut store, &large_cp, None, 2);
+
+        // Simulate a small 2-page DRAM restore that waited 100 ms at the copy gate while
+        // transferring at active speed (100 us).
+        let small_hit = store.lookup(&small_hist, 0, u64::MAX).unwrap();
+        assert_eq!(small_hit.tier, Tier::Dram);
+        let small_bytes = small_hit.bytes;
+        store.memory.observe_contended_inbound_for_test(
+            small_bytes,
+            Duration::from_millis(100),
+            Duration::from_micros(100),
+        );
+
+        // Same-size hit retains the full ~100 ms contention wait (#628).
+        let small_after = store.lookup(&small_hist, 0, u64::MAX).unwrap();
+        assert!(
+            small_after.estimated_seconds >= 0.095 && small_after.estimated_seconds <= 0.110,
+            "small hit should retain ~100 ms wait, got {}s",
+            small_after.estimated_seconds
+        );
+        // 10x larger DRAM hit pays the 100 ms gate wait ONCE + 10x active copy (~1 ms),
+        // NOT 10 * 100 ms = 1.0 s (#741 / #327).
+        let large_after = store.lookup(&large_hist, 0, u64::MAX).unwrap();
+        assert_eq!(large_after.tier, Tier::Dram);
+        assert!(
+            large_after.estimated_seconds >= 0.095 && large_after.estimated_seconds < 0.150,
+            "large hit must not scale fixed wait linearly: got {}s",
+            large_after.estimated_seconds
+        );
+        let stats = store.stats();
+        assert!(stats.inbound_wait_seconds >= 0.095);
+        assert!(stats.active_inbound_rate > stats.inbound_rate * 100.0);
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn streamed_disk_restore_preserves_disk_rates_in_composite_stats() {
+        // Blocker #3: an oversize chain exceeding DRAM retention streams directly through
+        // DiskStore::store and DiskStore::fetch. CompositeStore::stats() must preserve the
+        // disk tier's wall/active rates and wait instead of overwriting with untouched DRAM seed.
+        struct SlowDiskCopier {
+            layout: Layout,
+            inner: crate::copier::SharedCopier,
+            delay: Duration,
+            active_elapsed: Duration,
+            delayed: std::collections::VecDeque<(Instant, crate::copier::Reply)>,
+        }
+        impl crate::copier::PageCopier for SlowDiskCopier {
+            fn layout(&self) -> &Layout {
+                &self.layout
+            }
+            fn submit(&mut self, job: crate::copier::Job) -> Result<()> {
+                self.inner.lock().unwrap().submit(job)
+            }
+            fn poll(&mut self, replies: &mut Vec<crate::copier::Reply>) {
+                let mut fresh = Vec::new();
+                self.inner.lock().unwrap().poll(&mut fresh);
+                for mut reply in fresh {
+                    if reply.result.is_ok() {
+                        reply.elapsed = self.delay;
+                        reply.active_elapsed = Some(self.active_elapsed);
+                        self.delayed.push_back((Instant::now() + self.delay, reply));
+                        continue;
+                    }
+                    replies.push(reply);
+                }
+                let now = Instant::now();
+                while self
+                    .delayed
+                    .front()
+                    .is_some_and(|(ready_at, _)| *ready_at <= now)
+                {
+                    replies.push(self.delayed.pop_front().unwrap().1);
+                }
+            }
+            fn in_flight(&self) -> usize {
+                self.inner.lock().unwrap().in_flight() + self.delayed.len()
+            }
+            fn close(&mut self) -> Result<()> {
+                self.inner.lock().unwrap().close()
+            }
+        }
+
+        let Some(directory) = test_directory("composite", "streamed-disk-stats-rate") else {
+            return;
+        };
+        let geom = geometry();
+        let layout = Layout::new(&geom).unwrap();
+        let intake = crate::offload::intake_slots(&layout, 1);
+        let warm = 4;
+        let pool = SlabPool::new(layout.page_record_bytes, warm + intake, intake).unwrap();
+        let (mem_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let (disk_base_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let disk_copier: crate::copier::SharedCopier =
+            Arc::new(std::sync::Mutex::new(SlowDiskCopier {
+                layout: layout.clone(),
+                inner: disk_base_copier,
+                delay: Duration::from_millis(60),
+                active_elapsed: Duration::from_millis(5),
+                delayed: std::collections::VecDeque::new(),
+            }));
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let disk = DiskStore::new(
+            crate::testing::directory_lock(&directory).unwrap(),
+            IDENTITY,
+            crate::geometry::fingerprint(&geom),
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("streamed-disk-stats-rate").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+
+        // Store a 6-page record that exceeds DRAM retention (`warm = 4`), so it
+        // streams directly through DiskStore::store and is fetched via DiskStore::fetch.
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let big_hist = history(6 * PAGE_TOKENS);
+        let big_cp = checkpoint(
+            &mut ids,
+            &big_hist,
+            6 * PAGE_TOKENS,
+            None,
+            pages(0..6),
+            6,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&big_cp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.stats().stored >= 1);
+        assert!(store.memory().record(&big_cp.key).is_none());
+        let after_store = store.stats();
+        let disk_after_store = store.disk().stats();
+        assert!(
+            (after_store.outbound_rate - disk_after_store.outbound_rate).abs()
+                <= disk_after_store.outbound_rate * 1e-3,
+            "composite outbound_rate ({}) should track disk ({})",
+            after_store.outbound_rate,
+            disk_after_store.outbound_rate
+        );
+        assert_ne!(after_store.outbound_rate, INITIAL_MEMORY_RATE);
+
+        let hit = store.lookup(&big_hist, 0, u64::MAX).unwrap();
+        assert_eq!(hit.tier, Tier::Nvme);
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: big_cp.key,
+                    pages: pages(10..16),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        poll_until(&mut store, &mut events, |s| s.stats().fetched >= 1);
+        let after_disk_fetch = store.stats();
+        let disk_stats = store.disk().stats();
+        assert!(
+            (after_disk_fetch.inbound_rate - disk_stats.inbound_rate).abs()
+                <= disk_stats.inbound_rate * 1e-3,
+            "composite inbound_rate ({}) should track disk ({})",
+            after_disk_fetch.inbound_rate,
+            disk_stats.inbound_rate
+        );
+        assert!(
+            (after_disk_fetch.active_inbound_rate - disk_stats.active_inbound_rate).abs()
+                <= disk_stats.active_inbound_rate * 1e-3,
+            "composite active_inbound_rate ({}) should track disk ({})",
+            after_disk_fetch.active_inbound_rate,
+            disk_stats.active_inbound_rate
+        );
+        assert!(
+            (after_disk_fetch.inbound_wait_seconds - disk_stats.inbound_wait_seconds).abs() <= 1e-3,
+            "composite inbound_wait_seconds ({}) should track disk ({})",
+            after_disk_fetch.inbound_wait_seconds,
+            disk_stats.inbound_wait_seconds
+        );
+        assert!(
+            after_disk_fetch.inbound_rate < INITIAL_MEMORY_RATE / 10.0,
+            "streamed disk restore must not publish untouched 20 GB/s DRAM seed: {}",
+            after_disk_fetch.inbound_rate
+        );
+
+        // A subsequent DRAM-resident restore switches inbound gauges back to memory.
+        let small_hist = history(PAGE_TOKENS);
+        let small_cp = checkpoint(
+            &mut ids,
+            &small_hist,
+            PAGE_TOKENS,
+            None,
+            pages(20..21),
+            1,
+            StateSlotId(3),
+        );
+        assert_eq!(store.store(&small_cp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.stats().stored >= 2);
+        let dram_hit = store.lookup(&small_hist, 0, u64::MAX).unwrap();
+        assert_eq!(dram_hit.tier, Tier::Dram);
+        store
+            .fetch(
+                dram_hit,
+                InboundTicket {
+                    key: small_cp.key,
+                    pages: pages(21..22),
+                    slot: StateSlotId(4),
+                },
+            )
+            .unwrap();
+        poll_until(&mut store, &mut events, |s| s.stats().fetched >= 2);
+        let after_dram_fetch = store.stats();
+        let mem_stats = store.memory().stats();
+        assert!(
+            (after_dram_fetch.inbound_rate - mem_stats.inbound_rate).abs()
+                <= mem_stats.inbound_rate * 1e-3,
+            "composite inbound_rate ({}) should revert to memory ({})",
+            after_dram_fetch.inbound_rate,
+            mem_stats.inbound_rate
+        );
+        assert!(
+            (after_dram_fetch.active_inbound_rate - mem_stats.active_inbound_rate).abs()
+                <= mem_stats.active_inbound_rate * 1e-3,
+            "composite active_inbound_rate ({}) should revert to memory ({})",
+            after_dram_fetch.active_inbound_rate,
+            mem_stats.active_inbound_rate
+        );
+        assert!(
+            (after_dram_fetch.inbound_wait_seconds - mem_stats.inbound_wait_seconds).abs() <= 1e-3,
+            "composite inbound_wait_seconds ({}) should revert to memory ({})",
+            after_dram_fetch.inbound_wait_seconds,
+            mem_stats.inbound_wait_seconds
+        );
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(&directory).unwrap();
     }
 }
