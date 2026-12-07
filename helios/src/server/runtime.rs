@@ -121,6 +121,12 @@ const OUTCOME_FAILED: u8 = 5;
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
 /// response consumer (`Generation`). Each request increments at most one of
 /// `completed`, `cancelled`, or `failed` without decrementing counters.
+struct StagedCompletion {
+    arrival_ns: u64,
+    record: super::metrics::RequestRecord,
+    completed: super::metrics::CompletedRequest,
+}
+
 #[derive(Clone)]
 struct RequestOutcome {
     state: Arc<AtomicU8>,
@@ -129,6 +135,9 @@ struct RequestOutcome {
     /// the response consumer confirms output processing succeeded, rejects
     /// output as failed, or drops the reader.
     defer_completion: bool,
+    /// Completion histogram payload staged until the single CAS transition that
+    /// increments `metrics.completed`, and dropped on failure or cancellation.
+    staged: Arc<Mutex<Option<StagedCompletion>>>,
 }
 
 impl RequestOutcome {
@@ -137,10 +146,14 @@ impl RequestOutcome {
             state: Arc::new(AtomicU8::new(OUTCOME_PENDING)),
             metrics,
             defer_completion,
+            staged: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn transition<'a>(&'a self, next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>) {
+    fn transition<'a>(
+        &'a self,
+        next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>,
+    ) -> Option<u8> {
         let mut current = self.state.load(Ordering::Acquire);
         while let Some((target, counter)) = next(current) {
             match self.state.compare_exchange_weak(
@@ -153,15 +166,35 @@ impl RequestOutcome {
                     if let Some(counter) = counter {
                         counter.fetch_add(1, Ordering::Relaxed);
                     }
-                    return;
+                    return Some(target);
                 }
                 Err(actual) => current = actual,
             }
         }
+        None
     }
 
+    fn flush_staged(&self) {
+        if let Some(staged) = self.staged.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.metrics
+                .request_completed(staged.arrival_ns, &staged.record, staged.completed);
+        }
+    }
+
+    fn drop_staged(&self) {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    #[cfg(test)]
     fn record_generated(&self) {
-        self.transition(|current| match current {
+        self.record_generated_with(None);
+    }
+
+    fn record_generated_with(&self, mut completion: Option<StagedCompletion>) {
+        if self.defer_completion {
+            *self.staged.lock().unwrap_or_else(|e| e.into_inner()) = completion.take();
+        }
+        match self.transition(|current| match current {
             OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
             OUTCOME_PENDING => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
             OUTCOME_READER_DROPPED if self.defer_completion => {
@@ -169,45 +202,79 @@ impl RequestOutcome {
             }
             OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
             _ => None,
-        });
+        }) {
+            Some(OUTCOME_COMPLETED) => {
+                if self.defer_completion {
+                    self.flush_staged();
+                } else if let Some(staged) = completion {
+                    self.metrics.request_completed(
+                        staged.arrival_ns,
+                        &staged.record,
+                        staged.completed,
+                    );
+                }
+            }
+            Some(OUTCOME_GENERATED) => {}
+            _ => {
+                if self.defer_completion {
+                    self.drop_staged();
+                }
+            }
+        }
     }
 
     fn record_completed(&self) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED => {
                 Some((OUTCOME_COMPLETED, Some(&self.metrics.completed)))
             }
             _ => None,
-        });
+        }) == Some(OUTCOME_COMPLETED)
+        {
+            self.flush_staged();
+        }
     }
 
     fn record_cancelled(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn record_failed(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_FAILED, Some(&self.metrics.failed)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_FAILED, Some(&self.metrics.failed)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn on_reader_drop(&self) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
             // Deferred consumers explicitly call `complete_output()` on validated
             // delivery; dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
             OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled))),
             _ => None,
-        });
+        }) == Some(OUTCOME_CANCELLED)
+        {
+            self.drop_staged();
+        }
     }
 }
 
@@ -622,7 +689,35 @@ impl Incoming {
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
     }
+    #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
+        if self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return;
+        }
+        match self.events.try_reserve() {
+            Ok(permit) => {
+                self.outcome.record_generated_with(None);
+                permit.send(event);
+            }
+            Err(async_mpsc::error::TrySendError::Closed(())) => {
+                self.cancelled.store(true, Ordering::Release);
+                self.outcome.record_generated_with(None);
+            }
+            Err(async_mpsc::error::TrySendError::Full(())) => {
+                self.event_budget_exceeded();
+            }
+        }
+    }
+    fn emit_finished_with(
+        &mut self,
+        event: GenerationEvent,
+        completed: super::metrics::CompletedRequest,
+    ) {
         if self
             .failure
             .lock()
@@ -636,14 +731,24 @@ impl Incoming {
                 // Record worker completion after reserving the channel slot so
                 // an event-budget overflow fails instead of marking completed,
                 // and before sending so the consumer observes the settled state.
-                self.outcome.record_generated();
+                let staged = StagedCompletion {
+                    arrival_ns: self.arrival_ns,
+                    record: std::mem::take(&mut self.record),
+                    completed,
+                };
+                self.outcome.record_generated_with(Some(staged));
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                self.outcome.record_generated();
+                let staged = StagedCompletion {
+                    arrival_ns: self.arrival_ns,
+                    record: std::mem::take(&mut self.record),
+                    completed,
+                };
+                self.outcome.record_generated_with(Some(staged));
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -2973,19 +3078,8 @@ impl<'a> Worker<'a> {
                         .carried
                         .reused_prompt_tokens
                         .unwrap_or(live.reused_prompt_tokens());
-                    self.metrics.request_completed(
-                        request.incoming.arrival_ns,
-                        &request.incoming.record,
-                        super::metrics::CompletedRequest {
-                            prompt_tokens,
-                            reused_prompt_tokens,
-                            generated_tokens,
-                            output_limit: false,
-                        },
-                    );
-                    request
-                        .incoming
-                        .emit_finished(GenerationEvent::Finished {
+                    request.incoming.emit_finished_with(
+                        GenerationEvent::Finished {
                             prompt_tokens,
                             generated_tokens,
                             reused_prompt_tokens,
@@ -2995,7 +3089,14 @@ impl<'a> Worker<'a> {
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                        },
+                        super::metrics::CompletedRequest {
+                            prompt_tokens,
+                            reused_prompt_tokens,
+                            generated_tokens,
+                            output_limit: false,
+                        },
+                    );
                     stopped.push(token.request);
                 } else if speculative_grammar && !is_open {
                     let grammar_stopped = request
@@ -3437,16 +3538,8 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
-                        self.metrics.request_completed(
-                            request.incoming.arrival_ns,
-                            &request.incoming.record,
-                            super::metrics::CompletedRequest {
-                                prompt_tokens,
-                                reused_prompt_tokens,
-                                generated_tokens,
-                                output_limit: reason == "length",
-                            },
-                        );
+                        let output_limit =
+                            reason == "length" && request.incoming.record.max_tokens > 0;
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -3455,9 +3548,8 @@ impl<'a> Worker<'a> {
                                     None => GenerationEvent::Token(token),
                                 });
                         }
-                        request
-                            .incoming
-                            .emit_finished(GenerationEvent::Finished {
+                        request.incoming.emit_finished_with(
+                            GenerationEvent::Finished {
                                 prompt_tokens,
                                 generated_tokens,
                                 reused_prompt_tokens,
@@ -3473,7 +3565,14 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
-                            });
+                            },
+                            super::metrics::CompletedRequest {
+                                prompt_tokens,
+                                reused_prompt_tokens,
+                                generated_tokens,
+                                output_limit,
+                            },
+                        );
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
@@ -4189,9 +4288,12 @@ impl<'a> Worker<'a> {
             incoming.clear_pool_lookup();
         }
         incoming.readmitted = true;
-        // A requeued request has generated no token, so its wait through the park
-        // and readmission is queue time; the next executed step stamps again.
-        incoming.record.times.first_scheduled_ns = None;
+        // A request requeued before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time. Once
+        // a token has been committed, preserve the original first_scheduled_ns.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         self.parked.push_front((
             incoming,
             Parked {
@@ -5669,6 +5771,72 @@ mod tests {
             Err(async_mpsc::error::TryRecvError::Empty)
         ));
         assert!(!incoming.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn deferred_completion_histograms_follow_request_outcome_transitions() {
+        let finished_event = || GenerationEvent::Finished {
+            prompt_tokens: 12,
+            generated_tokens: 4,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        };
+        let completed_req = || super::super::metrics::CompletedRequest {
+            prompt_tokens: 12,
+            reused_prompt_tokens: 0,
+            generated_tokens: 4,
+            output_limit: true,
+        };
+        let make_deferred = |budget: usize| {
+            let (mut incoming, mut generation) = stream(budget);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), true);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.record.max_tokens = 4;
+            (incoming, generation)
+        };
+
+        // 1. Output validation failure after emit_finished_with must not record histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        generation.fail_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 2. Dropping generation after emit_finished_with cancels without recording histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        drop(generation);
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_cancelled_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 3. Terminal event-budget overflow fails without recording histograms.
+        let (mut incoming, _generation) = make_deferred(1);
+        incoming.emit_token(1);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 4. Confirmed complete_output() flushes both completed counter and histograms once.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        assert!(incoming.metrics.render().contains("\nflare_request_prompt_tokens_count 0\n"));
+        generation.complete_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+        assert!(text.contains("\nflare_requests_output_limited_total 1\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 1\n"));
     }
 
     #[test]

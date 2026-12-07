@@ -624,6 +624,7 @@ impl Encoder {
                 }
                 if !self.parallel_tool_calls && self.outputs[index].has_tools() {
                     self.tool_limit_reached = true;
+                    self.usage[index].cancelled = true;
                     break;
                 }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
@@ -721,7 +722,7 @@ impl Encoder {
         cached: u64,
         stop: Option<String>,
     ) -> Result<Vec<Frame>> {
-        let cancelled = cause == Termination::Cancelled;
+        let cancelled = cause == Termination::Cancelled || self.usage[index].cancelled;
         let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
             && cause == Termination::Eos

@@ -214,6 +214,13 @@ pub(super) struct Buckets<const N: usize> {
 }
 
 impl<const N: usize> Buckets<N> {
+    fn index(&self, value: u64) -> usize {
+        self.bounds
+            .iter()
+            .position(|bound| value <= *bound)
+            .unwrap_or(N - 1)
+    }
+
     fn exposed(&self, value: u64) -> String {
         if self.per_unit == 1 {
             value.to_string()
@@ -290,11 +297,7 @@ impl<const N: usize> Default for Histogram<N> {
 
 impl<const N: usize> Histogram<N> {
     pub(super) fn observe(&self, buckets: &Buckets<N>, value: u64) {
-        let index = buckets
-            .bounds
-            .iter()
-            .position(|bound| value <= *bound)
-            .unwrap_or(N - 1);
+        let index = buckets.index(value);
         self.counts[index].fetch_add(1, Ordering::Relaxed);
         self.sum.fetch_add(value, Ordering::Relaxed);
     }
@@ -357,11 +360,7 @@ struct InterTokenIntervals {
 
 impl InterTokenIntervals {
     fn observe(&mut self, value: u64) {
-        let index = TOKEN_SECONDS
-            .bounds
-            .iter()
-            .position(|bound| value <= *bound)
-            .unwrap_or(self.counts.len() - 1);
+        let index = TOKEN_SECONDS.index(value);
         self.counts[index] += 1;
         self.sum += value;
     }
@@ -653,6 +652,7 @@ impl Metrics {
         // only a forced reasoning close added has no step and no decode interval.
         if let Some(first) = times.first_token_ns
             && times.last_token_ns > first
+            && generated_tokens > 1
         {
             let decode = times.last_token_ns - first;
             self.request_decode.observe(&REQUEST_SECONDS, decode);
@@ -1087,7 +1087,10 @@ impl Metrics {
             );
         }
         // Counts copied from the selene store in `store`; see the comment there.
-        let _ = writeln!(text, "# TYPE flare_host_cache_retirement_seconds histogram");
+        let _ = writeln!(
+            text,
+            "# HELP flare_host_cache_retirement_seconds Host prefix-store checkpoint retirement latency in seconds.\n# TYPE flare_host_cache_retirement_seconds histogram"
+        );
         for (ms, count) in flare_selene::RETIREMENT_LATENCY_MS
             .iter()
             .zip(&self.host_retirement_buckets)
@@ -1107,12 +1110,12 @@ impl Metrics {
             text,
             "flare_host_cache_retirement_seconds_bucket{{le=\"+Inf\"}} {paths}"
         );
-        let _ = writeln!(text, "flare_host_cache_retirement_seconds_count {paths}");
         let _ = writeln!(
             text,
             "flare_host_cache_retirement_seconds_sum {}",
             elapsed_ns as f64 / 1e9
         );
+        let _ = writeln!(text, "flare_host_cache_retirement_seconds_count {paths}");
         let _ = writeln!(
             text,
             "flare_host_cache_retirement_pinned_bytes {}",
@@ -1808,7 +1811,7 @@ impl Metrics {
             ),
             (
                 "parked_requests",
-                "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, or a host-store restore that failed or was retried.",
+                "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, or a host-store restore that failed or was retried.",
                 &self.parked,
             ),
             (
@@ -2317,6 +2320,7 @@ mod tests {
             namespace_description: None,
             description: String::new(),
             parameters: serde_json::json!({"type":"object"}),
+            raw_parameters: None,
             declared_parameters: true,
             strict: false,
             custom: false,
@@ -2347,10 +2351,10 @@ mod tests {
             .apply(0, [call("call_1"), call("call_2")].concat())
             .unwrap();
         assert!(encoder.tool_limit_reached);
-        // The runtime completes choice 1 at EOS and cancels choice 0, whose second
-        // tool call reached the limit.
+        // The runtime completes choice 1 at EOS; choice 0 reached the tool limit
+        // and must be treated as cancelled even if natural EOS wins the race.
         encoder.finish(1, Termination::Eos, 5, 0, None).unwrap();
-        encoder.finish(0, Termination::Cancelled, 9, 0, None).unwrap();
+        encoder.finish(0, Termination::Eos, 9, 0, None).unwrap();
         let generated = encoder.choice_generated_tokens();
         assert_eq!(generated, [None, Some(5)]);
         let metrics = Metrics::new(0, 0, 0, 16);
@@ -2370,6 +2374,38 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn every_rendered_histogram_has_help_and_sum_before_count() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let text = metrics.render();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut histogram_count = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(rest) = line.strip_prefix("# TYPE ")
+                && let Some(name) = rest.strip_suffix(" histogram")
+            {
+                histogram_count += 1;
+                assert!(
+                    i > 0 && lines[i - 1].starts_with(&format!("# HELP {name} ")),
+                    "histogram {name} missing preceding # HELP line"
+                );
+                let sum_pos = lines[i..]
+                    .iter()
+                    .position(|l| l.starts_with(&format!("{name}_sum ")))
+                    .unwrap_or_else(|| panic!("histogram {name} missing _sum"));
+                let count_pos = lines[i..]
+                    .iter()
+                    .position(|l| l.starts_with(&format!("{name}_count ")))
+                    .unwrap_or_else(|| panic!("histogram {name} missing _count"));
+                assert!(
+                    sum_pos < count_pos,
+                    "histogram {name} rendered _count before _sum"
+                );
+            }
+        }
+        assert!(histogram_count >= 17, "expected all histograms, got {histogram_count}");
     }
 
     #[test]

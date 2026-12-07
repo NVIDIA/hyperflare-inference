@@ -156,10 +156,53 @@ See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
 
-- **Histograms.** Four host prefix-cache histograms:
-  `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
-  `flare_host_cache_estimated_transfer_ns`, and
-  `flare_host_cache_estimated_prefill_ns`.
+- **Histograms.** Prometheus-only, cumulative since server start, each with
+  `# HELP`, `# TYPE`, `_bucket`, `_sum`, and `_count` lines:
+  - *Host prefix-store:* `flare_host_cache_retirement_seconds`,
+    `flare_host_cache_missing_tokens`, `flare_host_cache_estimated_transfer_ns`,
+    and `flare_host_cache_estimated_prefill_ns`.
+  - *HTTP delivery (excluding `/v1/messages/count_tokens`):*
+    `flare_request_e2e_seconds` (once per successful generation response that
+    delivers at least one choice; streams on body drain, non-streaming when body
+    is ready), `flare_request_choices` and
+    `flare_request_max_choice_generated_tokens` (per prompt across delivered
+    choices; a choice stopped at the `parallel_tool_calls: false` tool limit is
+    counted as cancelled even if generation completed naturally before delivery
+    stopped, so it enters neither choice histogram), and
+    `flare_time_to_first_response_seconds` (HTTP admission to first offered
+    answer or reasoning text, including streams that later fail).
+  - *Runtime per-request (recorded on the same completion transition as
+    `flare_requests_completed_total`, so cancelled and failed requests—including
+    deferred output-validation failures, unread stream drops, and event-budget
+    overflows—never enter them):* `flare_request_queue_seconds` (arrival to the
+    first model step once its inputs are packed; a pre-token requeue resets this
+    instant so park/restore wait stays in queue time, whereas a post-token
+    requeue preserves it), `flare_request_prefill_seconds`,
+    `flare_request_inference_seconds`, `flare_time_to_first_token_seconds`,
+    `flare_request_decode_seconds`, `flare_time_per_output_token_seconds`
+    (decode and TPOT require a committing step after the first token),
+    `flare_inter_token_latency_seconds` (one interval per committing step after
+    the first token, absorbed at completion), `flare_request_prompt_tokens`,
+    `flare_request_prefill_computed_tokens` (excluding preemption recomputation),
+    `flare_request_generated_tokens` (including forced reasoning close),
+    `flare_request_max_tokens` (including deferred reasoning-budget tokens,
+    omitted for zero-limit prompt-scoring requests), and
+    `flare_request_preemptions`. A zero-token prompt-scoring completion enters
+    `flare_request_queue_seconds`, token-count, and preemption histograms (and
+    not `flare_request_max_tokens` or `flare_requests_output_limited_total`).
+  - *Model steps:* `flare_model_step_tokens` (computed prompt tokens plus
+    committed generated tokens for each progressing prefill, resume, decode,
+    speculative, or mixed graph; idle/failed steps and init/restore/vision/snapshot
+    graphs excluded).
+- **Queue, lookup, and completion counters/gauges.**
+  `flare_requests_output_limited_total` (completed requests with `max_tokens > 0`
+  that stopped at their output token limit), `flare_cache_lookup_tokens_total`
+  (prompt tokens offered to GPU prefix lookups, paired with
+  `flare_cache_reused_tokens_total`), `flare_pending_requests` (waiting for
+  first admission), `flare_parked_requests` (waiting for readmission after
+  preemption, reasoning budget cut, speculative-grammar transition, or
+  failed/retried host restore), and `flare_admission_rejections_total{reason}`
+  (`http_slots`, `generation_capacity`, `request_queue`).
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
