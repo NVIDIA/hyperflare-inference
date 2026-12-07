@@ -144,9 +144,6 @@
     initializers. Preflight aggregate metadata bounds before payload publication.
     Preserve core compatibility. See runtime-core-design.md.
 
-[ ] Extend cached-weight reuse to retained tensor ranges when allocations
-    disappear or compatible views move independently. See preparation-development.md.
-
 [ ] Measure the serving cost of the 258-field completion_logprobs output and of
     width-masked mixed-graph merges on an exported core against a core whose
     last extent is 42. Close when the cost is measured and accepted or reduced.
