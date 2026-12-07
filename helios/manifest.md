@@ -39,9 +39,9 @@ unused producers. Tuning storage remains owned through execution drain.
 `Execution.persistent_workers` (`PersistentWorker`, field 8 in
 `proto/runtime_core.proto`) optionally declares a dedicated graph running
 concurrently with serving graphs on a spatially partitioned CUDA Green Context.
-Helios accepts at most one entry on single-rank cores; cores declaring multiple
-entries, multi-rank cores, and multi-host cluster cores declaring a persistent
-worker fail validation before execution.
+Helios accepts at most one entry on rank 0 of a local core; cores declaring
+multiple entries, peer ranks (rank > 0), and multi-host cluster cores declaring
+a persistent worker fail validation before execution.
 
 Each entry specifies a positive `worker_sm_count`, a dedicated `graph` name
 disjoint from all serving and startup tuning graphs, a 4-byte-aligned in-bounds
@@ -72,15 +72,20 @@ green context partition is active.
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context, loads all modules, and
 instantiates and uploads every graph executable under its partition's green
-context and non-blocking stream—clamping cooperative launch grids with
-`CLAMP_LARGEST_AXIS` or `UNSPECIFIED` policy to that partition's SM count,
-rejecting `COOPERATIVE_GRID_POLICY_FIXED` cooperative kernels exceeding
-resident CTA capacity, and validating kernel cluster dimensions against the
-partition's SM count and co-scheduled alignment—before any persistent worker
-starts. Serving and copy streams open on the compute green context via
-`cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
-the worker graph launches once on a dedicated non-blocking stream inside the
-worker green context after startup tuning finishes
+context and non-blocking stream—clamping non-peer cooperative launch grids and
+rank 0's dedicated worker graph with `CLAMP_LARGEST_AXIS` or `UNSPECIFIED`
+policy to their partition's SM count, rejecting `COOPERATIVE_GRID_POLICY_FIXED`
+cooperative kernels exceeding resident CTA capacity, rejecting cross-rank
+peer-accessing cooperative kernels whose captured grid would shrink on any rank
+of a rank-0 persistent-worker deployment, rejecting prefix-cache offload when
+the dedicated worker graph requires `CopyEngineGate` serialization (via
+`Node::Copy(Memory::Peer)`, or via peer access on a single-host PCIe multi-rank
+deployment), and validating kernel cluster dimensions against the partition's SM
+count and co-scheduled alignment—before any persistent worker starts. Serving and copy
+streams open on the compute green context via `cuCtxFromGreenCtx`, GPU KV-codec
+streams open on the codec green context, and the worker graph launches once on
+a dedicated non-blocking stream inside the worker green context after startup
+tuning finishes and all local peer ranks confirm startup
 (`GraphExecutor::finish_startup` or `NativeResources::start_persistent_worker`).
 Launch is idempotent and zeroes `stop_flag` with release semantics before
 `cuGraphLaunch`.
@@ -88,7 +93,11 @@ Launch is idempotent and zeroes `stop_flag` with release semantics before
 During shutdown, `GraphExecutor::close` drains compute and copy streams first,
 writes `1u32` (release) to `stop_flag`, and polls `cuStreamQuery` on the worker
 stream against a bounded timeout with CUDA context save/restore before releasing
-pinned host buffers (`cuMemFreeHost`) and execution streams. Timeout or a CUDA
+pinned host buffers (`cuMemFreeHost`) and execution streams. On multi-rank
+failure abandonment (`GraphExecutor::abandon`), Helios signals the same bounded
+worker stop on a best-effort basis without synchronizing potentially stranded
+compute or copy streams, while returning `drained = false` and retaining
+execution resources. Timeout or a CUDA
 driver error returns `ExecutionError::Drain` and sets
 `WorkerState::FailedDrain`. Teardown stops any running worker, synchronizes the
 primary context, destroys worker and compute streams only after context

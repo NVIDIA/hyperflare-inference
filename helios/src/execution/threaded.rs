@@ -714,17 +714,74 @@ pub(crate) struct ThreadedExecutor(ThreadedCoordinator<GraphExecutor>);
 
 impl ThreadedExecutor {
     pub unsafe fn new(manifest: ExecutionManifest, ranks: Vec<ExecutionManifest>) -> Result<Self> {
+        let coordinator = ThreadedCoordinator::start(
+            manifest,
+            ranks,
+            |manifest| unsafe { GraphExecutor::new_unstarted(manifest) },
+            |_index, manifest| {
+                let mut executor = unsafe { GraphExecutor::new_unstarted(manifest)? };
+                executor.copy_logprobs = false;
+                Ok(executor)
+            },
+            TIMEOUT,
+        )?;
+        Ok(Self(coordinator))
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub fn manifest(&self) -> &ExecutionManifest {
+        self.0.manifest()
+    }
+    #[inline]
+    pub fn outstanding(&self) -> usize {
+        self.0.outstanding()
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub fn can_submit(&self, grammar: bool) -> bool {
+        self.0.can_submit(grammar)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub fn next_fence(&self) -> Result<Fence> {
+        self.0.next_fence()
+    }
+    #[inline]
+    pub fn submit(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        grammar: bool,
+    ) -> Result<Option<Fence>> {
+        self.0.submit(graph, uploads, grammar)
+    }
+    #[inline]
+    pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        self.0.poll()
+    }
+    #[inline]
+    pub fn close(&mut self) -> Shutdown {
+        self.0.close()
+    }
+}
+
+impl<E: ThreadedRankEngine + 'static> ThreadedCoordinator<E> {
+    fn start(
+        manifest: ExecutionManifest,
+        ranks: Vec<ExecutionManifest>,
+        mut make_local: impl FnMut(ExecutionManifest) -> Result<E>,
+        make_peer: impl Fn(usize, ExecutionManifest) -> Result<E> + Send + Sync + 'static,
+        timeout: Duration,
+    ) -> Result<Self> {
         if ranks.len() >= MAX_RANKS {
             return Err(invalid("tensor parallelism supports at most sixteen ranks"));
         }
         if ranks.is_empty() {
             return Err(invalid("tensor parallelism requires at least two ranks"));
         }
-        if !manifest.persistent_workers.is_empty()
-            || ranks.iter().any(|rank| !rank.persistent_workers.is_empty())
-        {
+        if ranks.iter().any(|rank| !rank.persistent_workers.is_empty()) {
             return Err(invalid(
-                "persistent workers are only supported on single-rank cores",
+                "persistent workers are only supported on rank 0 of a local core",
             ));
         }
         for rank in &ranks {
@@ -741,7 +798,8 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
-        let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
+        let local = make_local(manifest)?;
+        let make_peer = Arc::new(make_peer);
         let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
@@ -754,28 +812,25 @@ impl ThreadedExecutor {
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
-            timeout: TIMEOUT,
+            timeout,
         };
         for (index, manifest) in ranks.into_iter().enumerate() {
             let (sender, commands) = mpsc::channel();
             let (replies, receiver) = mpsc::channel();
             let peer_ring = result.ring.clone();
             let peer_watchdog = result.watchdog_state.clone();
+            let peer_factory = Arc::clone(&make_peer);
             let thread = thread::Builder::new()
                 .name(format!("flare-rank-{}", index + 1))
                 .spawn(move || {
                     run_peer_thread(
                         index,
-                        || {
-                            let mut executor = unsafe { GraphExecutor::new_unstarted(manifest)? };
-                            executor.copy_logprobs = false;
-                            Ok(executor)
-                        },
+                        || peer_factory(index, manifest),
                         commands,
                         replies,
                         peer_ring,
                         peer_watchdog,
-                        TIMEOUT,
+                        timeout,
                     )
                 })
                 .map_err(|e| invalid(format!("cannot start rank thread: {e}")))?;
@@ -784,7 +839,7 @@ impl ThreadedExecutor {
                 receiver,
                 thread: Some(thread),
             };
-            let ready = match peer.receiver.recv_timeout(TIMEOUT) {
+            let ready = match peer.receiver.recv_timeout(timeout) {
                 Ok(reply) => reply,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     Err(invalid("rank initialization thread exited"))
@@ -876,7 +931,7 @@ impl ThreadedExecutor {
             "flare-watchdog",
             move || ring_for_watchdog.peer_exited(),
             result.watchdog_state.clone(),
-            TIMEOUT + WATCHDOG_GRACE,
+            timeout + WATCHDOG_GRACE,
             WATCHDOG_GRACE,
             WATCHDOG_POLL,
             move |reason| {
@@ -888,43 +943,7 @@ impl ThreadedExecutor {
                 std::process::abort();
             },
         )?);
-        Ok(Self(result))
-    }
-    #[cfg(feature = "server")]
-    #[inline]
-    pub fn manifest(&self) -> &ExecutionManifest {
-        self.0.manifest()
-    }
-    #[inline]
-    pub fn outstanding(&self) -> usize {
-        self.0.outstanding()
-    }
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    #[inline]
-    pub fn can_submit(&self, grammar: bool) -> bool {
-        self.0.can_submit(grammar)
-    }
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    #[inline]
-    pub fn next_fence(&self) -> Result<Fence> {
-        self.0.next_fence()
-    }
-    #[inline]
-    pub fn submit(
-        &mut self,
-        graph: usize,
-        uploads: &[Upload<'_>],
-        grammar: bool,
-    ) -> Result<Option<Fence>> {
-        self.0.submit(graph, uploads, grammar)
-    }
-    #[inline]
-    pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        self.0.poll()
-    }
-    #[inline]
-    pub fn close(&mut self) -> Shutdown {
-        self.0.close()
+        Ok(result)
     }
 }
 
@@ -1327,6 +1346,8 @@ fn run_peer_thread<E: ThreadedRankEngine>(
 }
 
 /// Coordinator side of the `Command::FinishStartup` handshake across all peer ranks.
+/// Confirms every peer finished startup before running `local_finish` so rank zero's
+/// persistent worker does not launch when a peer fails startup.
 fn finish_startup_handshake(
     peers: &[Peer],
     local_finish: impl FnOnce() -> Result<()>,
@@ -1334,7 +1355,7 @@ fn finish_startup_handshake(
     for peer in peers {
         peer.send(Command::FinishStartup)?;
     }
-    let mut failure = local_finish().err();
+    let mut failure = None;
     for peer in peers {
         match peer.receive()? {
             Reply::Started(Ok(())) => {}
@@ -1346,10 +1367,10 @@ fn finish_startup_handshake(
             }
         }
     }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if let Some(error) = failure {
+        return Err(error);
     }
+    local_finish()
 }
 
 /// Drain and join every peer rank after a failed startup phase (`Tune` or `FinishStartup`).
@@ -1559,18 +1580,6 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(a), Some(b)) if !a.same_layout(b) => return false,
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
-    }
-    if a.persistent_workers.len() != b.persistent_workers.len()
-        || a.persistent_workers
-            .iter()
-            .zip(&b.persistent_workers)
-            .any(|(a, b)| {
-                a.worker_sm_count != b.worker_sm_count
-                    || a.graph != b.graph
-                    || a.metrics_count != b.metrics_count
-            })
-    {
-        return false;
     }
     a.completion_token_capacity == b.completion_token_capacity
         && a.max_active == b.max_active
@@ -1903,6 +1912,430 @@ mod tests {
                 bad.buffers[2].shape[1] += 1;
                 assert!(!same_layout(&ranks[0], &bad));
             }
+        }
+    }
+
+    struct FakeRankEngine {
+        rank_id: usize,
+        manifest: ExecutionManifest,
+        events: Arc<Mutex<Vec<String>>>,
+        fail_finish_startup: bool,
+        fail_validate: bool,
+        next_sequence: u64,
+        shutdown: Option<Shutdown>,
+    }
+
+    impl FakeRankEngine {
+        fn new(
+            rank_id: usize,
+            manifest: ExecutionManifest,
+            events: Arc<Mutex<Vec<String>>>,
+            fail_finish_startup: bool,
+            fail_validate: bool,
+        ) -> Self {
+            Self {
+                rank_id,
+                manifest,
+                events,
+                fail_finish_startup,
+                fail_validate,
+                next_sequence: 1,
+                shutdown: None,
+            }
+        }
+
+        fn record(&self, label: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("rank{}:{label}", self.rank_id));
+        }
+
+        fn stop_worker(&self) -> Result<()> {
+            if let Some(control) = self
+                .manifest
+                .persistent_workers
+                .first()
+                .and_then(|worker| worker.control.as_ref())
+            {
+                control.stop()?;
+            }
+            Ok(())
+        }
+    }
+
+    impl ThreadedRankEngine for FakeRankEngine {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn can_submit(&self, _grammar: bool) -> bool {
+            self.shutdown.is_none()
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_sequence))
+        }
+        fn validate_submission(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            _grammar: bool,
+        ) -> Result<Option<Fence>> {
+            if self.fail_validate {
+                return Err(invalid(format!("rank {} validation failed", self.rank_id)));
+            }
+            Ok(Some(Fence(self.next_sequence)))
+        }
+        fn submit(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            _grammar: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_sequence);
+            self.next_sequence += 1;
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
+            Ok(())
+        }
+        fn finish_startup(&mut self) -> Result<()> {
+            if self.fail_finish_startup {
+                self.record("finish_startup_err");
+                return Err(invalid(format!(
+                    "rank {} finish_startup failed",
+                    self.rank_id
+                )));
+            }
+            if let Some(control) = self
+                .manifest
+                .persistent_workers
+                .first()
+                .and_then(|worker| worker.control.as_ref())
+            {
+                control.start()?;
+            }
+            self.record("finish_startup_ok");
+            Ok(())
+        }
+        fn close(&mut self) -> Shutdown {
+            if let Some(shutdown) = &self.shutdown {
+                return shutdown.clone();
+            }
+            let error = self.stop_worker().err();
+            self.record("close");
+            let shutdown = Shutdown {
+                drained: error.is_none(),
+                error,
+            };
+            self.shutdown = Some(shutdown.clone());
+            shutdown
+        }
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            if let Some(shutdown) = &self.shutdown {
+                return shutdown.clone();
+            }
+            let _ = self.stop_worker();
+            self.record("abandon");
+            let shutdown = Shutdown {
+                drained: false,
+                error: Some(error),
+            };
+            self.shutdown = Some(shutdown.clone());
+            shutdown
+        }
+    }
+
+    fn worker_manifest_with_control(
+        events: Arc<Mutex<Vec<String>>>,
+        starts: Arc<AtomicUsize>,
+        stops: Arc<AtomicUsize>,
+        fail_start: bool,
+    ) -> ExecutionManifest {
+        let mut root = super::super::tests::manifest();
+        let start_events = Arc::clone(&events);
+        let stop_events = Arc::clone(&events);
+        let control = crate::execution::PersistentWorkerControl::new(
+            Arc::new(move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                start_events.lock().unwrap().push("worker:start".into());
+                if fail_start {
+                    Err(invalid("worker start failed"))
+                } else {
+                    Ok(())
+                }
+            }),
+            Arc::new(move || {
+                stops.fetch_add(1, Ordering::SeqCst);
+                stop_events.lock().unwrap().push("worker:stop".into());
+                Ok(())
+            }),
+            Arc::new(|| None),
+            Arc::new(|| crate::execution::PersistentWorkerSnapshot {
+                name: "worker_loop".into(),
+                worker_sm_count: 8,
+                state: crate::execution::WorkerState::Idle,
+                counters: Vec::new(),
+            }),
+        );
+        root.persistent_workers = vec![crate::execution::PersistentWorkerDescriptor {
+            worker_sm_count: 8,
+            graph: "worker_loop".into(),
+            handle: 0x1234,
+            stop_flag_allocation: "worker_ctrl".into(),
+            stop_flag_offset: 0,
+            stop_flag_address: 0x2000_0000_0000,
+            metrics_allocation: None,
+            metrics_offset: 0,
+            metrics_address: 0,
+            metrics_count: 0,
+            uses_copy_gate: false,
+            control: Some(control),
+        }];
+        root
+    }
+
+    #[test]
+    fn threaded_coordinator_starts_rank0_persistent_worker_after_peers_and_stops_on_close() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let root = worker_manifest_with_control(
+            Arc::clone(&events),
+            Arc::clone(&starts),
+            Arc::clone(&stops),
+            false,
+        );
+        let peer = super::super::tests::manifest();
+
+        // Peer-rank persistent workers are rejected before constructing any rank engine.
+        for (local_manifest, peer_manifests) in [
+            (root.clone(), vec![root.clone()]),
+            (peer.clone(), vec![root.clone()]),
+        ] {
+            let err = ThreadedCoordinator::start(
+                local_manifest,
+                peer_manifests,
+                |_| -> Result<FakeRankEngine> {
+                    panic!("local engine must not initialize for invalid topology")
+                },
+                |_, _| -> Result<FakeRankEngine> {
+                    panic!("peer engine must not initialize for invalid topology")
+                },
+                Duration::from_secs(5),
+            )
+            .err()
+            .expect("peer persistent worker must fail validation");
+            assert!(err.to_string().contains("rank 0 of a local core"), "{err}");
+        }
+
+        let local_events = Arc::clone(&events);
+        let peer_events = Arc::clone(&events);
+        let mut coordinator = ThreadedCoordinator::start(
+            root,
+            vec![peer.clone(), peer],
+            move |manifest| Ok(FakeRankEngine::new(0, manifest, local_events.clone(), false, false)),
+            move |index, manifest| {
+                Ok(FakeRankEngine::new(
+                    index + 1,
+                    manifest,
+                    peer_events.clone(),
+                    false,
+                    false,
+                ))
+            },
+            Duration::from_secs(5),
+        )
+        .expect("rank-0 persistent worker with plain peers must start");
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        {
+            let log = events.lock().unwrap();
+            let worker_start_pos = log
+                .iter()
+                .position(|entry| entry == "worker:start")
+                .expect("worker start must be recorded");
+            let peer1_started = log
+                .iter()
+                .position(|entry| entry == "rank1:finish_startup_ok")
+                .expect("rank 1 finish_startup must be recorded");
+            let peer2_started = log
+                .iter()
+                .position(|entry| entry == "rank2:finish_startup_ok")
+                .expect("rank 2 finish_startup must be recorded");
+            assert!(
+                peer1_started < worker_start_pos && peer2_started < worker_start_pos,
+                "rank 0 worker must start after every peer confirms startup: {log:?}"
+            );
+        }
+
+        let shutdown = coordinator.close();
+        assert!(shutdown.drained, "close must drain cleanly: {shutdown:?}");
+        assert!(shutdown.error.is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        {
+            let log = events.lock().unwrap();
+            let worker_stop_pos = log
+                .iter()
+                .position(|entry| entry == "worker:stop")
+                .expect("worker stop must be recorded");
+            let peer1_closed = log
+                .iter()
+                .position(|entry| entry == "rank1:close")
+                .expect("rank 1 close must be recorded");
+            let peer2_closed = log
+                .iter()
+                .position(|entry| entry == "rank2:close")
+                .expect("rank 2 close must be recorded");
+            assert!(
+                peer1_closed < worker_stop_pos && peer2_closed < worker_stop_pos,
+                "peers must close before rank 0 stops its persistent worker: {log:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn threaded_coordinator_skips_rank0_worker_start_on_peer_startup_failure_and_stops_on_abandon() {
+        // 1. Peer finish_startup failure must never start rank 0's persistent worker.
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let stops = Arc::new(AtomicUsize::new(0));
+            let root = worker_manifest_with_control(
+                Arc::clone(&events),
+                Arc::clone(&starts),
+                Arc::clone(&stops),
+                false,
+            );
+            let peer = super::super::tests::manifest();
+            let local_events = Arc::clone(&events);
+            let peer_events = Arc::clone(&events);
+            let err = ThreadedCoordinator::start(
+                root,
+                vec![peer.clone(), peer],
+                move |manifest| Ok(FakeRankEngine::new(0, manifest, local_events.clone(), false, false)),
+                move |index, manifest| {
+                    Ok(FakeRankEngine::new(
+                        index + 1,
+                        manifest,
+                        peer_events.clone(),
+                        index == 1,
+                        false,
+                    ))
+                },
+                Duration::from_secs(5),
+            )
+            .err()
+            .expect("peer finish_startup failure must fail coordinator startup");
+            assert!(err.to_string().contains("rank 2 finish_startup failed"), "{err}");
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                0,
+                "rank 0 worker must not start when a peer fails finish_startup"
+            );
+        }
+
+        // 2. Local worker start failure after peers start must drain peers cleanly without abort.
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let stops = Arc::new(AtomicUsize::new(0));
+            let root = worker_manifest_with_control(
+                Arc::clone(&events),
+                Arc::clone(&starts),
+                Arc::clone(&stops),
+                true,
+            );
+            let peer = super::super::tests::manifest();
+            let local_events = Arc::clone(&events);
+            let peer_events = Arc::clone(&events);
+            let err = ThreadedCoordinator::start(
+                root,
+                vec![peer],
+                move |manifest| Ok(FakeRankEngine::new(0, manifest, local_events.clone(), false, false)),
+                move |index, manifest| {
+                    Ok(FakeRankEngine::new(
+                        index + 1,
+                        manifest,
+                        peer_events.clone(),
+                        false,
+                        false,
+                    ))
+                },
+                Duration::from_secs(5),
+            )
+            .err()
+            .expect("rank 0 worker start failure must fail coordinator startup");
+            assert!(err.to_string().contains("worker start failed"), "{err}");
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert!(
+                events.lock().unwrap().iter().any(|e| e == "rank1:close"),
+                "started peer must drain cleanly on local finish_startup failure"
+            );
+        }
+
+        // 3. Poisoned peer failure during serving takes abandon() and stops rank 0's worker.
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let starts = Arc::new(AtomicUsize::new(0));
+            let stops = Arc::new(AtomicUsize::new(0));
+            let root = worker_manifest_with_control(
+                Arc::clone(&events),
+                Arc::clone(&starts),
+                Arc::clone(&stops),
+                false,
+            );
+            let peer = super::super::tests::manifest();
+            let local_events = Arc::clone(&events);
+            let peer_events = Arc::clone(&events);
+            let mut coordinator = ThreadedCoordinator::start(
+                root,
+                vec![peer],
+                move |manifest| Ok(FakeRankEngine::new(0, manifest, local_events.clone(), false, false)),
+                move |index, manifest| {
+                    Ok(FakeRankEngine::new(
+                        index + 1,
+                        manifest,
+                        peer_events.clone(),
+                        false,
+                        true,
+                    ))
+                },
+                Duration::from_secs(5),
+            )
+            .expect("coordinator startup must succeed before peer poisons on submit");
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+            let token = 1u64.to_le_bytes();
+            let uploads = [Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &token,
+            }];
+            let submit_err = coordinator
+                .submit(0, &uploads, false)
+                .expect_err("failing peer validation must poison submission");
+            assert!(
+                submit_err.to_string().contains("rank 1 validation failed"),
+                "{submit_err}"
+            );
+
+            let shutdown = coordinator.close();
+            assert!(!shutdown.drained, "poisoned close must take abandon()");
+            assert!(shutdown.error.is_some());
+            assert_eq!(
+                stops.load(Ordering::SeqCst),
+                1,
+                "abandon() must signal rank 0's persistent worker to stop"
+            );
+            assert!(events.lock().unwrap().iter().any(|e| e == "rank0:abandon"));
         }
     }
 
@@ -3462,11 +3895,12 @@ mod tests {
 
     #[test]
     fn finish_startup_peer_error_drains_mixed_peers_cleanly_without_abort() {
-        for (peer_fails, local_fails, expected_err) in [
-            ([true, false], false, "peer 0 finish_startup failed"),
-            ([true, true], false, "peer 0 finish_startup failed"),
-            ([false, true], false, "peer 1 finish_startup failed"),
-            ([true, false], true, "local finish_startup failed"),
+        for (peer_fails, local_fails, expect_local_called, expected_err) in [
+            ([true, false], false, false, "peer 0 finish_startup failed"),
+            ([true, true], false, false, "peer 0 finish_startup failed"),
+            ([false, true], false, false, "peer 1 finish_startup failed"),
+            ([true, false], true, false, "peer 0 finish_startup failed"),
+            ([false, false], true, true, "local finish_startup failed"),
         ] {
             let ring = Arc::new(DispatchRing::new(64, 4));
             let drained_count = Arc::new(AtomicUsize::new(0));
@@ -3522,7 +3956,9 @@ mod tests {
                 });
             }
 
+            let mut local_called = false;
             let err = finish_startup_handshake(&peers, || {
+                local_called = true;
                 if local_fails {
                     Err(invalid("local finish_startup failed"))
                 } else {
@@ -3530,6 +3966,10 @@ mod tests {
                 }
             })
             .expect_err("failed FinishStartup must return error");
+            assert_eq!(
+                local_called, expect_local_called,
+                "local_finish invocation mismatch for peer_fails={peer_fails:?}"
+            );
             assert!(
                 err.to_string().contains(expected_err),
                 "unexpected error: {err}"

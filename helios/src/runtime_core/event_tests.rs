@@ -122,7 +122,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             owner
                 .prepare_kernels(&archive, &core, &phase, None, false)
                 .unwrap();
-            owner.prepare_graphs(&archive, &core, &phase).unwrap();
+            owner.prepare_graphs(&archive, &core, &phase, false).unwrap();
         }
         let failed_source = std::env::temp_dir().join(format!(
             "helios-engram-truncated-{}.safetensors",

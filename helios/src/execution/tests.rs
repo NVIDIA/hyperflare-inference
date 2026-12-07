@@ -1411,6 +1411,7 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
         metrics_offset: 0,
         metrics_address: 0,
         metrics_count: 0,
+        uses_copy_gate: false,
         control: None,
     };
     value.persistent_workers = vec![worker.clone()];
@@ -1435,7 +1436,7 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
     two_workers.persistent_workers.push(second);
     assert!(two_workers.validate().is_err());
 
-    // Multi-rank execution rejects persistent workers explicitly.
+    // Multi-rank execution rejects peer-rank persistent workers explicitly.
     assert!(unsafe { threaded::ThreadedExecutor::new(value.clone(), vec![value.clone()]) }.is_err());
     assert!(unsafe { threaded::ThreadedExecutor::new(manifest(), vec![value.clone()]) }.is_err());
 
@@ -1506,4 +1507,105 @@ fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_pref
             "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
         );
     }
+}
+
+#[test]
+fn persistent_worker_requiring_copy_gate_rejects_offload_before_launch() {
+    use flare_selene::{
+        offload::{self, Binding as SeleneBinding, PrefixCacheOffload, PrepareInputs},
+        testing::{IdentityRegistrar, geometry},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let geo = geometry(64, &[("kv", 4096)], 4096);
+    let layout = flare_selene::Layout::new(std::slice::from_ref(&geo)).unwrap();
+    let prep = offload::prepare_with_inputs(
+        &PrefixCacheOffload {
+            memory_bytes: Some(layout.page_record_bytes * 4),
+            compression: offload::KvCompression::Cpu,
+            ..Default::default()
+        },
+        [7; 32],
+        vec![geo],
+        vec![(0, 0)],
+        PrepareInputs {
+            max_active: 1,
+            input_staging: 0,
+            shard: None,
+            integrated: false,
+            max_sequence_pages: None,
+        },
+        &IdentityRegistrar,
+    )
+    .unwrap();
+    let shared = prep.into_shared().unwrap();
+    let offload_binding = crate::offload::Binding::new(
+        SeleneBinding::new(shared, 0),
+        Vec::new(),
+        Some(Arc::new(crate::offload::CopyEngineGate::new())),
+    );
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let starts_hook = Arc::clone(&starts);
+    let control = PersistentWorkerControl::new(
+        Arc::new(move || {
+            starts_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+        Arc::new(|| Ok(())),
+        Arc::new(|| None),
+        Arc::new(|| PersistentWorkerSnapshot {
+            name: "worker_loop".into(),
+            worker_sm_count: 8,
+            state: WorkerState::Idle,
+            counters: Vec::new(),
+        }),
+    );
+
+    // Worker is the SOLE graph requiring CopyEngineGate: all serving graphs have peer_copy_graphs = false.
+    let mut value = manifest();
+    value.peer_copy_graphs = vec![false; value.graphs.len()];
+    value.persistent_workers = vec![PersistentWorkerDescriptor {
+        worker_sm_count: 8,
+        graph: "worker_loop".into(),
+        handle: 0x99000,
+        stop_flag_allocation: "worker_ctrl".into(),
+        stop_flag_offset: 0,
+        stop_flag_address: 0x2000_0000_0000,
+        metrics_allocation: None,
+        metrics_offset: 0,
+        metrics_address: 0,
+        metrics_count: 0,
+        uses_copy_gate: true,
+        control: Some(control),
+    }];
+
+    // Without offload, a copy-gated worker manifest validates.
+    value.validate().unwrap();
+
+    // With offload enabled, both manifest validation and RankExecutor::new reject before worker launch.
+    let mut gated_with_offload = value.clone();
+    gated_with_offload.offload = Some(offload_binding.clone());
+    let err = gated_with_offload.validate().unwrap_err().to_string();
+    assert!(err.contains("CopyEngineGate"), "{err}");
+
+    let exec_err = unsafe { RankExecutor::new(gated_with_offload.clone(), None) }
+        .err()
+        .expect("RankExecutor::new must reject offload when worker requires CopyEngineGate")
+        .to_string();
+    assert!(exec_err.contains("CopyEngineGate"), "{exec_err}");
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "rejected manifest must never start the persistent worker"
+    );
+
+    // With offload enabled and a worker that does not require CopyEngineGate, validation succeeds.
+    let mut ungated_with_offload = value;
+    ungated_with_offload.persistent_workers[0].uses_copy_gate = false;
+    ungated_with_offload.offload = Some(offload_binding);
+    ungated_with_offload.validate().unwrap();
 }

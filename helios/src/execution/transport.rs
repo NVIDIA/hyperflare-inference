@@ -976,7 +976,20 @@ impl GraphExecutor {
     }
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
+    /// Signals rank zero's persistent worker to stop on a best-effort basis without
+    /// synchronizing potentially stranded compute or copy streams.
     pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+        if let Some(shutdown) = &self.shutdown {
+            return shutdown.clone();
+        }
+        if let Some(control) = self
+            .manifest
+            .persistent_workers
+            .first()
+            .and_then(|worker| worker.control.as_ref())
+        {
+            let _ = control.stop();
+        }
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }
@@ -2049,5 +2062,100 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn abandon_stops_persistent_worker_once_and_retains_undrained_status() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        for stop_fails in [false, true] {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let stops = Arc::new(AtomicUsize::new(0));
+            let starts_hook = Arc::clone(&starts);
+            let stops_hook = Arc::clone(&stops);
+            let control = crate::execution::PersistentWorkerControl::new(
+                Arc::new(move || {
+                    starts_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                Arc::new(move || {
+                    stops_hook.fetch_add(1, Ordering::SeqCst);
+                    if stop_fails {
+                        Err(Error::execution(
+                            ExecutionError::Drain,
+                            "worker drain timed out",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Arc::new(|| None),
+                Arc::new(|| crate::execution::PersistentWorkerSnapshot {
+                    name: "worker_loop".into(),
+                    worker_sm_count: 8,
+                    state: crate::execution::WorkerState::Idle,
+                    counters: Vec::new(),
+                }),
+            );
+
+            let mut manifest = super::super::tests::manifest();
+            manifest.persistent_workers = vec![crate::execution::PersistentWorkerDescriptor {
+                worker_sm_count: 8,
+                graph: "worker_loop".into(),
+                handle: 0x1234,
+                stop_flag_allocation: "worker_ctrl".into(),
+                stop_flag_offset: 0,
+                stop_flag_address: 0x2000_0000_0000,
+                metrics_allocation: None,
+                metrics_offset: 0,
+                metrics_address: 0,
+                metrics_count: 0,
+                uses_copy_gate: false,
+                control: Some(control),
+            }];
+
+            let mut executor = GraphExecutor {
+                manifest,
+                copy_logprobs: false,
+                resources: None,
+                resolved_uploads: Vec::new(),
+                startup_next: 0,
+                startup_ready: false,
+                next_sequence: 1,
+                completed: Fence(0),
+                graph_duration_ns: Vec::new(),
+                last_completion_at: None,
+                poison: None,
+                shutdown: None,
+                _thread_bound: PhantomData,
+            };
+
+            executor.finish_startup().unwrap();
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+            let shutdown = executor.abandon("peer rank failed".into());
+            assert!(!shutdown.drained);
+            assert!(
+                shutdown
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .to_string()
+                    .contains("peer rank failed")
+            );
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+            // Repeated abandon/close/drop must remain idempotent and never stop twice.
+            let repeat = executor.abandon("ignored".into());
+            assert!(!repeat.drained);
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+            let closed = executor.close();
+            assert!(!closed.drained);
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+        }
     }
 }

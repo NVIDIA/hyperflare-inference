@@ -426,6 +426,74 @@ fn plan_cooperative_grid(
     clamp_cooperative_grid(grid, capacity).map(Some)
 }
 
+/// Reject asymmetric grid reduction when a cross-rank peer-accessing cooperative kernel
+/// does not fit every rank's compute partition without shrinking in a local multi-rank
+/// deployment that runs a rank-zero persistent worker.
+///
+/// The dedicated persistent worker graph runs exclusively on rank zero's worker partition
+/// and has no peer rank launching a matching collective grid, so it is exempt.
+#[allow(clippy::too_many_arguments)]
+fn check_peer_cooperative_clamp(
+    captured: [u32; 3],
+    clamped: [u32; 3],
+    node_access_peer: bool,
+    deployment_has_persistent_worker: bool,
+    is_worker_graph: bool,
+    rank: usize,
+    graph_name: &str,
+    partition_sms: Option<u32>,
+) -> Result<()> {
+    if node_access_peer
+        && deployment_has_persistent_worker
+        && !is_worker_graph
+        && clamped != captured
+    {
+        let capacity = match partition_sms {
+            Some(sms) => format!("compute partition ({sms} SMs, clamped to {clamped:?})"),
+            None => format!("device cooperative capacity (clamped to {clamped:?})"),
+        };
+        return Err(invalid(format!(
+            "graph {graph_name} peer-access cooperative kernel grid {captured:?} exceeds rank {rank} {capacity}; multi-rank cooperative collectives must fit every rank's compute partition without grid reduction when a rank-0 persistent worker is present",
+        )));
+    }
+    Ok(())
+}
+
+fn graph_flag_uses_copy_gate(
+    gate_peer_access: bool,
+    has_peer_copy: bool,
+    has_peer_access: bool,
+) -> bool {
+    if gate_peer_access {
+        has_peer_access
+    } else {
+        has_peer_copy
+    }
+}
+
+pub(super) fn worker_graph_requires_copy_gate(
+    names: &[String],
+    peer_copy_graphs: &[bool],
+    peer_access_graphs: &[bool],
+    gate_peer_access: bool,
+    execution: Option<&protobuf::wire::Execution>,
+) -> bool {
+    execution.is_some_and(|execution| {
+        execution.persistent_workers.iter().any(|worker| {
+            names
+                .iter()
+                .position(|name| *name == worker.graph)
+                .is_some_and(|index| {
+                    graph_flag_uses_copy_gate(
+                        gate_peer_access,
+                        peer_copy_graphs.get(index).copied().unwrap_or(false),
+                        peer_access_graphs.get(index).copied().unwrap_or(false),
+                    )
+                })
+        })
+    })
+}
+
 /// An accepted core from either on-disk format, ready for a loader entry point.
 pub enum ModelCore {
     Legacy(AuthorizedCore),
@@ -616,7 +684,7 @@ impl NativeResources {
             owner.allocate(&core, &phase)?;
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
-            owner.prepare_graphs(files, &core, &phase)?;
+            owner.prepare_graphs(files, &core, &phase, false)?;
         }
         phase.finish("");
         Ok(owner)
@@ -1466,6 +1534,7 @@ impl NativeResources {
         files: &F,
         core: &Core,
         phase: &Phase,
+        deployment_has_persistent_worker: bool,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
@@ -1508,9 +1577,10 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             for graph in &core.graphs {
+                let is_worker_graph = worker_graph_name == Some(graph.name.as_str());
                 let (graph_context, upload_stream, partition_sms, compute_coscheduled) =
                     if let Some(partition) = self.green_partition.as_ref() {
-                        if worker_graph_name == Some(graph.name.as_str()) {
+                        if is_worker_graph {
                             (
                                 partition.worker_context,
                                 partition.worker_stream,
@@ -1684,6 +1754,7 @@ impl NativeResources {
                                     && value[0] as u32 != 0
                                     && (status == 720 || (status == 0 && partition_sms.is_some()))
                                 {
+                                    let captured_grid = params.grid;
                                     let symbol = function_symbols
                                         .get(function)
                                         .copied()
@@ -1697,6 +1768,16 @@ impl NativeResources {
                                         symbol,
                                         effective_hint,
                                     )? {
+                                        check_peer_cooperative_clamp(
+                                            captured_grid,
+                                            params.grid,
+                                            node_access_peer,
+                                            deployment_has_persistent_worker,
+                                            is_worker_graph,
+                                            self.rank,
+                                            &graph.name,
+                                            partition_sms,
+                                        )?;
                                         driver.check(
                                             "cuGraphKernelNodeSetParams_v2",
                                             (driver.graph_kernel_params)(result, &params),
@@ -2049,11 +2130,23 @@ impl NativeResources {
 
     /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.
     pub(super) fn graph_uses_copy_gate(&self, index: usize) -> bool {
-        if self.gate_peer_access {
-            self.peer_access_graphs.get(index).copied().unwrap_or(false)
-        } else {
-            self.peer_copy_graphs.get(index).copied().unwrap_or(false)
-        }
+        graph_flag_uses_copy_gate(
+            self.gate_peer_access,
+            self.peer_copy_graphs.get(index).copied().unwrap_or(false),
+            self.peer_access_graphs.get(index).copied().unwrap_or(false),
+        )
+    }
+
+    /// True when a declared persistent worker graph on this rank requires `CopyEngineGate`
+    /// serialization against host prefix-cache Copy Engine transfers.
+    pub(super) fn persistent_worker_uses_copy_gate(&self) -> bool {
+        worker_graph_requires_copy_gate(
+            &self.names,
+            &self.peer_copy_graphs,
+            &self.peer_access_graphs,
+            self.gate_peer_access,
+            self.execution.as_ref(),
+        )
     }
 
     unsafe fn resolve_cooperative_launch(

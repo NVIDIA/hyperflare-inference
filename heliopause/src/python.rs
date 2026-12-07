@@ -303,6 +303,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                     metrics_offset: 0,
                     metrics_address: 0,
                     metrics_count: 0,
+                    uses_copy_gate: false,
                     control: None,
                 });
             }

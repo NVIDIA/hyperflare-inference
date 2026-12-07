@@ -685,6 +685,7 @@ fn socket_parallel_execution_rejects_persistent_workers() {
         metrics_offset: 0,
         metrics_address: 0,
         metrics_count: 0,
+        uses_copy_gate: false,
         control: None,
     });
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
@@ -692,7 +693,7 @@ fn socket_parallel_execution_rejects_persistent_workers() {
         .err()
         .expect("TensorParallelExecutor::new must reject persistent workers");
     assert!(
-        root_err.to_string().contains("single-rank"),
+        root_err.to_string().contains("rank 0 of a local core"),
         "unexpected error: {root_err}"
     );
     let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
@@ -701,7 +702,7 @@ fn socket_parallel_execution_rejects_persistent_workers() {
         .error
         .expect("serve_rank must reject persistent workers");
     assert!(
-        peer_err.to_string().contains("single-rank"),
+        peer_err.to_string().contains("rank 0 of a local core"),
         "unexpected error: {peer_err}"
     );
 }
