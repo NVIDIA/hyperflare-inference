@@ -258,8 +258,9 @@ fn bounce_pool_geometry_never_exceeds_reserved_bound() {
     let max_extent: u64 = kani::any();
     let alignment: u32 = kani::any();
 
-    let (slots, slot_bytes) = super::worker::bounce_pool_geometry(max_extent, alignment);
-    let max_pool = super::worker::max_bounce_pool_bytes(alignment);
+    let (slots, slot_bytes) =
+        super::worker::bounce_pool_geometry_for_host(max_extent, alignment, u64::MAX);
+    let max_pool = super::worker::max_bounce_pool_bytes_for_host(alignment, u64::MAX);
     let total = (slots as u128) * (slot_bytes as u128);
 
     assert!(total <= max_pool as u128);

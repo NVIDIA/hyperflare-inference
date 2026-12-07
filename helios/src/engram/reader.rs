@@ -148,18 +148,24 @@ impl Plane {
         }
     }
 
-    pub(crate) fn locate_row(&self, id: u64) -> (usize, u64) {
-        let mut byte_offset = id * self.row_bytes as u64;
+    pub(crate) fn locate_row(&self, id: u64) -> Option<(usize, u64)> {
+        let mut byte_offset = id.checked_mul(self.row_bytes as u64)?;
         if let [seg] = self.segments.as_slice() {
-            return (seg.file, seg.offset + byte_offset);
+            if byte_offset.checked_add(self.row_bytes as u64)? > seg.nbytes as u64 {
+                return None;
+            }
+            return Some((seg.file, seg.offset.checked_add(byte_offset)?));
         }
         for seg in &self.segments {
             if byte_offset < seg.nbytes as u64 {
-                return (seg.file, seg.offset + byte_offset);
+                if byte_offset.checked_add(self.row_bytes as u64)? > seg.nbytes as u64 {
+                    return None;
+                }
+                return Some((seg.file, seg.offset.checked_add(byte_offset)?));
             }
             byte_offset -= seg.nbytes as u64;
         }
-        unreachable!("validated row id exceeded embedding plane segments");
+        None
     }
 
     pub(crate) fn resident_bytes(&self) -> Result<usize> {
@@ -959,7 +965,9 @@ impl DiskReader {
                     output[destination..destination + plane.row_bytes].fill(0);
                     continue;
                 }
-                let (file, source) = plane.locate_row(id as u64);
+                let (file, source) = plane
+                    .locate_row(id as u64)
+                    .ok_or("Engram row exceeds its table")?;
                 let mut copied = 0;
                 while copied < plane.row_bytes {
                     let address = source + copied as u64;
@@ -2736,6 +2744,15 @@ mod tests {
                     .is_err()
             );
         }
+        // Plane::locate_row returns None on out-of-range and overflowing row IDs for both
+        // single-segment and multi-segment planes instead of panicking or advancing past end.
+        assert_eq!(planes.weights.locate_row(total_rows as u64), None);
+        assert_eq!(planes.weights.locate_row(u64::MAX), None);
+        let single_plane = Plane::single(0, 4096, 8 * 256, 256);
+        assert_eq!(single_plane.locate_row(0), Some((0, 4096)));
+        assert_eq!(single_plane.locate_row(7), Some((0, 4096 + 7 * 256)));
+        assert_eq!(single_plane.locate_row(8), None);
+        assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

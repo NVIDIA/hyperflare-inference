@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     ptr::null_mut,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -64,26 +64,15 @@ pub(crate) const LOW_RAM_MAX_BOUNCE_POOL_BYTES: u64 = 64 << 20;
 
 static NEXT_WORKER_ORDINAL: AtomicUsize = AtomicUsize::new(0);
 
-/// Bounce-pool byte ceiling selected for a host with `total_host_ram` bytes of physical RAM.
-///
-/// Hosts with known total RAM strictly below [`LOW_RAM_THRESHOLD_BYTES`] cap bounce staging to
-/// Effective total host RAM in bytes for bounce-pool and host-pool sizing,
-/// clamped to active Linux cgroup memory limits when present.
+/// Effective total host RAM in bytes for bounce-pool and host-pool sizing, clamped to active
+/// Linux cgroup v1 and v2 memory limits when present and cached for the lifetime of the process.
 ///
 /// Both cache-sizing reservation (`runtime_core::memory`) and channel allocation
-/// (`AsyncTransferRuntime::new`) call this helper so the reserved bounce ceiling
-/// and allocated bounce geometry agree on the 16 GiB threshold.
+/// (`AsyncTransferRuntime::new`) call this helper so the reserved bounce ceiling and allocated
+/// bounce geometry agree on the 16 GiB threshold.
 pub(crate) fn total_host_ram_bytes() -> u64 {
-    let selene_total = flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
-        .map(|(_, total)| total)
-        .ok();
-    let eos_total = crate::os::total_host_memory();
-    match (selene_total, eos_total) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => 0,
-    }
+    static TOTAL_HOST_RAM: OnceLock<u64> = OnceLock::new();
+    *TOTAL_HOST_RAM.get_or_init(|| crate::os::total_host_memory().unwrap_or(0))
 }
 
 /// Effective bounce-pool byte cap for a host with `total_host_ram` bytes of RAM.
@@ -109,14 +98,6 @@ pub(crate) fn max_bounce_pool_bytes_for_host(alignment: u32, total_host_ram: u64
         return 0;
     }
     pool_cap
-}
-
-/// Upper bound on pinned bounce bytes registered by one channel with the given direct-I/O
-/// alignment. Returns `0` when `alignment` itself exceeds [`MAX_BOUNCE_SLOT_BYTES`] (or is not a
-/// positive power of two), because bounce staging is disabled in that configuration.
-#[cfg_attr(not(any(test, kani)), allow(dead_code))]
-pub(crate) fn max_bounce_pool_bytes(alignment: u32) -> u64 {
-    max_bounce_pool_bytes_for_host(alignment, u64::MAX)
 }
 
 /// Compute `(bounce_slots, bounce_slot_bytes)` for a channel's maximum extent size, direct-I/O
@@ -149,17 +130,6 @@ pub(crate) fn bounce_pool_geometry_for_host(
     };
     let slots = (pool_cap / slot_bytes).clamp(min_slots, MAX_BOUNCE_SLOTS as u64) as usize;
     (slots, slot_bytes)
-}
-
-/// Compute `(bounce_slots, bounce_slot_bytes)` for a channel's maximum extent size and
-/// direct-I/O alignment.
-///
-/// Rounds `max_extent_bytes` up to `alignment` before applying [`MAX_BOUNCE_SLOT_BYTES`]; if the
-/// aligned slot exceeds [`MAX_BOUNCE_SLOT_BYTES`], bounce staging is disabled (`(0, 0)`) so
-/// registered bounce memory never exceeds [`max_bounce_pool_bytes`].
-#[cfg_attr(not(any(test, kani)), allow(dead_code))]
-pub(crate) fn bounce_pool_geometry(max_extent_bytes: u64, alignment: u32) -> (usize, u64) {
-    bounce_pool_geometry_for_host(max_extent_bytes, alignment, u64::MAX)
 }
 
 /// Immutable configuration passed to [`AsyncTransferRuntime::new`].
@@ -2391,28 +2361,40 @@ mod unit_tests {
     fn bounce_pool_geometry_rounds_before_capping_and_never_exceeds_reserve() {
         // Normal 4 KiB alignment with 16 MiB extent fits 32 bounce slots within 512 MiB.
         assert_eq!(
-            bounce_pool_geometry(16 << 20, 4096),
+            bounce_pool_geometry_for_host(16 << 20, 4096, u64::MAX),
             (MAX_BOUNCE_SLOTS, 16 << 20)
         );
         assert_eq!(
-            bounce_pool_geometry(32 << 20, 4096),
+            bounce_pool_geometry_for_host(32 << 20, 4096, u64::MAX),
             (DEFAULT_BOUNCE_SLOTS, 32 << 20)
         );
-        assert_eq!(max_bounce_pool_bytes(4096), MAX_BOUNCE_POOL_BYTES);
+        assert_eq!(
+            max_bounce_pool_bytes_for_host(4096, u64::MAX),
+            MAX_BOUNCE_POOL_BYTES
+        );
 
         // Extent larger than MAX_BOUNCE_SLOT_BYTES disables bounce staging instead of truncating.
-        assert_eq!(bounce_pool_geometry((32 << 20) + 4096, 4096), (0, 0));
+        assert_eq!(
+            bounce_pool_geometry_for_host((32 << 20) + 4096, 4096, u64::MAX),
+            (0, 0)
+        );
 
         // Large alignment (> 32 MiB) disables bounce staging in both allocator and VRAM reserve.
-        assert_eq!(bounce_pool_geometry(4096, 64 << 20), (0, 0));
-        assert_eq!(max_bounce_pool_bytes(64 << 20), 0);
-        assert_eq!(bounce_pool_geometry(4096, 1 << 30), (0, 0));
-        assert_eq!(max_bounce_pool_bytes(1 << 30), 0);
+        assert_eq!(
+            bounce_pool_geometry_for_host(4096, 64 << 20, u64::MAX),
+            (0, 0)
+        );
+        assert_eq!(max_bounce_pool_bytes_for_host(64 << 20, u64::MAX), 0);
+        assert_eq!(
+            bounce_pool_geometry_for_host(4096, 1 << 30, u64::MAX),
+            (0, 0)
+        );
+        assert_eq!(max_bounce_pool_bytes_for_host(1 << 30, u64::MAX), 0);
 
         // Zero extent or invalid alignment disables bounce staging.
-        assert_eq!(bounce_pool_geometry(0, 4096), (0, 0));
-        assert_eq!(bounce_pool_geometry(4096, 0), (0, 0));
-        assert_eq!(bounce_pool_geometry(4096, 6000), (0, 0));
+        assert_eq!(bounce_pool_geometry_for_host(0, 4096, u64::MAX), (0, 0));
+        assert_eq!(bounce_pool_geometry_for_host(4096, 0, u64::MAX), (0, 0));
+        assert_eq!(bounce_pool_geometry_for_host(4096, 6000, u64::MAX), (0, 0));
     }
 
     #[test]

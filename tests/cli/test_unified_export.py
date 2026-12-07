@@ -413,6 +413,31 @@ def test_strided_field_3d_and_partition_descriptors_validate():
     annotate_partition(t1, Opaque())
     assert lookup_partition(t1) == Opaque()
 
+    # Mutating a live annotated tensor's storage must fail closed rather than silently dropping
+    # its partition annotation into Replicated.
+    t_mut = torch.zeros((8, 4), dtype=torch.uint8)
+    annotate_partition(t_mut, partition_dim0(t_mut, 4, (0, 1)))
+    t_mut.data = torch.ones((8, 4), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="changed after annotate_partition"):
+        lookup_partition(t_mut)
+    # Re-annotating after storage replacement updates the recorded fingerprint.
+    annotate_partition(t_mut, Opaque())
+    assert lookup_partition(t_mut) == Opaque()
+
+    # Stale weakref entries left behind after object death (id reuse) must be evicted cleanly.
+    import weakref
+    from ignition.preparation import rebuild_manifest as rm
+
+    t_fresh = torch.zeros((4, 4), dtype=torch.uint8)
+    other = torch.zeros((4, 4), dtype=torch.uint8)
+    rm._PARTITIONS[id(t_fresh)] = {
+        "reference": weakref.ref(other),
+        "fingerprint": (0, 0, 0, (), ()),
+        "spec": Opaque(),
+    }
+    assert lookup_partition(t_fresh) is None
+    assert id(t_fresh) not in rm._PARTITIONS
+
 
 def test_parse_tp_sizes_sorting_and_validation():
     from ignition.cli.serve import _parse_tp_sizes

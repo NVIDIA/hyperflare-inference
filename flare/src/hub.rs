@@ -6154,15 +6154,26 @@ fn same_regular_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn same_regular_file(left: &Path, right: &Path) -> bool {
     match (
         std::fs::symlink_metadata(left),
         std::fs::symlink_metadata(right),
     ) {
-        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.len() == b.len(),
+        (Ok(a), Ok(b)) if a.is_file() && b.is_file() => matches!(
+            (
+                crate::windows::file_identity(left),
+                crate::windows::file_identity(right),
+            ),
+            (Some((left_id, _)), Some((right_id, _))) if left_id == right_id
+        ),
         _ => false,
     }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_regular_file(_left: &Path, _right: &Path) -> bool {
+    false
 }
 
 fn link_snapshot(snapshot: &Path, filename: &str, blob: &Path) -> Result<()> {
@@ -17324,6 +17335,39 @@ pub(crate) mod tests {
                 repository(invalid).is_err(),
                 "hub::repository must reject invalid repository id {invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn same_regular_file_distinguishes_equal_length_files_and_matches_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left.safetensors");
+        let right = dir.path().join("right.safetensors");
+        let linked = dir.path().join("linked.safetensors");
+        std::fs::write(&left, b"aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(&right, b"bbbbbbbbbbbbbbbb").unwrap();
+        std::fs::hard_link(&left, &linked).unwrap();
+
+        assert!(same_regular_file(&left, &left));
+        assert!(same_regular_file(&left, &linked));
+        assert!(
+            !same_regular_file(&left, &right),
+            "distinct files with identical byte lengths must not test equal"
+        );
+
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        link_snapshot(&snapshot, "weights/shard.safetensors", &left).unwrap();
+        link_snapshot(&snapshot, "weights/shard.safetensors", &left).unwrap();
+        let conflict = link_snapshot(&snapshot, "weights/shard.safetensors", &right)
+            .expect_err("link_snapshot must reject an existing distinct equal-length file");
+        assert!(conflict.to_string().contains("different file"), "{conflict}");
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.safetensors");
+            std::os::unix::fs::symlink(&left, &sym).unwrap();
+            assert!(!same_regular_file(&left, &sym));
         }
     }
 }

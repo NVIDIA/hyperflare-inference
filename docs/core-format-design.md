@@ -480,7 +480,7 @@ Scale atom boundaries can prevent sharing even when the corresponding weight
 rows share. Quantization based on a shard's absolute maximum can change actual
 values and requires per-TP bytes. A layer containing both reusable weights and
 shard-dependent scales need not retain a complete independent layer payload.
-The combiner stores the uncovered target ranges in a signed TP-specific
+Derivation-based combination stores the uncovered target ranges in a signed TP-specific
 exception payload and reconstructs the layer from canonical copies plus copies
 of those exception bytes. Exception companions use
 `weights/exceptions/<deployment>/rank-<rank>/<name>-exceptions.safetensors`,
@@ -549,7 +549,7 @@ closure. No derivation is executed by the serving loader.
 All operation offsets address stored payload bytes after zero elision, not the
 allocation's expanded byte image. A fill supplies bytes present in the target
 payload, including stored padding; it does not insert allocation-only zero holes.
-The combiner translates owner and allocation regions through both exports'
+Derivation-based combination translates owner and allocation regions through both exports'
 initializer maps before describing copies. `flare.derivations` resides in the
 primary in either canonical form.
 
@@ -563,6 +563,12 @@ primary in either canonical form.
 - Keyless relocation (`ignition relocate-weights` / `relocate_locations` in `helios/src/core/conversion.rs`) rewrites only unsigned `flare.locations` to point weight companions at a pinned `ExternalRepositoryHint` (`[ORG/NAME]@COMMIT`) while leaving signed `CoreBody`, `DeploymentBody`, and `RankBody` bytes and Ed25519 signatures untouched. Cache installation verifies every downloaded companion byte-for-byte against its signed `PayloadDescriptor.id` SHA-256 and clears `external_repository_id` to `0` so installed cache entries are self-contained offline.
 
 Pre-existing cores that carry `flare.derivations` remain permanently supported by the read-only derivation, inverse-planner, and slice-synthesis readers (`derivation.rs`, `inverse.rs`, `synthesis.rs`, and `conversion::combine`).
+
+Qualification:
+
+- **Canonical LCM weight assembly and 3D strided loading.** Qualified on 4× SM120 through unified multi-TP export (`--tp 1,2,4`), 3D strided initialization (`cuMemcpy2DAsync_v2` and CPU `MappedHost` parity), multi-segment `O_DIRECT` Engram loading, and live native serving across single-rank, two-rank, and four-rank deployments (both resident and pooled external-extent variants).
+- **Keyless relocation and multi-repository Hub acquisition.** Qualified through CPU unit and integration tests covering `ignition relocate-weights`, `flare download --tensor-parallel N --rank R`, SHA-256 verification of external companions, and zero-copy cache adoption (`AcquisitionPlan::adopt_companions`).
+- **Legacy derivation materialization.** Qualified through CPU byte-exact round-trip tests on signed fixtures covering rectangular copies, padding, exceptions, and inverse mappings. Not qualified: arm64/GB10 unified-export serving and live multi-host cross-repository download against a remote Hub server.
 
 ### Download behavior
 

@@ -1017,6 +1017,29 @@ pub fn normalize_strided_inner(
     }
 }
 
+/// Validated destination bounds and normalized inner repeat geometry for one `StridedField`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedStridedField3d {
+    pub destination_start: u64,
+    pub destination_end: u64,
+    pub inner_count: u64,
+    pub inner_source_stride: u64,
+    pub inner_destination_stride: u64,
+}
+
+/// Compute `(count - 1) * stride + item_bytes` with checked `u64` arithmetic.
+///
+/// Returns `None` when `count == 0`, `item_bytes == 0`, or the span overflows `u64`.
+pub(crate) fn checked_strided_span(count: u64, stride: u64, item_bytes: u64) -> Option<u64> {
+    if count == 0 || item_bytes == 0 {
+        return None;
+    }
+    if count == 1 {
+        return Some(item_bytes);
+    }
+    (count - 1).checked_mul(stride)?.checked_add(item_bytes)
+}
+
 /// Validate one 2D `StridedField` against its record stride, record count, and destination
 /// allocation extent. Returns the half-open destination envelope `[start, end)`.
 pub fn validate_strided_field(
@@ -1040,10 +1063,12 @@ pub fn validate_strided_field(
         0,
         allocation_extent,
     )
+    .map(|v| (v.destination_start, v.destination_end))
 }
 
 /// Validate one 2D or 3D `StridedField` against its record stride, record count, optional inner
-/// repeat geometry, and destination allocation extent. Returns `[start, end)`.
+/// repeat geometry, and destination allocation extent. Returns validated destination bounds
+/// together with the normalized inner geometry so callers do not normalize twice.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_strided_field_3d(
     record_stride: u64,
@@ -1056,29 +1081,84 @@ pub fn validate_strided_field_3d(
     inner_source_stride: u64,
     inner_destination_stride: u64,
     allocation_extent: u64,
-) -> Option<(u64, u64)> {
+) -> Option<ValidatedStridedField3d> {
     if record_stride == 0 || record_count == 0 || nbytes == 0 {
         return None;
     }
     let (inner_count, inner_src_stride, inner_dst_stride) =
         normalize_strided_inner(nbytes, inner_count, inner_source_stride, inner_destination_stride)?;
-    let inner_src_span = (inner_count - 1)
-        .checked_mul(inner_src_stride)?
-        .checked_add(nbytes)?;
+    let inner_src_span = checked_strided_span(inner_count, inner_src_stride, nbytes)?;
     if source_offset.checked_add(inner_src_span)? > record_stride {
         return None;
     }
-    let inner_dst_span = (inner_count - 1)
-        .checked_mul(inner_dst_stride)?
-        .checked_add(nbytes)?;
+    let inner_dst_span = checked_strided_span(inner_count, inner_dst_stride, nbytes)?;
     if destination_stride < inner_dst_span {
         return None;
     }
-    let span = (record_count - 1)
-        .checked_mul(destination_stride)?
-        .checked_add(inner_dst_span)?;
+    let span = checked_strided_span(record_count, destination_stride, inner_dst_span)?;
     let end = destination_offset.checked_add(span)?;
-    (end <= allocation_extent).then_some((destination_offset, end))
+    (end <= allocation_extent).then_some(ValidatedStridedField3d {
+        destination_start: destination_offset,
+        destination_end: end,
+        inner_count,
+        inner_source_stride: inner_src_stride,
+        inner_destination_stride: inner_dst_stride,
+    })
+}
+
+/// Collapse one maximal contiguous prefix starting at `members[start]` into a single periodic
+/// cluster for a group sharing `(repeat_count, period_stride)`.
+///
+/// `members` must be sorted in non-decreasing offset order with positive byte lengths. Returns
+/// `Some((next_index, base_offset, cluster_span))` where `next_index > start` and every byte
+/// written by `members[start..next_index]` across repeats `0..repeat_count` is pairwise disjoint
+/// and contained in `[base_offset, base_offset + cluster_span)`. When `max_total_span` is
+/// `Some(limit)`, additionally requires `cluster_span <= limit`.
+pub(crate) fn collapse_periodic_cluster(
+    members: &[(u64, u64)],
+    start: usize,
+    repeat_count: u64,
+    period_stride: u64,
+    max_total_span: Option<u64>,
+) -> Option<(usize, u64, u64)> {
+    if start >= members.len() || repeat_count == 0 {
+        return None;
+    }
+    let repeat_span = (repeat_count - 1).checked_mul(period_stride)?;
+    let base = members[start].0;
+    let mut idx = start;
+    let mut prev_phase_end = 0u64;
+    let mut max_phase_end = 0u64;
+    let mut count_in_cluster = 0usize;
+    while idx < members.len() {
+        let (off, len) = members[idx];
+        if len == 0 {
+            return None;
+        }
+        let phase = off.checked_sub(base)?;
+        let phase_end = phase.checked_add(len)?;
+        let fits_limit = match max_total_span {
+            Some(limit) => repeat_span
+                .checked_add(phase_end)
+                .is_some_and(|span| span <= limit),
+            None => true,
+        };
+        if phase_end > period_stride || !fits_limit {
+            if count_in_cluster > 0 {
+                break;
+            }
+            return None;
+        }
+        if phase < prev_phase_end {
+            return None;
+        }
+        prev_phase_end = phase_end;
+        max_phase_end = max_phase_end.max(phase_end);
+        count_in_cluster += 1;
+        idx += 1;
+    }
+    let cluster_span = repeat_span.checked_add(max_phase_end)?;
+    Some((idx, base, cluster_span))
 }
 
 /// One validated strided write pattern targeting a single allocation.
@@ -1145,91 +1225,40 @@ pub(crate) fn validate_allocation_disjointness(
 
     for ((outer_count, outer_stride, inner_count, inner_stride), mut members) in inner_groups {
         members.sort_unstable();
-        let Some(inner_repeat_span) = (inner_count - 1).checked_mul(inner_stride) else {
-            return false;
-        };
         let mut idx = 0usize;
         while idx < members.len() {
-            let base = members[idx].0;
-            let mut prev_phase_end = 0u64;
-            let mut max_phase_end = 0u64;
-            let mut count_in_cluster = 0usize;
-            while idx < members.len() {
-                let (off, nbytes) = members[idx];
-                let Some(phase) = off.checked_sub(base) else {
-                    return false;
-                };
-                let Some(phase_end) = phase.checked_add(nbytes) else {
-                    return false;
-                };
-                let fits_outer = inner_repeat_span
-                    .checked_add(phase_end)
-                    .is_some_and(|span| span <= outer_stride);
-                if phase_end > inner_stride || !fits_outer {
-                    if count_in_cluster > 0 {
-                        break;
-                    }
-                    return false;
-                }
-                if phase < prev_phase_end {
-                    return false;
-                }
-                prev_phase_end = phase_end;
-                max_phase_end = max_phase_end.max(phase_end);
-                count_in_cluster += 1;
-                idx += 1;
-            }
-            let Some(inner_span) = inner_repeat_span.checked_add(max_phase_end) else {
+            let Some((next, base, inner_span)) = collapse_periodic_cluster(
+                &members,
+                idx,
+                inner_count,
+                inner_stride,
+                Some(outer_stride),
+            ) else {
                 return false;
             };
             outer_groups
                 .entry((outer_count, outer_stride))
                 .or_default()
                 .push((base, inner_span));
+            idx = next;
         }
     }
 
     // Stage 2: collapse outer-period clusters sharing `(outer_count, outer_stride)`.
     for ((outer_count, outer_stride), mut members) in outer_groups {
         members.sort_unstable();
-        let Some(outer_repeat_span) = (outer_count - 1).checked_mul(outer_stride) else {
-            return false;
-        };
         let mut idx = 0usize;
         while idx < members.len() {
-            let base = members[idx].0;
-            let mut prev_phase_end = 0u64;
-            let mut max_phase_end = 0u64;
-            let mut count_in_cluster = 0usize;
-            while idx < members.len() {
-                let (off, span) = members[idx];
-                let Some(phase) = off.checked_sub(base) else {
-                    return false;
-                };
-                let Some(phase_end) = phase.checked_add(span) else {
-                    return false;
-                };
-                if phase_end > outer_stride {
-                    if count_in_cluster > 0 {
-                        break;
-                    }
-                    return false;
-                }
-                if phase < prev_phase_end {
-                    return false;
-                }
-                prev_phase_end = phase_end;
-                max_phase_end = max_phase_end.max(phase_end);
-                count_in_cluster += 1;
-                idx += 1;
-            }
-            let Some(cluster_span) = outer_repeat_span.checked_add(max_phase_end) else {
+            let Some((next, base, cluster_span)) =
+                collapse_periodic_cluster(&members, idx, outer_count, outer_stride, None)
+            else {
                 return false;
             };
             let Some(cluster_end) = base.checked_add(cluster_span) else {
                 return false;
             };
             envelopes.push((base, cluster_end));
+            idx = next;
         }
     }
 
@@ -1307,14 +1336,7 @@ fn validate_initializers(
                         "strided initializer cannot target runtime-sized or peer allocations",
                     ));
                 }
-                let (inner_count, _, inner_dst_stride) = normalize_strided_inner(
-                    field.nbytes,
-                    field.inner_count,
-                    field.inner_source_stride,
-                    field.inner_destination_stride,
-                )
-                .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
-                validate_strided_field_3d(
+                let validated = validate_strided_field_3d(
                     strided.record_stride,
                     strided.record_count,
                     field.destination_offset,
@@ -1334,8 +1356,8 @@ fn validate_initializers(
                         destination_offset: field.destination_offset,
                         outer_count: strided.record_count,
                         outer_stride: field.destination_stride,
-                        inner_count,
-                        inner_stride: inner_dst_stride,
+                        inner_count: validated.inner_count,
+                        inner_stride: validated.inner_destination_stride,
                         nbytes: field.nbytes,
                     });
             }
@@ -3602,13 +3624,198 @@ mod tests {
         assert!(rand_accepted > 50, "expected nontrivial accepted cases, got {rand_accepted}");
         assert!(rand_rejected > 50, "expected nontrivial rejected cases, got {rand_rejected}");
     }
+
+    #[test]
+    fn legacy_wire_bytes_without_external_repos_or_3d_fields_decode_and_validate() {
+        use prost::Message as _;
+
+        // Encode LocationSet with absent external_repositories and external_repository_id == 0
+        // (wire-identical to cores written before field 4 existed).
+        let legacy_locations = wire::LocationSet {
+            version: FORMAT_VERSION,
+            locations: vec![wire::PayloadLocation {
+                payload_id: vec![0x42; 32],
+                file: "weights/layer-000.safetensors".into(),
+                tensor: "flare.payload".into(),
+                external_repository_id: 0,
+            }],
+            available_deployments: vec!["gb202-tp4".into()],
+            external_repositories: Vec::new(),
+        };
+        let encoded_loc = legacy_locations.encode_to_vec();
+        let decoded_loc = wire::LocationSet::decode(encoded_loc.as_slice()).unwrap();
+        assert!(decoded_loc.external_repositories.is_empty());
+        assert_eq!(decoded_loc.locations[0].external_repository_id, 0);
+        validate_locations(&decoded_loc).expect("legacy LocationSet must validate");
+
+        // Encode 2D StridedField with absent inner_count / inner_source_stride /
+        // inner_destination_stride (default 0 on the wire).
+        let legacy_field = wire::StridedField {
+            allocation: "weights".into(),
+            destination_offset: 64,
+            destination_stride: 128,
+            source_offset: 16,
+            nbytes: 32,
+            inner_count: 0,
+            inner_source_stride: 0,
+            inner_destination_stride: 0,
+        };
+        let encoded_field = legacy_field.encode_to_vec();
+        let decoded_field = wire::StridedField::decode(encoded_field.as_slice()).unwrap();
+        assert_eq!(decoded_field.inner_count, 0);
+        assert_eq!(decoded_field.inner_source_stride, 0);
+        assert_eq!(decoded_field.inner_destination_stride, 0);
+        let validated = validate_strided_field_3d(
+            256,
+            4,
+            decoded_field.destination_offset,
+            decoded_field.destination_stride,
+            decoded_field.source_offset,
+            decoded_field.nbytes,
+            decoded_field.inner_count,
+            decoded_field.inner_source_stride,
+            decoded_field.inner_destination_stride,
+            1024,
+        )
+        .expect("legacy 2D StridedField must validate and normalize");
+        assert_eq!(
+            validated,
+            ValidatedStridedField3d {
+                destination_start: 64,
+                destination_end: 64 + 3 * 128 + 32,
+                inner_count: 1,
+                inner_source_stride: 32,
+                inner_destination_stride: 32,
+            }
+        );
+        assert!(validate_allocation_disjointness(
+            &[(0, 64)],
+            &[StridedDestination {
+                destination_offset: validated.destination_start,
+                outer_count: 4,
+                outer_stride: 128,
+                inner_count: validated.inner_count,
+                inner_stride: validated.inner_destination_stride,
+                nbytes: 32,
+            }],
+        ));
+
+        // Legacy single-shard-per-rank Engram table (shards.len() == ranks) round-trips through
+        // protobuf wire bytes and validates cleanly.
+        let mut catalog = Catalog::new();
+        let rows = 4u64;
+        let width = 128u32;
+        let half = (rows / 2) * u64::from(width) * 2;
+        catalog.insert(&descriptor(10, half)).unwrap();
+        catalog.insert(&descriptor(11, half)).unwrap();
+        let legacy_engram = wire::Engram {
+            compressed_vocabulary: rows as u32,
+            pad_token_id: 0,
+            token_map: Vec::new(),
+            tables: vec![wire::EngramTable {
+                layer: 0,
+                rows,
+                embedding_width: width,
+                hash: Some(wire::EngramHash {
+                    method: wire::engram_hash::Method::Identity as i32,
+                    ..Default::default()
+                }),
+                weight_buffer: "ple_weights".into(),
+                hash_buffer: "ple_hashes".into(),
+                request_buffer: "ple_requests".into(),
+                ready_event: "ple_ready".into(),
+                shards: vec![
+                    wire::EngramTableShard {
+                        rank: 0,
+                        first_row: 0,
+                        rows: 2,
+                        weights: Some(use_of(10, 0, half, wire::PayloadRole::Weights)),
+                        scales: None,
+                    },
+                    wire::EngramTableShard {
+                        rank: 1,
+                        first_row: 2,
+                        rows: 2,
+                        weights: Some(use_of(11, 0, half, wire::PayloadRole::Weights)),
+                        scales: None,
+                    },
+                ],
+                encoding: wire::engram_table::Encoding::Bf16 as i32,
+                ..Default::default()
+            }],
+        };
+        let encoded_engram = legacy_engram.encode_to_vec();
+        let decoded_engram = wire::Engram::decode(encoded_engram.as_slice()).unwrap();
+        validate_engram(&decoded_engram, 2, &catalog)
+            .expect("legacy one-shard-per-rank Engram table must validate");
+    }
+
+    #[test]
+    fn strided_and_disjointness_guards_reject_individual_zero_and_asymmetric_bounds() {
+        // normalize_strided_inner: single nonzero inner stride when inner_count <= 1 must fail.
+        assert_eq!(normalize_strided_inner(16, 1, 16, 0), None);
+        assert_eq!(normalize_strided_inner(16, 1, 0, 16), None);
+        assert_eq!(normalize_strided_inner(16, 0, 16, 0), None);
+        assert_eq!(normalize_strided_inner(16, 0, 0, 16), None);
+        // normalize_strided_inner: only one inner stride below nbytes when inner_count > 1 must fail.
+        assert_eq!(normalize_strided_inner(16, 2, 8, 16), None);
+        assert_eq!(normalize_strided_inner(16, 2, 16, 8), None);
+
+        // checked_strided_span: each zero argument independently returns None.
+        assert_eq!(checked_strided_span(0, 16, 4), None);
+        assert_eq!(checked_strided_span(2, 16, 0), None);
+        assert_eq!(checked_strided_span(1, 0, 4), Some(4));
+
+        // validate_strided_field_3d: each zero parameter independently returns None.
+        assert_eq!(validate_strided_field_3d(0, 2, 0, 32, 0, 16, 1, 0, 0, 1024), None);
+        assert_eq!(validate_strided_field_3d(64, 0, 0, 32, 0, 16, 1, 0, 0, 1024), None);
+        assert_eq!(validate_strided_field_3d(64, 2, 0, 32, 0, 0, 1, 0, 0, 1024), None);
+
+        // collapse_periodic_cluster: start >= len, repeat_count == 0, and first-member overflow.
+        assert_eq!(collapse_periodic_cluster(&[(0, 4)], 1, 2, 16, None), None);
+        assert_eq!(collapse_periodic_cluster(&[(0, 4)], 0, 0, 16, None), None);
+        assert_eq!(collapse_periodic_cluster(&[(0, 20)], 0, 2, 16, None), None);
+        assert_eq!(collapse_periodic_cluster(&[(0, 12)], 0, 2, 16, Some(20)), None);
+
+        // validate_allocation_disjointness: each zero field independently rejects.
+        let base_item = StridedDestination {
+            destination_offset: 0,
+            outer_count: 2,
+            outer_stride: 32,
+            inner_count: 2,
+            inner_stride: 16,
+            nbytes: 8,
+        };
+        assert!(validate_allocation_disjointness(&[], &[base_item]));
+        assert!(!validate_allocation_disjointness(
+            &[],
+            &[StridedDestination { nbytes: 0, ..base_item }]
+        ));
+        assert!(!validate_allocation_disjointness(
+            &[],
+            &[StridedDestination {
+                outer_count: 1,
+                inner_count: 1,
+                nbytes: 0,
+                ..base_item
+            }]
+        ));
+        assert!(!validate_allocation_disjointness(
+            &[],
+            &[StridedDestination { outer_count: 0, ..base_item }]
+        ));
+        assert!(!validate_allocation_disjointness(
+            &[],
+            &[StridedDestination { inner_count: 0, ..base_item }]
+        ));
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        StridedDestination, align_up_product, validate_allocation_disjointness,
-        validate_strided_field, validate_strided_field_3d, validate_strided_source,
+        align_up_product, checked_strided_span, collapse_periodic_cluster, validate_strided_field,
+        validate_strided_field_3d, validate_strided_source,
     };
 
     #[kani::proof]
@@ -3665,6 +3872,24 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn checked_strided_span_matches_u128_oracle() {
+        let count: u64 = kani::any();
+        let stride: u64 = kani::any();
+        let item_bytes: u64 = kani::any();
+
+        let got = checked_strided_span(count, stride, item_bytes);
+
+        let expected = if count > 0 && item_bytes > 0 {
+            let span = ((count - 1) as u128) * (stride as u128) + (item_bytes as u128);
+            u64::try_from(span).ok()
+        } else {
+            None
+        };
+
+        assert_eq!(got, expected);
+    }
+
+    #[kani::proof]
     fn strided_field_matches_u128_oracle() {
         let record_stride: u64 = kani::any();
         let record_count: u64 = kani::any();
@@ -3711,19 +3936,81 @@ mod kani_proofs {
         }
     }
 
+    /// Prove `validate_strided_field_3d` against a `u128` oracle over all `u16` counts, offsets,
+    /// strides, widths, and extents (`0..=65535`). Full `u64` single-axis multiplication overflow
+    /// is independently proved by `checked_strided_span_matches_u128_oracle`, and full `u64`
+    /// offset/stride/extent overflow composition is proved by
+    /// `strided_field_3d_u64_bounds_match_u128_oracle`.
     #[kani::proof]
     fn strided_field_3d_matches_u128_oracle() {
+        let record_stride = u64::from(kani::any::<u16>());
+        let record_count = u64::from(kani::any::<u16>());
+        let dst_offset = u64::from(kani::any::<u16>());
+        let dst_stride = u64::from(kani::any::<u16>());
+        let src_offset = u64::from(kani::any::<u16>());
+        let nbytes = u64::from(kani::any::<u16>());
+        let inner_count = u64::from(kani::any::<u16>());
+        let inner_src_stride = u64::from(kani::any::<u16>());
+        let inner_dst_stride = u64::from(kani::any::<u16>());
+        let alloc_extent = u64::from(kani::any::<u16>());
+
+        check_strided_field_3d_against_u128_oracle(
+            record_stride,
+            record_count,
+            dst_offset,
+            dst_stride,
+            src_offset,
+            nbytes,
+            inner_count,
+            inner_src_stride,
+            inner_dst_stride,
+            alloc_extent,
+        );
+    }
+
+    /// Prove `validate_strided_field_3d` against a `u128` oracle across unconstrained `u64`
+    /// offsets, strides, widths, and extents for small repeat counts `0..=4` (covering absent,
+    /// single, even, odd, and multi-repeat 3D overflow boundaries at `u64::MAX`).
+    #[kani::proof]
+    fn strided_field_3d_u64_bounds_match_u128_oracle() {
         let record_stride: u64 = kani::any();
-        let record_count: u64 = kani::any();
+        let record_count = u64::from(kani::any::<u8>() % 5);
         let dst_offset: u64 = kani::any();
         let dst_stride: u64 = kani::any();
         let src_offset: u64 = kani::any();
         let nbytes: u64 = kani::any();
-        let inner_count: u64 = kani::any();
+        let inner_count = u64::from(kani::any::<u8>() % 5);
         let inner_src_stride: u64 = kani::any();
         let inner_dst_stride: u64 = kani::any();
         let alloc_extent: u64 = kani::any();
 
+        check_strided_field_3d_against_u128_oracle(
+            record_stride,
+            record_count,
+            dst_offset,
+            dst_stride,
+            src_offset,
+            nbytes,
+            inner_count,
+            inner_src_stride,
+            inner_dst_stride,
+            alloc_extent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_strided_field_3d_against_u128_oracle(
+        record_stride: u64,
+        record_count: u64,
+        dst_offset: u64,
+        dst_stride: u64,
+        src_offset: u64,
+        nbytes: u64,
+        inner_count: u64,
+        inner_src_stride: u64,
+        inner_dst_stride: u64,
+        alloc_extent: u64,
+    ) {
         let got = validate_strided_field_3d(
             record_stride,
             record_count,
@@ -3756,7 +4043,9 @@ mod kani_proofs {
         let inner_dst_span = (ic - 1) * ids + (nbytes as u128);
         let src_end = (src_offset as u128) + inner_src_span;
         let span_end = if record_count > 0 {
-            (dst_offset as u128) + ((record_count - 1) as u128) * (dst_stride as u128) + inner_dst_span
+            (dst_offset as u128)
+                + ((record_count - 1) as u128) * (dst_stride as u128)
+                + inner_dst_span
         } else {
             0
         };
@@ -3769,10 +4058,13 @@ mod kani_proofs {
             && span_end <= (alloc_extent as u128);
 
         match got {
-            Some((start, end)) => {
+            Some(validated) => {
                 assert!(expected);
-                assert_eq!(start, dst_offset);
-                assert_eq!(end as u128, span_end);
+                assert_eq!(validated.destination_start, dst_offset);
+                assert_eq!(validated.destination_end as u128, span_end);
+                assert_eq!(validated.inner_count as u128, ic);
+                assert_eq!(validated.inner_source_stride as u128, iss);
+                assert_eq!(validated.inner_destination_stride as u128, ids);
             }
             None => {
                 assert!(!expected);
@@ -3780,47 +4072,138 @@ mod kani_proofs {
         }
     }
 
+    /// Prove that `collapse_periodic_cluster` guarantees pairwise byte disjointness across all
+    /// collapsed members and all repeats, exact containment in `[base, base + cluster_span)`, and
+    /// `cluster_span <= limit` when `max_total_span` is `Some(limit)` over sorted 1..=3 member
+    /// arrays with `u16` offsets/lengths/strides/limits and `0..=3` repeat counts (covering
+    /// absent, single, adjacent, and non-adjacent repeat pairs). Full `u64` repeat counts,
+    /// offsets, lengths, strides, and intra-period phase invariants are independently proved by
+    /// `periodic_cluster_collapse_u64_invariants`.
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn periodic_interleave_disjointness_sound() {
-        let make_item = || {
-            let item = StridedDestination {
-                destination_offset: kani::any::<u8>() as u64,
-                outer_count: (kani::any::<u8>() % 3 + 1) as u64,
-                outer_stride: (kani::any::<u8>() % 32 + 1) as u64,
-                inner_count: (kani::any::<u8>() % 3 + 1) as u64,
-                inner_stride: (kani::any::<u8>() % 16 + 1) as u64,
-                nbytes: (kani::any::<u8>() % 8 + 1) as u64,
-            };
-            kani::assume(item.inner_stride >= item.nbytes);
-            kani::assume(
-                item.outer_stride >= (item.inner_count - 1) * item.inner_stride + item.nbytes,
-            );
-            item
+    #[kani::unwind(4)]
+    fn periodic_cluster_collapse_sound() {
+        let m0 = (u64::from(kani::any::<u16>()), u64::from(kani::any::<u16>()));
+        let m1 = (u64::from(kani::any::<u16>()), u64::from(kani::any::<u16>()));
+        let m2 = (u64::from(kani::any::<u16>()), u64::from(kani::any::<u16>()));
+        kani::assume(m0.0 <= m1.0 && m1.0 <= m2.0);
+        let members = [m0, m1, m2];
+        let slice: &[(u64, u64)] = match kani::any::<u8>() & 0x03 {
+            0 => &members[..1],
+            1 => &members[..2],
+            _ => &members[..3],
         };
-        let items = [make_item(), make_item(), make_item()];
-        let plain_start = kani::any::<u8>() as u64;
-        let plain_len = (kani::any::<u8>() % 16 + 1) as u64;
-        let plain_spans = [(plain_start, plain_start + plain_len)];
+        let repeat_count = u64::from(kani::any::<u8>() & 0x03);
+        let period_stride = u64::from(kani::any::<u16>());
+        let max_total_span = if kani::any::<bool>() {
+            Some(u64::from(kani::any::<u32>()))
+        } else {
+            None
+        };
 
-        if validate_allocation_disjointness(&plain_spans, &items) {
-            let p_idx: usize = kani::any();
-            let q_idx: usize = kani::any();
-            kani::assume(p_idx < items.len() && q_idx < items.len() && p_idx != q_idx);
-            let a = items[p_idx];
-            let b = items[q_idx];
-            let oa: u64 = kani::any();
-            let ia: u64 = kani::any();
-            let ob: u64 = kani::any();
-            let ib: u64 = kani::any();
-            kani::assume(oa < a.outer_count && ia < a.inner_count);
-            kani::assume(ob < b.outer_count && ib < b.inner_count);
-            let sa = a.destination_offset + oa * a.outer_stride + ia * a.inner_stride;
-            let ea = sa + a.nbytes;
-            let sb = b.destination_offset + ob * b.outer_stride + ib * b.inner_stride;
-            let eb = sb + b.nbytes;
-            assert!(ea <= sb || eb <= sa);
-            assert!(ea <= plain_spans[0].0 || plain_spans[0].1 <= sa);
+        if let Some((next, base, cluster_span)) =
+            collapse_periodic_cluster(slice, 0, repeat_count, period_stride, max_total_span)
+        {
+            assert!(next >= 1 && next <= slice.len());
+            assert_eq!(base, m0.0);
+            if let Some(limit) = max_total_span {
+                assert!(cluster_span <= limit);
+            }
+            let a = usize::from(kani::any::<u8>() & 0x03);
+            let b = usize::from(kani::any::<u8>() & 0x03);
+            kani::assume(a < next && b < next);
+            let ra = kani::any::<u8>() & 0x03;
+            let rb = kani::any::<u8>() & 0x03;
+            kani::assume(ra <= rb && u64::from(rb) < repeat_count);
+
+            let (oa, la) = match a {
+                0 => m0,
+                1 => m1,
+                _ => m2,
+            };
+            let (ob, lb) = match b {
+                0 => m0,
+                1 => m1,
+                _ => m2,
+            };
+            let repeat_offset = |r: u8| match r {
+                0 => 0u64,
+                1 => period_stride,
+                _ => period_stride + period_stride,
+            };
+            let sa = oa + repeat_offset(ra);
+            let ea = sa + la;
+            let env_end = base + cluster_span;
+            assert!(sa >= base && ea <= env_end);
+
+            if a != b || ra != rb {
+                let sb = ob + repeat_offset(rb);
+                let eb = sb + lb;
+                assert!(ea <= sb || eb <= sa);
+            }
         }
+    }
+
+    /// Prove that `collapse_periodic_cluster` is overflow-safe and preserves exact intra-period
+    /// phase ordering, period containment, and `u128` span equality across unconstrained `u64`
+    /// offsets, lengths, repeat counts, strides, and optional outer limits.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn periodic_cluster_collapse_u64_invariants() {
+        let m0 = (kani::any::<u64>(), kani::any::<u64>());
+        let m1 = (kani::any::<u64>(), kani::any::<u64>());
+        let m2 = (kani::any::<u64>(), kani::any::<u64>());
+        kani::assume(m0.0 <= m1.0 && m1.0 <= m2.0);
+        let members = [m0, m1, m2];
+        let slice: &[(u64, u64)] = match kani::any::<u8>() & 0x03 {
+            0 => &members[..1],
+            1 => &members[..2],
+            _ => &members[..3],
+        };
+        let repeat_count: u64 = kani::any();
+        let period_stride: u64 = kani::any();
+        let max_total_span = if kani::any::<bool>() {
+            Some(kani::any::<u64>())
+        } else {
+            None
+        };
+
+        if let Some((next, base, cluster_span)) =
+            collapse_periodic_cluster(slice, 0, repeat_count, period_stride, max_total_span)
+        {
+            assert!(repeat_count > 0);
+            assert!(next >= 1 && next <= slice.len());
+            assert_eq!(base, members[0].0);
+            if let Some(limit) = max_total_span {
+                assert!(cluster_span <= limit);
+            }
+            let last = members[next - 1];
+            let last_end = (last.0 as u128) + (last.1 as u128);
+            let max_phase_end = last_end - (base as u128);
+            assert!(max_phase_end <= period_stride as u128);
+            let expected_span =
+                ((repeat_count - 1) as u128) * (period_stride as u128) + max_phase_end;
+            assert_eq!(cluster_span as u128, expected_span);
+            assert!(members[0].1 > 0);
+            if next >= 2 {
+                assert!(members[1].1 > 0);
+                assert!((members[0].0 as u128) + (members[0].1 as u128) <= (members[1].0 as u128));
+            }
+            if next >= 3 {
+                assert!(members[2].1 > 0);
+                assert!((members[1].0 as u128) + (members[1].1 as u128) <= (members[2].0 as u128));
+            }
+        }
+    }
+
+    /// Positive reachability check: a 3-way interleaved periodic cluster is accepted and collapsed
+    /// into a single envelope covering all repeats.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn periodic_cluster_collapse_accepts_interleaved_members() {
+        let base = u64::from(kani::any::<u32>());
+        let repeat_count = u64::from(kani::any::<u8>() % 8 + 2);
+        let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
+        let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
+        assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
     }
 }

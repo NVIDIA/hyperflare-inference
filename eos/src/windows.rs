@@ -225,6 +225,11 @@ pub fn raise_open_file_limit(_desired: u64) -> Option<u64> {
     None
 }
 
+/// Clamp host `(available, total)` memory bytes; Windows has no Linux cgroup hierarchy.
+pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
+    (available.min(total), total)
+}
+
 /// Total physical host memory in bytes, when reportable by the operating system.
 pub fn total_host_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

@@ -594,15 +594,7 @@ impl Core {
                             "strided initializer cannot target runtime-sized or peer allocations",
                         ));
                     }
-                    let (inner_count, _, inner_dst_stride) =
-                        crate::core::schema::normalize_strided_inner(
-                            field.nbytes as u64,
-                            field.inner_count as u64,
-                            field.inner_source_stride as u64,
-                            field.inner_destination_stride as u64,
-                        )
-                        .ok_or_else(|| invalid("invalid strided initializer inner geometry"))?;
-                    crate::core::schema::validate_strided_field_3d(
+                    let validated = crate::core::schema::validate_strided_field_3d(
                         strided.record_stride as u64,
                         strided.record_count as u64,
                         field.destination_offset as u64,
@@ -622,8 +614,8 @@ impl Core {
                             destination_offset: field.destination_offset as u64,
                             outer_count: strided.record_count as u64,
                             outer_stride: field.destination_stride as u64,
-                            inner_count,
-                            inner_stride: inner_dst_stride,
+                            inner_count: validated.inner_count,
+                            inner_stride: validated.inner_destination_stride,
                             nbytes: field.nbytes as u64,
                         });
                 }

@@ -208,7 +208,11 @@ def lookup_partition(tensor) -> Replicated | Partitioned | Opaque | None:
         tuple(tensor.stride()),
     )
     if entry['fingerprint'] != fingerprint:
-        return None
+        raise ValueError(
+            "tensor storage or layout changed after annotate_partition: "
+            f"expected fingerprint {entry['fingerprint']} for {entry['spec']!r}, "
+            f"got {fingerprint}"
+        )
     return entry['spec']
 
 

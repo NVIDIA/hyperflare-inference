@@ -990,7 +990,7 @@ Both commands accept these download options:
 | `--token-file PATH` | File containing a Hub access token (must exist and be non-empty when passed) | `HF_TOKEN`, then `$HF_TOKEN_PATH` / `$HF_HOME/token` / `~/.cache/huggingface/token` when present, otherwise unauthenticated |
 | `--offline` | Resolve prepared cores only from the Flare model cache and skip the remote publisher identity check; make no network requests. Accepted with a local core path | Off |
 | `--tensor-parallel N[,N...]` | Tensor-parallel deployments of the repository's core to install | The selected GPU count, or the core's sole deployment when neither `--tensor-parallel` nor `--gpus` is given |
-| `--rank N` | Fetch only rank `N`'s payload closure for a single `--tensor-parallel` deployment (payload-format cores only) | All ranks of the selected deployment |
+| `--rank N` | Fetch only rank `N`'s payload closure for a single `--tensor-parallel` deployment (payload-format cores only; rejected when multiple `--tensor-parallel` sizes are selected or `N >= tensor_parallel`). Single-rank downloads do not update the default `refs/<model>` selection | All ranks of the selected deployment |
 | `--core-cache PATH` | Flare prepared-model cache directory | `paths.core_cache`, otherwise `~/.cache/flare/cores` |
 
 Online acquisition uses the shared Hugging Face transport tree described under
@@ -1026,7 +1026,7 @@ repository share disk storage. Concurrent Flare downloads serialize the content
 lookup and transfer on the content's lock file to preserve that sharing.
 
 Dependency files with distinct content identities download concurrently across up
-to eight file workers, ordered largest first, and paths that share one planned
+to eight file workers (four on hosts with less than 16 GiB of total RAM), ordered largest first, and paths that share one planned
 ETag link to the completed blob without redundant transfers. Transfers negotiate
 HTTP/2 over TLS (falling back to HTTP/1.1 when the server does not offer `h2`),
 striped across 32 independent connection pools. Transfers resume a

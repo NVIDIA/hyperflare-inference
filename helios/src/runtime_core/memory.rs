@@ -58,8 +58,8 @@ pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> 
     }
 }
 
-/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v2 memory limits when present and
-/// excluding Selene's implicit service/system reserves.
+/// Raw host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when present
+/// and excluding Selene's implicit service/system reserves.
 pub fn host_ram_bytes() -> Option<MemorySnapshot> {
     flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
         .ok()
@@ -2871,7 +2871,8 @@ mod tests {
 
         let gib = 1u64 << 30;
         let mib = 1u64 << 20;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
 
         // No async transfer channels -> zero device reserve and zero host cap.
@@ -3034,7 +3035,8 @@ mod tests {
         };
 
         let gib = 1u64 << 30;
-        let bounce = crate::async_transfer::worker::max_bounce_pool_bytes(4096);
+        let bounce =
+            crate::async_transfer::worker::max_bounce_pool_bytes_for_host(4096, u64::MAX);
         let mut p = core(65536, 32768, 1024);
         p.execution = Some(Execution {
             async_transfers: vec![AsyncTransfer {
