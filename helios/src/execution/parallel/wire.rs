@@ -66,6 +66,10 @@ impl Channel {
             .map_err(io)
     }
 
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(timeout).map_err(io)
+    }
+
     pub fn send(&mut self, tag: u8, data: &[u8]) -> Result<()> {
         if data.len() > MAX_PACKET {
             return Err(invalid(

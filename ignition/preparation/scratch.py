@@ -260,9 +260,16 @@ class ScratchArena:
                   torch.cuda.use_mem_pool(self.allocation_pool, device=device.index)):
                 # Tuning has drained and scratch contents are disposable. Release
                 # our candidate owner before allocating the selected capacity;
-                # external views, if any, still retain their own valid storage.
-                self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
-                self.tensor = torch.empty(capacity, dtype=torch.uint8, device=device)
+                # if external views still pin the previous block and free VRAM is
+                # below capacity, narrow in-place to avoid transient double-allocation.
+                if (
+                    device.type == "cuda"
+                    and torch.cuda.mem_get_info(device)[0] < capacity + (64 << 20)
+                ):
+                    self.tensor = self.tensor.narrow(0, 0, capacity)
+                else:
+                    self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
+                    self.tensor = torch.empty(capacity, dtype=torch.uint8, device=device)
 
     def views(self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]) -> tuple[torch.Tensor, ...]:
         """Return disjoint views for simultaneous use within one serialized call.

@@ -8,6 +8,7 @@
 
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
+    transport::STARTUP_TUNING_TIMEOUT,
     watchdog::{
         CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
         WatchdogState,
@@ -654,7 +655,10 @@ impl Peer {
             .map_err(|_| invalid("rank thread disconnected"))
     }
     fn receive(&self) -> Result<Reply> {
-        receive(&self.receiver, Some(TIMEOUT))
+        self.receive_with_timeout(TIMEOUT)
+    }
+    fn receive_with_timeout(&self, timeout: Duration) -> Result<Reply> {
+        receive(&self.receiver, Some(timeout))
             .map_err(|_| invalid("rank thread response deadline expired"))?
     }
 }
@@ -963,7 +967,7 @@ impl ThreadedExecutor {
                 }
                 let mut failure = result.local.run_tuning_graph(index).err();
                 for peer in &result.peers {
-                    match peer.receive() {
+                    match peer.receive_with_timeout(STARTUP_TUNING_TIMEOUT) {
                         Ok(Reply::Tuned(value, status)) if value == index => {
                             if let Err(error) = status {
                                 failure.get_or_insert(error);

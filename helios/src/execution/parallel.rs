@@ -19,6 +19,7 @@ use std::{
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, Upload,
     threaded::protocol,
+    transport::STARTUP_TUNING_TIMEOUT,
     watchdog::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
     },
@@ -234,7 +235,12 @@ impl TensorParallelExecutor {
                 }
                 let mut failure = local.run_tuning_graph(index).err();
                 for peer in &mut peers {
-                    match peer.channel.receive(TUNED) {
+                    let tuned = peer
+                        .channel
+                        .set_read_timeout(Some(STARTUP_TUNING_TIMEOUT))
+                        .and_then(|()| peer.channel.receive(TUNED));
+                    let _ = peer.channel.set_read_timeout(Some(TIMEOUT));
+                    match tuned {
                         Ok(reply) if reply.starts_with(&bytes) => {
                             if reply.len() != bytes.len() {
                                 failure.get_or_insert_with(|| invalid(String::from_utf8_lossy(&reply[bytes.len()..]).into_owned()));
@@ -912,6 +918,10 @@ pub unsafe fn serve_rank(
             number(&mut hello, world);
             hello.extend(layout(executor.manifest()));
             channel.send(HELLO, &hello)?;
+            let has_tuning = !executor.manifest().referenced_tuning_graphs().is_empty();
+            if has_tuning {
+                channel.set_read_timeout(Some(STARTUP_TUNING_TIMEOUT))?;
+            }
             for index in executor.manifest().referenced_tuning_graphs() {
                 let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };
                 let mut reader = Reader(&bytes);
@@ -924,6 +934,9 @@ pub unsafe fn serve_rank(
                 channel.send(TUNED, &reply)?;
             }
             let Some(ready) = startup_message(&mut channel, &mut executor, READY)? else { return Ok(()); };
+            if has_tuning {
+                channel.set_read_timeout(Some(TIMEOUT))?;
+            }
             if !ready.is_empty() {
                 return Err(invalid("unexpected coordinator readiness payload"));
             }
