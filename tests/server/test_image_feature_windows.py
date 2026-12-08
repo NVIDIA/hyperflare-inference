@@ -25,19 +25,21 @@ from tests.server.test_conditioned_input_cache import (
 from tests.server.test_prefix_cache_offload import pytestmark, server
 
 
-LARGE_IMAGE_BYTES = 2048 * 2048 * 3
+LARGE_IMAGE_SIDE = 2048
+LARGE_IMAGE_BYTES = LARGE_IMAGE_SIDE * LARGE_IMAGE_SIDE * 3
 DECODED_CAPACITY = "flare_input_decoded_source_capacity"
 DECODED_BYTES = "flare_input_decoded_source_bytes"
 
 
-def expected_cold_decodes(image_count, image_bytes, retention_capacity):
+def expected_cold_decodes(image_count, retention_capacity, *, cached_images=0):
     """Exact decode count for cold images under Helios's DecodedBudget cap."""
-    retained = min(image_count, int(retention_capacity) // image_bytes)
-    return image_count + (image_count - retained)
+    assert 16 * 2**20 <= retention_capacity <= 64 * 2**20
+    retained = min(image_count, int(retention_capacity) // LARGE_IMAGE_BYTES)
+    return image_count + max(0, image_count - max(cached_images, retained))
 
 
 def large_image(label, color):
-    pixels = Image.new("RGB", (2048, 2048), color)
+    pixels = Image.new("RGB", (LARGE_IMAGE_SIDE, LARGE_IMAGE_SIDE), color)
     draw = ImageDraw.Draw(pixels)
     draw.rectangle((80, 750, 1968, 1250), fill="white")
     draw.text((200, 925), label, fill="black", font=ImageFont.load_default(size=160))
@@ -80,7 +82,7 @@ def test_image_history_exceeds_arena_across_cache_tiers(tmp_path, drafts, tier):
         assert details["multimodal_tokens"]["image"] == 5 * 4096
         assert details["cached_tokens"] == 0
         assert work[VISION] == work[PREPARED] == 5
-        assert work[DECODED] == expected_cold_decodes(5, LARGE_IMAGE_BYTES, before[DECODED_CAPACITY])
+        assert work[DECODED] == expected_cold_decodes(5, before[DECODED_CAPACITY])
         after = settled(service)
         assert after[DECODED_BYTES] == 0
         assert after['flare_graph_launches_total{kind="restore"}'] - before['flare_graph_launches_total{kind="restore"}'] == 1
@@ -103,14 +105,23 @@ def test_image_history_exceeds_arena_across_cache_tiers(tmp_path, drafts, tier):
         assert content(answer) == "WINDOW 666"
         assert answer["usage"]["prompt_tokens_details"]["multimodal_tokens"]["image"] == 6 * 4096
         assert work[VISION] == work[PREPARED] == 1
-        assert work[DECODED] == (6 if tier == "disabled" else 1)
+        assert work[DECODED] == (
+            expected_cold_decodes(6, before[DECODED_CAPACITY], cached_images=5)
+            if tier == "disabled" else 1
+        )
+        assert settled(service)[DECODED_BYTES] == 0
 
         changed = [{"role": "system", "content": "Read the supplied image labels."}, *messages[1:]]
         answer, work = measured(service, changed, f"windows-{drafts}-{tier}-changed-prefix")
         assert content(answer).splitlines() == labels
         assert answer["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
         assert work[VISION] == 5
-        assert work[PREPARED] == work[DECODED] == (5 if tier == "disabled" else 0)
+        assert work[PREPARED] == (5 if tier == "disabled" else 0)
+        assert work[DECODED] == (
+            expected_cold_decodes(5, before[DECODED_CAPACITY])
+            if tier == "disabled" else 0
+        )
+        assert settled(service)[DECODED_BYTES] == 0
         if tier == "disabled":
             assert not directory.exists()
             assert all(value == 0 for name, value in settled(service).items()
@@ -155,7 +166,7 @@ def test_three_feature_windows_without_host_cache(tmp_path):
         assert details["multimodal_tokens"]["image"] == 9 * 4096
         assert details["cached_tokens"] == 0
         assert work[VISION] == work[PREPARED] == 9
-        assert work[DECODED] == expected_cold_decodes(9, LARGE_IMAGE_BYTES, before[DECODED_CAPACITY])
+        assert work[DECODED] == expected_cold_decodes(9, before[DECODED_CAPACITY])
         after = settled(service)
         assert after[DECODED_BYTES] == 0
         assert after['flare_graph_launches_total{kind="restore"}'] - before['flare_graph_launches_total{kind="restore"}'] == 2
