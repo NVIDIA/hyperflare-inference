@@ -2152,6 +2152,10 @@ impl HostStore for CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && !self.backoff_active()
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);

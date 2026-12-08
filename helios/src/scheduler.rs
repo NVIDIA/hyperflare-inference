@@ -1464,6 +1464,10 @@ impl RequestScheduler {
             || !self.tickets.is_empty()
             || self.cache.has_pins()
     }
+    /// Whether an inbound restore ticket for `key` is already in flight.
+    pub(crate) fn has_inbound_ticket(&self, key: &PrefixKey) -> bool {
+        self.tickets.contains_key(key)
+    }
     pub fn has_available_slot(&self) -> bool {
         self.slots.iter().any(|slot| {
             slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64

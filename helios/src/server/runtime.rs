@@ -4051,6 +4051,24 @@ fn admit_with_host_store(
             scheduler.record_host_lookup();
             return Ok((handle, Some(outcome)));
         };
+        if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
+            if store.stats().inbound_in_flight > 0
+                && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
+            {
+                return Err(Error::Admission(AdmissionError::Capacity(
+                    crate::error::Failure::new("host store inbound restore slots are full"),
+                )));
+            }
+            restore_wait.retry_at = None;
+            let handle = admit_with_checkpoint_accounting(
+                scheduler,
+                spec,
+                core_parameters,
+                accounting.clone(),
+            )?;
+            scheduler.record_host_lookup();
+            return Ok((handle, Some(LookupOutcome::EnqueueRejected)));
+        }
         let inbound = crate::scheduler::InboundRequest {
             key: hit.key,
             consumed_tokens: hit.consumed_tokens,
