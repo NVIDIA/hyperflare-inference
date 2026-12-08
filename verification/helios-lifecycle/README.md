@@ -18,7 +18,8 @@ assertion, or a TLC violation fails the command. Temporary TLA modules and test
 inputs are removed on exit.
 
 In an idle worktree, add `--mutations` to check deliberate Rust faults in
-retirement fencing, generation validation, unconfirmed drain, rank readiness,
+retirement fencing, generation validation, unconfirmed drain, the one-frame
+limit for grammar-constrained requests, rank readiness,
 rank completion, commit dispatch, inherited cache fences, offload aggregation,
 speculative pending bounds, and full-lane page reservation. The runner
 temporarily edits the corresponding Rust source, requires each
@@ -35,11 +36,12 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 `Lifecycle.tla` checks two request slots, two queued submissions, four submission
 identities, and two generations per slot. Its initial state represents two
 requests ready for ordinary decode. A slot is free, live, retiring, or paused
-for a checkpoint-preserving park. Each submission retains its fence,
-participating slots and generations, whether it sets a feedback barrier
-(`barrier = 1`, preventing subsequent submissions from queuing behind it), and
-whether it is a prefill step (`prefill = 1`).
-Completion consumes the oldest submission.
+for a checkpoint-preserving park, and a live request is either unconstrained
+or grammar-constrained. Each submission retains its fence, participating slots
+and generations, whether it sets a feedback barrier (`barrier = 1`, preventing
+subsequent submissions from queuing behind it), and whether it is a prefill step
+(`prefill = 1`). A grammar-constrained request joins a submission only when no
+queued submission references it. Completion consumes the oldest submission.
 
 | Model operation | Rust implementation |
 |---|---|
@@ -57,12 +59,13 @@ identity for every queued reference, retirement through the last-use fence,
 trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
 queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
 slot 2 only when both it and the preceding queue slot 1 are prefill steps with
-slot 1 having `barrier = 0`), and exclusive feedback-barrier
-enforcement whenever a live grammar-constrained slot is queued
-(`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
-`ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
-has no queued submission, and `Commit` requires `barrier = 1` and an empty queue
-whenever any selected slot has `grammar[s] = 1`. Submission and generation bounds stop
+slot 1 having `barrier = 0`), and per-request exclusivity for live
+grammar-constrained slots (`ConstrainedFrameIsExclusive`: at most one queued
+submission references each constrained slot, and `grammar[s] = 1` only while
+`phase[s]` is `Live` or `Paused`). `ToggleGrammar` flips a live slot's
+grammar-constrained bit only while that slot has no queued submission, and
+`Commit` requires `~Queued(before, s)` whenever a selected slot has
+`grammar[s] = 1`. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
 Confirmed drain clears ownership and grammar flags but does not prohibit later
 admission through the scheduler API.

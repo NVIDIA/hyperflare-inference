@@ -837,6 +837,9 @@ pub struct RequestScheduler {
     policy: PolicyConfig,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
+    drain_plan_none_until_ns: std::cell::Cell<Option<u64>>,
+    #[cfg(test)]
+    drain_plan_evaluations: std::cell::Cell<u64>,
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
@@ -945,6 +948,9 @@ impl RequestScheduler {
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
+            drain_plan_none_until_ns: std::cell::Cell::new(None),
+            #[cfg(test)]
+            drain_plan_evaluations: std::cell::Cell::new(0),
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
@@ -1413,7 +1419,13 @@ impl RequestScheduler {
         step: &ScheduledStep,
         timing: crate::execution::ExecutionTiming,
     ) {
+        self.invalidate_drain_plan_cache();
         self.costs.observe(step, timing);
+    }
+
+    #[inline]
+    pub(super) fn invalidate_drain_plan_cache(&self) {
+        self.drain_plan_none_until_ns.set(None);
     }
 
     pub fn submitted_timing(&self, fence: Fence) -> Result<SubmittedTiming> {
@@ -1484,6 +1496,25 @@ impl RequestScheduler {
         })
     }
 
+    pub(super) fn request_waits_for_grammar_feedback(request: &LiveRequest) -> bool {
+        request.grammar_constrained && request.pending > 0
+    }
+
+    pub(super) fn plan_waits_for_grammar_feedback(&self, plan: &ScheduledPlan) -> bool {
+        plan.lanes.iter().enumerate().any(|(row, lane)| {
+            if !matches!(
+                plan.step.lane_kind(row),
+                GraphKind::Decode | GraphKind::Speculative
+            ) {
+                return false;
+            }
+            let Ok(request) = self.request(lane.request) else {
+                return true;
+            };
+            Self::request_waits_for_grammar_feedback(request)
+        })
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
             plan.packed_token_capacity, plan.prefill_capacity());
@@ -1494,8 +1525,6 @@ impl RequestScheduler {
         plan.requires_feedback
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-            || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                request.grammar_constrained))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
     }
@@ -2126,6 +2155,7 @@ impl RequestScheduler {
             .ok_or_else(|| "stale or retired request handle".into())
     }
     fn request_mut(&mut self, handle: RequestHandle) -> Result<&mut LiveRequest> {
+        self.invalidate_drain_plan_cache();
         let request = self
             .slots
             .get_mut(handle.slot as usize)
@@ -2526,6 +2556,7 @@ impl RequestScheduler {
                 "text generation is not enabled on this scheduler",
             ));
         }
+        self.invalidate_drain_plan_cache();
         let AdmissionPlan {
             history,
             lookup,
@@ -2778,6 +2809,7 @@ impl RequestScheduler {
     /// request that never executed; the returned handles identify them so the
     /// caller can admit them again.
     pub fn finish_inbound(&mut self, key: PrefixKey, success: bool) -> Result<Vec<RequestHandle>> {
+        self.invalidate_drain_plan_cache();
         let ticket = self
             .tickets
             .remove(&key)
@@ -2987,10 +3019,12 @@ impl RequestScheduler {
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
     /// compaction skip it until `unpin_checkpoint`.
     pub fn pin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        self.invalidate_drain_plan_cache();
         self.cache.pin(id)
     }
 
     pub fn unpin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
+        self.invalidate_drain_plan_cache();
         self.cache.unpin(id)?;
         self.pinned_eviction_pressure = false;
         Ok(())
@@ -3604,6 +3638,9 @@ impl RequestScheduler {
         if step.lanes.len() > step.batch_capacity {
             return Err("scheduled step exceeds batch capacity".into());
         }
+        if self.plan_waits_for_grammar_feedback(plan) {
+            return Err("grammar-constrained lane requires completion feedback".into());
+        }
         let mut needed = Vec::new();
         for lane in &step.lanes {
             let request = self.request(lane.request)?;
@@ -3705,6 +3742,7 @@ impl RequestScheduler {
                 participants,
             },
         );
+        self.invalidate_drain_plan_cache();
         Ok(())
     }
 
@@ -3792,6 +3830,7 @@ impl RequestScheduler {
         if let Some(survival) = survival {
             crate::execution::validate_speculative_survival(survival, records)?;
         }
+        self.invalidate_drain_plan_cache();
         if self.submissions.first_key_value().map(|(next, _)| *next) != Some(fence) {
             return Err("completion fence must match the oldest submitted step".into());
         }
@@ -4498,10 +4537,12 @@ impl RequestScheduler {
         }
         self.submissions.clear();
         self.refresh.abort();
+        self.invalidate_drain_plan_cache();
         self.advance_retirement(self.submitted)
     }
 
     fn retire(&mut self, handle: RequestHandle, publish: bool) -> Result<Option<CheckpointId>> {
+        self.invalidate_drain_plan_cache();
         if self.snapshot_discovery == Some(handle) {
             self.snapshot_discovery = None;
         }

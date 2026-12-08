@@ -8627,7 +8627,9 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
 
     let step = planned(&mut worker, GraphKind::Speculative, 9);
     assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
+    // The constrained request cannot queue a frame behind its own uncompleted step.
+    assert!(!step.requires_feedback);
+    assert!(worker.scheduler.plan().is_none());
     let live = worker.scheduler.request(next_handle).unwrap();
     let frame = speculative_burst_frame(
         &worker,
@@ -8643,7 +8645,9 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
 
     let step = planned(&mut worker, GraphKind::Speculative, 10);
     assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
+    // The constrained request cannot queue a frame behind its own uncompleted step.
+    assert!(!step.requires_feedback);
+    assert!(worker.scheduler.plan().is_none());
     let live = worker.scheduler.request(next_handle).unwrap();
     let frame = speculative_burst_frame(
         &worker,
@@ -8994,7 +8998,9 @@ fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrai
     advance(&mut worker, GraphKind::Snapshot, 3, None);
     let step = planned(&mut worker, GraphKind::Speculative, 4);
     assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
+    // The constrained request waits for its own completion; its step does not drain the
+    // executor window for other requests.
+    assert!(!step.requires_feedback);
 
     // 2. Preemption during speculative reasoning preserves speculative mode on readmission.
     let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
@@ -9207,7 +9213,9 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
     for &(token, done) in &[(text, false), (2u32, false), (end, false), (eos, true)] {
         let step = planned(&mut worker, GraphKind::Speculative, seq);
         assert_eq!(step.lanes[0].tokens, 1);
-        assert!(step.requires_feedback);
+        // The constrained request cannot queue a frame behind its own uncompleted step.
+        assert!(!step.requires_feedback);
+        assert!(worker.scheduler.plan().is_none());
         let live = worker.scheduler.request(h2).unwrap();
         let frame = speculative_burst_frame(
             &worker,
@@ -9285,14 +9293,18 @@ fn non_speculative_grammar_reasoning_toggles_in_place_without_cancel_or_reprefil
 
     // Decode emits reasoning token 1 then closes reasoning with `</think>`.
     let d1 = planned(&mut worker, GraphKind::Decode, 4);
-    assert!(d1.requires_feedback);
+    // The constrained request cannot queue a frame behind its own uncompleted step.
+    assert!(!d1.requires_feedback);
+    assert!(worker.scheduler.plan().is_none());
     let f1 = completion(&worker, &d1, 4, Some(1));
     worker.complete(GraphKind::Decode, f1).unwrap();
     assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
     assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
 
     let d2 = planned(&mut worker, GraphKind::Decode, 5);
-    assert!(d2.requires_feedback);
+    // The constrained request cannot queue a frame behind its own uncompleted step.
+    assert!(!d2.requires_feedback);
+    assert!(worker.scheduler.plan().is_none());
     let f2 = completion(&worker, &d2, 5, Some(think_end));
     worker.complete(GraphKind::Decode, f2).unwrap();
 
@@ -9430,7 +9442,9 @@ fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place()
         let s = 5 + seq as u64;
         let next = planned(&mut worker, GraphKind::Speculative, s);
         assert_eq!(next.lanes[0].tokens, 1);
-        assert!(next.requires_feedback);
+        // The constrained request cannot queue a frame behind its own uncompleted step.
+        assert!(!next.requires_feedback);
+        assert!(worker.scheduler.plan().is_none());
         let live = worker.scheduler.request(handle).unwrap();
         let f = speculative_burst_frame(
             &worker,

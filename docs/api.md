@@ -181,10 +181,13 @@ offload, and async-transfer series. Key invariants:
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
   terminal rounds).
 - **Grammar metrics.** `flare_mixed_grammar_decode_steps_total` (successful
-  decode/speculative submissions mixing constrained and unconstrained lanes)
-  and `flare_constrained_max_inflight` (max outstanding executor frames right
-  after a constrained submission: `0` before any constrained submission, must
-  stay `1` afterward).
+  decode/speculative submissions mixing constrained and unconstrained lanes),
+  `flare_constrained_max_inflight` (max outstanding executor frames right after
+  a constrained submission: `0` before any constrained submission, may reach `2`
+  when unconstrained peers occupy the second frame), and
+  `flare_constrained_request_max_inflight` (max queued frames referencing a
+  single constrained request after `commit()`: `0` before any constrained
+  submission, must stay `1` afterward).
 - **Two-tier online KV metrics.** `flare_device_kv_pages` and
   `flare_host_kv_pages` report configured capacity in the device VRAM
   (`[0..device_pages)`) and host-backed CUDA VMM
@@ -409,8 +412,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   all-ones mask and toggles in place; speculative keeps full widths and
   two-frame pipelining and transitions via toggle or terminal-checkpoint
   restore with rollback fallback); outside open reasoning (including `"auto"`
-  prose), device grammar enforcement runs at MTP width 1 with 1 step in flight
-  for any batch containing the request ([execution manifest](../helios/manifest.md)).
+  prose), device grammar enforcement runs at MTP width 1 with at most 1 step in
+  flight per constrained request while unconstrained peers keep full widths and
+  two-frame pipelining ([execution manifest](../helios/manifest.md)).
   Unconstrained TMLv0 chat requests (without a request grammar or raw prompt)
   attach an always-on O(1) lazy frame guard (`TmlFrameGuard`) with zero
   common-path device masking; on a frame violation, Helios rolls back and either

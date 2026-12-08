@@ -99,16 +99,17 @@ from non-speculative decode.
 ## Grammar barriers, open reasoning, and host stops
 
 Device-generated drafts cannot reuse a single grammar mask across conditional
-positions, so active device grammar masks restrict speculative requests to
-width one with a step-level feedback barrier until host grammar state and
-uploaded masks are ready.
+positions, so active device grammar masks restrict each constrained request to
+width one and at most one step in flight (`pending <= 1`) until host grammar
+state and uploaded masks are ready, while unconstrained peers keep full
+speculative widths and two-frame pipelining.
 
 Inside an open reasoning region declared by the output envelope (including
 reasoning after a constrained recipient or content header), the host validates
 emitted tokens without recomputing the vocabulary mask. Non-speculative cores
-keep a feedback barrier with `GrammarEnabled` active and a cached all-ones
-mask, toggling in place on close/re-open without thinking-budget expansion (or
-snapshotting and restoring when budget expansion applies). Speculative cores
+keep per-request `pending <= 1` with `GrammarEnabled` active and a cached
+all-ones mask, toggling in place on close/re-open without thinking-budget
+expansion (or snapshotting and restoring when budget expansion applies). Speculative cores
 run open reasoning unmasked at full speculative widths with two-frame
 pipelining:
 
@@ -127,7 +128,7 @@ pipelining:
   mask at the exact boundary prefix, and readmits with device grammar masking.
 
 Unconstrained TMLv0 chat requests reuse the same `grammar_constrained` width-1
-feedback barrier and transition helpers only on rare frame-protocol violations:
+per-request `pending <= 1` gate and transition helpers only on rare frame-protocol violations:
 `TmlFrameGuard` leaves `grammar_constrained = false` on the common path so full
 speculative widths and two-frame pipelining stay active, and on a multi-token
 violation rolls back before the offending token and readmits with a single-step

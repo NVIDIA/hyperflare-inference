@@ -420,14 +420,17 @@ earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
 `SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
+ops, unknown/stale costs, copy-only proposals, host-fed pending
 tokens/committed cursors, history inputs, and phase transitions drain the
 window before replay (and graphs declaring `output_bindings` also set a
 trailing barrier so single-buffered readback storage cannot be overwritten
 before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
 pipelines and may chain a trailing barrier behind non-barrier
-`DIFFUSION_DENOISE` in the transport layer). Note that
-multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
+`DIFFUSION_DENOISE` in the transport layer); active device grammar enforcement
+applies per-request (`pending <= 1` for each constrained request) rather than
+forcing a batch-wide empty-queue barrier on unconstrained peers.
+
+Note that multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
 conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`

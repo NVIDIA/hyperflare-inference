@@ -250,11 +250,11 @@ Execution.max_active.next_power_of_two()`, `draft_capacity` in
 `1..=completion_token_capacity - 1`) by frame and submission row.
 
 The terminal completion reports offers, accepted drafts, and emitted tokens,
-validated against lane ceilings and `P` before advancing state. Compatible
-decode, speculative, and barrier-free non-terminal prefill graphs may occupy
-both frames; grammar constraints, host-fed pending tokens, history inputs,
-unknown/stale costs, checkpoint/logprobs barriers, and phase transitions require
-completion feedback. String and token-sequence host stops do not disable
+validated against lane ceilings and `P` before advancing state. Compatible decode, speculative, and barrier-free non-terminal prefill graphs may
+occupy both frames (with active device grammar enforcement limiting each
+constrained request to `pending <= 1` rather than blocking unconstrained peers);
+host-fed pending tokens, history inputs, unknown/stale costs,
+checkpoint/logprobs barriers, and phase transitions require completion feedback. String and token-sequence host stops do not disable
 two-frame pipelining or force width one (a matched stop retires any in-flight
 frame without leaking output or publishing a checkpoint). Cancellation keeps
 slots, pages, mailboxes, scratch, and owners through the terminal fence. Engram

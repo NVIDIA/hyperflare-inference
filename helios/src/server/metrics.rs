@@ -243,6 +243,7 @@ pub(super) struct Metrics {
     draft_sources: Vec<[AtomicU64; 2]>,
     mixed_grammar_decode_steps: AtomicU64,
     constrained_max_inflight: AtomicU64,
+    constrained_request_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -489,9 +490,16 @@ impl Metrics {
         }
     }
 
-    pub fn constrained_submission(&self, outstanding: usize, mixed_decode: bool) {
+    pub fn constrained_submission(
+        &self,
+        executor_inflight: usize,
+        request_inflight: usize,
+        mixed_decode: bool,
+    ) {
         self.constrained_max_inflight
-            .fetch_max(outstanding as u64, Ordering::Relaxed);
+            .fetch_max(executor_inflight as u64, Ordering::Relaxed);
+        self.constrained_request_max_inflight
+            .fetch_max(request_inflight as u64, Ordering::Relaxed);
         if mixed_decode {
             self.mixed_grammar_decode_steps
                 .fetch_add(1, Ordering::Relaxed);
@@ -1361,8 +1369,13 @@ impl Metrics {
         for (name, help, value) in [
             (
                 "constrained_max_inflight",
-                "Maximum outstanding executor frames immediately after a successful grammar-constrained graph submission; zero until the first such submission.",
+                "Maximum outstanding executor frames after a successful submission that includes a grammar-constrained request; zero until the first such submission.",
                 &self.constrained_max_inflight,
+            ),
+            (
+                "constrained_request_max_inflight",
+                "Maximum submitted frames referencing one grammar-constrained request (from scheduler request.pending() after commit), measured after each successful submission that includes such a request; zero until the first such submission.",
+                &self.constrained_request_max_inflight,
             ),
             (
                 "active_requests",

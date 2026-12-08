@@ -31,6 +31,8 @@ Admit(before, after, slot) ==
                              !.generation[slot] = @ + 1,
                              !.grammar[slot] = 0]
 
+Queued(st, slot) == \E i \in 1..Len(st.queue) : slot \in st.queue[i].members
+
 Commit(before, after, mask, barrier, prefill) ==
     LET selected == Members(mask)
         fence == before.submitted + 1
@@ -40,9 +42,9 @@ Commit(before, after, mask, barrier, prefill) ==
     IN /\ before.submitted < MaxSubmissions
        /\ Len(before.queue) < 2
        /\ \A s \in selected : before.phase[s] = Live
+       \* A grammar-constrained request's next mask depends on its queued sample.
+       /\ \A s \in selected : before.grammar[s] = 1 => ~Queued(before, s)
        /\ \A i \in 1..Len(before.queue) : before.queue[i].barrier = 0
-       /\ (\E s \in selected : before.grammar[s] = 1) => barrier = 1
-       /\ (\E s \in selected : before.grammar[s] = 1) => Len(before.queue) = 0
        /\ barrier = 0 \/ Len(before.queue) = 0
           \/ (prefill = 1 /\ \A i \in 1..Len(before.queue) :
                  before.queue[i].prefill = 1 /\ before.queue[i].barrier = 0)
@@ -82,7 +84,7 @@ FinishForPark(before, after, slot) ==
 
 ToggleGrammar(before, after, slot) ==
     /\ before.phase[slot] = Live
-    /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
+    /\ ~Queued(before, slot)
     /\ after = [before EXCEPT !.grammar[slot] = 1 - @]
 
 UnconfirmedDrain(before, after) == after = before
@@ -109,6 +111,7 @@ WellTyped(st) ==
     /\ st.generation \in [Slots -> 1..MaxGeneration]
     /\ st.lastUse \in [Slots -> 0..st.submitted]
     /\ st.grammar \in [Slots -> {0, 1}]
+    /\ \A s \in Slots : st.grammar[s] = 1 => st.phase[s] \in {Live, Paused}
     /\ Len(st.queue) <= 2
     /\ \A i \in 1..Len(st.queue) :
         /\ st.queue[i].barrier \in {0, 1}
@@ -139,12 +142,10 @@ FeedbackIsExclusiveAt(st) ==
                       /\ st.queue[1].barrier = 0
                       /\ st.queue[2].prefill = 1)
 
-GrammarRequiresFeedbackBarrierAt(st) ==
-    /\ \A s \in Slots : st.grammar[s] = 1 => st.phase[s] \in {Live, Paused}
-    /\ \A i \in 1..Len(st.queue) :
-        (\E s \in st.queue[i].members : st.grammar[s] = 1) =>
-            /\ st.queue[i].barrier = 1
-            /\ Len(st.queue) = 1
+ConstrainedFrameIsExclusiveAt(st) ==
+    \A s \in Slots :
+        st.grammar[s] = 1 =>
+            Cardinality({i \in 1..Len(st.queue) : s \in st.queue[i].members}) <= 1
 
 ObservedSafe(st) ==
     /\ WellTyped(st)
@@ -152,14 +153,14 @@ ObservedSafe(st) ==
     /\ QueuedReferencesRetainOwnershipAt(st)
     /\ RetirementWaitsForCompletionAt(st)
     /\ FeedbackIsExclusiveAt(st)
-    /\ GrammarRequiresFeedbackBarrierAt(st)
+    /\ ConstrainedFrameIsExclusiveAt(st)
 
 TypeOK == WellTyped(state)
 OrderedCompletions == OrderedCompletionsAt(state)
 QueuedReferencesRetainOwnership == QueuedReferencesRetainOwnershipAt(state)
 RetirementWaitsForCompletion == RetirementWaitsForCompletionAt(state)
 FeedbackIsExclusive == FeedbackIsExclusiveAt(state)
-GrammarRequiresFeedbackBarrier == GrammarRequiresFeedbackBarrierAt(state)
+ConstrainedFrameIsExclusive == ConstrainedFrameIsExclusiveAt(state)
 
 QueueFence(st, i) == IF i <= Len(st.queue) THEN st.queue[i].fence ELSE 0
 QueueMask(st, i) == IF i <= Len(st.queue) THEN Mask(st.queue[i].members) ELSE 0

@@ -197,7 +197,6 @@ pub(super) struct Candidate {
     pub work: usize,
     pub duration_ns: u64,
     pub rate: ValueRate,
-    pub feedback: bool,
     pub cold_seed_prefill: bool,
     pub host_lengths: Option<[usize; REQUEST_LANES]>,
 }
@@ -319,6 +318,7 @@ impl RequestScheduler {
         policy.validate()?;
         self.policy = policy;
         self.costs.advance_to(self.now_ns, policy.estimate_ttl_ns);
+        self.invalidate_drain_plan_cache();
         Ok(())
     }
 
@@ -352,6 +352,7 @@ impl RequestScheduler {
         request.accounting.last_progress_ns = arrival_ns;
         request.accounting.first_output_wait_ns =
             readmitted_output_ns.map_or(arrival_ns, |wait_ns| wait_ns.max(arrival_ns));
+        self.invalidate_drain_plan_cache();
         Ok(())
     }
 
@@ -364,6 +365,7 @@ impl RequestScheduler {
                 "output publication must name the request's latest output completion".into(),
             );
         }
+        self.invalidate_drain_plan_cache();
         let accounting = &mut self.slots[handle.slot as usize]
             .request
             .as_mut()
@@ -408,15 +410,20 @@ impl RequestScheduler {
         {
             return false;
         }
+        // A request with queued work may remain visible as a second-frame candidate while
+        // its first frame runs. Unconstrained decode and non-terminal prefill can queue a
+        // second frame immediately; a grammar-constrained decode request remains visible so
+        // full-cohort plans compete against lower-value partial work, and drains in
+        // `available_plan` if a plan referencing it wins.
         if request.pending > 0
             && !((request.phase == RequestPhase::Decode
                 || (request.phase == RequestPhase::Prefill
                     && !request.prompt_logprobs
                     && request.checkpoint_capture.is_none()
                     && request.scheduled_consumed < request.prefill_limit() as u64
-                    && request.scheduled_consumed < request.prompt_tokens as u64))
-                && request.pending < 2
-                && !request.grammar_constrained)
+                    && request.scheduled_consumed < request.prompt_tokens as u64
+                    && !request.grammar_constrained))
+                && request.pending < 2)
         {
             return false;
         }
@@ -1871,7 +1878,6 @@ impl RequestScheduler {
         output.push(Candidate {
             host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
             batch: 1, capacity, prefill_capacity: 0, prefill_slot: None, work, duration_ns, rate,
-            feedback: !kind.pipelines(),
             cold_seed_prefill,
         });
     }
@@ -2218,7 +2224,6 @@ impl RequestScheduler {
                             work: choice.total_work,
                             duration_ns: 0,
                             rate: ValueRate::new(0, choice.total_value, age_price),
-                            feedback: !kind.pipelines(),
                             cold_seed_prefill: true,
                         },
                     ));
@@ -2251,7 +2256,6 @@ impl RequestScheduler {
                 work: choice.total_work,
                 duration_ns,
                 rate: ValueRate::new(duration_ns, choice.total_value, age_price),
-                feedback: !kind.pipelines(),
                 cold_seed_prefill: false,
             });
         }
@@ -2306,13 +2310,6 @@ impl RequestScheduler {
             .sum();
         let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
         let packed = if kind == GraphKind::Speculative { batch * capacity } else { 0 };
-        let feedback = !self.costs.is_fresh(cost::Key { drafts,
-            kind, batch, tokens: capacity, prefill: 0, packed,
-        })
-            || !kind.pipelines()
-            || bits(selected).any(|slot| {
-                self.slots[slot].request.as_ref().unwrap().grammar_constrained
-            });
         let (selected, rate) = self
             .continuation_candidate(
                 kind,
@@ -2335,7 +2332,6 @@ impl RequestScheduler {
             work: 0,
             duration_ns,
             rate,
-            feedback,
             cold_seed_prefill: false,
         });
     }
@@ -2650,7 +2646,6 @@ impl RequestScheduler {
                         work: 0,
                         duration_ns: decode_ns,
                         rate: ValueRate::new(decode_ns, decode_expected, age_price),
-                        feedback: true,
                         cold_seed_prefill: false,
                     });
                 }
@@ -2725,21 +2720,70 @@ impl RequestScheduler {
                     work: 0,
                     duration_ns,
                     rate,
-                    feedback: true,
                     cold_seed_prefill: false,
                 });
             }
         }
     }
 
+    pub(super) fn has_unblocked_eligible_request(&self) -> bool {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.request.as_ref())
+            .any(|request| {
+                self.eligible(request) && !Self::request_waits_for_grammar_feedback(request)
+            })
+    }
+
+    pub(super) fn candidate_waits_for_grammar_feedback(&self, candidate: Candidate) -> bool {
+        if !matches!(candidate.kind, GraphKind::Decode | GraphKind::Speculative) {
+            return false;
+        }
+        bits(candidate.mask).any(|slot| {
+            self.slots[slot]
+                .request
+                .as_ref()
+                .is_none_or(Self::request_waits_for_grammar_feedback)
+        })
+    }
+
     pub(super) fn select_plan(&self) -> Option<ScheduledPlan> {
-        let _checkpoint_selections = self.checkpoint_planning_scope();
         if self.submissions.len() >= 2
             || self.submissions.values().any(|s| s.blocks_following)
         {
             return None;
         }
-        let window = self.window_remaining()?;
+        if !self.submissions.is_empty()
+            && self
+                .drain_plan_none_until_ns
+                .get()
+                .is_some_and(|until_ns| self.now_ns < until_ns)
+        {
+            return None;
+        }
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        if !self.submissions.is_empty() && !self.has_unblocked_eligible_request() {
+            self.drain_plan_none_until_ns.set(Some(u64::MAX));
+            return None;
+        }
+        let Some(window) = self.window_remaining() else {
+            if !self.submissions.is_empty() {
+                self.drain_plan_none_until_ns.set(Some(u64::MAX));
+            }
+            return None;
+        };
+        let plan = self.select_plan_in_window(window);
+        if plan.is_none() && !self.submissions.is_empty() {
+            self.drain_plan_none_until_ns
+                .set(Some(self.costs.next_expiry_ns()));
+        }
+        plan
+    }
+
+    fn select_plan_in_window(&self, window: u64) -> Option<ScheduledPlan> {
+        #[cfg(test)]
+        self.drain_plan_evaluations
+            .set(self.drain_plan_evaluations.get() + 1);
         let (values, age_price, log_scale) = self.lane_values(window);
         self.select_plan_with_values(&values, age_price, log_scale, false)
     }
@@ -2912,6 +2956,9 @@ impl RequestScheduler {
         mut origin: PlanOrigin,
         defer_empty_queue_check: bool,
     ) -> Option<ScheduledPlan> {
+        if self.candidate_waits_for_grammar_feedback(candidate) {
+            return None;
+        }
         if ((candidate.kind.is_prefill() && candidate.batch == 1)
             || candidate.prefill_slot.is_some())
             && matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery)
@@ -3010,6 +3057,7 @@ impl RequestScheduler {
         // A winning operation that requires an empty queue drains the queue instead
         // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
+            || self.plan_waits_for_grammar_feedback(&plan)
             || (!defer_empty_queue_check
                 && self.plan_requires_empty_queue(&plan)
                 && !self.submissions.is_empty())
@@ -3144,7 +3192,6 @@ impl RequestScheduler {
         candidate.prefill_capacity = prefill;
         candidate.work = work;
         candidate.duration_ns = duration_ns;
-        candidate.feedback = !kind.pipelines();
         candidate.cold_seed_prefill = candidate.cold_seed_prefill && !mixed && duration_ns == 0;
         let slot = request.handle.slot as usize;
         let kind = if mixed { GraphKind::Prefill } else { candidate.kind };
@@ -3233,7 +3280,7 @@ impl RequestScheduler {
                     speculative: !self.speculative_widths.is_empty(),
                 }),
                 lanes,
-                requires_feedback: candidate.feedback,
+                requires_feedback: false,
             },
         };
         plan.checkpoint_plans = self.plan_checkpoints(&plan.step);

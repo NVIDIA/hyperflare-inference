@@ -722,7 +722,7 @@ struct Coverage {
     cancelled_while_paused: bool,
     toggled_grammar: bool,
     toggled_grammar_off: bool,
-    grammar_feedback_barrier: bool,
+    constrained_waits_for_completion: bool,
     rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
@@ -850,6 +850,27 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 "paused_for_park request was offered by plan()"
             );
         }
+        if !paused
+            && grammar_constrained
+            && pending > 0
+            && s.submissions.len() < 2
+            && !s.submissions.values().any(|sub| sub.blocks_following)
+        {
+            match s.plan() {
+                None => {
+                    if s.window_remaining().is_some() {
+                        coverage.constrained_waits_for_completion = true;
+                    }
+                }
+                Some(plan) => {
+                    assert!(
+                        plan.lanes.iter().all(|lane| lane.request != handle),
+                        "grammar-constrained request was offered behind its own pending work"
+                    );
+                    coverage.constrained_waits_for_completion = true;
+                }
+            }
+        }
         if phase == RequestPhase::Finishing {
             assert!(
                 s.set_grammar_constrained(handle, !grammar_constrained)
@@ -948,10 +969,6 @@ fn scheduler_matches_lifecycle_model() {
             coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
             coverage.toggled_grammar |= action[0] == 9 && before[14 + action[1] as usize] == 0 && after[14 + action[1] as usize] == 1;
             coverage.toggled_grammar_off |= action[0] == 9 && before[14 + action[1] as usize] == 1 && after[14 + action[1] as usize] == 0;
-            coverage.grammar_feedback_barrier |= action[0] == 2
-                && (action[2] & 1) == 1
-                && ((action[1] & 1 != 0 && before[14] == 1)
-                    || (action[1] & 2 != 0 && before[15] == 1));
             edges.insert((before, action, after));
             let mut successor = path.clone();
             successor.push(action);
@@ -987,7 +1004,7 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.cancelled_while_paused
             && coverage.toggled_grammar
             && coverage.toggled_grammar_off
-            && coverage.grammar_feedback_barrier
+            && coverage.constrained_waits_for_completion
             && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
             && coverage.rejected_finish_pending,

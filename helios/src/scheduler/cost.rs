@@ -1480,6 +1480,18 @@ impl ActionCosts {
             && !estimate.fresh(self.now_ns, self.ttl_ns)).map(|(key, _)| *key)
     }
 
+    pub fn next_expiry_ns(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter_map(|(_, estimate)| {
+                estimate
+                    .fresh(self.now_ns, self.ttl_ns)
+                    .then(|| estimate.observed_at_ns.saturating_add(self.ttl_ns))
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
     pub fn refresh_order(&self, key: Key) -> u64 {
         self.entry(key).map_or(0, |estimate| estimate.observed_at_ns.max(estimate.last_attempt_ns))
     }
