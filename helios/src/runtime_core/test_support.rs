@@ -22,6 +22,11 @@ pub fn publisher() -> Publisher {
         public_key: key.public_key().as_ref().try_into().unwrap(),
     }
 }
+pub fn frontend_settings_json(
+    value: super::wire::FrontendSettings,
+) -> Result<serde_json::Value> {
+    super::protobuf::frontend_settings_for(value, false)
+}
 pub fn authorize(path: impl AsRef<Path>) -> AuthorizedCore {
     VerifiedCore::open(path.as_ref(), &[publisher()], None)
         .unwrap()

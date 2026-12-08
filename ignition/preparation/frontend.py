@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import struct
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ IMAGE_PROFILES = frozenset({
     "qwen",
     "mimo",
     "area_budget",
+    "windowed_patch",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -181,6 +183,38 @@ def _validate_uint32(value: Any, name: str) -> int:
     return value
 
 
+def _validate_uint64_positive(value: Any, name: str) -> int:
+    if type(value) is not int or not 0 < value < 2**64:
+        raise ValueError(f"unsupported image processor {name}")
+    return value
+
+
+def _as_fp32(value: float, key: str) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"unsupported image processor {key}")
+    try:
+        fp32 = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    except OverflowError as error:
+        raise ValueError(f"unsupported image processor {key}") from error
+    if not math.isfinite(fp32):
+        raise ValueError(f"unsupported image processor {key}")
+    return fp32
+
+
+def _validate_rgb_triple(values: Any, key: str, *, positive: bool) -> list[float]:
+    if not isinstance(values, (list, tuple)) or len(values) != 3:
+        raise ValueError(f"unsupported image processor {key}")
+    result: list[float] = []
+    for value in values:
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"unsupported image processor {key}")
+        fp32 = _as_fp32(float(value), key)
+        if positive and fp32 <= 0:
+            raise ValueError(f"unsupported image processor {key}")
+        result.append(float(value))
+    return result
+
+
 def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError("image settings payload must be a mapping")
@@ -220,14 +254,48 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
         if (type(min_pixels) is not int or type(max_pixels) is not int
                 or not 0 < min_pixels <= max_pixels):
             raise ValueError("unsupported image processor resize area")
-        result: dict[str, Any] = {"min_pixels": min_pixels, "max_pixels": max_pixels}
-        for key in ("image_mean", "image_std"):
-            values = payload[key]
-            if (not isinstance(values, (list, tuple)) or len(values) != 3
-                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
-                    or (key == "image_std" and any(v <= 0 for v in values))):
-                raise ValueError(f"unsupported image processor {key}")
-            result[key] = [float(v) for v in values]
+        return {
+            "min_pixels": min_pixels,
+            "max_pixels": max_pixels,
+            "image_mean": _validate_rgb_triple(payload["image_mean"], "image_mean", positive=False),
+            "image_std": _validate_rgb_triple(payload["image_std"], "image_std", positive=True),
+        }
+    if profile == "windowed_patch":
+        base_keys = {"max_image_tokens", "image_mean", "image_std"}
+        keys = set(payload)
+        if keys != base_keys and keys != (base_keys | {"envelope"}):
+            raise ValueError("unsupported windowed_patch image payload fields")
+        image_mean = _validate_rgb_triple(payload["image_mean"], "image_mean", positive=False)
+        image_std = _validate_rgb_triple(payload["image_std"], "image_std", positive=True)
+        for mean, std in zip(image_mean, image_std, strict=True):
+            mean_f32 = _as_fp32(mean, "image_mean")
+            std_f32 = _as_fp32(std, "image_std")
+            m255 = _as_fp32(mean_f32 * 255.0, "image_mean")
+            s255 = _as_fp32(std_f32 * 255.0, "image_std")
+            if s255 <= 0.0:
+                raise ValueError("unsupported image processor image_std")
+            lo_num = _as_fp32(0.0 - m255, "image_mean")
+            hi_num = _as_fp32(255.0 - m255, "image_mean")
+            _as_fp32(lo_num / s255, "image_std")
+            _as_fp32(hi_num / s255, "image_std")
+        result: dict[str, Any] = {
+            "max_image_tokens": _validate_uint64_positive(payload["max_image_tokens"], "max_image_tokens"),
+            "image_mean": image_mean,
+            "image_std": image_std,
+        }
+        if "envelope" in payload:
+            envelope = payload["envelope"]
+            if not isinstance(envelope, Mapping) or set(envelope) != {"start_token", "end_token"}:
+                raise ValueError("unsupported windowed_patch envelope fields")
+            tokens: dict[str, str] = {}
+            for key in ("start_token", "end_token"):
+                token = envelope[key]
+                if type(token) is not str or not token:
+                    raise ValueError(f"unsupported image processor {key}")
+                tokens[key] = token
+            if tokens["start_token"] == tokens["end_token"]:
+                raise ValueError("unsupported image processor envelope tokens")
+            result["envelope"] = tokens
         return result
     if profile == "area_budget":
         expected_keys = {"patch_size", "pooling_kernel_size", "max_soft_tokens"}
