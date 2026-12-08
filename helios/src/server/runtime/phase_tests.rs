@@ -243,6 +243,7 @@ impl Fixture {
         (
             Incoming {
                 _capacity: None,
+                _rank_load: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt: Self::prompt_for(tokens, limit, data),
@@ -4334,7 +4335,7 @@ fn group_runtime(
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
         ModelRuntime {
-            sender,
+            ingress: RuntimeIngress::Single(sender),
             admin_tx,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -4344,7 +4345,7 @@ fn group_runtime(
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
-            thread: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
             shutdown: Mutex::new(None),
             finished: Arc::new((Mutex::new(false), Condvar::new())),
             metrics: fixture.metrics.clone(),
@@ -4859,7 +4860,7 @@ fn http_state_for(
     .unwrap();
     let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     let model = Arc::new(ModelRuntime {
-        sender,
+        ingress: RuntimeIngress::Single(sender),
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
@@ -4869,7 +4870,7 @@ fn http_state_for(
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
-        thread: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
         shutdown: Mutex::new(Some(Shutdown {
             drained: true,
             error: None,
@@ -14101,7 +14102,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
     let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
     let sleep_transitioning = Arc::new(AtomicBool::new(false));
     let model = ModelRuntime {
-        sender,
+        ingress: RuntimeIngress::Single(sender),
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
@@ -14111,7 +14112,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         config: Arc::new(fixture.config.clone()),
         event_capacity: 16,
         capacity: Arc::new(tokio::sync::Semaphore::new(4)),
-        thread: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
         shutdown: Mutex::new(Some(Shutdown {
             drained: true,
             error: None,
@@ -14313,7 +14314,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     )
     .unwrap();
     let model = Arc::new(ModelRuntime {
-        sender,
+        ingress: RuntimeIngress::Single(sender),
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
@@ -14323,7 +14324,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
-        thread: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
         shutdown: Mutex::new(None),
         finished: Arc::new((Mutex::new(false), Condvar::new())),
         metrics: fixture.metrics,
@@ -14641,7 +14642,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     )
     .unwrap();
     let model = Arc::new(ModelRuntime {
-        sender,
+        ingress: RuntimeIngress::Single(sender),
         admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
@@ -14651,7 +14652,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
-        thread: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
         shutdown: Mutex::new(None),
         finished: Arc::new((Mutex::new(false), Condvar::new())),
         metrics: fixture.metrics,
