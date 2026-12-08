@@ -69,10 +69,6 @@
     to host cache tiers and image-request preemption, cancellation, and shallower
     restore. See prefix-cache-offload.md.
 
-[ ] Make test_cache_memory.py's reservation workload force checkpoint backing
-    reclamation under growable admission. Large output limits alone do not
-    reserve their full page extent; the resident-prompts case exercises pressure.
-
 [ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
     with a loaded core on Linux, and through `flare run` and the desktop
     application on Windows, where flare/src/mdns.rs is type-checked only. See
