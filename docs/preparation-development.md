@@ -66,8 +66,17 @@ alive until native replay drains.
 When `warmup_storage` (`CoreStorage` in `ignition/preparation/core_storage.py`)
 is supplied, eager warmups allocate from transient pools and release them
 before capture so warmup workspaces never coexist with graph intermediates,
-while cuBLAS warmup workspaces are seeded in `CoreStorage.warmup_pool()` inside
-declared core mappings. Entering `CoreStorage` binds
+cuBLAS warmup workspaces are seeded in `CoreStorage.warmup_pool()`, and
+capture- and side-stream cuBLAS workspaces are routed into
+`CoreStorage.cublas_workspace_pool()` (a core-backed preparation pool outside
+`graph_pool` whose inactive tails are emitted by `unused_ranges()` for
+granule trimming and whose active workspace scratch is marked `zero_ranges`
+so export never archives scratch bytes as `"snapshot"` data). Inductor's
+`"combined"` memory pool uses deterministic flat 1D offset packing with
+multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
+for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
+falling back to Inductor's allocator on symbolic, deferred, or degenerate
+live ranges. Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in

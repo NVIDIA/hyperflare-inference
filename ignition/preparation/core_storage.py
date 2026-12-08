@@ -76,6 +76,7 @@ class CoreStorage:
         self._retention_scope = False
         self._retention_pool = None
         self._warmup_pool = None
+        self._cublas_workspace_pool = None
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -363,6 +364,26 @@ class CoreStorage:
             pool = torch.cuda.MemPool(self._allocator.allocator())
             self._warmup_pool = pool
             self._preparation_pools.add(pool.id)
+        return pool
+
+    def cublas_workspace_pool(self):
+        """Dedicated core-backed preparation pool for per-stream cuBLAS workspaces.
+
+        Placing capture-stream and persistent side-stream cuBLAS workspaces in a preparation pool
+        outside ``graph_pool`` lets ``unused_ranges()`` and export trimming exclude inactive
+        ``CUDACachingAllocator`` tail slack beyond each live workspace (e.g., ``1 MiB`` cuBLASLt
+        or ``8 MiB`` SM80/SM89 workspaces inside larger allocator segments) and lets export prune
+        entire ``32 MiB`` SM90+/SM120 workspace segments for streams whose captured graphs never
+        invoke cuBLAS, while keeping a pool ID distinct from ``self.pool`` so
+        ``torch.cuda.use_mem_pool`` never nests on the same pool ID.
+        """
+        pool = getattr(self, "_cublas_workspace_pool", None)
+        if pool is None:
+            import torch
+
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._preparation_pools.add(pool.id)
+            self._cublas_workspace_pool = pool
         return pool
 
     def packed_weights(self):

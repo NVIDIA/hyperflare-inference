@@ -23,9 +23,18 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
                               reason="requires an explicitly assigned CUDA device")
 
 
+def _pool_segments(pool):
+    target = tuple(pool)
+    return [
+        segment
+        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        if tuple(segment.get("segment_pool_id", ())) == target
+    ]
+
+
 def _active_pool_blocks(pool):
     return {block["address"]: block
-            for segment in torch.cuda.memory_snapshot(pool, include_traces=False)
+            for segment in _pool_segments(pool)
             for block in segment["blocks"]
             if block["state"] == "active_allocated"}
 
@@ -190,9 +199,7 @@ def check_export_warmup_pool(tmp_path):
                     assert _active_pool_blocks(warmup_pool.id), (
                         "seeded cuBLASLt workspace did not land inside CoreStorage.warmup_pool()"
                     )
-                    warmup_segments = torch.cuda.memory_snapshot(
-                        warmup_pool.id, include_traces=False
-                    )
+                    warmup_segments = _pool_segments(warmup_pool.id)
                     assert warmup_segments
                     mappings = list(storage.mappings.values())
                     for segment in warmup_segments:
@@ -202,9 +209,60 @@ def check_export_warmup_pool(tmp_path):
                             m.address <= addr and addr + size <= m.address + m.nbytes
                             for m in mappings
                         ), f"warmup segment {addr:#x}+{size} fell outside CoreStorage.mappings"
-                    assert _active_pool_blocks(storage.graph_pool.id), (
-                        "captured graph did not bind cuBLASLt workspace in storage.graph_pool"
+                    ws_pool = storage.cublas_workspace_pool()
+                    assert ws_pool.id in storage._preparation_pools
+                    ws_blocks = _active_pool_blocks(ws_pool.id)
+                    assert ws_blocks, (
+                        "captured graph did not bind cuBLASLt workspace in storage.cublas_workspace_pool()"
                     )
+                    # Multi-call capture_forwards regression (Blocker 2): Call 1 left 0 B in
+                    # graph_pool and live workspace only in cublas_workspace_pool(). A second
+                    # capture_forwards into the same storage.graph_pool on a new stream must NOT
+                    # clear/unmap Call 1's workspace, and Call 1's captured graph must replay
+                    # cleanly afterward with exact numerical output.
+                    ws_addrs_before = set(ws_blocks)
+                    output2 = torch.empty_like(source)
+                    stream2 = torch.cuda.Stream()
+                    graphs2, _ = capture_forwards(
+                        {"decode2": lambda: torch.mm(source, weight, out=output2)},
+                        {"decode2": GraphSignature("decode", 1, 1)},
+                        session=SimpleNamespace(capture=nullcontext),
+                        device=0,
+                        stream=stream2,
+                        pool=storage.graph_pool.id,
+                        warmup_storage=storage,
+                        retain_graphs=True,
+                        compile_decoder=False,
+                    )
+                    try:
+                        ws_blocks_after = _active_pool_blocks(ws_pool.id)
+                        assert ws_addrs_before <= set(ws_blocks_after), (
+                            f"second capture_forwards freed/unmapped Call 1 workspaces: "
+                            f"{ws_addrs_before} vs {set(ws_blocks_after)}"
+                        )
+                        source.fill_(0.25)
+                        weight.fill_(0.5)
+                        output.zero_()
+                        output2.zero_()
+                        torch.cuda.synchronize()
+                        graphs["decode"].replay()
+                        graphs2["decode2"].replay()
+                        torch.cuda.synchronize()
+                        expected = torch.mm(source, weight)
+                        assert torch.allclose(output, expected, atol=1e-2, rtol=1e-2)
+                        assert torch.allclose(output2, expected, atol=1e-2, rtol=1e-2)
+                    finally:
+                        for graph in graphs2.values():
+                            graph.reset()
+                    ws_segments = _pool_segments(ws_pool.id)
+                    assert ws_segments
+                    # Exercise real _cublas_workspace_sizes() on live CUDA without monkeypatching.
+                    ws_sizes = _capture._cublas_workspace_sizes()
+                    if ws_sizes:
+                        assert any(b["requested_size"] in ws_sizes for b in ws_blocks.values()), (
+                            f"live cublas_workspace_pool blocks {[b['requested_size'] for b in ws_blocks.values()]} "
+                            f"did not match _cublas_workspace_sizes()={ws_sizes}"
+                        )
                     buffers = dict(
                         source=source,
                         weight=weight,
@@ -230,10 +288,22 @@ def check_export_warmup_pool(tmp_path):
                             segment["address"],
                             segment["total_size"],
                         )
-                        for index, segment in enumerate(
-                            storage.graph_pool.snapshot(include_traces=False)
-                        )
+                        for index, segment in enumerate(_pool_segments(storage.graph_pool.id))
                     )
+                    allocations.extend(
+                        Allocation(
+                            f"cublas-ws-pool-{index}",
+                            segment["address"],
+                            segment["total_size"],
+                        )
+                        for index, segment in enumerate(ws_segments)
+                    )
+                    # Verify cublas_workspace_pool() segments are exported as initialize="zero"
+                    # (not archived as "snapshot" scratch bytes) when passed in zero_ranges.
+                    zero_ranges = [
+                        (segment["address"], segment["total_size"])
+                        for segment in ws_segments
+                    ]
                     package = RuntimeCore(
                         allocations=allocations,
                         modules={},
@@ -246,6 +316,19 @@ def check_export_warmup_pool(tmp_path):
                         bundle.graphs,
                         execution=bundle.export_manifest(),
                         sources=True,
+                        zero_ranges=zero_ranges,
+                    )
+                    import json
+
+                    manifest = json.loads((tmp_path / "rank.json").read_text())
+                    rank_allocs = manifest["index"]["ranks"][0]["allocations"]
+                    ws_allocs = [
+                        a for a in rank_allocs if a["name"].startswith("cublas-ws-pool-")
+                    ]
+                    assert ws_allocs and all(
+                        a["file"] is None and not a["data_spans"] for a in ws_allocs
+                    ), (
+                        f"cublas_workspace_pool allocations must export as zero (no snapshot file/spans), got {ws_allocs}"
                     )
                 finally:
                     for graph in graphs.values():

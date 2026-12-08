@@ -21,6 +21,7 @@ from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
 _warmup_streams = {}
 _warmup_pools = {}
+_captured_cublas_pools = {}
 
 
 def _warmup_stream(device):
@@ -79,14 +80,16 @@ def _seed_warmup_workspaces(stream, device, pool=None):
     stream.synchronize()
 
 
-def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
+def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     """Seed an overlap stream's cuBLAS workspace outside transient warmup storage.
 
     An auxiliary stream that runs cuBLAS ops during both eager warmups and
     graph capture cannot allocate its cached workspace from transient warmup
     storage, which is unmapped after warmup, nor from an unexported warmup pool
-    during core export. Seeding inside the exported graph pool keeps the cached
-    workspace mapped across warmups, graph capture, and native replay.
+    during core export. Seeding inside the exported graph pool (or ``pool`` when
+    explicitly provided, e.g. ``warmup_pool`` prior to cuBLAS workspace trimming)
+    keeps the cached workspace mapped across warmups without prematurely
+    populating ``graph_pool`` before ``_clear_warmup_cublas_workspaces``.
     """
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
@@ -94,8 +97,8 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
         return
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
-    graph_pool = getattr(warmup_storage, "graph_pool", None)
-    pool_ctx = nullcontext() if graph_pool is None else torch.cuda.use_mem_pool(graph_pool)
+    target_pool = getattr(warmup_storage, "graph_pool", None) if pool is None else pool
+    pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
     with torch.cuda.device(index), torch.cuda.stream(aux), pool_ctx:
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
         bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
@@ -105,6 +108,281 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage):
         batched = operand.view(1, 512, 512)
         torch.bmm(batched, batched, out=out.view(1, 512, 512))
     aux.synchronize()
+
+
+def _cublas_workspace_sizes():
+    """Return active PyTorch cuBLAS / cuBLASLt workspace sizes in bytes."""
+    if not torch.cuda.is_initialized():
+        return set()
+    sizes = set()
+    for name in ("cublas_workspace_size", "cublaslt_workspace_size"):
+        getter = getattr(torch.backends.cuda, name, None)
+        if callable(getter):
+            try:
+                size = int(getter())
+            except Exception:
+                continue
+            if size > 0:
+                sizes.add(size)
+    return sizes
+
+
+def _pool_id(pool):
+    if pool is None:
+        return None
+    if isinstance(pool, tuple) and len(pool) == 2 and all(type(v) is int for v in pool):
+        return pool
+    pool_id = getattr(pool, "id", None)
+    if isinstance(pool_id, tuple) and len(pool_id) == 2 and all(type(v) is int for v in pool_id):
+        return pool_id
+    return None
+
+
+def _stream_handle(stream):
+    if isinstance(stream, int):
+        return stream
+    handle = getattr(stream, "cuda_stream", None)
+    return int(handle) if isinstance(handle, int) else 0
+
+
+def _should_trim_cublas_workspaces(warmup_storage, pool):
+    if warmup_storage is None:
+        return False
+    if not callable(getattr(warmup_storage, "cublas_workspace_pool", None)):
+        return False
+    pool_id = _pool_id(pool)
+    graph_pool_id = _pool_id(getattr(warmup_storage, "graph_pool", None))
+    return pool_id is not None and pool_id == graph_pool_id
+
+
+def _cuda_memory_snapshot(device):
+    if torch.device(device).type != "cuda":
+        return []
+    return torch.cuda.memory_snapshot(include_traces=False)
+
+
+def _record_captured_pool(device, pool):
+    if torch.device(device).type != "cuda":
+        return
+    pool_id = _pool_id(pool)
+    if pool_id is None:
+        return
+    target = torch.device(device)
+    device_index = target.index if target.index is not None else torch.cuda.current_device()
+    _captured_cublas_pools.setdefault(device_index, set()).add(pool_id)
+
+
+def _pool_segments(pool, device=None, *, snapshot=None):
+    """Return allocator segments belonging to ``pool`` via unfiltered memory_snapshot.
+
+    PyTorch 2.14.1's ``torch.cuda.memory_snapshot(mempool_id)`` refcount-underflows tuple
+    elements when ``pool_id[1] > 256``. Filtering the unfiltered snapshot in Python avoids the
+    underflow while returning the exact same segments.
+    """
+    pool_id = _pool_id(pool)
+    if pool_id is None:
+        return None
+    device_index = None
+    if device is not None:
+        target = torch.device(device)
+        if target.type != "cuda":
+            return []
+        device_index = target.index if target.index is not None else torch.cuda.current_device()
+    if snapshot is None:
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+    return [
+        segment
+        for segment in snapshot
+        if tuple(segment.get("segment_pool_id", ())) == pool_id
+        and (device_index is None or segment.get("device") == device_index)
+    ]
+
+
+def _allowed_cublas_scan_pools(warmup_storage, pool):
+    allowed = set()
+    for pid in getattr(warmup_storage, "_preparation_pools", ()) or ():
+        normalized = _pool_id(pid)
+        if normalized is not None:
+            allowed.add(normalized)
+    for attr in ("graph_pool", "_warmup_pool", "_cublas_workspace_pool", "_retention_pool"):
+        normalized = _pool_id(getattr(warmup_storage, attr, None))
+        if normalized is not None:
+            allowed.add(normalized)
+    normalized = _pool_id(pool)
+    if normalized is not None:
+        allowed.add(normalized)
+    return allowed or None
+
+
+def _explicit_side_stream_handles(session, exclude_streams=()):
+    excluded = {0}
+    for item in exclude_streams:
+        handle = _stream_handle(item)
+        if handle:
+            excluded.add(handle)
+    arena = getattr(session, "_scratch_arena", None)
+    aux = getattr(arena, "_auxiliary_stream", None)
+    handle = _stream_handle(aux)
+    return (handle,) if handle and handle not in excluded else ()
+
+
+def _active_cublas_workspace_streams(
+    device,
+    exclude_streams=(),
+    *,
+    allowed_pool_ids=None,
+    snapshot=None,
+):
+    """Return raw CUDA stream handles holding active cuBLAS workspace blocks on ``device``.
+
+    When ``allowed_pool_ids`` is provided, only segments belonging to those preparation/graph
+    pools are inspected so ordinary tensors on unrelated pools or destroyed streams cannot
+    trigger false-positive side-stream seeding.
+    """
+    target = torch.device(device)
+    if target.type != "cuda":
+        return ()
+    sizes = _cublas_workspace_sizes()
+    if not sizes:
+        return ()
+    device_index = target.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    excluded = {0}
+    for item in exclude_streams:
+        handle = _stream_handle(item)
+        if handle:
+            excluded.add(handle)
+    if snapshot is None:
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+    found = []
+    seen = set()
+    for segment in snapshot:
+        if segment.get("device") != device_index:
+            continue
+        if allowed_pool_ids is not None:
+            seg_pool = tuple(segment.get("segment_pool_id", ()))
+            if seg_pool not in allowed_pool_ids:
+                continue
+        handle = int(segment.get("stream", 0) or 0)
+        if handle in excluded or handle in seen:
+            continue
+        if any(
+            block.get("state") == "active_allocated"
+            and block.get("requested_size") in sizes
+            for block in segment.get("blocks", ())
+        ):
+            seen.add(handle)
+            found.append(handle)
+    return tuple(found)
+
+
+def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool, *, scratch_pool):
+    """Pre-allocate capture-stream and persistent side-stream cuBLAS workspaces in ``target_pool``.
+
+    PyTorch's CUDACachingAllocator rounds each 8–32 MiB cuBLAS workspace up to a larger
+    segment. Segments inside ``graph_pool`` cannot have their inactive tails trimmed because
+    captured graphs leave graph-live temporaries marked inactive. Seeding into a
+    CoreStorage-backed preparation pool outside ``graph_pool`` lets ``unused_ranges()`` and
+    export trimming reclaim inactive tails (or prune the segment completely when no graph uses
+    cuBLAS), while ``export_model`` marks the active workspace scratch in ``zero_ranges``.
+    """
+    with torch.cuda.device(device):
+        alloc_stream = torch.cuda.current_stream(device)
+        with torch.cuda.use_mem_pool(scratch_pool):
+            operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+            bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
+            out = torch.empty_like(operand)
+        streams = []
+        seen_handles = set()
+        if capture_stream is not None:
+            streams.append(capture_stream)
+            h = _stream_handle(capture_stream)
+            if h:
+                seen_handles.add(h)
+        for handle in side_stream_handles:
+            if handle and handle not in seen_handles:
+                seen_handles.add(handle)
+                streams.append(torch.cuda.ExternalStream(handle, device=device))
+        for target_stream in streams:
+            target_stream.wait_stream(alloc_stream)
+            with torch.cuda.stream(target_stream), torch.cuda.use_mem_pool(target_pool):
+                torch.mm(operand, operand, out=out)
+                torch.addmm(bias, operand, operand, out=out)
+                batched = operand.view(1, 512, 512)
+                torch.bmm(batched, batched, out=out.view(1, 512, 512))
+            target_stream.synchronize()
+
+
+def _has_live_captured_workspaces(device, pool, warmup_storage=None, *, snapshot=None):
+    """Return True when ``pool``, ``warmup_storage._cublas_workspace_pool``, or any previously
+    recorded capture pool on ``device`` still holds allocator segments (active or inactive).
+
+    Captured graphs leave graph-live temporaries marked ``"inactive"`` inside ``pool`` and place
+    live cuBLAS workspaces inside ``warmup_storage._cublas_workspace_pool``. Treating any segment
+    in either pool (or any other still-live capture pool in the process) as populated prevents
+    process-global ``_cuda_clearCublasWorkspaces()`` + ``empty_cache()`` from freeing or
+    VMM-unmapping workspaces referenced by previously captured graphs.
+    """
+    target = torch.device(device)
+    if target.type != "cuda":
+        return False
+    if snapshot is None:
+        snapshot = _cuda_memory_snapshot(device)
+    pool_segs = _pool_segments(pool, device=device, snapshot=snapshot)
+    if pool_segs is None or bool(pool_segs):
+        return True
+    ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
+    if ws_pool is not None:
+        ws_segs = _pool_segments(ws_pool, device=device, snapshot=snapshot)
+        if ws_segs is None or bool(ws_segs):
+            return True
+    device_index = target.index if target.index is not None else torch.cuda.current_device()
+    tracked = _captured_cublas_pools.get(device_index)
+    if tracked:
+        live_pools = {
+            tuple(seg.get("segment_pool_id", ()))
+            for seg in snapshot
+            if seg.get("device") == device_index
+        }
+        tracked.intersection_update(live_pools)
+        if tracked:
+            return True
+    return False
+
+
+def _clear_warmup_cublas_workspaces(
+    warm,
+    device,
+    pool,
+    warmup_pool=None,
+    *,
+    warmup_storage=None,
+    snapshot=None,
+):
+    """Clear per-(handle, stream) cuBLAS workspaces warmed on side streams before the
+    first export capture into empty storage, then re-seed the dedicated warmup stream.
+
+    ``_warmup_stream`` isolates main-stream warmups, but forwards that fork onto a persistent
+    side stream allocate that side stream's PyTorch cuBLAS workspace inside transient/preparation
+    storage during warmup. Clearing cached workspaces before the first capture frees those leaked
+    warmup blocks so capture binds main and side-stream cuBLAS workspaces cleanly inside
+    ``cublas_workspace_pool()``. Whenever ``pool``, ``cublas_workspace_pool()``, or any other
+    recorded capture pool on ``device`` already holds live segments, clearing is skipped so
+    earlier captured graphs never lose their bound workspace addresses.
+    """
+    if torch.device(device).type != "cuda":
+        return False
+    if _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=snapshot):
+        return False
+    torch.cuda.synchronize(device)
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    if warmup_pool is not None:
+        _seed_warmup_workspaces(warm, device, warmup_pool)
+    else:
+        _seed_warmup_workspaces(warm, device)
+    return True
 
 
 def _track_capture_min_compute_sms():
@@ -166,7 +444,23 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     else:
         # Keep the 2-argument call for non-export callers and existing test stubs.
         _seed_warmup_workspaces(warm, device)
-    _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+    trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
+    entry_snapshot = _cuda_memory_snapshot(device) if trim_cublas else None
+    pool_populated = (
+        _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=entry_snapshot)
+        if trim_cublas
+        else False
+    )
+    if trim_cublas and warmup_pool is not None and not pool_populated:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
+    elif trim_cublas and pool_populated:
+        _seed_auxiliary_workspaces(
+            session, device, warmup_storage=warmup_storage, pool=warmup_storage.cublas_workspace_pool(),
+        )
+    else:
+        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+    side_streams = set(_explicit_side_stream_handles(session, (warm, stream))) if trim_cublas else set()
+    cleared_after_compile = False
     with ExitStack() as capture_scope:
         if compile_decoder:
             forward_ns = getattr(session, "forward_namespace", None)
@@ -201,6 +495,32 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         prepare_kwargs["_locked"] = True
                     compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
                 warm.synchronize()
+                if trim_cublas:
+                    compile_snapshot = _cuda_memory_snapshot(device)
+                    side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
+                    side_streams.update(
+                        _active_cublas_workspace_streams(
+                            device,
+                            (warm, stream),
+                            allowed_pool_ids=_allowed_cublas_scan_pools(warmup_storage, pool),
+                            snapshot=compile_snapshot,
+                        )
+                    )
+                    cleared_after_compile = _clear_warmup_cublas_workspaces(
+                        warm,
+                        device,
+                        pool,
+                        warmup_pool,
+                        warmup_storage=warmup_storage,
+                        snapshot=compile_snapshot,
+                    )
+                    if cleared_after_compile and any(name not in compiled for name in names):
+                        if warmup_pool is not None:
+                            _seed_auxiliary_workspaces(
+                                session, device, warmup_storage=warmup_storage, pool=warmup_pool,
+                            )
+                        else:
+                            _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
             with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
                 released, counted = 0, set()
                 for forward in compiled.values():
@@ -220,6 +540,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             if retain is None or getattr(warmup_storage, "_retention_scope", False)
             else retain()
         )
+        ran_uncompiled_warmup = False
         with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
             for name in names:
                 function = functions[name]
@@ -232,6 +553,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         before_run(name)
                     if name not in compiled:
                         function()
+                        ran_uncompiled_warmup = True
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
@@ -248,6 +570,55 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 with torch.cuda.graph(probe_graph, stream=stream):
                     probe_buf.zero_()
                 del probe_graph, probe_buf
+        if trim_cublas:
+            target_ws_pool = warmup_storage.cublas_workspace_pool()
+            scratch_pool = warmup_pool if warmup_pool is not None else target_ws_pool
+            if cleared_after_compile and not ran_uncompiled_warmup and not seal_low:
+                cleared = True
+                capture_snapshot = None
+            else:
+                capture_snapshot = _cuda_memory_snapshot(device)
+                side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
+                side_streams.update(
+                    _active_cublas_workspace_streams(
+                        device,
+                        (warm, stream),
+                        allowed_pool_ids=_allowed_cublas_scan_pools(warmup_storage, pool),
+                        snapshot=capture_snapshot,
+                    )
+                )
+                cleared = _clear_warmup_cublas_workspaces(
+                    warm,
+                    device,
+                    pool,
+                    warmup_pool,
+                    warmup_storage=warmup_storage,
+                    snapshot=capture_snapshot,
+                )
+            if cleared:
+                seed_streams = tuple(sorted(side_streams))
+                _seed_capture_cublas_workspaces(
+                    stream, seed_streams, device, target_ws_pool, scratch_pool=scratch_pool,
+                )
+            else:
+                # Storage already holds captured workspaces from an earlier capture_forwards call:
+                # do not clear existing workspaces, but still seed this capture stream and any new
+                # side streams into cublas_workspace_pool() so they do not fall back into graph_pool.
+                if capture_snapshot is None:
+                    capture_snapshot = _cuda_memory_snapshot(device)
+                already_bound = set()
+                for bound_pool in (pool, target_ws_pool):
+                    for seg in _pool_segments(bound_pool, device=device, snapshot=capture_snapshot) or ():
+                        h = int(seg.get("stream", 0) or 0)
+                        if h and any(b.get("state") == "active_allocated" for b in seg.get("blocks", ())):
+                            already_bound.add(h)
+                cap_stream_to_seed = None if _stream_handle(stream) in already_bound else stream
+                new_sides = tuple(sorted(h for h in side_streams if h not in already_bound))
+                if cap_stream_to_seed is not None or new_sides:
+                    _seed_capture_cublas_workspaces(
+                        cap_stream_to_seed, new_sides, device, target_ws_pool,
+                        scratch_pool=scratch_pool,
+                    )
         ordered_names = _capture_order(names, compiled, coordinator)
         has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
         prime_work = (
@@ -336,6 +707,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
                     progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                 del function
+    if graphs:
+        _record_captured_pool(device, pool)
+        if trim_cublas:
+            ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
+            if ws_pool is not None:
+                _record_captured_pool(device, ws_pool)
     if retired:
         release_unused()
     torch.cuda.synchronize(device)
