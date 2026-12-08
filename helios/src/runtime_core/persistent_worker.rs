@@ -3435,7 +3435,9 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
-                .prepare_kernels_with_codec(&files, &core, &phase, None, true, Some(&codec_cubin))
+                .prepare_kernels_with_codec(
+                    &files, &core, &phase, None, true, Some(&codec_cubin), None,
+                )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }

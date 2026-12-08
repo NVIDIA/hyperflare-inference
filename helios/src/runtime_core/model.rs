@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, os::ThpAdvice, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
@@ -654,6 +655,7 @@ impl NativeModel {
         active: usize,
         codec_gpu_module: Option<&str>,
         reserve_codec_partition: bool,
+        free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
         let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
         let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
@@ -668,6 +670,7 @@ impl NativeModel {
                 codec_gpu_module,
                 reserve_codec_partition,
                 codec_cubin,
+                free_before_upload,
             )
         })?;
         let applied_stack_limits: Vec<_> = self
@@ -760,7 +763,7 @@ impl NativeModel {
                 _ => unreachable!("read-only cache sizing must return a vote"),
             }
         };
-        let before = unsafe { self.ranks[0].memory_snapshot()? }.free;
+        let free_before_upload = AtomicU64::new(0);
         let mut index = 0;
         let mut selected = 1;
         let mut reload = false;
@@ -782,6 +785,7 @@ impl NativeModel {
                 last,
                 codec,
                 false,
+                (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
             ) {
                 Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
                     if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
@@ -812,8 +816,8 @@ impl NativeModel {
             }
             index += 1;
             if index == 1 && estimate_first && index < ranges.len() {
-                let resident =
-                    before.saturating_sub(unsafe { self.ranks[0].memory_snapshot()? }.free);
+                let resident = free_before_upload.load(Ordering::Relaxed)
+                    .saturating_sub(unsafe { self.ranks[0].available_memory()? } as u64);
                 if let Some(base_bytes) = batch_resource_bytes(core, codec).filter(|_| resident > 0)
                 {
                     let mut predicted = selected;
@@ -1519,6 +1523,7 @@ impl NativeModel {
                         active,
                         codec_gpu_module.as_deref(),
                         reserve_codec_partition,
+                        None,
                     )?;
                     prepare_embeddings(model, stage_progress)?;
                 }

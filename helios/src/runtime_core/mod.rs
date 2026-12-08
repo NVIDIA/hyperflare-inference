@@ -94,7 +94,7 @@ pub use selection::LoadOptions;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use crate::{
     BufferSpan, GraphBundle, Result,
@@ -1328,6 +1328,7 @@ impl NativeResources {
                 skip_module,
                 reserve_codec_partition,
                 None,
+                None,
             )
         }
     }
@@ -1340,6 +1341,7 @@ impl NativeResources {
         skip_module: Option<&str>,
         reserve_codec_partition: bool,
         codec_cubin: Option<&[u8]>,
+        free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
         let driver = self.driver.clone();
         unsafe {
@@ -1445,6 +1447,11 @@ impl NativeResources {
                 )?;
             }
             self.applied_stack_limit = auto_stack;
+            if let Some(free) = free_before_upload {
+                // The context stack is shared by all batch sizes. Only the cost of modules
+                // and graphs should scale with the serialized size of a larger catalog.
+                free.store(self.available_memory()? as u64, Ordering::Relaxed);
+            }
             let (peer_refs, peer_ref_intervals) = collect_peer_referencing_allocations(
                 core,
                 &self.allocations,

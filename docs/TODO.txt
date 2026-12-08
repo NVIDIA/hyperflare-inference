@@ -292,3 +292,8 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
+
+[ ] Qualify the three-way Green Context GPU codec test on SM89. On the RTX 4090
+    its eight-SM codec assertion fails before it checks the shared stack limit.
+    Check the partition against the device's reported minimum and verify codec,
+    worker and compute progress with that partition.
