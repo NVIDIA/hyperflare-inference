@@ -1086,6 +1086,131 @@ fn reasoning_mapping_and_explicit_template_overrides() {
 }
 
 #[test]
+fn chat_thinkoff_shorthands_normalize_with_explicit_override_precedence() {
+    for body in [
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled"}}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":{"enabled":false}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning":{"enabled":false}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled"},"reasoning":{"enabled":false}}),
+        // Explicit null enable_thinking / reasoning_effort does not cancel think-off shorthands.
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"enable_thinking":null}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"chat_template_kwargs":{"enable_thinking":null}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":null}),
+    ] {
+        let req = request(Protocol::Chat, body);
+        assert_eq!(req.options.template.get("enable_thinking"), Some(&json!(false)));
+        assert_eq!(req.options.effort, None);
+    }
+    // Truthy forms normalize symmetrically to enable_thinking: true (prevents silent drop
+    // when template_defaults disables thinking or a template defaults off, e.g. Gemma 4).
+    for body in [
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":true}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled"}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"adaptive"}}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":{"enabled":true}}),
+    ] {
+        let req = request(Protocol::Chat, body);
+        assert_eq!(
+            req.options.template.get("enable_thinking"),
+            Some(&json!(true)),
+            "expected enable_thinking=true"
+        );
+    }
+    // Null forms pass validation without injecting enable_thinking.
+    let null_req = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":null,"reasoning":{"enabled":null}}),
+    );
+    assert_eq!(null_req.options.template.get("enable_thinking"), None);
+    // Explicit chat_template_kwargs and top-level enable_thinking take precedence.
+    let kwargs_override = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"chat_template_kwargs":{"enable_thinking":true}}),
+    );
+    assert_eq!(kwargs_override.options.template["enable_thinking"], true);
+    let top_override = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":{"enabled":false},"enable_thinking":true}),
+    );
+    assert_eq!(top_override.options.template["enable_thinking"], true);
+    // Explicit reasoning_effort (named, numeric, padded, or in chat_template_kwargs) takes precedence.
+    let effort_override = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled"},"reasoning_effort":"low"}),
+    );
+    assert_eq!(effort_override.options.effort, Some(inference::Effort::Low));
+    assert_eq!(effort_override.options.template.get("enable_thinking"), None);
+    // Nested reasoning.effort takes precedence over thinking / reasoning.enabled.
+    let nested_effort_off = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning":{"effort":"low"}}),
+    );
+    assert_eq!(nested_effort_off.options.effort, Some(inference::Effort::Low));
+    assert_eq!(nested_effort_off.options.template.get("enable_thinking"), None);
+    let nested_effort_on = request(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":true,"reasoning":{"effort":"none"}}),
+    );
+    assert_eq!(nested_effort_on.options.effort, None);
+    assert_eq!(
+        nested_effort_on.options.template.get("enable_thinking"),
+        Some(&json!(false))
+    );
+    for body in [
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":75}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":0.5}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning_effort":" low "}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"chat_template_kwargs":{"reasoning_effort":"low"}}),
+    ] {
+        let req = request(Protocol::Chat, body);
+        assert_eq!(req.options.template.get("enable_thinking"), None);
+        assert!(req.options.template.contains_key("reasoning_effort"));
+    }
+    // Malformed, unsupported, or conflicting thinking / reasoning.enabled shapes are rejected.
+    for invalid in [
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"Disabled"}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":"disabled"}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":0}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled","budget_tokens":2048}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled","budget_tokens":100}}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":{"enabled":"false"}}),
+        json!({"messages":[{"role":"user","content":"x"}],"reasoning":false}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":true,"reasoning":{"enabled":false}}),
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":false,"reasoning":{"enabled":true}}),
+        // Validation still runs even when explicit enable_thinking/reasoning_effort is present.
+        json!({"messages":[{"role":"user","content":"x"}],"thinking":"disabled","enable_thinking":true}),
+    ] {
+        assert!(
+            decode(Protocol::Chat, invalid.clone(), false).is_err(),
+            "expected error for {invalid}"
+        );
+    }
+    // Non-Chat protocols preserve their own contracts.
+    let responses_req = request(
+        Protocol::Responses,
+        json!({"input":"x","thinking":false,"reasoning":{"enabled":false}}),
+    );
+    assert_eq!(responses_req.options.template.get("enable_thinking"), None);
+    let completions_req = request(
+        Protocol::Completions,
+        json!({"prompt":"x","thinking":false}),
+    );
+    assert_eq!(completions_req.options.template.get("enable_thinking"), None);
+    let messages_off = request(
+        Protocol::Messages,
+        json!({"max_tokens":32,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"disabled"}}),
+    );
+    assert_eq!(messages_off.options.template.get("enable_thinking"), Some(&json!(false)));
+    let messages_on = request(
+        Protocol::Messages,
+        json!({"max_tokens":32,"messages":[{"role":"user","content":"x"}],"thinking":{"type":"enabled"}}),
+    );
+    assert_eq!(messages_on.options.template.get("enable_thinking"), Some(&json!(true)));
+}
+
+#[test]
 fn messages_preserve_context_and_custom_function_schemas() {
     let body = json!({"max_tokens":32,"messages":[{"role":"user","content":"x"}],
         "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},
