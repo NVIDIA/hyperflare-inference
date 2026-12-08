@@ -60,12 +60,6 @@ impl Channel {
         self.stream.set_nonblocking(enabled).map_err(io)
     }
 
-    pub fn idle(&self, enabled: bool) -> Result<()> {
-        self.stream
-            .set_read_timeout(if enabled { None } else { Some(TIMEOUT) })
-            .map_err(io)
-    }
-
     pub fn send(&mut self, tag: u8, data: &[u8]) -> Result<()> {
         if data.len() > MAX_PACKET {
             return Err(invalid(
@@ -106,7 +100,7 @@ impl Channel {
                 Ok(0) => return Err(invalid("tensor-parallel peer disconnected")),
                 Ok(count) => self.received.extend_from_slice(&bytes[..count]),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
                 Err(error) => return Err(io(error)),
             }
         }

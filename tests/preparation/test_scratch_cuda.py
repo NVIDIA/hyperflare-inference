@@ -97,6 +97,12 @@ def test_scratch_trim_narrows_in_place_under_low_free_vram(monkeypatch):
     assert claims[0].start == old_ptr
     assert claims[0].end == old_ptr + old_storage_size
 
+    # Re-growing within the retained narrowed storage must reuse it without allocating.
+    arena.reserve(2048)
+    assert arena.nbytes == 2048
+    assert arena.tensor.data_ptr() == old_ptr
+    assert arena.tensor.untyped_storage().nbytes() == old_storage_size
+
     # trim(0) must release backing storage even under low free VRAM.
     arena.trim(0)
     assert arena.nbytes == 0

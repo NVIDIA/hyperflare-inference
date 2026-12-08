@@ -208,10 +208,18 @@ class ScratchArena:
         if nbytes > self.nbytes:
             if self.frozen:
                 raise RuntimeError(f"frozen scratch arena has {self.nbytes} bytes, requires {nbytes}")
-            with (nullcontext() if self.allocation_pool is None else
-                  torch.cuda.use_mem_pool(self.allocation_pool, device=self.device.index)):
-                self.tensor = torch.empty((nbytes + 255) // 256 * 256,
-                                          dtype=torch.uint8, device=self.device)
+            aligned = (nbytes + 255) // 256 * 256
+            if (
+                self.tensor.storage_offset() == 0
+                and self.tensor.untyped_storage().nbytes() >= aligned
+            ):
+                self.tensor = torch.empty(
+                    0, dtype=torch.uint8, device=self.device
+                ).set_(self.tensor.untyped_storage(), 0, (aligned,))
+            else:
+                with (nullcontext() if self.allocation_pool is None else
+                      torch.cuda.use_mem_pool(self.allocation_pool, device=self.device.index)):
+                    self.tensor = torch.empty(aligned, dtype=torch.uint8, device=self.device)
         return self.tensor
 
     def freeze(self):
