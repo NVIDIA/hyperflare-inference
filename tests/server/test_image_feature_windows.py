@@ -25,6 +25,17 @@ from tests.server.test_conditioned_input_cache import (
 from tests.server.test_prefix_cache_offload import pytestmark, server
 
 
+LARGE_IMAGE_BYTES = 2048 * 2048 * 3
+DECODED_CAPACITY = "flare_input_decoded_source_capacity"
+DECODED_BYTES = "flare_input_decoded_source_bytes"
+
+
+def expected_cold_decodes(image_count, image_bytes, retention_capacity):
+    """Exact decode count for cold images under Helios's DecodedBudget cap."""
+    retained = min(image_count, int(retention_capacity) // image_bytes)
+    return image_count + (image_count - retained)
+
+
 def large_image(label, color):
     pixels = Image.new("RGB", (2048, 2048), color)
     draw = ImageDraw.Draw(pixels)
@@ -68,8 +79,10 @@ def test_image_history_exceeds_arena_across_cache_tiers(tmp_path, drafts, tier):
         details = first["usage"]["prompt_tokens_details"]
         assert details["multimodal_tokens"]["image"] == 5 * 4096
         assert details["cached_tokens"] == 0
-        assert work[VISION] == work[PREPARED] == work[DECODED] == 5
+        assert work[VISION] == work[PREPARED] == 5
+        assert work[DECODED] == expected_cold_decodes(5, LARGE_IMAGE_BYTES, before[DECODED_CAPACITY])
         after = settled(service)
+        assert after[DECODED_BYTES] == 0
         assert after['flare_graph_launches_total{kind="restore"}'] - before['flare_graph_launches_total{kind="restore"}'] == 1
 
         repeated, work = measured(service, messages, f"windows-{drafts}-{tier}-repeat")
@@ -141,8 +154,10 @@ def test_three_feature_windows_without_host_cache(tmp_path):
         details = answer["usage"]["prompt_tokens_details"]
         assert details["multimodal_tokens"]["image"] == 9 * 4096
         assert details["cached_tokens"] == 0
-        assert work[VISION] == work[PREPARED] == work[DECODED] == 9
+        assert work[VISION] == work[PREPARED] == 9
+        assert work[DECODED] == expected_cold_decodes(9, LARGE_IMAGE_BYTES, before[DECODED_CAPACITY])
         after = settled(service)
+        assert after[DECODED_BYTES] == 0
         assert after['flare_graph_launches_total{kind="restore"}'] - before['flare_graph_launches_total{kind="restore"}'] == 2
 
 
