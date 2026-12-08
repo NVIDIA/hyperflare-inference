@@ -132,10 +132,6 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
-    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
-    emitted package contains every helios/licenses/*.txt file.
-
 [ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
     description in ignition/cli/__init__.py and ignition/cli/help.py reads
     "package requires speculation at runtime".
