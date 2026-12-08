@@ -61,6 +61,7 @@ class CoreStorage:
                 raise ValueError(f"device window {base:#x}+{extent:#x} must start at or above "
                                  f"{self.EXTERNAL_FLOOR:#x} and be nonempty")
             self.DEVICE_BASE, self.RESERVATION_BYTES = base, extent
+        previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
         properties = torch.cuda.get_device_properties(device)
         self.integrated = properties.is_integrated
         if device_window is None and self.integrated and (properties.major, properties.minor) == (8, 7):
@@ -112,23 +113,23 @@ class CoreStorage:
         self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
-        # WDDM retains its low allocation pool; export rejects retained storage below the floor.
-        if self.integrated and os.name != "nt":
-            # cuMemAlloc_v2 inside _reserve_low_window requires a current CUDA context on self.device.
-            previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
-            torch.cuda.set_device(self.device)
-            try:
+        # Bind self.device so driver calls in _reserve_low_window and MemPool creation
+        # run against self.device's CUDA context on both integrated and discrete GPUs.
+        torch.cuda.set_device(self.device)
+        try:
+            # WDDM retains its low allocation pool; export rejects retained storage below the floor.
+            if self.integrated and os.name != "nt":
                 self._reserve_low_window()
-            finally:
-                if previous_device is not None and previous_device != self.device:
-                    torch.cuda.set_device(previous_device)
-        allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_allocate", "flare_core_free")
-        self._allocator = allocator
-        self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
-            native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
-        self.pool = torch.cuda.MemPool(allocator.allocator())
-        self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+            allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_allocate", "flare_core_free")
+            self._allocator = allocator
+            self._transient_allocator = torch.cuda.memory.CUDAPluggableAllocator(
+                native.__file__, "flare_core_transient_allocate", "flare_core_transient_free")
+            self.pool = torch.cuda.MemPool(allocator.allocator())
+            self.graph_pool = torch.cuda.MemPool(allocator.allocator())
+        finally:
+            if previous_device is not None and previous_device != self.device:
+                torch.cuda.set_device(previous_device)
         self._preparation_pools = {self.pool.id}
         self._weight_arenas = []
         self._scope = torch.cuda.use_mem_pool(self.pool, device=device)
