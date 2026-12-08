@@ -42,6 +42,9 @@ def clients():
 
 EXTRA = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 1}
 USER = [{"role": "user", "content": "Reply with exactly OK."}]
+# Output-token ceiling of the requests whose assertions read the complete reply. A checkpoint whose
+# template always opens a reasoning block spends a sampled number of tokens there first.
+REPLY_TOKENS = 2048
 FUNCTION = {
     "name": "lookup",
     "description": "Look up a value in the local database.",
@@ -53,6 +56,13 @@ FUNCTION = {
 
 def message_input_tokens(usage):
     return usage.input_tokens + (usage.cache_read_input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
+
+
+def service_metrics(http):
+    response = http.get("/metrics")
+    response.raise_for_status()
+    samples = (line.rsplit(" ", 1) for line in response.text.splitlines() if line and not line.startswith("#"))
+    return {key: float(value) for key, value in samples}
 
 
 def test_model_discovery_and_lookup(clients):
@@ -124,33 +134,38 @@ def test_ollama_model_discovery(clients):
 
 def test_sdk_buffered_and_streaming_text(clients):
     o, a, _ = clients
-    chat = o.chat.completions.create(model="local", messages=USER, max_tokens=32, extra_body=EXTRA)
+    chat = o.chat.completions.create(model="local", messages=USER, max_tokens=REPLY_TOKENS, extra_body=EXTRA)
     assert chat.choices[0].message.content == "OK"
+    assert chat.choices[0].finish_reason == "stop"
     chunks = list(o.chat.completions.create(
-        model="local", messages=USER, max_tokens=32, stream=True,
+        model="local", messages=USER, max_tokens=REPLY_TOKENS, stream=True,
         stream_options={"include_usage": True}, extra_body=EXTRA,
     ))
     assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "OK"
+    assert [c.finish_reason for chunk in chunks for c in chunk.choices if c.finish_reason] == ["stop"]
     assert chunks[-1].usage.total_tokens > 0
-    with a.messages.stream(model="local", messages=USER, max_tokens=32, extra_body=EXTRA) as stream:
+    with a.messages.stream(model="local", messages=USER, max_tokens=REPLY_TOKENS, extra_body=EXTRA) as stream:
         assert "".join(stream.text_stream) == "OK"
         message = stream.get_final_message()
     assert message.stop_reason == "end_turn"
-    buffered = a.messages.create(model="local", messages=USER, max_tokens=32, extra_body=EXTRA)
+    buffered = a.messages.create(model="local", messages=USER, max_tokens=REPLY_TOKENS, extra_body=EXTRA)
+    assert buffered.stop_reason == "end_turn"
     assert [b.model_dump(exclude_none=True) for b in buffered.content] == [b.model_dump(exclude_none=True) for b in message.content]
     assert message_input_tokens(buffered.usage) == message_input_tokens(message.usage)
-    with o.responses.stream(model="local", input=USER, max_output_tokens=32, extra_body=EXTRA) as stream:
+    with o.responses.stream(model="local", input=USER, max_output_tokens=REPLY_TOKENS, extra_body=EXTRA) as stream:
         events = list(stream)
         response = stream.get_final_response()
     assert response.output_text == "OK"
+    assert "".join(e.delta for e in events if e.type == "response.output_text.delta") == response.output_text
     assert response.status == "completed"
     assert events[-1].type == "response.completed"
-    buffered = o.responses.create(model="local", input=USER, max_output_tokens=32, extra_body=EXTRA)
+    buffered = o.responses.create(model="local", input=USER, max_output_tokens=REPLY_TOKENS, extra_body=EXTRA)
+    assert buffered.status == "completed"
     assert buffered.output_text == response.output_text
 
 
 def test_raw_completion_batch_and_zero_tokens(clients):
-    o, _, _ = clients
+    o, _, http = clients
     zero = o.completions.create(model="local", prompt=["Hello", "World"], n=2, echo=True, max_tokens=0)
     assert [c.text for c in zero.choices] == ["Hello", "Hello", "World", "World"]
     assert zero.usage.completion_tokens == 0
@@ -159,36 +174,84 @@ def test_raw_completion_batch_and_zero_tokens(clients):
     result = o.completions.create(model="local", prompt=["The capital of France is", "One plus one equals"], n=2, max_tokens=4, temperature=1)
     assert [c.index for c in result.choices] == [0, 1, 2, 3]
     assert all(c.text for c in result.choices)
+    before = http.get("/metrics?format=json").json()["generated_tokens"]
     chunks = list(o.completions.create(model="local", prompt=["Hello", "World"], n=2, max_tokens=2, stream=True, stream_options={"include_usage": True}, temperature=1))
+    after = http.get("/metrics?format=json").json()["generated_tokens"]
     assert {c.index for chunk in chunks for c in chunk.choices} == {0, 1, 2, 3}
-    assert chunks[-1].usage.completion_tokens == 8
+    minimum = 0
+    for index in range(4):
+        choices = [c for chunk in chunks for c in chunk.choices if c.index == index]
+        assert [c.finish_reason for c in choices if c.finish_reason] == [choices[-1].finish_reason]
+        assert choices[-1].finish_reason in ("stop", "length")
+        minimum += 2 if choices[-1].finish_reason == "length" else 1
+    # On the idle test service, the committed-token counter includes terminating EOS tokens.
+    assert minimum <= after - before <= 8
+    assert chunks[-1].usage.completion_tokens == after - before
+    assert chunks[-1].usage.total_tokens == chunks[-1].usage.prompt_tokens + after - before
     raw = o.completions.create(model="local", prompt=[1, 2, 3], max_tokens=0)
     assert raw.usage.prompt_tokens == 3
 
 
 @pytest.mark.parametrize("hinted", [False, True])
 def test_messages_block_hint_reuses_history_after_suffix_changes(clients, hinted):
-    _, anthropic, _ = clients
-    history = {"type": "text", "text": f"History {time.time_ns()}. "
-               + "An earlier action read a file and checked its output.\n" * 100}
+    _, anthropic, http = clients
+    models = http.get("/v1/models")
+    models.raise_for_status()
+    max_model_len = models.json()["data"][0]["max_model_len"]
+    # Keep 1,500 lines (~16.5k tokens) when context allows so one extra minimum-bucket prefill
+    # launch (~55 ms on 8-rank PCIe GLM 5.3) stays inside the default 5% extra-work allowance;
+    # cap to fit smaller --max-context test cores while leaving prompt-wrapper headroom.
+    history_lines = min(1500, max(0, (max_model_len - 512) // 16))
+    if history_lines < 80:
+        pytest.skip(f"max_model_len={max_model_len} is too small for block-hint reuse measurement")
+    line = "An earlier action read a file and checked its output.\n"
+    kwargs = {"model": "local", "max_tokens": 1, "extra_body": EXTRA}
+    # The scheduler keeps a cut at a hinted block only when it can price the cut from measured
+    # prefill and snapshot costs and the cut fits the work allowance of the prompt. Run a ~200-token
+    # request first so the smallest prefill bucket has a high-fill measurement (avoiding the
+    # narrow-fill 4x upward-extrapolation floor after tiny 1-16 token prompts), then run prompts of
+    # the history's length until the service plans one from measured costs. That long prompt also
+    # leaves a checkpoint of the preamble a chat template puts before the first message, so the two
+    # compared requests read the same preamble.
+    anthropic.messages.create(
+        messages=[{"role": "user", "content": "Warm the shared message preamble.\n" + line * 18}], **kwargs,
+    )
+    unknown = 'flare_checkpoint_skips_total{reason="unknown_cost"}'
+    for _ in range(16):
+        skipped = service_metrics(http)[unknown]
+        anthropic.messages.create(
+            messages=[{"role": "user", "content": f"Measure {time.time_ns()}. " + line * history_lines}], **kwargs,
+        )
+        if service_metrics(http)[unknown] == skipped:
+            break
+    else:
+        pytest.fail("the service still skips checkpoint cuts for unknown costs after 16 prompts")
+    history = {"type": "text", "text": f"History {time.time_ns()}. " + line * history_lines}
     if hinted:
         history["cache_control"] = {"type": "ephemeral"}
     blocks = [history, {"type": "text", "text": "First action: inspect the file. Reply OK."}]
-    kwargs = {"model": "local", "max_tokens": 1, "extra_body": EXTRA}
-    anthropic.messages.create(
-        messages=[{"role": "user", "content": "Warm the shared message preamble."}], **kwargs,
-    )
+    before = service_metrics(http)
     first = anthropic.messages.create(
         messages=[{"role": "user", "content": blocks}], **kwargs,
     )
+    captured = service_metrics(http)
     blocks[1] = {"type": "text", "text": "Second action: run the tests. Reply OK."}
     history.pop("cache_control", None)
     second = anthropic.messages.create(
         messages=[{"role": "user", "content": blocks}], **kwargs,
     )
+    restored = service_metrics(http)
+    # On the idle test service, the reported cache read equals the tokens the reuse counters gained.
+    assert (second.usage.cache_read_input_tokens or 0) == sum(restored[key] - captured[key] for key in (
+        "flare_cache_reused_tokens_total", "flare_host_cache_reused_tokens_total",
+    ))
     reused = (second.usage.cache_read_input_tokens or 0) - (first.usage.cache_read_input_tokens or 0)
     if hinted:
         assert reused > 500
+        assert captured['flare_checkpoint_captures_total{role="message"}'] > before[
+            'flare_checkpoint_captures_total{role="message"}'
+        ]
+        assert captured["flare_snapshot_publications_total"] > before["flare_snapshot_publications_total"]
     else:
         assert reused == 0
 
@@ -264,10 +327,13 @@ def test_token_count_and_compressed_requests(clients):
     counted = a.messages.count_tokens(model="local", messages=USER, extra_body=EXTRA)
     message = a.messages.create(model="local", messages=USER, max_tokens=16, extra_body=EXTRA)
     assert counted.input_tokens == message_input_tokens(message.usage)
-    body = json.dumps({"input": "Reply with exactly OK.", "max_output_tokens": 16, **EXTRA}).encode()
+    body = json.dumps({"input": "Reply with exactly OK.", "max_output_tokens": REPLY_TOKENS, **EXTRA}).encode()
     result = http.post("/v1/responses", content=gzip.compress(body), headers={"Content-Encoding": "gzip", "Content-Type": "application/json"})
     result.raise_for_status()
-    assert result.json()["output"][0]["content"][0]["text"] == "OK"
+    response = result.json()
+    assert response["status"] == "completed"
+    # Reasoning items may precede the message that carries the reply.
+    assert [c["text"] for item in response["output"] if item["type"] == "message" for c in item["content"]] == ["OK"]
 
 
 def test_messages_tool_history(clients):
@@ -529,7 +595,7 @@ def test_messages_inline_system_text_and_empty_controls(clients):
     counted = a.messages.count_tokens(model="local", messages=history, extra_body=EXTRA)
     empty = a.messages.count_tokens(model="local", messages=history + [controls], extra_body=EXTRA)
     assert counted.input_tokens == empty.input_tokens
-    with a.messages.stream(model="local", messages=history + [controls], max_tokens=32, extra_body=EXTRA) as stream:
+    with a.messages.stream(model="local", messages=history + [controls], max_tokens=REPLY_TOKENS, extra_body=EXTRA) as stream:
         assert "".join(stream.text_stream) == "OK"
         result = stream.get_final_message()
     assert message_input_tokens(result.usage) == counted.input_tokens
@@ -693,14 +759,10 @@ def test_mixed_endpoint_concurrency(clients):
 
 def test_batch_validation_and_disconnect_release_admission(clients):
     _, _, http = clients
-    def metrics():
-        response = http.get("/metrics")
-        response.raise_for_status()
-        return {key: float(value) for line in response.text.splitlines() if line and not line.startswith("#") for key, value in [line.rsplit(" ", 1)]}
-    before = metrics()
+    before = service_metrics(http)
     invalid = http.post("/v1/completions", json={"prompt": [[1], [4294967295]], "max_tokens": 8})
     assert invalid.status_code == 400
-    assert metrics()["flare_requests_admitted_total"] == before["flare_requests_admitted_total"]
+    assert service_metrics(http)["flare_requests_admitted_total"] == before["flare_requests_admitted_total"]
     with http.stream("POST", "/v1/completions", json={"prompt": ["Count the positive integers:"], "n": 4, "max_tokens": 4096, "ignore_eos": True, "stream": True, "temperature": 1}) as response:
         response.raise_for_status()
         for line in response.iter_lines():
@@ -709,7 +771,7 @@ def test_batch_validation_and_disconnect_release_admission(clients):
                 break
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        after = metrics()
+        after = service_metrics(http)
         if after["flare_active_requests"] == 0 and after["flare_http_inflight_requests"] == 0:
             break
         time.sleep(0.02)
@@ -739,9 +801,22 @@ def test_authenticated_protocol_headers(clients):
 
 
 def test_image_input(clients):
-    o, a, _ = clients
+    o, a, http = clients
     image = Path(__file__).parents[1] / "frontend/qwen38_images-inputs/RGB.png"
     data = base64.b64encode(image.read_bytes()).decode()
+    if "image" not in http.get("/v1/models").json()["data"][0]["flare"]["input_modalities"]:
+        # A core prepared without image input rejects image content on both protocols.
+        prompt = {"type": "text", "text": "Describe the image briefly."}
+        for path, block, headers in (
+            ("/v1/messages", {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+             {"anthropic-version": "2023-06-01"}),
+            ("/v1/chat/completions", {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}, {}),
+        ):
+            response = http.post(path, headers=headers, json={
+                "model": "local", "max_tokens": 1, "messages": [{"role": "user", "content": [block, prompt]}]})
+            assert response.status_code == 400
+            assert "does not support image inputs" in response.json()["error"]["message"]
+        return
     result = a.messages.create(model="local", max_tokens=48, messages=[{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}, {"type": "text", "text": "Describe the image briefly."}]}], extra_body=EXTRA)
     assert any(b.type == "text" and b.text for b in result.content)
     messages = [{"role": "user", "content": [
