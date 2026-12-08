@@ -919,6 +919,7 @@ impl NativeModel {
             let embedding_table_cache_bytes = engram_plan.cache_bytes;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
             let embedding_host_bytes = engram_plan.total_bytes;
+            let resident_bytes = engram_plan.resident_bytes;
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
