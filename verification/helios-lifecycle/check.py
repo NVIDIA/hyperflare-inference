@@ -907,6 +907,21 @@ def main():
                 ("undersized response queue", "async_mpsc::channel(event_capacity);",
                  "async_mpsc::channel(2);", "response queue must cover its complete output allowance"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::tml_frame_guard_preemption_coincident_with_one_shot_mask_does_not_crash_worker",
+                [
+                    (
+                        "unguarded one-shot mask clear on preemption",
+                        "                    let skip_clear = live.error_code.is_some()\n"
+                        "                        || live.preempted()\n"
+                        "                        || matches!(live.phase, RequestPhase::Finishing);",
+                        "                    let skip_clear = false;",
+                        "preempted one-shot mask request must not schedule a grammar park",
+                    ),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[5][1], [
                 ("physical pending capacity", "lane.tokens.min(self.packed_token_capacity)", "lane.tokens",
                  "pending speculative advance must use physical capacity"),

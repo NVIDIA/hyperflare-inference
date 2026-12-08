@@ -8,7 +8,7 @@
 
 mod deepseek;
 mod boundaries;
-mod tml;
+pub(crate) mod tml;
 mod templates;
 #[cfg(feature = "images")]
 pub mod images;

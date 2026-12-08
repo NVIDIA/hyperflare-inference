@@ -286,6 +286,7 @@ impl<D: ToolDialect> TaggedTools<D> {
             Termination::Cancelled
                 | Termination::ExecutionError
                 | Termination::UserStop
+                | Termination::ProtocolStop
                 | Termination::OutputLimit
         ) {
             EosDecision::Omit
