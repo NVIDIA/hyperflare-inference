@@ -384,10 +384,12 @@ against host RAM on discrete GPUs), non-disk pooled, and disk-capable
 pooled/async deployments whose `Sizing.minimum` fits. Under automatic host-pool
 sizing (`--pool-ram` omitted), Linux `host_memory_bytes` clamps available host
 RAM to cgroup v2 ceilings (`memory.max`, `memory.current`, reclaimable
-`inactive_file`), and `prepare_async_transfers` steps `HOST_POOL` down (halving
-aligned to 2 MiB down to `0`) on pinning failure—yielding a zero-flag
-`resident -> RAM offload -> disk offload` waterfall. Explicit `--pool-ram`
-values fail without step-down.
+`inactive_file`). On discrete Windows GPUs the process's WDDM non-local
+headroom also bounds the automatic pool. A host allocation or registration OOM
+reduces the optional pool in aligned steps down to disk-only operation. Linux
+halves each attempt. Windows uses the smaller decrements described in
+[Windows serving](windows.md#pinned-ram-for-asynchronous-transfers-on-discrete-gpus).
+Explicit `--pool-ram` values fail without step-down.
 
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid

@@ -14,6 +14,8 @@ mod describe;
 pub use describe::InspectionOptions;
 pub mod address_space;
 mod deployment_select;
+#[cfg(windows)]
+mod wddm;
 pub use deployment_select::{
     CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
     EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
@@ -2188,10 +2190,8 @@ impl NativeResources {
     /// Resolve authenticated external extents, allocate pinned host pools, publish startup
     /// control headers, and prepare every `Execution.async_transfers` channel on this rank.
     ///
-    /// When `allow_host_pool_stepdown` is true (no explicit `--pool-ram` override), a host
-    /// pool allocation or CUDA pinning failure steps the host pool size down in powers of two
-    /// (aligned to 2 MiB, down to zero) so automatic configuration degrades cleanly from RAM
-    /// offload toward disk offload instead of failing startup.
+    /// An automatic host pool may shrink on an allocation or registration OOM before the
+    /// channel publishes its actual byte capacity to the captured graphs.
     pub(in crate::runtime_core) unsafe fn prepare_async_transfers<F: payload::Files>(
         &mut self,
         files: &F,
@@ -2293,57 +2293,39 @@ impl NativeResources {
                 .iter()
                 .fold(total_extent_bytes, |acc, ext| acc.saturating_add(ext.nbytes));
 
-            let mut host_pool_bytes = crate::async_transfer::resolve_pool_bytes(
+            let host_pool_bytes = crate::async_transfer::resolve_pool_bytes(
                 remaining_host,
                 None,
                 channel.max_host_pool_bytes,
                 2 << 20,
             );
-            let runtime = loop {
-                let cloned_files = opened_files
-                    .iter()
-                    .map(|f| {
-                        f.try_clone()
-                            .map_err(|e| invalid(format!("clone direct core file: {e}")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let io_backend =
-                    crate::async_transfer::io_backend::from_direct_files(cloned_files)
-                        .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
-
-                let cfg = crate::async_transfer::ChannelConfig {
-                    name: channel.name.clone(),
-                    rank: global_rank,
-                    device_pool_base: device_pool.address as u64,
-                    device_pool_bytes: device_pool.nbytes as u64,
-                    host_pool_bytes,
-                    control_address: control_alloc.address + control_offset,
-                    control_bytes,
-                    device_completions_base,
-                    completion_slots: channel.completion_slots,
-                    ring_capacity: channel.ring_capacity,
-                    alignment: channel.alignment,
-                    extents: extents.clone(),
-                };
-                match unsafe {
-                    crate::async_transfer::AsyncTransferRuntime::new(
-                        cfg,
-                        self.driver.clone(),
-                        self.context,
-                        self.device,
-                        io_backend,
-                    )
-                } {
-                    Ok(runtime) => break runtime,
-                    Err(err) if allow_host_pool_stepdown && host_pool_bytes > 0 => {
-                        let next = (host_pool_bytes / 2) & !((2u64 << 20) - 1);
-                        host_pool_bytes = if next == host_pool_bytes { 0 } else { next };
-                        let _ = err;
-                    }
-                    Err(err) => return Err(err),
-                }
+            let io_backend = crate::async_transfer::io_backend::from_direct_files(opened_files)
+                .map_err(|e| invalid(format!("create async transfer I/O backend: {e}")))?;
+            let cfg = crate::async_transfer::ChannelConfig {
+                name: channel.name.clone(),
+                rank: global_rank,
+                device_pool_base: device_pool.address as u64,
+                device_pool_bytes: device_pool.nbytes as u64,
+                host_pool_bytes,
+                control_address: control_alloc.address + control_offset,
+                control_bytes,
+                device_completions_base,
+                completion_slots: channel.completion_slots,
+                ring_capacity: channel.ring_capacity,
+                alignment: channel.alignment,
+                extents,
             };
-            remaining_host = remaining_host.saturating_sub(host_pool_bytes);
+            let runtime = unsafe {
+                crate::async_transfer::AsyncTransferRuntime::prepare(
+                    cfg,
+                    self.driver.clone(),
+                    self.context,
+                    self.device,
+                    io_backend,
+                    allow_host_pool_stepdown,
+                )?
+            };
+            remaining_host = remaining_host.saturating_sub(runtime.host_pool_bytes());
             self.async_transfers.push(runtime);
         }
         Ok(total_extent_bytes)

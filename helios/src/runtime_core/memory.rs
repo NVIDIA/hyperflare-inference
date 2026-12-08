@@ -93,6 +93,16 @@ pub(super) fn async_transfer_host_ram(host_future: u64, apply_reserve: bool) -> 
     }
 }
 
+/// CUDA registrations are portable across contexts. Bound their shared host budget before
+/// dividing it among ranks and reserving each channel's pinned bounce staging.
+#[cfg(any(windows, test))]
+fn wddm_host_budget(planned: u64, future: u64, non_local: Option<(u64, u64)>) -> u64 {
+    match non_local {
+        Some((budget, usage)) => planned.min(budget.saturating_sub(usage).saturating_sub(future)),
+        None => planned,
+    }
+}
+
 /// Raw host RAM snapshot in bytes, clamped to Linux cgroup v1 and v2 memory limits when present
 /// and excluding Selene's implicit service/system reserves.
 pub fn host_ram_bytes() -> Option<MemorySnapshot> {
@@ -1775,6 +1785,37 @@ impl NativeModel {
             } else {
                 (0, total_host_ram)
             };
+            #[cfg(windows)]
+            let discrete_avail = {
+                let mut available = discrete_avail;
+                let physical = host_ram_bytes().map(|s| s.free);
+                for (rank, core) in self.ranks.iter().zip(cores.iter()) {
+                    if rank.integrated
+                        || core
+                            .execution
+                            .as_ref()
+                            .is_none_or(|e| e.async_transfers.is_empty())
+                    {
+                        continue;
+                    }
+                    let non_local = super::wddm::Adapter::open(rank.device)
+                        .and_then(|adapter| adapter.non_local_memory());
+                    if options.pool_ram_limit.is_none() {
+                        available = wddm_host_budget(available, host_future, non_local);
+                    }
+                    let mib = |v: Option<u64>| {
+                        v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
+                    };
+                    eprintln!(
+                        "GPU {} pinned host memory: physical available {}, WDDM non-local budget {}, process usage {}",
+                        rank.device,
+                        mib(physical),
+                        mib(non_local.map(|b| b.0)),
+                        mib(non_local.map(|b| b.1))
+                    );
+                }
+                available
+            };
             let mut caps = Vec::with_capacity(cores.len());
             for (idx, ((avail, rank), core)) in available
                 .iter_mut()
@@ -2387,6 +2428,22 @@ mod tests {
         protobuf::wire::Sizing,
     };
     use super::*;
+
+    #[test]
+    fn wddm_host_budget_respects_physical_and_non_local_headroom() {
+        let gib = 1 << 30;
+        assert_eq!(
+            wddm_host_budget(20 * gib, gib, Some((16 * gib, 2 * gib))),
+            13 * gib
+        );
+        assert_eq!(
+            wddm_host_budget(7 * gib, gib, Some((16 * gib, 2 * gib))),
+            7 * gib
+        );
+        assert_eq!(wddm_host_budget(20 * gib, gib, Some((gib, 2 * gib))), 0);
+        assert_eq!(wddm_host_budget(20 * gib, 2 * gib, Some((gib, 0))), 0);
+        assert_eq!(wddm_host_budget(20 * gib, gib, None), 20 * gib);
+    }
 
     #[test]
     fn integrated_memory_includes_reclaimable_ram_but_not_swap() {

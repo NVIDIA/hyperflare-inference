@@ -23,8 +23,8 @@ use crate::{
     Error, ExecutionError, Result,
     runtime_core::driver::{
         CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, CU_MEMHOSTREGISTER_PORTABLE,
-        CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT, CUDA_ERROR_NOT_READY, Driver,
-        Handle,
+        CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT, CUDA_ERROR_NOT_READY,
+        CUDA_ERROR_OUT_OF_MEMORY, Driver, Handle,
     },
 };
 
@@ -179,8 +179,69 @@ struct PinnedHostRegion {
 unsafe impl Send for PinnedHostRegion {}
 unsafe impl Sync for PinnedHostRegion {}
 
+/// Only physical allocation and registration OOMs can be resolved by shrinking the pool.
+struct PinFailure {
+    error: Error,
+    out_of_memory: bool,
+}
+
+impl PinFailure {
+    fn mapping(bytes: usize, err: std::io::Error) -> Self {
+        let out_of_memory = err.kind() == std::io::ErrorKind::OutOfMemory;
+        #[cfg(windows)]
+        let out_of_memory = out_of_memory
+            || matches!(
+                err.raw_os_error().map(|n| n as u32),
+                Some(
+                    windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+                        | windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY
+                        | windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT
+                        | windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES
+                        | windows_sys::Win32::Foundation::ERROR_WORKING_SET_QUOTA
+                )
+            );
+        Self {
+            error: format!("map {bytes} bytes for async transfer host pool failed: {err}").into(),
+            out_of_memory,
+        }
+    }
+}
+
+const POOL_ALIGNMENT: u64 = 2 << 20;
+
+fn register_host_pool<T>(
+    initial: u64,
+    automatic: bool,
+    windows: bool,
+    mut allocate: impl FnMut(u64) -> std::result::Result<T, PinFailure>,
+) -> Result<(T, u64)> {
+    let mut bytes = initial;
+    // At most sixteen decrements even when the entire WDDM estimate is unavailable.
+    let decrement = initial
+        .div_ceil(16)
+        .max(256 << 20)
+        .next_multiple_of(POOL_ALIGNMENT);
+    loop {
+        match allocate(bytes) {
+            Ok(pool) => return Ok((pool, bytes)),
+            Err(failure) if automatic && failure.out_of_memory && bytes > 0 => {
+                bytes = if windows {
+                    bytes.saturating_sub(decrement)
+                } else {
+                    bytes / 2
+                } & !(POOL_ALIGNMENT - 1);
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+}
+
 impl PinnedHostRegion {
-    unsafe fn allocate(driver: &Driver, context: Handle, nbytes: usize) -> Result<Self> {
+    unsafe fn allocate(
+        driver: &Driver,
+        context: Handle,
+        nbytes: usize,
+    ) -> std::result::Result<Self, PinFailure> {
         if nbytes == 0 {
             return Ok(Self {
                 ptr: null_mut(),
@@ -188,9 +249,8 @@ impl PinnedHostRegion {
                 cuda_registered: false,
             });
         }
-        let address = crate::os::map_host(nbytes).map_err(|err| {
-            format!("map {nbytes} bytes for async transfer host pool failed: {err}")
-        })?;
+        let address =
+            crate::os::map_host(nbytes).map_err(|err| PinFailure::mapping(nbytes, err))?;
         let ptr = address as *mut u8;
         let mut region = Self {
             ptr,
@@ -203,7 +263,10 @@ impl PinnedHostRegion {
             let had_prev = (driver.context_get)(&mut prev) == 0;
             if let Err(err) = driver.check("cuCtxSetCurrent", (driver.context_set)(context)) {
                 region.release_unregistered();
-                return Err(err);
+                return Err(PinFailure {
+                    error: err,
+                    out_of_memory: false,
+                });
             }
             let status = (driver.host_register)(ptr.cast(), nbytes, CU_MEMHOSTREGISTER_PORTABLE);
             if had_prev && prev != context {
@@ -211,7 +274,10 @@ impl PinnedHostRegion {
             }
             if let Err(err) = driver.check("cuMemHostRegister_v2(host_pool)", status) {
                 region.release_unregistered();
-                return Err(err);
+                return Err(PinFailure {
+                    error: err,
+                    out_of_memory: status == CUDA_ERROR_OUT_OF_MEMORY,
+                });
             }
         }
         region.cuda_registered = true;
@@ -440,6 +506,19 @@ impl AsyncTransferRuntime {
         device: i32,
         io_backend: Box<dyn IoBackend>,
     ) -> Result<Arc<Self>> {
+        unsafe { Self::prepare(config, driver, context, device, io_backend, false) }
+    }
+
+    /// Prepare a channel, allowing a smaller pinned pool only when the caller selected auto sizing.
+    /// The context and mapped storage must satisfy the same requirements as `new`.
+    pub(crate) unsafe fn prepare(
+        mut config: ChannelConfig,
+        driver: Arc<Driver>,
+        context: Handle,
+        device: i32,
+        io_backend: Box<dyn IoBackend>,
+        automatic: bool,
+    ) -> Result<Arc<Self>> {
         // Query v2 64-bit stream memory op capability (attribute 122, NOT deprecated _V1).
         let use_write_value64 = unsafe {
             let mut cap = 0i32;
@@ -451,25 +530,56 @@ impl AsyncTransferRuntime {
             ok && cap != 0 && driver.stream_write_value64.is_some()
         };
 
-        let host_pool_usize = usize::try_from(config.host_pool_bytes)
+        usize::try_from(config.host_pool_bytes)
             .map_err(|_| Error::execution(ExecutionError::Manifest, "host pool exceeds usize"))?;
-        let host_pool = unsafe { PinnedHostRegion::allocate(&driver, context, host_pool_usize)? };
-
         let total_host_ram = total_host_ram_bytes();
         let max_extent = config.extents.iter().map(|e| e.nbytes).max().unwrap_or(0);
         let (bounce_slots, bounce_slot_bytes) =
             bounce_pool_geometry_for_host(max_extent, config.alignment, total_host_ram);
         let bounce_total = usize::try_from(bounce_slot_bytes.saturating_mul(bounce_slots as u64))
             .map_err(|_| Error::execution(ExecutionError::Manifest, "bounce pool exceeds usize"))?;
-        let bounce_pool = match unsafe { PinnedHostRegion::allocate(&driver, context, bounce_total) }
-        {
+        // Mandatory disk staging must fit even if the optional host pool shrinks to zero.
+        let mut bounce_pool = unsafe { PinnedHostRegion::allocate(&driver, context, bounce_total) }
+            .map_err(|failure| {
+                let detail = format!(
+                    "allocate {bounce_total} bytes of pinned transfer staging: {}",
+                    failure.error
+                );
+                Error::Execution(ExecutionError::State(crate::Failure::caused_by(
+                    detail,
+                    failure.error,
+                )))
+            })?;
+        let pool = register_host_pool(config.host_pool_bytes, automatic, cfg!(windows), |bytes| {
+            let attempt = unsafe { PinnedHostRegion::allocate(&driver, context, bytes as usize) };
+            #[cfg(windows)]
+            {
+                let size_mib = bytes >> 20;
+                match &attempt {
+                    Ok(_) if bytes == 0 => eprintln!(
+                        "GPU {device} {}: 0 MiB host pool (disk offload)",
+                        config.name
+                    ),
+                    Ok(_) => eprintln!(
+                        "GPU {device} {}: pinned {size_mib} MiB host pool",
+                        config.name
+                    ),
+                    Err(failure) => eprintln!(
+                        "GPU {device} {}: {size_mib} MiB host pool failed: {}",
+                        config.name, failure.error
+                    ),
+                }
+            }
+            attempt
+        });
+        let (host_pool, registered) = match pool {
             Ok(pool) => pool,
             Err(err) => {
-                let mut hp = host_pool;
-                unsafe { hp.release(&driver, context) };
+                unsafe { bounce_pool.release(&driver, context) };
                 return Err(err);
             }
         };
+        config.host_pool_bytes = registered;
 
         let mut copy_stream = null_mut();
         let mut d2h_stream = null_mut();
@@ -2356,6 +2466,72 @@ mod cuda_tests {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn windows_pool_oom_retains_capacity_near_the_pinning_limit() {
+        let initial = (16 << 30) + (896 << 20);
+        let maximum = 13 << 30;
+        let mut attempts = Vec::new();
+        let ((), registered) = register_host_pool(initial, true, true, |bytes| {
+            attempts.push(bytes);
+            if bytes > maximum {
+                Err(PinFailure::mapping(
+                    bytes as usize,
+                    std::io::ErrorKind::OutOfMemory.into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(registered, *attempts.last().unwrap());
+        assert!(registered <= maximum && registered > 12 << 30);
+        assert!(attempts.windows(2).all(|a| a[0] > a[1]));
+        assert!(attempts.iter().all(|size| size % POOL_ALIGNMENT == 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_pool_recognizes_windows_commit_exhaustion() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT};
+        for (code, retry) in [(ERROR_COMMITMENT_LIMIT, true), (ERROR_ACCESS_DENIED, false)] {
+            let failure = PinFailure::mapping(4096, std::io::Error::from_raw_os_error(code as i32));
+            assert_eq!(failure.out_of_memory, retry);
+        }
+    }
+
+    #[test]
+    fn host_pool_retries_only_automatic_memory_failures_and_can_reach_disk() {
+        for (automatic, kind) in [
+            (false, std::io::ErrorKind::OutOfMemory),
+            (true, std::io::ErrorKind::PermissionDenied),
+        ] {
+            let mut attempts = 0;
+            let result = register_host_pool::<()>(4 << 30, automatic, true, |bytes| {
+                attempts += 1;
+                Err(PinFailure::mapping(bytes as usize, kind.into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+        for initial in [0, POOL_ALIGNMENT, 1 << 30, 128 << 30] {
+            let mut attempts = 0;
+            let (_, bytes) = register_host_pool(initial, true, true, |size| {
+                attempts += 1;
+                if size == 0 {
+                    Ok(())
+                } else {
+                    Err(PinFailure::mapping(
+                        size as usize,
+                        std::io::ErrorKind::OutOfMemory.into(),
+                    ))
+                }
+            })
+            .unwrap();
+            assert_eq!(bytes, 0);
+            assert!(attempts <= 17);
+        }
+    }
 
     #[test]
     fn bounce_pool_geometry_rounds_before_capping_and_never_exceeds_reserve() {

@@ -120,6 +120,22 @@ prefix-cache layouts, and tensor-parallel offload. Multi-host RoCE is
 unsupported on Windows; single-host tensor parallelism uses single-process
 per-rank threads subject to driver and peer capabilities.
 
+### Pinned RAM for asynchronous transfers on discrete GPUs
+
+With automatic host-pool sizing, Flare queries the WDDM non-local memory budget
+and current process usage on each participating CUDA adapter. The smallest
+available budget and available physical RAM bound the shared host allocation.
+Flare reserves planned host allocations and transfer staging before sizing the
+pool. If the WDDM query is unavailable, the physical RAM estimate still applies.
+
+Startup reports the physical and WDDM memory figures and the size and result
+of each registration attempt. On a host allocation or CUDA registration OOM,
+automatic sizing retries in 2 MiB-aligned decrements of one sixteenth of the
+initial pool, with a minimum decrement of 256 MiB. The first success supplies
+the pool size to the core. A zero-byte host pool serves from disk.
+An explicit `--pool-ram` uses the configured limit and surfaces a registration
+failure at the attempted size.
+
 ### Unified memory, WDDM commit limit, and virtual addresses
 
 On RTX Spark, CUDA totals include dedicated GPU carveout plus shared system
