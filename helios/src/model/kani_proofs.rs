@@ -100,6 +100,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         speculative_token_capacity: 1,
         decode_weight_bytes: 0,
         device_pages: None,
+        parallelism: Default::default(),
     };
     let vector = TokenVector {
         tokens,

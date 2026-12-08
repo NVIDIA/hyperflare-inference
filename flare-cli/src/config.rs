@@ -203,7 +203,7 @@ impl Configuration {
         serving: &mut cli::ServingOptions,
         names: &[&str],
     ) -> Result<(), Failure> {
-        if serving.max_concurrency.is_some() {
+        if serving.max_concurrency.is_some() || serving.max_concurrency_per_rank.is_some() {
             return Ok(());
         }
         let mut selected = None;
