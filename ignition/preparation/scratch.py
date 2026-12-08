@@ -12,6 +12,12 @@ from weakref import finalize
 
 import torch
 
+from .host_memory import device_memory_info
+
+# Allocator and VMM rounding headroom required before dropping and reallocating
+# a trimmed CUDA scratch buffer instead of narrowing the existing block in place.
+_TRIM_REALLOC_HEADROOM_BYTES = 64 << 20
+
 
 def buffer_rows(values, name, rows):
     """Reuse a named buffer's row prefix while its tensor identity is unchanged."""
@@ -260,11 +266,13 @@ class ScratchArena:
                   torch.cuda.use_mem_pool(self.allocation_pool, device=device.index)):
                 # Tuning has drained and scratch contents are disposable. Release
                 # our candidate owner before allocating the selected capacity;
-                # if external views still pin the previous block and free VRAM is
-                # below capacity, narrow in-place to avoid transient double-allocation.
+                # if external views still pin the previous block and free device
+                # memory is below capacity plus allocator/VMM rounding headroom,
+                # narrow in-place for positive capacities to avoid transient OOM.
                 if (
-                    device.type == "cuda"
-                    and torch.cuda.mem_get_info(device)[0] < capacity + (64 << 20)
+                    capacity > 0
+                    and device.type == "cuda"
+                    and device_memory_info(device)[0] < capacity + _TRIM_REALLOC_HEADROOM_BYTES
                 ):
                     self.tensor = self.tensor.narrow(0, 0, capacity)
                 else:

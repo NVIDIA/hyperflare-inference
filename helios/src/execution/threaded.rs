@@ -4498,6 +4498,38 @@ mod tests {
         }
         let _ = peers[0].thread.take().unwrap().join();
     }
+
+    #[test]
+    fn peer_receive_with_timeout_honors_custom_deadline() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        let peer = Peer {
+            sender: cmd_tx,
+            receiver: rep_rx,
+            thread: None,
+        };
+
+        let started = Instant::now();
+        let err = peer
+            .receive_with_timeout(Duration::from_millis(40))
+            .err()
+            .expect("custom short deadline must expire");
+        assert!(err.to_string().contains("deadline expired"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let _ = rep_tx.send(Ok(Reply::Tuned(7, Ok(()))));
+        });
+        match peer.receive_with_timeout(Duration::from_millis(500)).unwrap() {
+            Reply::Tuned(index, status) => {
+                assert_eq!(index, 7);
+                assert!(status.is_ok());
+            }
+            _ => panic!("expected Reply::Tuned"),
+        }
+        sender.join().unwrap();
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]

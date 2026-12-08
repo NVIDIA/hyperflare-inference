@@ -14,8 +14,8 @@ use crate::{
 
 use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
-/// Completion deadline for startup tuning graphs (e.g. multi-GPU tiered-MoE pool pre-warm
-/// streaming >1 TiB of expert extents from NVMe into VRAM and pinned host RAM).
+/// Completion deadline for startup tuning graphs (e.g. large multi-GPU startup
+/// initialization or pre-warm graphs that legitimately exceed the 120 s frame budget).
 pub(super) const STARTUP_TUNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.

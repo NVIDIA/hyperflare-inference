@@ -79,18 +79,31 @@ def test_partitioned_scratch_rebinds_and_alternates_with_whole_buffer_graph(tmp_
 
 
 def test_scratch_trim_narrows_in_place_under_low_free_vram(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.memory_inventory import owner_claims
+
     arena = ScratchArena("cuda:0")
     arena.reserve(4096)
     old_ptr = arena.tensor.data_ptr()
     old_storage_size = arena.tensor.untyped_storage().nbytes()
 
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (1024, 1 << 30))
+    monkeypatch.setattr("ignition.preparation.scratch.device_memory_info", lambda _dev=None: (1024, 1 << 30))
     arena.trim(512)
     assert arena.nbytes == 512
     assert arena.tensor.data_ptr() == old_ptr
     assert arena.tensor.untyped_storage().nbytes() == old_storage_size
+    claims = owner_claims(SimpleNamespace(resources=(arena,), buffers={}, graphs={}))
+    assert len(claims) == 1
+    assert claims[0].start == old_ptr
+    assert claims[0].end == old_ptr + old_storage_size
 
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (1 << 30, 2 << 30))
+    # trim(0) must release backing storage even under low free VRAM.
+    arena.trim(0)
+    assert arena.nbytes == 0
+    assert arena.tensor.untyped_storage().nbytes() == 0
+
+    arena.reserve(4096)
+    monkeypatch.setattr("ignition.preparation.scratch.device_memory_info", lambda _dev=None: (1 << 30, 2 << 30))
     arena.trim(256)
     assert arena.nbytes == 256
     assert arena.tensor.untyped_storage().nbytes() == 256

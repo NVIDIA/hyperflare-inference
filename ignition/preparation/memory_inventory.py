@@ -93,10 +93,13 @@ def owner_claims(prepared):
                     covered[first:stop] = merge_ranges([*overlaps, (start, end)])
             continue
         if isinstance(value, (ScratchArena, GraphBufferPool)):
-            category = "Operator scratch" if isinstance(value, ScratchArena) else "Graph scratch pools"
-            tensors = [value.tensor] if isinstance(value, ScratchArena) else [
+            is_scratch = isinstance(value, ScratchArena)
+            category = "Operator scratch" if is_scratch else "Graph scratch pools"
+            tensors = [value.tensor] if is_scratch else [
                 chunk for chunks in value.chunks.values() for chunk in chunks]
-            result.extend(Claim(t.data_ptr(), t.data_ptr() + t.nbytes, category,
+            result.extend(Claim(t.data_ptr(),
+                                t.data_ptr() + (t.untyped_storage().nbytes() if is_scratch else t.nbytes),
+                                category,
                                 f"{path}<{type(value).__name__}>", _source(type(value)), 80)
                           for t in tensors if t.nbytes)
             continue

@@ -1533,4 +1533,32 @@ mod coordinator_tests {
         assert!(shutdown.drained);
         assert!(peer_handle.join().unwrap().drained);
     }
+
+    #[test]
+    fn channel_receive_with_timeout_honors_custom_deadline_and_restores_default() {
+        let (sender_stream, receiver_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut sender = Channel::new(sender_stream).unwrap();
+        let mut receiver = Channel::new(receiver_stream).unwrap();
+
+        // A short custom deadline must arm SO_RCVTIMEO rather than TIMEOUT (120 s) and restore TIMEOUT afterward.
+        let started = Instant::now();
+        let err = receiver
+            .receive_with_timeout(TUNED, Duration::from_millis(40))
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline expired"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(receiver.stream.read_timeout().unwrap(), Some(TIMEOUT));
+
+        // A delayed message arriving within the custom timeout is received cleanly and TIMEOUT is restored.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            sender.send(TUNED, &[1, 2, 3]).unwrap();
+        });
+        let payload = receiver
+            .receive_with_timeout(TUNED, Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(payload, vec![1, 2, 3]);
+        assert_eq!(receiver.stream.read_timeout().unwrap(), Some(TIMEOUT));
+        writer.join().unwrap();
+    }
 }
