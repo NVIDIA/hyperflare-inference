@@ -72,6 +72,8 @@ struct LocalState {
     evicted: Vec<(PrefixKey, Option<PrefixKey>)>,
     /// Count of `evictions_lost` notices forwarded to the local store.
     evictions_lost: usize,
+    /// Optional override for `FakeLocal::can_fetch` (defaults to `true`).
+    can_fetch_override: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +92,10 @@ impl HostStore for FakeLocal {
         let mut state = self.0.lock().unwrap();
         state.stored.push(checkpoint.key);
         Ok(state.store_outcome.unwrap_or(StoreOutcome::Queued))
+    }
+
+    fn can_fetch(&self, _: &HostHit) -> bool {
+        self.0.lock().unwrap().can_fetch_override.unwrap_or(true)
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -2062,4 +2068,36 @@ fn shutdown_drain_parks_in_wait_events_and_wakes_on_delayed_put() {
         elapsed < Duration::from_secs(2),
         "delayed put wakeups should finish promptly (elapsed={elapsed:?})"
     );
+}
+
+#[test]
+fn can_fetch_allows_planned_pooled_hit_and_delegates_local_hit() {
+    let mut rig = rig();
+    rig.local_hit(512, Tier::Nvme);
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[800], 0)]);
+    let history = rig.history.clone();
+
+    let ticket = rig.store.begin_lookup(&history, 0).unwrap();
+    let pooled_hit = rig
+        .store
+        .lookup_for(Some(&ticket), &history, 0, u64::MAX)
+        .unwrap();
+    assert!(pooled_hit.pooled);
+    let local_hit = rig.store.lookup(&history, 0, u64::MAX).unwrap();
+    assert!(!local_hit.pooled);
+
+    // When local disk tier is saturated, planned pooled hits stay fetchable while local hits defer.
+    rig.local.0.lock().unwrap().can_fetch_override = Some(false);
+    assert!(
+        rig.store.can_fetch(&pooled_hit),
+        "planned pooled hit must remain fetchable even when local tier is saturated"
+    );
+    assert!(
+        !rig.store.can_fetch(&local_hit),
+        "local hit must delegate to inner can_fetch when local tier is saturated"
+    );
+
+    // Once local tier recovers, local hit becomes fetchable again.
+    rig.local.0.lock().unwrap().can_fetch_override = Some(true);
+    assert!(rig.store.can_fetch(&local_hit));
 }

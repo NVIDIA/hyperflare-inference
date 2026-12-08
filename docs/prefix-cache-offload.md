@@ -420,13 +420,14 @@ estimator over prepared graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
 fallback only before prefill graphs are measured) and fetches when effective
 transfer time is below half the saved prefill time; row-only restores
-(`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
-capacity cannot reserve restore buffers while active work, tickets, pins, or
-retirement fences can still free them, admission waits as long as
+(`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If GPU capacity cannot reserve restore buffers while active work, tickets,
+pins, or retirement fences can still free them, or if `HostStore::can_fetch`
+reports full inbound fetch concurrency (such as `RECORDS_IN_FLIGHT` on disk)
+for a key without an existing in-flight ticket, admission waits as long as
 `wait + transfer < 0.5 × saved_prefill` (checking expiry even when resource
-counts stay unchanged, admitting other runnable requests meanwhile, falling back
-to recomputation on expiry, and waiting without timeout spinning if
-recomputation also lacks room). Failed restores requeue waiters at the front of
+counts stay unchanged, waking on `StoreEvent::Fetched`, admitting other
+runnable requests meanwhile, falling back to recomputation on expiry, and
+waiting without timeout spinning if recomputation also lacks room). Failed restores requeue waiters at the front of
 the pending queue with host lookup disabled for that attempt.
 
 **Pool lookup ticket ownership.** Each request owns one `LookupTicket`

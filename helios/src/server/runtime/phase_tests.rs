@@ -2104,6 +2104,10 @@ struct FakeStore {
     pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
     /// Optional set of checkpoint IDs allowed to retry after `StoreReason::Slabs`.
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
+    /// Optional cap on concurrent inbound fetches reported via `HostStore::can_fetch`.
+    max_inbound_in_flight: Option<usize>,
+    /// Additional hits for multi-request tests.
+    extra_hits: Vec<flare_selene::HostHit>,
 }
 
 impl FakeStore {
@@ -2142,6 +2146,8 @@ impl FakeStore {
             evicted: Vec::new(),
             pool_candidates: Vec::new(),
             retry_slabs_ready: None,
+            max_inbound_in_flight: None,
+            extra_hits: Vec::new(),
         }
     }
 }
@@ -2242,12 +2248,16 @@ impl flare_selene::HostStore for FakeStore {
         resident: u64,
         before: u64,
     ) -> Option<flare_selene::HostHit> {
-        self.hit.clone().filter(|hit| {
-            history.key_at(hit.consumed_tokens) == Some(hit.key)
-                && hit.consumed_tokens > resident
-                && hit.consumed_tokens <= history.token_count()
-                && hit.consumed_tokens < before
-        })
+        self.hit
+            .iter()
+            .chain(self.extra_hits.iter())
+            .find(|hit| {
+                history.key_at(hit.consumed_tokens) == Some(hit.key)
+                    && hit.consumed_tokens > resident
+                    && hit.consumed_tokens <= history.token_count()
+                    && hit.consumed_tokens < before
+            })
+            .cloned()
     }
     fn store(
         &mut self,
@@ -2268,6 +2278,10 @@ impl flare_selene::HostStore for FakeStore {
             .as_ref()
             .is_none_or(|ready| ready.contains(&checkpoint.id))
     }
+    fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
+        self.max_inbound_in_flight
+            .is_none_or(|limit| self.inbound_in_flight < limit)
+    }
     fn fetch(
         &mut self,
         hit: flare_selene::HostHit,
@@ -2275,6 +2289,9 @@ impl flare_selene::HostStore for FakeStore {
     ) -> flare_selene::Result<()> {
         if self.reject_fetch {
             return Err("fetch rejected".into());
+        }
+        if self.max_inbound_in_flight.is_some() {
+            self.inbound_in_flight += 1;
         }
         self.fetched.push((hit, ticket));
         Ok(())
@@ -2933,6 +2950,221 @@ fn host_restore_wait_expires_without_a_resource_change() {
         Some(crate::offload::LookupOutcome::CapacityRejected)
     ));
     assert!(fake_store(&mut worker).fetched.is_empty());
+}
+
+#[test]
+fn host_restore_waits_for_inbound_fetch_slot_then_restores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _first_gen, first_hit) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (second, _second_gen, second_hit) = incoming_with_hit(&fixture, vec![2; 70], 4, 70);
+    let first_key = first_hit.key;
+    let second_key = second_hit.key;
+    let mut store = FakeStore::new(Some(first_hit));
+    store.extra_hits.push(second_hit);
+    store.max_inbound_in_flight = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(fake_store(&mut worker).inbound_in_flight, 1);
+
+    // Second request sees the inbound concurrency cap full and defers instead of cold prefill.
+    sender.send(vec![second]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].restore_wait.started.is_some());
+    assert!(worker.pending[0].restore_wait.retry_at.is_some());
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+
+    // Completing the first fetch frees the slot and wakes the waiting request to restore.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: first_key,
+            result: Ok(0),
+        });
+    }
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+    assert!(active.incoming.restore_wait.started.is_none());
+    let store = fake_store(&mut worker);
+    assert_eq!(store.fetched.len(), 2);
+    assert_eq!(store.fetched[1].0.key, second_key);
+    assert_eq!(worker.scheduler.stats().host_lookups, 2);
+}
+
+#[test]
+fn host_restore_fetch_slot_wait_expires_to_enqueue_rejected() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![3; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.inbound_in_flight = 8;
+    store.max_inbound_in_flight = Some(8);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![incoming]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].restore_wait.started.is_some());
+    assert_eq!(worker.scheduler.stats().host_lookups, 0);
+
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    worker.pending[0].restore_wait.started = Some(expired);
+    worker.pending[0].restore_wait.retry_at = Some(expired);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+}
+
+#[test]
+fn host_restore_co_waiter_attaches_even_when_fetch_slots_full() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _first_gen, hit) = incoming_with_hit(&fixture, vec![4; 70], 4, 70);
+    let (second, _second_gen) = fixture.incoming(vec![4; 70], 4);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound_in_flight = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert_eq!(fake_store(&mut worker).inbound_in_flight, 1);
+
+    // Same-key co-waiter attaches directly to the existing ticket without waiting on a new fetch slot.
+    sender.send(vec![second]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+    assert_eq!(worker.scheduler.stats().inbound_waiting, 2);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+}
+
+#[test]
+fn host_restore_fetch_slot_full_with_zero_inflight_falls_back_immediately() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![5; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.inbound_in_flight = 0;
+    store.max_inbound_in_flight = Some(0);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+    assert!(fake_store(&mut worker).fetched.is_empty());
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+}
+
+#[test]
+fn host_restore_fetch_slot_wakes_multiple_waiters_in_fifo_order() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (r1, _g1, h1) = incoming_with_hit(&fixture, vec![11; 70], 4, 70);
+    let (r2, _g2, h2) = incoming_with_hit(&fixture, vec![12; 70], 4, 70);
+    let (r3, _g3, h3) = incoming_with_hit(&fixture, vec![13; 70], 4, 70);
+    let (k1, k2, k3) = (h1.key, h2.key, h3.key);
+    let mut store = FakeStore::new(Some(h1));
+    store.extra_hits.push(h2);
+    store.extra_hits.push(h3);
+    store.max_inbound_in_flight = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![r1]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).inbound_in_flight, 1);
+
+    // Two waiters queue behind the saturated fetch slot.
+    sender.send(vec![r2, r3]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 2);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+
+    // Completing r1 frees exactly 1 slot: r2 restores in FIFO order while r3 stays deferred.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: k1,
+            result: Ok(0),
+        });
+    }
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, k2);
+    assert_eq!(fake_store(&mut worker).inbound_in_flight, 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+
+    // Completing r2 frees the slot again and wakes r3.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: k2,
+            result: Ok(0),
+        });
+    }
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 3);
+    assert_eq!(fake_store(&mut worker).fetched[2].0.key, k3);
 }
 
 #[test]

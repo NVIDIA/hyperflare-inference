@@ -602,6 +602,14 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         Some(self.pool.begin_lookup(history, resident))
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        if hit.pooled && self.plans.contains_key(&(hit.key, hit.resident_tokens)) {
+            true
+        } else {
+            self.inner.can_fetch(hit)
+        }
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if self.restores.contains_key(&hit.key) {
             return Err(Error::new("a restore for this prefix key is already in flight"));

@@ -358,8 +358,9 @@ struct Incoming {
     grammar_reasoning_mode: Option<bool>,
 }
 
-/// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
-/// once; a failed recompute admission still waits for resources instead of polling lookups.
+/// Restore waiting (for GPU capacity or bounded host-store inbound fetch slots) is charged
+/// once per admission episode. Expiry wakes a blocked request once; a failed recompute
+/// admission still waits for resources instead of polling lookups.
 #[derive(Default)]
 struct RestoreWait {
     started: Option<std::time::Instant>,
@@ -1997,7 +1998,8 @@ impl<'a> Worker<'a> {
             };
             let handle = match admission {
                 Ok(handle) => handle,
-                // Pages are short: wait for running requests to finish or yield theirs.
+                // GPU capacity or host-store inbound fetch slots are short: wait for
+                // running work or in-flight restores to finish before retrying.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
                     incoming.blocked = Some(resources);
                     match parked {
@@ -4051,6 +4053,22 @@ fn admit_with_host_store(
             scheduler.record_host_lookup();
             return Ok((handle, Some(outcome)));
         };
+        if !scheduler.has_inbound(&hit.key) && !store.can_fetch(&hit) {
+            if store.stats().inbound_in_flight > 0
+                && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "host store inbound fetch limit reached",
+                ));
+            }
+            restore_wait.retry_at = None;
+            let handle = scheduler
+                .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
+                .handle;
+            scheduler.record_host_lookup();
+            return Ok((handle, Some(LookupOutcome::EnqueueRejected)));
+        }
         let inbound = crate::scheduler::InboundRequest {
             key: hit.key,
             consumed_tokens: hit.consumed_tokens,

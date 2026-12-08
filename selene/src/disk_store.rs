@@ -4141,6 +4141,10 @@ impl HostStore for DiskStore {
         self.store_excluding(checkpoint, None, None)
     }
 
+    fn can_fetch(&self, _hit: &HostHit) -> bool {
+        self.inbound.len() < RECORDS_IN_FLIGHT
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if hit.key != ticket.key {
             return Err(invalid(
@@ -10790,6 +10794,79 @@ mod tests {
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
             store.active_inbound_rate.get()
         );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn can_fetch_reflects_records_in_flight_limit_and_recovers_on_completion() {
+        let full = history(500);
+        let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), rec_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let dir = store.directory().to_path_buf();
+
+        let mut job_ids = Vec::new();
+        for seq in 0..RECORDS_IN_FLIGHT as u32 {
+            let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+            assert!(
+                store.can_fetch(&hit),
+                "can_fetch should be true while {seq} < {RECORDS_IN_FLIGHT} inbound records are in flight"
+            );
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: rec_header.key,
+                        pages: pages(10 + seq * 2..12 + seq * 2),
+                        slot: StateSlotId(1 + seq),
+                    },
+                )
+                .unwrap();
+            job_ids.push(last_job_id(&log));
+        }
+
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(!store.can_fetch(&hit));
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+        assert!(
+            store
+                .fetch(
+                    hit.clone(),
+                    InboundTicket {
+                        key: rec_header.key,
+                        pages: pages(100..102),
+                        slot: StateSlotId(99),
+                    },
+                )
+                .is_err()
+        );
+
+        let done_id = job_ids[0];
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: done_id,
+                result: Ok(hit.bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert!(store.can_fetch(&hit));
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT - 1);
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: rec_header.key,
+                    pages: pages(100..102),
+                    slot: StateSlotId(99),
+                },
+            )
+            .unwrap();
 
         drop(store);
         let _ = fs::remove_dir_all(dir);

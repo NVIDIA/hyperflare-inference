@@ -2101,6 +2101,11 @@ impl RequestScheduler {
         Ok(Admitted { handle, ticket })
     }
 
+    /// Whether an inbound restore ticket is already in flight for `key`.
+    pub fn has_inbound(&self, key: &PrefixKey) -> bool {
+        self.tickets.contains_key(key)
+    }
+
     /// Completes the restore for `key`.
     ///
     /// On success the ticket's pages and snapshot become a GPU checkpoint under

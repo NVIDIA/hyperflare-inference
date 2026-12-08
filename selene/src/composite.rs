@@ -2152,6 +2152,10 @@ impl HostStore for CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && !self.backoff_active()
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);
@@ -10353,6 +10357,100 @@ mod tests {
             "oversize composite record bypassing DRAM must remain eligible under fast disk active_inbound_rate"
         );
         poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp3.key));
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_fetch_reflects_disk_saturation_and_retains_chain() {
+        let Some(directory) = test_directory("composite-can-fetch", "1") else {
+            return;
+        };
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry()).unwrap();
+        let mut store = composite_with_intake(
+            &directory,
+            256,
+            4,
+            1 << 30,
+            Default::default(),
+            32,
+            Some(copier),
+        );
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+
+        // Retained record (fits in DRAM).
+        let h_small = history(2 * PAGE_TOKENS);
+        let cp_small = checkpoint(
+            &mut ids,
+            &h_small,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        written(&mut store, &cp_small, None, 1);
+
+        // Oversize record (bypasses DRAM retention, served via DiskStore::fetch).
+        let over_pages = store.memory.pool().slot_count() - store.memory.pool().intake_slots() + 2;
+        let mut h_large = PrefixHistory::new(IDENTITY);
+        let toks: Vec<u32> = (0..(over_pages as u64 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(29) + 11)
+            .collect();
+        h_large.append(&toks, &[]).unwrap();
+        let cp_large = checkpoint(
+            &mut ids,
+            &h_large,
+            over_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(10..10 + over_pages as u32),
+            over_pages,
+            StateSlotId(2),
+        );
+        assert!(!store.memory.fits(store.disk.layout().record_slots(over_pages, true)));
+        assert_eq!(store.store(&cp_large).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| {
+            s.disk.index().complete(&cp_large.key)
+        });
+
+        let small_hit = store.lookup(&h_small, 0, u64::MAX).unwrap();
+        let large_hit = store.lookup(&h_large, 0, u64::MAX).unwrap();
+        assert!(store.retains_chain(&small_hit.chain));
+        assert!(!store.retains_chain(&large_hit.chain));
+        assert!(store.can_fetch(&small_hit));
+        assert!(store.can_fetch(&large_hit));
+
+        // Saturate underlying DiskStore to RECORDS_IN_FLIGHT direct restores.
+        for seq in 0..crate::disk_store::RECORDS_IN_FLIGHT as u32 {
+            let hit = store.lookup(&h_large, 0, u64::MAX).unwrap();
+            assert!(store.can_fetch(&hit));
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: cp_large.key,
+                        pages: pages(10..10 + over_pages as u32),
+                        slot: StateSlotId(10 + seq),
+                    },
+                )
+                .unwrap();
+        }
+        assert!(
+            !store.can_fetch(&large_hit),
+            "disk-streamed chain must report false when disk is saturated"
+        );
+        assert!(
+            store.can_fetch(&small_hit),
+            "DRAM-retained chain must remain fetchable when disk is saturated"
+        );
+        assert!(store.stats().inbound_in_flight >= crate::disk_store::RECORDS_IN_FLIGHT);
+
+        // Drain restores and confirm large_hit recovers.
+        poll_until(&mut store, &mut events, |s| s.stats().inbound_in_flight == 0);
+        assert!(store.can_fetch(&large_hit));
 
         store.close().unwrap();
         drop(store);

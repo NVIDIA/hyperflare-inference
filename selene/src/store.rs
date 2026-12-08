@@ -386,6 +386,13 @@ pub trait HostStore {
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}
+    /// Whether the store currently has inbound fetch concurrency available for `hit`.
+    /// Returns `false` only when `fetch(hit, ticket)` would be refused strictly due to
+    /// bounded in-flight concurrency (such as [`crate::disk_store::RECORDS_IN_FLIGHT`]),
+    /// so waiting for an in-flight restore to finish can make progress.
+    fn can_fetch(&self, _hit: &HostHit) -> bool {
+        true
+    }
     /// Copy a looked-up chain into the ticket's ids. An error means no event follows.
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()>;
     /// Report completed work. `Err` means the store can no longer report

@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 /// Records which pool hooks reached it.
 #[derive(Clone, Default)]
-struct Hooks(Arc<Mutex<Vec<String>>>);
+struct Hooks {
+    log: Arc<Mutex<Vec<String>>>,
+    can_fetch_result: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl HostStore for Hooks {
     fn lookup(&mut self, _: &dyn crate::History, _: u64, _: u64) -> Option<HostHit> {
@@ -17,6 +20,10 @@ impl HostStore for Hooks {
     }
     fn store(&mut self, _: &PublishedCheckpoint) -> crate::Result<StoreOutcome> {
         Ok(StoreOutcome::Present)
+    }
+
+    fn can_fetch(&self, _: &HostHit) -> bool {
+        self.can_fetch_result.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn fetch(&mut self, _: HostHit, _: InboundTicket) -> crate::Result<()> {
@@ -32,29 +39,29 @@ impl HostStore for Hooks {
         Ok(())
     }
     fn evicted(&mut self, key: PrefixKey, heir: Option<&PublishedCheckpoint>) {
-        self.0.lock().unwrap().push(format!(
+        self.log.lock().unwrap().push(format!(
             "evicted {} {}",
             key.consumed_tokens,
             heir.map_or(0, |h| h.key.consumed_tokens)
         ));
     }
     fn compacted(&mut self, evicted: PrefixKey, heir: PrefixKey) {
-        self.0.lock().unwrap().push(format!(
+        self.log.lock().unwrap().push(format!(
             "compacted {} {}",
             evicted.consumed_tokens, heir.consumed_tokens
         ));
     }
     fn evictions_lost(&mut self) {
-        self.0.lock().unwrap().push("evictions_lost".into());
+        self.log.lock().unwrap().push("evictions_lost".into());
     }
 }
 
 impl crate::store::TierStore for Hooks {
     fn drain_on_shutdown(&mut self) {
-        self.0.lock().unwrap().push("drain".into());
+        self.log.lock().unwrap().push("drain".into());
     }
     fn pending_pool_drain(&self) -> usize {
-        self.0.lock().unwrap().push("pending_pool_drain".into());
+        self.log.lock().unwrap().push("pending_pool_drain".into());
         3
     }
     fn pin_export(
@@ -64,21 +71,21 @@ impl crate::store::TierStore for Hooks {
         _: u64,
         _: bool,
     ) -> std::result::Result<Box<dyn crate::pool::HostPin>, ExportRefusal> {
-        self.0.lock().unwrap().push(format!("pin {tier:?}"));
+        self.log.lock().unwrap().push(format!("pin {tier:?}"));
         Err(ExportRefusal::ChainGap)
     }
     fn set_spill(&mut self, enabled: bool) {
-        self.0.lock().unwrap().push(format!("spill {enabled}"));
+        self.log.lock().unwrap().push(format!("spill {enabled}"));
     }
     fn persisted_in_pool(&self, key: PrefixKey) -> bool {
-        self.0
+        self.log
             .lock()
             .unwrap()
             .push(format!("persisted_in_pool {}", key.consumed_tokens));
         true
     }
     fn take_retiring(&mut self) -> Vec<crate::Retiring> {
-        self.0.lock().unwrap().push("take_retiring".into());
+        self.log.lock().unwrap().push("take_retiring".into());
         Vec::new()
     }
     fn retired(
@@ -88,7 +95,7 @@ impl crate::store::TierStore for Hooks {
         how: crate::Retirement,
         offered: &[crate::Retiring],
     ) {
-        self.0
+        self.log
             .lock()
             .unwrap()
             .push(format!("retired {tier:?} {how:?} {}", offered.len()));
@@ -131,7 +138,7 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         Err(ExportRefusal::ChainGap)
     ));
     assert_eq!(
-        *hooks.0.lock().unwrap(),
+        *hooks.log.lock().unwrap(),
         [
             "evicted 64 128",
             "compacted 64 128",
@@ -157,4 +164,30 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         none.pin_export(crate::pool::Tier::Dram, key, 0, true),
         Err(ExportRefusal::NotFound)
     ));
+    let dummy_hit = HostHit {
+        key,
+        consumed_tokens: 64,
+        resident_tokens: 0,
+        pages: 0,
+        bytes: 0,
+        estimated_seconds: 0.0,
+        tier: crate::Tier::Nvme,
+        pooled: false,
+        chain: crate::index::Match {
+            key,
+            consumed_tokens: 64,
+            resident_tokens: 0,
+            pages: 0,
+            skip_pages: 0,
+            nodes: Vec::new(),
+        },
+    };
+    assert!(none.can_fetch(&dummy_hit));
+    let hooks_cf = Hooks::default();
+    let tiers_cf = Tiers::new(Some(Box::new(hooks_cf.clone())));
+    assert!(!tiers_cf.can_fetch(&dummy_hit));
+    hooks_cf
+        .can_fetch_result
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(tiers_cf.can_fetch(&dummy_hit));
 }
