@@ -247,11 +247,13 @@ VRAM grows the device pools, and any remainder can grow KV up to its limit.
 An explicit token count replaces the 128K preference. With a numeric target,
 an explicit `--pool-vram` remains an upper bound on the device pool. With a
 named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
-If concurrency is automatic, the loader tries each request count from the prepared
-maximum downward. It keeps the highest count that fits the shared KV target or,
-if the target is out of reach, serves at one request with the capacity available.
-CLI and configuration values for `max_concurrency` keep the requested count.
-A smaller batch graph catalog can require reloading model weights during startup.
+Automatic concurrency keeps the highest request count that fits the shared KV
+target. If the target is out of reach, Flare serves one request with the
+available cache. CLI and configuration values for `max_concurrency` fix the
+count. With automatic device pools on a single discrete GPU, Flare can estimate
+the starting count from the core's graph records and compiled kernels, then
+verify the fit on the GPU. It reuses resident weights as it adds graph variants.
+A graph set that exceeds the available budget can require a cold retry.
 Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 

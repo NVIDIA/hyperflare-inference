@@ -398,14 +398,23 @@ total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
 
-Automatic concurrency starts at the captured maximum. Each candidate uses
-post-load memory observations, its execution rows and page limits, and the
-mandatory pool backing on every rank. Counts sharing the same batch graphs
-reuse the loaded weights. When a smaller count drops graphs, Helios releases
-the context and loads the smaller catalog from the same authenticated files.
-CUDA may retain memory charged to a larger catalog until context teardown.
-All hosts agree on a count before publishing cache capacities. An explicit
-concurrency bypasses this search.
+Automatic concurrency keeps the highest request count that fits the shared
+KV target. On a single discrete GPU with automatic device pools, a fixed
+auxiliary staging footprint, and no prefix offload or persistent worker, Helios
+loads the graphs required for a single request and measures their CUDA charge.
+The relative serialized sizes of each larger set's cubins and graph records
+give a first estimate of its additional device memory. The largest estimated
+fit supplies a starting batch. Missing size data selects incremental probing.
+
+Helios adds only the modules, functions, events and graphs still needed by a
+larger batch. Before upload it checks whether the smallest count using that
+batch could fit with the resources already resident. After upload it uses live
+device memory to resolve the exact count within that batch. A failed upload
+due to CUDA out-of-memory or a measured miss at the smallest count releases
+the context and retries below that batch. The retry grows from the smallest
+catalog. Other topologies and explicit device-pool limits use cold catalog
+sizing. All hosts agree on concurrency before publishing cache capacities.
+Explicit concurrency bypasses the search.
 
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid

@@ -32,6 +32,28 @@ pub struct NativeModel {
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
 
+/// Every count in this range uses the same resident graph set. Row and KV requirements
+/// grow with the slot count, so the first miss bounds the remaining integer search.
+fn highest_fitting_slots(
+    first: usize,
+    last: usize,
+    mut fits: impl FnMut(usize) -> Result<bool>,
+) -> Result<Option<usize>> {
+    if fits(last)? {
+        return Ok(Some(last));
+    }
+    let (mut low, mut high) = (first - 1, last);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid)? {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok((low >= first).then_some(low))
+}
+
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
 struct LoadCatalog {
     cores: Vec<Core>,
@@ -624,8 +646,173 @@ impl NativeModel {
         }
     }
 
-    /// CUDA can retain graph and module memory until context teardown. Measure each smaller
-    /// catalog in a fresh context so automatic sizing gets the same budget as an explicit run.
+    fn prepare_batch_graphs(
+        &mut self,
+        cores: &[Core],
+        files: &FilesRef,
+        progress: &StartupProgress,
+        active: usize,
+        codec_gpu_module: Option<&str>,
+        reserve_codec_partition: bool,
+    ) -> Result<()> {
+        let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
+        let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
+        let phase = progress.phase("Prepare kernels", Some(kernels + modules));
+        self.parallel(cores, files, |rank, core, path| unsafe {
+            rank.prepare_kernels(
+                path,
+                core,
+                &phase,
+                codec_gpu_module,
+                reserve_codec_partition,
+            )
+        })?;
+        phase.finish(format!("{kernels} kernels"));
+        let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
+        let nodes = cores
+            .iter()
+            .flat_map(|p| &p.graphs)
+            .map(|graph| graph.node_count as u64 + 1)
+            .sum();
+        let phase = progress.phase("Prepare execution", Some(nodes));
+        self.parallel(cores, files, |rank, core, files| unsafe {
+            rank.prepare_graphs(files, core, &phase)
+        })?;
+        let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
+        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        Ok(())
+    }
+
+    /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
+    /// estimates larger catalogs. An optimistic check can rule out an upload. The final
+    /// choice uses the measured budget after upload.
+    fn fit_batch_graphs(
+        &mut self,
+        core: &mut Core,
+        files: &FilesRef,
+        progress: &StartupProgress,
+        maximum: usize,
+        estimate_first: bool,
+        options: &LoadOptions,
+        initial: &[super::memory::MemorySnapshot],
+        embedding_host_bytes: u64,
+    ) -> Result<ControlFlow<usize, usize>> {
+        use super::memory::{CacheSizing, CacheSizingMode};
+        use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
+        let codec = super::selection::codec_gpu_module(&self.server_config).map(str::to_owned);
+        let codec = codec.as_deref();
+        let ranges = batch_catalog_ranges(core, maximum);
+        let catalog = BatchCatalog::take(core);
+        let fits = |model: &mut Self, core: &mut Core, slots, additional_device_bytes| {
+            let result = unsafe {
+                model.size_caches(
+                    std::slice::from_mut(core),
+                    progress,
+                    slots,
+                    CacheSizingMode::Probe {
+                        additional_device_bytes,
+                    },
+                    &mut |local| Ok(local),
+                    options,
+                    initial,
+                    embedding_host_bytes,
+                )
+            }?;
+            match result {
+                CacheSizing::CandidateFits(fit) => Ok(fit),
+                _ => unreachable!("read-only cache sizing must return a vote"),
+            }
+        };
+        let before = unsafe { self.ranks[0].memory_snapshot()? }.free;
+        let mut index = 0;
+        let mut selected = 1;
+        let mut reload = false;
+        while let Some(&(first, last)) = ranges.get(index) {
+            catalog.select(core, last, codec)?;
+            if first > 1 && !fits(self, core, first, 0)? {
+                // If a projected jump was too large, try the unmeasured intermediate catalogs
+                // against the same live context. No additional code has been loaded yet.
+                if first > selected + 1 {
+                    index = ranges.partition_point(|&(_, end)| end <= selected);
+                    continue;
+                }
+                break;
+            }
+            match self.prepare_batch_graphs(
+                std::slice::from_ref(core),
+                files,
+                progress,
+                last,
+                codec,
+                false,
+            ) {
+                Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
+                    if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
+                {
+                    selected = first - 1;
+                    reload = true;
+                    break;
+                }
+                result => result?,
+            }
+            let best = highest_fitting_slots(first, last, |slots| {
+                if slots == 1 {
+                    Ok(true)
+                } else {
+                    fits(self, core, slots, 0)
+                }
+            })?;
+            let Some(best) = best else {
+                // Even the first count in this catalog misses. A fresh context releases the
+                // uploaded resources. Search below this measured upper bound on the retry.
+                selected = first - 1;
+                reload = true;
+                break;
+            };
+            selected = best;
+            if best < last {
+                break;
+            }
+            index += 1;
+            if index == 1 && estimate_first && index < ranges.len() {
+                let resident =
+                    before.saturating_sub(unsafe { self.ranks[0].memory_snapshot()? }.free);
+                if let Some(base_bytes) = batch_resource_bytes(core, codec).filter(|_| resident > 0)
+                {
+                    let mut predicted = selected;
+                    for candidate in (index..ranges.len()).rev() {
+                        let (_, slots) = ranges[candidate];
+                        catalog.select(core, slots, codec)?;
+                        let Some(bytes) = batch_resource_bytes(core, codec) else {
+                            break;
+                        };
+                        let extra = (u128::from(resident)
+                            * u128::from(bytes.saturating_sub(base_bytes)))
+                        .div_ceil(u128::from(base_bytes))
+                        .min(u128::from(u64::MAX)) as u64;
+                        if fits(self, core, slots, extra)? {
+                            index = candidate;
+                            predicted = slots;
+                            break;
+                        }
+                    }
+                    progress.phase("Estimate concurrency", None).finish(format!(
+                        "{predicted} of {maximum} · measured base catalog {} MiB",
+                        resident >> 20
+                    ));
+                }
+            }
+        }
+        // The last metadata-only probe can describe a larger catalog than the selected one.
+        catalog.select(core, selected, codec)?;
+        Ok(if reload {
+            ControlFlow::Continue(selected)
+        } else {
+            ControlFlow::Break(selected)
+        })
+    }
+
+    /// A cold retry releases CUDA memory retained by a rejected graph catalog.
     unsafe fn load_catalog(
         catalog: &mut LoadCatalog,
         devices: &[i32],
@@ -1112,58 +1299,22 @@ impl NativeModel {
                     Ok(())
                 })?;
             }
-            let mut prepare_execution = |model: &mut Self,
-                                         cores: &mut [Core],
-                                         stage_progress: &StartupProgress|
-             -> Result<()> {
-                let kernels = cores
-                    .iter()
-                    .map(|p| p.functions.len() as u64)
-                    .sum::<u64>();
-                let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
-                let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
-                model.parallel(cores, files, |rank, core, path| {
-                    rank.prepare_kernels(
-                        path,
-                        core,
-                        &phase,
-                        codec_gpu_module.as_deref(),
-                        reserve_codec_partition,
-                    )
-                })?;
-                phase.finish(format!("{kernels} kernels"));
-                let nodes = cores
-                    .iter()
-                    .flat_map(|p| &p.graphs)
-                    .map(|graph| graph.node_count as u64 + 1)
-                    .sum();
-                let phase = stage_progress.phase("Prepare execution", Some(nodes));
-                model.parallel(cores, files, |rank, core, files| {
-                    rank.prepare_graphs(files, core, &phase)
-                })?;
-                let has_peer_copy_nodes = model
-                    .ranks
-                    .iter()
-                    .any(NativeResources::has_any_peer_copy_graphs);
-                validate_async_transfer_peer_copy_compatibility(has_peer_copy_nodes, cores)?;
-                let has_peer_access_graphs = model
-                    .ranks
-                    .iter()
-                    .any(NativeResources::has_any_peer_access_graphs);
-                let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
-                    model.ranks.len(),
-                    all_nvlink_p2p(&pci_bus_ids),
-                    has_peer_copy_nodes,
-                    has_peer_access_graphs,
+            // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
+            // registration can change the budget between catalogs. Those paths size a cold load.
+            let progressive = active > 1
+                && options.max_concurrency.is_none()
+                && options.pool_vram_limit.is_none()
+                && !options.prefix_cache.enabled()
+                && model.cluster().is_none()
+                && model.ranks.len() == 1
+                && !model.ranks[0].integrated
+                && super::selection::fixed_batch_staging(
+                    cores[0].execution.as_ref().unwrap(),
+                    &prepared,
+                    engram_tokens.first().copied(),
                 );
-                if gate_peer_access {
-                    for rank in &mut model.ranks {
-                        rank.set_gate_peer_access(true);
-                    }
-                }
-                model.copy_gate = enable_copy_gate
-                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
-                phase.finish(format!("concurrency {active}"));
+            let selected = std::cell::Cell::new(ControlFlow::Break(active));
+            let mut prepare_embeddings = |model: &mut Self, stage_progress: &StartupProgress| -> Result<()> {
                 if !engram.is_empty() {
                     let phase = stage_progress.phase("Prepare embedding tables", None);
                     let storage = options.embedding_table_storage.unwrap_or_default();
@@ -1252,13 +1403,67 @@ impl NativeModel {
                 }
                 Ok(())
             };
+            let mut prepare_execution = |model: &mut Self, cores: &mut [Core], stage_progress: &StartupProgress| -> Result<()> {
+                if progressive {
+                    prepare_embeddings(model, stage_progress)?;
+                    selected.set(model.fit_batch_graphs(
+                        &mut cores[0],
+                        files,
+                        stage_progress,
+                        active,
+                        active == prepared_active,
+                        options,
+                        &initial,
+                        embedding_host_bytes,
+                    )?);
+                } else {
+                    model.prepare_batch_graphs(
+                        cores,
+                        files,
+                        stage_progress,
+                        active,
+                        codec_gpu_module.as_deref(),
+                        reserve_codec_partition,
+                    )?;
+                    prepare_embeddings(model, stage_progress)?;
+                }
+                for rank in &mut model.ranks {
+                    rank.functions.clear();
+                }
+                let has_peer_copy_nodes = model
+                    .ranks
+                    .iter()
+                    .any(NativeResources::has_any_peer_copy_graphs);
+                validate_async_transfer_peer_copy_compatibility(has_peer_copy_nodes, cores)?;
+                let has_peer_access_graphs = model
+                    .ranks
+                    .iter()
+                    .any(NativeResources::has_any_peer_access_graphs);
+                let (gate_peer_access, enable_copy_gate) = copy_gate_policy(
+                    model.ranks.len(),
+                    all_nvlink_p2p(&pci_bus_ids),
+                    has_peer_copy_nodes,
+                    has_peer_access_graphs,
+                );
+                if gate_peer_access {
+                    for rank in &mut model.ranks {
+                        rank.set_gate_peer_access(true);
+                    }
+                }
+                model.copy_gate = enable_copy_gate
+                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
+                Ok(())
+            };
             let mut prepare_caches = |model: &mut Self,
                                       cores: &mut [Core],
                                       stage_progress: &StartupProgress|
              -> Result<ControlFlow<PreparedRuntime, usize>> {
                 Files::release_page_cache(files);
-                use super::memory::CacheSizing;
-                let mut slots = active;
+                use super::memory::{CacheSizing, CacheSizingMode};
+                let mut slots = match selected.get() {
+                    ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),
+                    ControlFlow::Break(slots) => slots,
+                };
                 let planned = loop {
                     let mut commit = true;
                     if options.max_concurrency.is_none()
@@ -1270,7 +1475,9 @@ impl NativeModel {
                             cores,
                             stage_progress,
                             slots,
-                            true,
+                            CacheSizingMode::Probe {
+                                additional_device_bytes: 0,
+                            },
                             agree,
                             options,
                             &initial,
@@ -1286,7 +1493,7 @@ impl NativeModel {
                             cores,
                             stage_progress,
                             slots,
-                            false,
+                            CacheSizingMode::Allocate,
                             agree,
                             options,
                             &initial,
@@ -1974,7 +2181,13 @@ impl NativeModel {
                         .name(format!("flare-load-{index}"))
                         .spawn_scoped(scope, move || {
                             operation(rank, core, archive)
-                                .map_err(|error| invalid(format!("rank {index}: {error}")))
+                                .map_err(|error| match error {
+                                    crate::Error::Execution(crate::ExecutionError::Driver(mut cuda)) => {
+                                        cuda.operation = format!("rank {index}: {}", cuda.operation);
+                                        crate::ExecutionError::Driver(cuda).into()
+                                    }
+                                    error => invalid(format!("rank {index}: {error}")),
+                                })
                         })
                         .map_err(|error| error.to_string())?,
                 );
@@ -2213,6 +2426,24 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_search_finds_exact_interior_counts_without_linear_probes() {
+        for first in [1, 3, 9] {
+            for boundary in 0..=32 {
+                let mut probes = 0;
+                let best = highest_fitting_slots(first, 32, |n| {
+                    assert!((first..=32).contains(&n));
+                    probes += 1;
+                    Ok(n <= boundary)
+                })
+                .unwrap();
+                assert_eq!(best, (boundary >= first).then_some(boundary));
+                assert!(probes <= 6);
+            }
+        }
+    }
+
     use protobuf::wire;
 
     #[test]

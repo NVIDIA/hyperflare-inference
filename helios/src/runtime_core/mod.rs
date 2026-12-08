@@ -127,7 +127,7 @@ pub struct NativeResources {
     // Allocation base -> (local rank, CUDA device) readers, including the owner.
     peer_readers: HashMap<u64, Vec<(usize, i32)>>,
     allocations: HashMap<String, Storage>,
-    modules: Vec<Handle>,
+    modules: Vec<(String, Handle)>,
     functions: HashMap<usize, Handle>,
     templates: Vec<Handle>,
     executables: Vec<Handle>,
@@ -619,6 +619,7 @@ impl NativeResources {
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase, None, false)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            owner.functions.clear();
         }
         phase.finish("");
         Ok(owner)
@@ -1325,7 +1326,7 @@ impl NativeResources {
                     "green context partitioning requires primary-context initialization",
                 ));
             }
-            if self.primary_context {
+            if self.primary_context && self.names.is_empty() {
                 apply_context_settings(&driver, self.context, &core.context)?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
@@ -1367,9 +1368,9 @@ impl NativeResources {
                 &self.allocations,
                 &self.peer_table_allocations,
             );
-            let mut modules = HashMap::new();
+            let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
             for module in &core.modules {
-                if skip_module == Some(module.name.as_str()) {
+                if skip_module == Some(module.name.as_str()) || modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
                 }
@@ -1382,8 +1383,8 @@ impl NativeResources {
                     "cuModuleLoadData",
                     (driver.module_load)(&mut handle, image.as_ptr().cast()),
                 )?;
-                self.modules.push(handle);
-                modules.insert(&module.name, handle);
+                self.modules.push((module.name.clone(), handle));
+                modules.insert(module.name.clone(), handle);
                 let mut module_uses_peer = false;
                 for global in &module.globals {
                     let symbol = CString::new(global.symbol.as_str()).unwrap();
@@ -1422,6 +1423,10 @@ impl NativeResources {
                 phase.advance(1);
             }
             for function in &core.functions {
+                if self.functions.contains_key(&function.id) {
+                    phase.advance(1);
+                    continue;
+                }
                 let symbol = CString::new(function.symbol.as_str()).unwrap();
                 let mut handle = null_mut();
                 driver.check(
@@ -1473,6 +1478,9 @@ impl NativeResources {
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             for name in &core.events {
+                if self.events.contains_key(name) {
+                    continue;
+                }
                 let mut event = null_mut();
                 driver.check("cuEventCreate", (driver.event_create)(&mut event, 2))?;
                 self.events.insert(name.clone(), event);
@@ -1509,7 +1517,12 @@ impl NativeResources {
                 .as_ref()
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
+            let uploaded: HashSet<_> = self.names.iter().cloned().collect();
             for graph in &core.graphs {
+                if uploaded.contains(&graph.name) {
+                    phase.advance(graph.node_count as u64 + 1);
+                    continue;
+                }
                 let (graph_context, upload_stream, partition_sms, compute_coscheduled) =
                     if let Some(partition) = self.green_partition.as_ref() {
                         if worker_graph_name == Some(graph.name.as_str()) {
@@ -1935,7 +1948,6 @@ impl NativeResources {
                 self.templates.pop();
                 phase.advance(1);
             }
-            self.functions.clear();
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
             if let Some(worker) = core
@@ -2563,7 +2575,7 @@ impl NativeResources {
             for (_, event) in std::mem::take(&mut self.events) {
                 (self.driver.event_destroy)(event);
             }
-            for module in self.modules.drain(..).rev() {
+            for (_, module) in self.modules.drain(..).rev() {
                 (self.driver.module_unload)(module);
             }
             if let Some(worker) = &self.persistent_worker {

@@ -217,14 +217,14 @@ impl Allocation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Module {
     pub name: String,
     pub file: String,
     pub globals: Vec<Global>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Global {
     pub symbol: String,
     pub file: String,
@@ -232,7 +232,7 @@ pub(super) struct Global {
     pub relocations: Vec<Relocation>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Function {
     pub id: usize,
     pub module: String,
@@ -241,19 +241,19 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum RelocationKind {
     Pointer,
     TensorMap,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Relocation {
     pub offset: usize,
     pub target: Reference,
@@ -326,7 +326,7 @@ pub(super) struct Edge {
     pub data: [u8; 8],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Graph {
     pub name: String,
     pub flags: u64,

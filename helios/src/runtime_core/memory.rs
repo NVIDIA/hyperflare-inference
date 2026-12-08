@@ -72,6 +72,15 @@ pub(super) struct PlannedHostBudgets {
     pub capacity_publication: PendingCapacityPublication,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CacheSizingMode {
+    Allocate,
+    /// A pure budget calculation. An estimate can charge the code still to be uploaded.
+    Probe {
+        additional_device_bytes: u64,
+    },
+}
+
 pub(super) enum CacheSizing {
     /// A local feasibility vote or a request to try fewer slots before mapping pools.
     CandidateFits(bool),
@@ -1471,12 +1480,13 @@ impl NativeModel {
         cores: &mut [Core],
         progress: &StartupProgress,
         active: usize,
-        probe: bool,
+        mode: CacheSizingMode,
         agree: &mut dyn super::model::CacheAgreement,
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
     ) -> Result<CacheSizing> {
+        let probe = matches!(mode, CacheSizingMode::Probe { .. });
         let automatic = options.max_concurrency.is_none() && active > 1;
         // Peers check local minima before any host enters a collective that maps resources.
         let can_decline_locally = probe || (automatic && self.cluster().is_none());
@@ -1515,11 +1525,19 @@ impl NativeModel {
             .into_iter()
             .max()
             .unwrap_or(1);
-        let observations = self
+        let mut observations = self
             .ranks
             .iter()
             .map(|rank| unsafe { rank.memory_snapshot() })
             .collect::<Result<Vec<_>>>()?;
+        if let CacheSizingMode::Probe {
+            additional_device_bytes,
+        } = mode
+        {
+            for memory in &mut observations {
+                memory.free = memory.free.saturating_sub(additional_device_bytes);
+            }
+        }
         let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
         let integrated_state = (integrated > 0)
             .then(|| -> Result<(MemorySnapshot, u64)> {
@@ -2141,9 +2159,9 @@ impl NativeModel {
         }
         let host_growth = capture_host_free(device_pool_integrated_bytes)?;
         if automatic {
-            // Pool sizes can shrink when hosts agree. The local probe checks the mandatory
-            // floor; the shared target is checked against the agreed pool sizes below.
-            let pages = if probe {
+            // Multi-host proposals can shrink through agreement. A local rank checks the
+            // mandatory floor first. Single-host probes can check the shared target directly.
+            let pages = if probe && self.cluster().is_some() {
                 minimum_pages
             } else {
                 target_pages.max(minimum_pages)
