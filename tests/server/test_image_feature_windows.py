@@ -57,6 +57,8 @@ def test_image_history_exceeds_arena_across_cache_tiers(tmp_path, drafts, tier):
     flags += ["--prefix-cache-memory", "8G" if tier in ("memory", "combined") else "0"]
     flags += ["--prefix-cache-disk", str(directory), "--prefix-cache-disk-limit",
               "16G" if tier in ("disk", "combined") else "0"]
+    if tier == "combined":
+        flags += ["--prefix-cache-drain-on-shutdown"]
     messages, labels = conversation()
     with server(tmp_path, f"windows-{drafts}-{tier}", drafts=drafts, flags=flags) as service:
         model = json.loads(service.get("/v1/models"))["data"][0]
