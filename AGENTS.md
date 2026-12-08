@@ -53,7 +53,7 @@ Read the guidance for every affected task before implementing or running work:
 
 | Task | Required guidance |
 |---|---|
-| Build, install dependencies, or launch Flare | [Build, run, and test](#build-run-and-test), [environment setup](docs/model-preparation.md#environment-setup), [CLI design](docs/cli-design.md) |
+| Build, install dependencies, or launch Flare | [Serving quickstart](QUICKSTART.md) for prepared cores; [Build, run, and test](#build-run-and-test), [environment setup](docs/model-preparation.md#environment-setup), [CLI design](docs/cli-design.md) |
 | Prepare, export, or serve an existing model | [Model preparation](docs/model-preparation.md) and [`hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes); [direct execution](docs/direct-execution.md) for `--direct` fault reproduction |
 | Add or change a model recipe or reusable b12x component | Work in [`hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes) following [model development](docs/model-development.md) and [preparation development](docs/preparation-development.md) |
 | Change tuning, compilation, memory planning, capture, or TP prep | [Preparation development](docs/preparation-development.md) and [preparation resources](docs/model-preparation.md#preparation-resources) |

@@ -48,8 +48,8 @@ will never be, a replacement for production inference engines like vLLM.
 Think of Hyperflare as a specialized option when its hardware and model coverage
 fit your machine.
 
-Start with [model preparation and serving](docs/model-preparation.md) and the
-official model recipes in
+To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
+and the official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).

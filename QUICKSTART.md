@@ -1,4 +1,4 @@
-# QUICKSTART
+# Flare serving quickstart
 
 Run a prepared Hyperflare model core with the `flare` CLI, either on
 [one machine](#single-machine) or on [a cluster through Orbit](#cluster-through-orbit).
@@ -104,19 +104,11 @@ This example serves a two-rank multi-host core on two DGX Sparks named
 controller runs the Orbit commands and can be a separate Linux machine without
 a GPU. The HTTP API runs on rank zero's host.
 
-You need:
-
-- Flare on the controller and compatible Flare builds on both serving hosts.
-  Linux ARM64 builds include the RoCE transport. Orbit is available in Unix
-  builds; Windows builds reject its commands.
-- A core containing a deployment prepared for two hosts and their GPUs. A
-  deployment prepared for two GPUs in one host cannot span two hosts.
-- Configured ConnectX-7 RoCEv2 links with IPv4 GIDs and reachable peer endpoints.
-  Run `flare doctor` on each Spark before launch. Orbit does not configure
-  interfaces, routes, switches, or firewalls. Follow the
-  [multi-host requirements](docs/multi-host.md#requirements), including its
-  network connection table.
-- Enough free GPU memory and disk space on both hosts for the chosen core.
+Install compatible Flare builds on the controller and serving hosts, obtain a
+core containing a two-host deployment, and configure the RoCE fabric according
+to the [multi-host requirements](docs/multi-host.md#requirements), which specify
+hardware, memory, transport libraries, and networking. Run
+`flare doctor` on each Spark before launch; Orbit does not configure the fabric.
 
 ### Install and pair the agents
 
@@ -131,11 +123,8 @@ Installation copies Flare into the user's agent directory, enables the systemd
 user service, requests login lingering, and prints a fingerprint and a one-time
 pairing code. The default agent listener is TCP port 29900.
 
-After upgrading Flare, stop the groups served by each agent and rerun
-`flare agent install` on that host to update its copied executable. Preserve
-any custom `--listen` or `--core-cache` arguments. Restart saved groups explicitly
-afterward. The controller and agents must use the same agent protocol version;
-updating only the CLI does not update installed agents. See
+Updating the CLI does not update installed agents. For agent upgrades and
+protocol compatibility, follow
 [agent setup and pairing](docs/orbit.md#agent-setup-and-pairing).
 
 Use `spark1` as the **controller** for this example. Pair both hosts, including
@@ -261,10 +250,9 @@ repeating those settings:
 flare orbit run --name model --detach
 ```
 
-The saved definition constrains placement to its saved candidate nodes; you do
-not need to repeat `--cluster sparks`. `--detach` returns after process startup;
-check `/health` before sending requests. Omit `--detach` to stay attached.
-Persistent groups remain listed by `orbit ls` when stopped. Persistence does
+You do not need to repeat `--cluster sparks`: the definition retains candidate
+nodes. `--detach` returns after process startup; check `/health` before sending
+requests. Omit `--detach` to stay attached. Persistence saves settings but does
 not automatically restart serving after failure or reboot.
 
 For a one-run override, supply only the changed settings:
