@@ -213,10 +213,6 @@
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
 
-[ ] Add a two-host data-channel procedure over TCP and TLS, with pass
-    conditions, to selene-manager/README.md; the suites in
-    selene-manager/tests/ use loopback only.
-
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.

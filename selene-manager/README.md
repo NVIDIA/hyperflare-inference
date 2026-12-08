@@ -295,3 +295,77 @@ target (for example `--test pool_l0`).
   cover CPU paths and shared-memory windows without real network latency or loss, GPU transfers,
   scheduling, or model execution. Half-open network peers are bounded by the 20 s socket I/O
   timeouts and the 3 s claim progress timeout.
+
+### Two-host TCP and TLS data-channel verification
+
+Use two Linux hosts on the same network (`HOST_A` running `selene` and `HOST_B` running
+single-process `flare run` with a compatible signed model core) to qualify remote `DATA_CHANNEL`
+manager-store puts, cold-GPU restores, and encryption-mode/CA startup refusals beyond loopback
+unit tests. This procedure covers single-process manager-store transfers over TCP and TLS; it does
+not cover multi-host `--rank` pools, peer-to-peer GPU export relays, experimental RDMA, or network
+fault injection. Place `--root` on a local `O_DIRECT`-capable filesystem (not `tmpfs`).
+
+1. **Plaintext TCP.** Start `selene` on `HOST_A` (`--listen-data` defaults to `port + 1`, here
+   `19401`):
+
+   ```sh
+   selene --name pool-tcp --socket /run/selene/pool-tcp.sock --root /var/lib/selene/pool-tcp \
+     --memory 2G --nvme 6G --staging 1G \
+     --listen <HOST_A_IP>:19400 --metrics 127.0.0.1:19408
+   ```
+
+   - Confirm `selene` logs the network-listening startup warning documented in **Network and RDMA**
+     showing `plaintext` and data address `<HOST_A_IP>:19401`.
+   - On `HOST_B`, start `flare run <CORE> --prefix-cache-pool tls:<HOST_A_IP>:19400` and confirm
+     startup fails without downgrading to plaintext.
+   - Start a pool-only writer on `HOST_B` (disabling any host-configured local memory or disk tiers):
+
+     ```sh
+     flare run <CORE> --prefix-cache-memory 0 --prefix-cache-disk-limit 0 \
+       --prefix-cache-pool <HOST_A_IP>:19400
+     ```
+
+     Send a deterministic prompt long enough to trigger host offload (for example, ~15,000 tokens
+     containing a unique verification token).
+   - Poll `http://127.0.0.1:19408/metrics` on `HOST_A` until `selene_puts_total{outcome="ok"} >= 1`
+     and `selene_records{...,tier="memory"} >= 1` before stopping the writer with `SIGTERM`
+     (waiting only for `flare_host_cache_outbound_in_flight == 0` confirms GPU-to-host capture, not
+     completion of the asynchronous network put).
+   - Start a fresh `flare run` reader on `HOST_B` with `--prefix-cache-memory 0
+     --prefix-cache-disk-limit 0 --prefix-cache-pool <HOST_A_IP>:19400` (cold GPU cache) and resend
+     the same prompt.
+   - While both reader and manager are running, verify the reply matches the writer's output and
+     scrape `HOST_B`'s `/metrics` (`flare_host_cache_*`) and `HOST_A`'s `/metrics`
+     (`selene_hits_total`).
+   - Stop `HOST_B` with `SIGTERM` and confirm exit `0`; then scrape `HOST_A`'s `/metrics` to verify
+     `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3` before stopping `selene`
+     with `SIGTERM`.
+
+2. **TLS.** Issue a test CA (`ca.pem`) and server certificate (`server.pem`, `server-key.pem`) whose
+   SAN matches `<HOST_A_IP>` (or the hostname clients dial) and copy `ca.pem` to `HOST_B`. Start
+   `selene` on `HOST_A` with the same memory/NVMe/staging sizing, a distinct `--name`, `--socket`,
+   and `--root`, `--listen <HOST_A_IP>:19410` (data on `19411`), `--metrics 127.0.0.1:19418`, and
+   `--tls-cert /path/to/server.pem --tls-key /path/to/server-key.pem`.
+
+   - Confirm `selene` logs the startup warning showing `TLS` and data address `<HOST_A_IP>:19411`.
+   - On `HOST_B`, verify both startup refusals: plaintext `--prefix-cache-pool <HOST_A_IP>:19410`
+     fails without downgrading, and `--prefix-cache-pool tls:<HOST_A_IP>:19410` without
+     `--prefix-cache-pool-ca` (when the CA is not in the host trust store) fails certificate
+     verification.
+   - Repeat the writer, manager-metrics drain wait, cold-GPU reader (both with
+     `--prefix-cache-memory 0 --prefix-cache-disk-limit 0 --prefix-cache-pool tls:<HOST_A_IP>:19410
+     --prefix-cache-pool-ca /path/to/ca.pem`), pre-stop metric scrapes, and ordered `SIGTERM`
+     shutdowns from step 1.
+
+**Pass conditions (both TCP and TLS):**
+
+- Every mismatched-mode and untrusted-CA startup check exits nonzero during `Reach prefix cache pool`.
+- After the writer prompt settles, `selene_puts_total{outcome="ok"} >= 1`,
+  `selene_puts_total{outcome="error"} == 0`, and `selene_bytes{...,tier="memory"} > 0`.
+- While the cold-GPU reader is running after replaying the prompt, its reply matches the writer's
+  output, `selene_hits_total{...,tier="memory"} >= 1` on `HOST_A`, and
+  `flare_host_cache_fetched_total >= 1`, `flare_host_cache_bytes_in_total > 0`, and
+  `flare_host_cache_fetch_failed_total == 0` on `HOST_B`.
+- After `HOST_B` stops cleanly and before `selene` receives `SIGTERM`,
+  `selene_pool_quarantined_bytes == 0` and `selene_pool_state == 3`, and every `flare` and `selene`
+  process exits `0` on `SIGTERM`.
