@@ -144,6 +144,7 @@ fn export_payload_combine(
             sources.iter().map(std::path::PathBuf::from).collect();
         let publisher = request.publisher()?;
         let destination = Path::new(&destination);
+        let progress = helios_core::startup::StartupProgress::stderr_rows();
         // Packed output is published to native staging then converted by the
         // shared keyless container writer; Python never touches the tree.
         let published = if form == "packed" {
@@ -153,27 +154,33 @@ fn export_payload_combine(
                 .prefix(".flare-packed-")
                 .tempdir_in(parent)?;
             let directory = staging.path().join("core");
-            let published = conversion::combine(&conversion::CombineRequest {
-                sources: &source_paths,
-                output: &directory,
-                publishers: &publishers,
-                accepted: &accepted,
-                target_accepted: &target_accepted,
-                target_publisher: None,
-                key: publisher.signing_key(),
-            })?;
-            conversion::pack(&published.directory, destination)?;
+            let published = conversion::combine_with(
+                &conversion::CombineRequest {
+                    sources: &source_paths,
+                    output: &directory,
+                    publishers: &publishers,
+                    accepted: &accepted,
+                    target_accepted: &target_accepted,
+                    target_publisher: None,
+                    key: publisher.signing_key(),
+                },
+                &progress,
+            )?;
+            conversion::pack_with(&published.directory, destination, None, &progress)?;
             published
         } else {
-            conversion::combine(&conversion::CombineRequest {
-                sources: &source_paths,
-                output: destination,
-                publishers: &publishers,
-                accepted: &accepted,
-                target_accepted: &target_accepted,
-                target_publisher: None,
-                key: publisher.signing_key(),
-            })?
+            conversion::combine_with(
+                &conversion::CombineRequest {
+                    sources: &source_paths,
+                    output: destination,
+                    publishers: &publishers,
+                    accepted: &accepted,
+                    target_accepted: &target_accepted,
+                    target_publisher: None,
+                    key: publisher.signing_key(),
+                },
+                &progress,
+            )?
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
             serde_json::json!({
@@ -540,7 +547,8 @@ fn export_payload_promote(
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
     py.detach(|| {
         let publisher = request.publisher()?;
-        let published = helios_core::core::conversion::promote(
+        let progress = helios_core::startup::StartupProgress::stderr_rows();
+        let published = helios_core::core::conversion::promote_with(
             Path::new(&source),
             Path::new(&destination),
             &publishers,
@@ -548,6 +556,7 @@ fn export_payload_promote(
             &target_accepted,
             target_publisher.as_ref(),
             publisher.signing_key(),
+            &progress,
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
             serde_json::json!({
