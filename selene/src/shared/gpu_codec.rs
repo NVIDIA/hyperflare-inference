@@ -384,9 +384,37 @@ impl GpuPlan {
 
     /// Validate a `GKV1/v2` packet header, chunk directory, and matrix lane table.
     pub fn parse_packet_header(&self, pkt: &[u8]) -> Result<ParsedHeader> {
-        let total = pkt.len();
+        self.parse_packet_header_prefix(pkt, pkt.len())
+    }
+
+    /// Parse and validate a `GKV1/v2` packet header directly from scattered packet chunks
+    /// without copying the payload into a contiguous staging buffer.
+    pub fn parse_packet_header_chunks(&self, chunks: &[&[u8]]) -> Result<(usize, ParsedHeader)> {
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
         let meta = self.metadata_bytes();
         if total < meta || total > self.max_packet() {
+            return Err(invalid("invalid GKV1 packet length"));
+        }
+        if let Some(first) = chunks.first()
+            && first.len() >= meta
+        {
+            return Ok((total, self.parse_packet_header_prefix(&first[..meta], total)?));
+        }
+        let mut header = Vec::with_capacity(meta);
+        for c in chunks {
+            let need = meta - header.len();
+            if need == 0 {
+                break;
+            }
+            let take = c.len().min(need);
+            header.extend_from_slice(&c[..take]);
+        }
+        Ok((total, self.parse_packet_header_prefix(&header, total)?))
+    }
+
+    fn parse_packet_header_prefix(&self, pkt: &[u8], total: usize) -> Result<ParsedHeader> {
+        let meta = self.metadata_bytes();
+        if total < meta || total > self.max_packet() || pkt.len() < meta {
             return Err(invalid("invalid GKV1 packet length"));
         }
         let word = |p: usize| u32::from_le_bytes(pkt[p..p + 4].try_into().unwrap());
@@ -1045,5 +1073,51 @@ mod tests {
             bad_geo.codec_fields[0].encoding = bad_id;
             assert!(plans_and_profile(&bad_geo, REVISION_GPU).is_err());
         }
+    }
+
+    #[test]
+    fn parse_packet_header_chunks_matches_contiguous_across_splits() {
+        let plan = Plan::new(
+            4096,
+            &[Field {
+                offset: 0,
+                length: 4096,
+                encoding: Encoding::Bfloat16,
+            }],
+        )
+        .unwrap();
+        let gplan = GpuPlan::from_plan(&plan).unwrap();
+        let mut pkt = Vec::with_capacity(gplan.metadata_bytes() + 4096);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&VERSION.to_le_bytes());
+        pkt.extend_from_slice(&(gplan.original_bytes() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(gplan.num_chunks() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(gplan.num_mats() as u32).to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        for &sz in gplan.chunk_sizes() {
+            pkt.extend_from_slice(&(RAW_FLAG | (sz as u32)).to_le_bytes());
+        }
+        assert_eq!(pkt.len(), gplan.metadata_bytes());
+        for &sz in gplan.chunk_sizes() {
+            pkt.extend(std::iter::repeat_n(0x5Au8, sz));
+        }
+        let len = pkt.len();
+        let expected = gplan.parse_packet_header(&pkt).unwrap();
+
+        let (total_one, one) = gplan.parse_packet_header_chunks(&[&pkt]).unwrap();
+        assert_eq!(total_one, len);
+        assert_eq!(one.chunk_pkt_offs, expected.chunk_pkt_offs);
+        assert_eq!(one.chunk_words, expected.chunk_words);
+        assert_eq!(one.low_offset, expected.low_offset);
+
+        // Split right through the middle of the packet header/directory.
+        let split_a = 11.min(len);
+        let split_b = (gplan.metadata_bytes() - 3).min(len);
+        let chunks = [&pkt[..split_a], &pkt[split_a..split_b], &pkt[split_b..]];
+        let (total_split, split) = gplan.parse_packet_header_chunks(&chunks).unwrap();
+        assert_eq!(total_split, len);
+        assert_eq!(split.chunk_pkt_offs, expected.chunk_pkt_offs);
+        assert_eq!(split.chunk_words, expected.chunk_words);
+        assert_eq!(split.low_offset, expected.low_offset);
     }
 }

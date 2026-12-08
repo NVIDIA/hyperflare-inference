@@ -2326,6 +2326,14 @@ impl RequestScheduler {
         self.cache.unpin(id)
     }
 
+    pub(crate) fn has_pinned_checkpoints(&self) -> bool {
+        self.cache.has_pins()
+    }
+
+    pub(crate) fn reclaimable_counts(&self) -> (usize, usize) {
+        self.cache.reclaimable_counts()
+    }
+
     pub fn record_host_lookup(&mut self) {
         self.stats.host_lookups += 1;
     }

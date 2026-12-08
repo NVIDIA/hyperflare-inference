@@ -1435,3 +1435,152 @@ fn threaded_coordinator_submit_step_chains_tail_chunks_behind_prefill_only() {
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(5));
     assert!(coord.close().drained);
 }
+
+#[test]
+fn copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+    use std::sync::atomic::AtomicBool;
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let peer_committed = Arc::new(TimedBarrier::new(2));
+    let peer_hold = Arc::new(TimedBarrier::new(2));
+
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_local = Arc::clone(&peer_committed);
+    local.on_submit = Some(Box::new(move |_graph, _fence, _pending, _grammar| {
+        // Wait until peer rank 1 has observed ring.commit(epoch) and entered its submit hook,
+        // proving the peer-copy graph is live on rank 1 before local_submit fails.
+        pc_local.wait(TEST_TIMEOUT);
+        Err(invalid("simulated post-commit local_submit failure"))
+    }));
+
+    let mut peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_peer = Arc::clone(&peer_committed);
+    let ph_peer = Arc::clone(&peer_hold);
+    peer.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+        pc_peer.wait(TEST_TIMEOUT);
+        // Stay active on peer rank 1 while rank 0 unwinds local_submit failure.
+        ph_peer.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+
+    // Spawn an offload worker that blocks at CopyEngineGate once rank 0 enters submit_step.
+    let g_off = Arc::clone(&gate);
+    let offload_entered = Arc::new(AtomicBool::new(false));
+    let off_flag = Arc::clone(&offload_entered);
+    let start_offload = Arc::new(TimedBarrier::new(2));
+    let so_worker = Arc::clone(&start_offload);
+    let offload_worker = std::thread::spawn(move || {
+        so_worker.wait(TEST_TIMEOUT);
+        match g_off.enter_offload_batch(OffloadPriority::Urgent) {
+            Ok(_lease) => {
+                off_flag.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    });
+
+    // Acquire a baseline peer-copy lease on fence 1 first so offload blocks deterministically
+    // before the post-commit failure on fence 2.
+    let g_seed = leases.enter(0).unwrap();
+    leases.track(Some(Fence(1)), g_seed);
+    start_offload.wait(TEST_TIMEOUT);
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+    // Release fence 1 only after fence 2 enters submit_step, or let fence 2 hold the lease.
+    let err = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .expect_err("post-commit local_submit failure must return Err");
+    assert!(
+        err.to_string().contains("post-commit local_submit failure"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        gate.is_poisoned(),
+        "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"
+    );
+
+    // Waiting offload thread must abort with poisoned error while peer rank 1 is STILL
+    // inside its committed submit hook (before peer_hold releases!).
+    let offload_err = offload_worker
+        .join()
+        .unwrap()
+        .expect_err("waiting offload must fail with poisoned error while peer rank 1 is live");
+    assert!(
+        offload_err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {offload_err}"
+    );
+    assert!(
+        !offload_entered.load(Ordering::Acquire),
+        "offload batch entered Copy Engine while committed peer rank 1 was live"
+    );
+
+    // Let peer rank 1 finish its committed submit hook, then close() (which returns !drained)
+    // and verify finish_shutdown keeps the gate poisoned.
+    peer_hold.wait(TEST_TIMEOUT);
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    leases.finish_shutdown(&shutdown);
+    assert!(gate.is_poisoned());
+    assert!(gate.enter_offload_batch(OffloadPriority::Background).is_err());
+}
+
+#[test]
+fn undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    local.on_close = Some(Box::new(|| Shutdown {
+        drained: false,
+        error: Some(invalid("simulated local close drain failure")),
+    }));
+    let peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let fence = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .unwrap()
+        .expect("step submitted");
+    assert_eq!(fence, Fence(1));
+
+    let g_off = Arc::clone(&gate);
+    let worker = std::thread::spawn(move || g_off.enter_offload_batch(OffloadPriority::Urgent).err());
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained, "close must report undrained shutdown");
+    leases.finish_shutdown(&shutdown);
+
+    let err = worker
+        .join()
+        .unwrap()
+        .expect("waiting offload must fail with poisoned error on undrained close");
+    assert!(
+        err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {err}"
+    );
+    assert!(gate.is_poisoned());
+}

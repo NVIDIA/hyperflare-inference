@@ -1613,6 +1613,7 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    offload_background_urgent: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1673,6 +1674,39 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            offload_background_urgent: false,
+        }
+    }
+
+    fn update_offload_gate_urgency(&mut self, executor: &RankExecutor) {
+        if !executor.has_copy_gate() {
+            return;
+        }
+        let urgent = self.store.as_ref().is_some_and(|store| {
+            let store_stats = store.stats();
+            let outbound_active = store_stats.outbound_in_flight > 0 || !self.exports.is_empty();
+            if !outbound_active || !self.scheduler.has_pinned_checkpoints() {
+                return false;
+            }
+            let admission_blocked = self.pending.iter().any(|r| r.blocked.is_some())
+                || self.parked.iter().any(|(r, _)| r.blocked.is_some());
+            if admission_blocked || !self.deferred_copyouts.is_empty() {
+                return true;
+            }
+            let stats = self.scheduler.stats();
+            let page_floor = stats.active_requests.saturating_mul(4).max(16);
+            let snapshots_low = stats.snapshot_capacity > 0 && stats.free_snapshots == 0;
+            if stats.free_pages > page_floor && !snapshots_low {
+                return false;
+            }
+            let (reclaimable_pages, reclaimable_snapshots) = self.scheduler.reclaimable_counts();
+            stats.free_pages.saturating_add(reclaimable_pages) <= page_floor
+                || (stats.snapshot_capacity > 0
+                    && stats.free_snapshots.saturating_add(reclaimable_snapshots) == 0)
+        });
+        if urgent != self.offload_background_urgent {
+            self.offload_background_urgent = urgent;
+            executor.set_offload_background_urgent(urgent);
         }
     }
 
@@ -1690,6 +1724,7 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
+            self.update_offload_gate_urgency(executor);
             let (step, planned) = self.plan()?;
             progress |= planned;
             if let Some(step) = step {

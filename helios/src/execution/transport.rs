@@ -1067,6 +1067,10 @@ impl GraphExecutor {
         Ok((must_be_empty, blocks_following))
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
+
     pub(crate) fn can_submit_step(
         &self,
         graph_index: usize,

@@ -338,29 +338,44 @@ and scheduler cancellation require their separate contracts and execution tests.
 ## Copy Engine gate
 
 `CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
-with `MaxPeers = 2`, `MaxOffload = 3`, and `MaxStreak = 4`, matching the
-production 2-frame pipelining window and `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`.
+with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`, and
+`MaxBackgroundStreak = 4` (production defaults use `MAX_PEER_STREAK_URGENT = 4`
+and `MAX_PEER_STREAK_BACKGROUND = 64` across the 2-frame pipelining window).
 Actions model immediate peer-copy entry, peer waiting, peer wakeup, peer wait
-timeout, peer exit (including bounded offload-wave arming), immediate offload
-entry, offload waiting, offload wakeup, non-blocking `try_enter_offload_batch`
-rejection, and offload exit.
+timeout, peer exit (including priority-separated urgent and background
+offload-wave arming), immediate/waiting/waking/non-blocking offload entry across
+both `Urgent` (inbound H2D restore) and `Background` (opportunistic outbound D2H
+capture) priorities, offload exit, emergency unpin promotion (`ToggleBgUrgent`),
+terminal gate poisoning (`Poison` on post-commit submission failure or
+unconfirmed GPU drain), poisoned waiter aborts (`PeerAbortPoisoned`,
+`OffloadAbortPoisoned`), and poisoned admission rejection (`PoisonedReject`).
 
 Invariants enforce strict mutual exclusion between active peer-copy graphs and
-active offload Copy Engine batches (`MutualExclusion`), drainability of every
-armed offload fairness wave (`OffloadWaveDrainable`: `turn = OffloadTurn`
-implies `0 < waveRemaining <= offloadWaiting` and `peerActive = 0`, while
-`turn = PeerTurn` implies `waveRemaining = 0`), and deadlock freedom whenever
-either side is waiting (`ProgressAvailable`).
+active offload Copy Engine batches (`MutualExclusion`), permanent exclusion of
+offload Copy Engine batches once `Poison` marks unconfirmed live peer graphs
+even after Rust `PeerGraphGuard` leases drop (`UnconfirmedPeerExcludesOffload`),
+zero armed waves once poisoned (`PoisonedHasNoWave`), drainability of every
+armed urgent or background offload wave (`OffloadWaveDrainable`: `UrgentTurn`
+implies `~poisoned`, `0 < waveRemaining <= urgentWaiting`, and `peerActive = 0`;
+`BackgroundTurn` implies `~poisoned`, `0 < waveRemaining <= bgWaiting`, and
+`peerActive = 0`; `PeerTurn` implies `waveRemaining = 0`), and deadlock freedom
+whenever either side is waiting (`ProgressAvailable`).
 
 `offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
 bounded reachable state graph through the production `CopyEngineGate` transition
-helpers, `should_yield_to_offload()`, and `try_enter_offload_batch()`, emitting
-a 7-integer projection (`peerActive`, `peerWaiting`, `offloadActive`,
-`offloadWaiting`, saturated `peerStreak`, `turn`, `waveRemaining`) checked
-against `CopyEngineGate.AllowedEdge`. TLA+ mutations in `check.py --mutations`
-verify that removing mutual-exclusion checks, leaving `turn = OffloadTurn`
-after draining the wave, or starving armed offload waves behind waiting peers
-violates `MutualExclusion`, `OffloadWaveDrainable`, and `ProgressAvailable`.
+helpers, `should_yield_to_offload()`, `try_enter_offload_batch()`,
+`set_background_urgent()`, and `poison()`, emitting a 12-integer projection
+(`peerActive`, `peerWaiting`, `urgentActive`, `bgActive`, `urgentWaiting`,
+`bgWaiting`, `bgUrgent`, saturated `peerStreak`, `turn`, `waveRemaining`,
+`poisoned`, `unconfirmedPeerLive`) checked against `CopyEngineGate.AllowedEdge`. TLA+
+mutations in `check.py --mutations` verify that removing mutual-exclusion
+checks, leaving an offload turn armed after draining the wave, starving armed
+urgent offload waves behind waiting peers, or allowing waiting offload batches
+to enter after `Poison` violates `MutualExclusion`, `OffloadWaveDrainable`,
+`ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Coupled Rust
+mutations in `check.py --mutations` verify that omitting `CopyEngineGate::poison`
+on post-commit `submit_step` failure or clearing leases on an unconfirmed
+`!shutdown.drained` close fails `execution::threaded::coordinator_tests`.
 
 ## Asynchronous extent transfer scheduling
 

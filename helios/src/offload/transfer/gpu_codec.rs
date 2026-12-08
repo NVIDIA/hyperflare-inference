@@ -8,7 +8,8 @@ use crate::cuda::{DeviceBuffer, Event, LoadedModule, PinnedHost, Stream};
 use flare_selene::shared::{
     codec::{Checksum, Encoding},
     gpu_codec::{
-        CRC_BLOCKS, DeviceSpan, GpuPlan, LANE_STRIDE, MAX_PAGE_BATCH, RANS_SLOT_STRIDE,
+        CRC_BLOCKS, DeviceSpan, GpuPlan, LANE_STRIDE, MAX_PAGE_BATCH, ParsedHeader,
+        RANS_SLOT_STRIDE,
     },
     packed::crc32_chunks,
     wire::{PackedUnit, packed_unit::Representation},
@@ -17,6 +18,66 @@ use std::io::{Error, ErrorKind, Result};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
+}
+
+/// CPU-verified single-packet decode metadata prepared without holding the GPU
+/// codec mutex or [`crate::offload::CopyEngineGate`].
+pub(crate) struct PreparedDecodeUnit {
+    total: usize,
+    hdr: ParsedHeader,
+}
+
+/// CPU-verified batched page decode metadata prepared without holding the GPU
+/// codec mutex or [`crate::offload::CopyEngineGate`].
+pub(crate) struct PreparedDecodeBatch {
+    pkt_offs: Vec<u64>,
+    pkt_lens: Vec<u64>,
+    parsed: Vec<ParsedHeader>,
+    total_bytes: usize,
+}
+
+impl PreparedDecodeUnit {
+    pub(super) fn prepare(plan: &GpuPlan, chunks: &[&[u8]], stored_crc: u32) -> Result<Self> {
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        if total < plan.metadata_bytes() || total > plan.max_packet() {
+            if crc32_chunks(chunks) != stored_crc {
+                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+            }
+            return Err(invalid("invalid GKV1 packet length"));
+        }
+        if crc32_chunks(chunks) != stored_crc {
+            return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+        }
+        let (parsed_total, hdr) = plan.parse_packet_header_chunks(chunks)?;
+        debug_assert_eq!(parsed_total, total);
+        Ok(Self { total, hdr })
+    }
+}
+
+impl PreparedDecodeBatch {
+    pub(super) fn prepare(plan: &GpuPlan, packets: &[(&[&[u8]], u32, u32)]) -> Result<Self> {
+        let batch = packets.len();
+        let mut pkt_offs = Vec::with_capacity(batch);
+        let mut pkt_lens = Vec::with_capacity(batch);
+        let mut parsed = Vec::with_capacity(batch);
+        let mut total_bytes = 0usize;
+        for &(chunks, stored_crc, _) in packets {
+            if crc32_chunks(chunks) != stored_crc {
+                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+            }
+            let (len, hdr) = plan.parse_packet_header_chunks(chunks)?;
+            pkt_offs.push(total_bytes as u64);
+            pkt_lens.push(len as u64);
+            parsed.push(hdr);
+            total_bytes += len;
+        }
+        Ok(Self {
+            pkt_offs,
+            pkt_lens,
+            parsed,
+            total_bytes,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -960,66 +1021,69 @@ mod imp {
             Ok(f(unit, &self.h_pinned.bytes()[..used]))
         }
 
-        /// Verify stored CRC32 on GPU, decode a `GKV1/v2` packet on GPU, verify original CRC32 on
-        /// GPU, and scatter the verified bytes into the destination GPU cache planes.
-        #[allow(clippy::too_many_arguments)]
-        pub fn decode_to_device(
+        /// Copy a CPU-verified `GKV1/v2` packet and its header tables into pinned host
+        /// staging buffers without issuing any CUDA Copy Engine or kernel work.
+        pub fn stage_decode_unit(
             &mut self,
             plan: &GpuPlan,
+            prepared: &PreparedDecodeUnit,
             chunks: &[&[u8]],
-            spans: &[DeviceSpan],
-            stored_crc: u32,
-            original_crc: u32,
-            stream: &Stream,
-            event: &Event,
         ) -> Result<()> {
-            let total: usize = chunks.iter().map(|c| c.len()).sum();
-            if total < plan.metadata_bytes() || total > plan.max_packet() {
-                if crc32_chunks(chunks) != stored_crc {
-                    return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-                }
-                return Err(invalid("invalid GKV1 packet length"));
-            }
             let nc = plan.num_chunks();
             let nm_usize = plan.num_mats();
             let total_lanes = nm_usize * 4;
             if nc > self.max_chunks || total_lanes > self.max_lanes {
                 return Err(invalid("GPU decode plan exceeds codec workspace capacity"));
             }
-
-            if crc32_chunks(chunks) != stored_crc {
-                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-            }
             {
-                let dst = &mut self.h_pinned.bytes_mut()[..total];
+                let dst = &mut self.h_pinned.bytes_mut()[..prepared.total];
                 let mut off = 0usize;
                 for c in chunks {
                     dst[off..off + c.len()].copy_from_slice(c);
                     off += c.len();
                 }
             }
-            let hdr = plan.parse_packet_header(&self.h_pinned.bytes()[..total])?;
+            let off_ch_words = nc * 4;
+            let off_lane_offs = nc * 8;
+            let off_lane_u32s = off_lane_offs + total_lanes * 4;
+            let meta = self.h_meta.bytes_mut();
+            write_u32s(&mut meta[0..nc * 4], &prepared.hdr.chunk_pkt_offs);
+            write_u32s(&mut meta[off_ch_words..off_lane_offs], &prepared.hdr.chunk_words);
+            write_u32s(&mut meta[off_lane_offs..off_lane_u32s], &prepared.hdr.lane_offs);
+            write_u16s(
+                &mut meta[off_lane_u32s..off_lane_u32s + total_lanes * 2],
+                &prepared.hdr.lane_u32s,
+            );
+            Ok(())
+        }
+
+        /// Upload a staged `GKV1/v2` packet, decode and verify original CRC32 on GPU,
+        /// and scatter verified bytes into the destination GPU cache planes.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_unit(
+            &mut self,
+            plan: &GpuPlan,
+            prepared: &PreparedDecodeUnit,
+            spans: &[DeviceSpan],
+            original_crc: u32,
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            let nc = plan.num_chunks();
+            let nm_usize = plan.num_mats();
+            let total_lanes = nm_usize * 4;
             let dp_idx = self.device_plan_index(plan)?;
+            let hdr = &prepared.hdr;
 
             unsafe {
                 stream
-                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, total)
+                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, prepared.total)
                     .map_err(io_err)?;
             }
 
             let off_ch_words = nc * 4;
             let off_lane_offs = nc * 8;
             let off_lane_u32s = off_lane_offs + total_lanes * 4;
-            {
-                let meta = self.h_meta.bytes_mut();
-                write_u32s(&mut meta[0..nc * 4], &hdr.chunk_pkt_offs);
-                write_u32s(&mut meta[off_ch_words..off_lane_offs], &hdr.chunk_words);
-                write_u32s(&mut meta[off_lane_offs..off_lane_u32s], &hdr.lane_offs);
-                write_u16s(
-                    &mut meta[off_lane_u32s..off_lane_u32s + total_lanes * 2],
-                    &hdr.lane_u32s,
-                );
-            }
 
             unsafe {
                 stream
@@ -1195,6 +1259,25 @@ mod imp {
             // 5. Scatter verified raw bytes from `buf_a` into destination GPU cache planes.
             self.transfer_spans(self.buf_a.ptr(), n, spans, false, stream)?;
             sync_stream(stream, event)
+        }
+
+        /// Verify stored CRC32 on CPU, decode a `GKV1/v2` packet on GPU, verify original CRC32 on
+        /// GPU, and scatter the verified bytes into the destination GPU cache planes.
+        #[cfg(all(test, feature = "runtime-core"))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_to_device(
+            &mut self,
+            plan: &GpuPlan,
+            chunks: &[&[u8]],
+            spans: &[DeviceSpan],
+            stored_crc: u32,
+            original_crc: u32,
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            let prepared = PreparedDecodeUnit::prepare(plan, chunks, stored_crc)?;
+            self.stage_decode_unit(plan, &prepared, chunks)?;
+            self.execute_staged_decode_unit(plan, &prepared, spans, original_crc, stream, event)
         }
 
         fn transfer_spans_batch(
@@ -1778,12 +1861,77 @@ mod imp {
             self.encode_pages_batches_with(plan, &[(units, spans_per_page)], profile, stream, event, f)
         }
 
-        /// Verify stored CRC32 on GPU, decode a batch of `GKV1/v2` non-matrix page packets on GPU,
-        /// verify every original CRC32 on GPU, and scatter all verified pages into GPU KV cache.
-        #[allow(clippy::too_many_arguments)]
-        pub fn decode_pages_batch_to_device(
+        /// Stage a CPU-verified batch of `GKV1/v2` packets and their chunk directories
+        /// into pinned host buffers without issuing any CUDA Copy Engine or kernel work.
+        pub fn stage_decode_pages_batch(
             &mut self,
             plan: &GpuPlan,
+            prepared: &PreparedDecodeBatch,
+            packets: &[(&[&[u8]], u32, u32)],
+        ) -> Result<()> {
+            let batch = packets.len();
+            if batch == 0 {
+                return Ok(());
+            }
+            if batch != prepared.parsed.len()
+                || batch > self.page_batch_cap
+                || plan.num_mats() != 0
+                || plan.num_chunks() == 0
+            {
+                return Err(invalid("GPU page decode batch exceeds codec batch capacity"));
+            }
+            if self.batch_fns.is_none() {
+                return Err(invalid("loaded GPU codec cubin lacks batched page kernels"));
+            }
+            let nc = plan.num_chunks();
+            let total_chunks = nc * batch;
+            if total_chunks > self.max_chunks {
+                return Err(invalid("GPU batched decode exceeds chunk workspace capacity"));
+            }
+
+            for (p, &(chunks, _, _)) in packets.iter().enumerate() {
+                let start = prepared.pkt_offs[p] as usize;
+                let len = prepared.pkt_lens[p] as usize;
+                let dst = &mut self.h_pinned.bytes_mut()[start..start + len];
+                let mut pos = 0usize;
+                for c in chunks {
+                    dst[pos..pos + c.len()].copy_from_slice(c);
+                    pos += c.len();
+                }
+            }
+            {
+                let bm = self.h_batch_meta.bytes_mut();
+                write_u64s(
+                    &mut bm[BATCH_OFF_PKT_OFFS..BATCH_OFF_PKT_OFFS + batch * 8],
+                    &prepared.pkt_offs,
+                );
+                write_u64s(
+                    &mut bm[BATCH_OFF_PKT_LENS..BATCH_OFF_PKT_LENS + batch * 8],
+                    &prepared.pkt_lens,
+                );
+            }
+            let off_ch_words = total_chunks * 4;
+            {
+                let meta = self.h_meta.bytes_mut();
+                for (p, hdr) in prepared.parsed.iter().enumerate() {
+                    let base = p * nc * 4;
+                    write_u32s(&mut meta[base..base + nc * 4], &hdr.chunk_pkt_offs);
+                    write_u32s(
+                        &mut meta[off_ch_words + base..off_ch_words + base + nc * 4],
+                        &hdr.chunk_words,
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// Upload a staged batch of `GKV1/v2` packets, decode and verify every original
+        /// CRC32 on GPU, and scatter all verified pages into GPU KV cache.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_pages_batch(
+            &mut self,
+            plan: &GpuPlan,
+            prepared: &PreparedDecodeBatch,
             packets: &[(&[&[u8]], u32, u32)],
             spans_per_page: &[Vec<DeviceSpan>],
             stream: &Stream,
@@ -1811,42 +1959,16 @@ mod imp {
             }
             let dp_idx = self.device_plan_index(plan)?;
 
-            // 1. Verify stored CRC32 on CPU before touching PCIe/VRAM, copy all `batch` packets
-            //    contiguously into `h_pinned`, and parse packet headers.
-            let mut pkt_offs = Vec::with_capacity(batch);
-            let mut pkt_lens = Vec::with_capacity(batch);
-            let mut parsed = Vec::with_capacity(batch);
-            let mut total_bytes = 0usize;
-            for &(chunks, stored_crc, _) in packets {
-                if crc32_chunks(chunks) != stored_crc {
-                    return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-                }
-                let len: usize = chunks.iter().map(|c| c.len()).sum();
-                if len < plan.metadata_bytes() || len > plan.max_packet() {
-                    return Err(invalid("invalid GKV1 packet length"));
-                }
-                pkt_offs.push(total_bytes as u64);
-                pkt_lens.push(len as u64);
-                let dst = &mut self.h_pinned.bytes_mut()[total_bytes..total_bytes + len];
-                let mut pos = 0usize;
-                for c in chunks {
-                    dst[pos..pos + c.len()].copy_from_slice(c);
-                    pos += c.len();
-                }
-                parsed.push(plan.parse_packet_header(&self.h_pinned.bytes()[total_bytes..total_bytes + len])?);
-                total_bytes += len;
-            }
-            {
-                let bm = self.h_batch_meta.bytes_mut();
-                write_u64s(&mut bm[BATCH_OFF_PKT_OFFS..BATCH_OFF_PKT_OFFS + batch * 8], &pkt_offs);
-                write_u64s(&mut bm[BATCH_OFF_PKT_LENS..BATCH_OFF_PKT_LENS + batch * 8], &pkt_lens);
-            }
-
-            // 2. Upload all verified packets (`buf_a`) + offsets/lens (`d_batch_meta`).
+            // Upload all staged packets (`buf_a`), batch metadata, and chunk directories.
             let d_pkt_offs = self.d_batch_meta.ptr() + BATCH_OFF_PKT_OFFS as u64;
+            let off_ch_words = total_chunks * 4;
             unsafe {
                 stream
-                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, total_bytes)
+                    .copy_htod_async(
+                        self.buf_a.ptr(),
+                        self.h_pinned.address() as _,
+                        prepared.total_bytes,
+                    )
                     .map_err(io_err)?;
                 stream
                     .copy_htod_async(
@@ -1855,23 +1977,6 @@ mod imp {
                         BATCH_OFF_PKT_LENS + batch * 8,
                     )
                     .map_err(io_err)?;
-            }
-
-            // Pack all `batch * nc` chunk directories into `h_meta`.
-            let off_ch_words = total_chunks * 4;
-            {
-                let meta = self.h_meta.bytes_mut();
-                for (p, hdr) in parsed.into_iter().enumerate() {
-                    let base = p * nc * 4;
-                    write_u32s(&mut meta[base..base + nc * 4], &hdr.chunk_pkt_offs);
-                    write_u32s(
-                        &mut meta[off_ch_words + base..off_ch_words + base + nc * 4],
-                        &hdr.chunk_words,
-                    );
-                }
-            }
-
-            unsafe {
                 stream
                     .memset_d8_async(self.d_scalars.ptr() + 16, 0, 4)
                     .map_err(io_err)?;
@@ -2074,6 +2179,33 @@ mod imp {
             // 6. Scatter all verified pages from `buf_a` into destination GPU KV cache planes.
             self.transfer_spans_batch(self.buf_a.ptr(), n, spans_per_page, false, stream)?;
             sync_stream(stream, event)
+        }
+
+        /// Verify stored CRC32 on CPU, decode a batch of `GKV1/v2` non-matrix page packets on GPU,
+        /// verify every original CRC32 on GPU, and scatter all verified pages into GPU KV cache.
+        #[cfg(all(test, feature = "runtime-core"))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_pages_batch_to_device(
+            &mut self,
+            plan: &GpuPlan,
+            packets: &[(&[&[u8]], u32, u32)],
+            spans_per_page: &[Vec<DeviceSpan>],
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            if packets.is_empty() {
+                return Ok(());
+            }
+            let prepared = PreparedDecodeBatch::prepare(plan, packets)?;
+            self.stage_decode_pages_batch(plan, &prepared, packets)?;
+            self.execute_staged_decode_pages_batch(
+                plan,
+                &prepared,
+                packets,
+                spans_per_page,
+                stream,
+                event,
+            )
         }
     }
 
@@ -2723,6 +2855,33 @@ mod imp {
                 "GPU KV codec requires Linux",
             ))
         }
+        pub fn stage_decode_unit(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeUnit,
+            _: &[&[u8]],
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_unit(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeUnit,
+            _: &[DeviceSpan],
+            _: u32,
+            _: &Stream,
+            _: &Event,
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[cfg(test)]
         #[allow(clippy::too_many_arguments)]
         pub fn decode_to_device(
             &mut self,
@@ -2781,6 +2940,33 @@ mod imp {
                 "GPU KV codec requires Linux",
             ))
         }
+        pub fn stage_decode_pages_batch(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeBatch,
+            _: &[(&[&[u8]], u32, u32)],
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_pages_batch(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeBatch,
+            _: &[(&[&[u8]], u32, u32)],
+            _: &[Vec<DeviceSpan>],
+            _: &Stream,
+            _: &Event,
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[cfg(test)]
         #[allow(clippy::too_many_arguments)]
         pub fn decode_pages_batch_to_device(
             &mut self,
@@ -2799,3 +2985,5 @@ mod imp {
 }
 
 pub(crate) use imp::GpuRankCodec;
+pub(super) use PreparedDecodeBatch as PreparedGpuDecodeBatch;
+pub(super) use PreparedDecodeUnit as PreparedGpuDecodeUnit;

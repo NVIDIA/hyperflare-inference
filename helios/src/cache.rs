@@ -913,6 +913,12 @@ impl PrefixCheckpointCache {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
+    /// Count pages and snapshots currently reclaimable by eviction/compaction without adding pins.
+    pub(crate) fn reclaimable_counts(&self) -> (usize, usize) {
+        let reclaimable = self.reclaimable(&[]);
+        (reclaimable.pages.len(), reclaimable.snapshots.len())
+    }
+
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
         let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
         let direct =

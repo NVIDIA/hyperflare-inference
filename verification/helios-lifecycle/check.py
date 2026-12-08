@@ -35,7 +35,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
            "ASYNC_TRANSFER_EDGE ", 20),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
-           "COPY_ENGINE_GATE_EDGE ", 7)]
+           "COPY_ENGINE_GATE_EDGE ", 12)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -367,21 +367,28 @@ def main():
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
-                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ OffloadActive(st) > 0",
                  "PeerNeedsWait(st) ==\n    \\/ FALSE",
                  "MutualExclusion"),
                 ("CopyEngineGate",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
-                 "                    !.offloadActive = @ + 1]",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.offloadActive = @ + 1]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                           !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE st.turn]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1]",
                  "OffloadWaveDrainable"),
                 ("CopyEngineGate",
-                 "    \\/ /\\ st.peerWaiting > 0\n"
-                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
-                 "    \\/ st.peerWaiting > 0",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ (st.peerWaiting > 0 /\\ ~(st.turn = UrgentTurn /\\ st.waveRemaining > 0))",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ st.peerWaiting > 0",
                  "ProgressAvailable"),
+                ("CopyEngineGate",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ ~before.poisoned",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ TRUE",
+                 "UnconfirmedPeerExcludesOffload"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -582,11 +589,23 @@ def main():
                 "offload::copy_gate::tests::try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens",
                 [
                     ("try_enter_offload_batch ignores peer gate",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
-                     "        if Self::offload_must_wait(&state) {",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
+                     "        if inner.state.offload_must_wait(priority) {",
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
                      "        if false {",
                      "try_enter_offload_batch must return None while peer-copy graphs block entry"),
                 ],
@@ -895,6 +914,34 @@ def main():
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close",
+                [
+                    ("skip poison on post-commit submit error",
+                     "                if poison_on_error(target) && (guard.is_some() || !self.guards.is_empty()) {\n"
+                     "                    self.poison(error.to_string());\n"
+                     "                }",
+                     "                let _ = poison_on_error(target);",
+                     "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing",
+                [
+                    ("clear leases without poisoning on undrained close",
+                     "        if shutdown.drained {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "        if true {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "waiting offload must fail with poisoned error on undrained close"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
