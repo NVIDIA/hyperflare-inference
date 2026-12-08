@@ -398,13 +398,22 @@ total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
 
+Automatic concurrency starts at the captured maximum. Each candidate uses
+post-load memory observations, its execution rows and page limits, and the
+mandatory pool backing on every rank. Counts sharing the same batch graphs
+reuse the loaded weights. When a smaller count drops graphs, Helios releases
+the context and loads the smaller catalog from the same authenticated files.
+CUDA may retain memory charged to a larger catalog until context teardown.
+All hosts agree on a count before publishing cache capacities. An explicit
+concurrency bypasses this search.
+
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid
-`CopyEngineGate` deadlocks. `allocate_caches` enforces each `Sizing.minimum`
+`CopyEngineGate` deadlocks. Cache sizing enforces each `Sizing.minimum`
 floor across memory-limit checks, prefix-cache sizing, multi-pool sequential
 allocation, and `validate_agreed_device_pools`:
 
-- On discrete GPUs, `allocate_caches` subtracts planned prefix-cache offload
+- On discrete GPUs, Helios subtracts planned prefix-cache offload
   and vision input windows (`host_future`, omitting Selene's implicit host
   reserve when `--pool-ram` is explicit), applies `--pool-ram` host-wide before
   dividing across local discrete ranks, reserves

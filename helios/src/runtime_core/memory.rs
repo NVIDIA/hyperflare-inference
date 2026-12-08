@@ -23,6 +23,7 @@ use crate::{
 // Graphs are uploaded before sizing caches; leave room for driver bookkeeping
 // and the execution streams and events created when the server starts.
 pub(super) const HEADROOM_BYTES: u64 = 64 << 20;
+const DEFAULT_KV_TARGET: u64 = 128 * 1024;
 /// Conservative allowance for CUDA context creation, module images, and graph runtime structures
 /// when estimating pre-context device memory feasibility before `cuCtxCreate`.
 pub(super) const PRE_CONTEXT_OVERHEAD_BYTES: u64 = 512 << 20;
@@ -69,6 +70,12 @@ pub(super) struct PlannedHostBudgets {
     pub max_sequence_pages: NonZeroU64,
     pub async_transfer_host_caps: Vec<u64>,
     pub capacity_publication: PendingCapacityPublication,
+}
+
+pub(super) enum CacheSizing {
+    /// A local feasibility vote or a request to try fewer slots before mapping pools.
+    CandidateFits(bool),
+    Allocated(PlannedHostBudgets),
 }
 
 /// Per-host `(available, total)` host RAM for sizing discrete-GPU pinned `AsyncTransfer` host
@@ -1459,16 +1466,20 @@ impl NativeModel {
         Ok(())
     }
 
-    pub(super) unsafe fn allocate_caches(
+    pub(super) unsafe fn size_caches(
         &mut self,
         cores: &mut [Core],
         progress: &StartupProgress,
         active: usize,
+        probe: bool,
         agree: &mut dyn super::model::CacheAgreement,
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
-    ) -> Result<PlannedHostBudgets> {
+    ) -> Result<CacheSizing> {
+        let automatic = options.max_concurrency.is_none() && active > 1;
+        // Peers check local minima before any host enters a collective that maps resources.
+        let can_decline_locally = probe || (automatic && self.cluster().is_none());
         // Local host tiers register after cache backing; pool regions register before sizing.
         let reserve = headroom(&self.server_config)?;
         let page_tokens = self.server_config["page_tokens"]
@@ -1573,9 +1584,47 @@ impl NativeModel {
             .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
         let context = context_limit.get();
-        let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let ceiling = match page_ceiling(options.kv_cache_limit, context, active as u64, &contract)
+        {
+            Ok(ceiling) => ceiling,
+            Err(_)
+                if can_decline_locally
+                    && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_)) =>
+            {
+                return Ok(CacheSizing::CandidateFits(false));
+            }
+            Err(err) => return Err(err),
+        };
         let max_sequence_pages = max_sequence_pages(context_limit, contract.cache.page_tokens)?;
         let minimum_pages = minimum_kv_pages(active as u64, page_tokens, ceiling)?;
+        let extent = cores
+            .iter()
+            .flat_map(|core| &core.allocations)
+            .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+            .map(|s| s.maximum)
+            .min()
+            .ok_or_else(|| invalid("missing KV page allocation"))?;
+        let page_width = NonZeroU64::new(contract.cache.page_tokens as u64)
+            .ok_or_else(|| invalid("model requires a positive logical KV page size"))?
+            .get();
+        let target_pages = match options.kv_cache_limit {
+            KvCacheLimit::Tokens(tokens) => tokens.get() / page_width,
+            _ => DEFAULT_KV_TARGET.div_ceil(page_width),
+        }
+        .min(ceiling.map_or(u64::MAX, |limit| limit.maximum))
+        .min(extent);
+        let execution_rows = execution_row_count(active as u64, width)?;
+        if can_decline_locally
+            && (minimum_pages > extent
+                || cores.iter().any(|core| {
+                    core.allocations
+                        .iter()
+                        .filter_map(|a| a.sizing.as_ref())
+                        .any(|s| s.capacity == 0 && s.maximum < execution_rows)
+                }))
+        {
+            return Ok(CacheSizing::CandidateFits(false));
+        }
         let capture = options.prefix_cache.pool_only() && self.cluster().is_none();
         let cfg = &options.prefix_cache;
         let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
@@ -1681,6 +1730,14 @@ impl NativeModel {
                     1,
                 )
             };
+            if can_decline_locally
+                && options
+                    .memory_limit
+                    .and_then(|limit| limit.occupied_bytes(memory.total))
+                    .is_some_and(|limit| loaded.saturating_add(future) > limit)
+            {
+                return Ok(CacheSizing::CandidateFits(false));
+            }
             available.push(
                 limited_budget(
                     memory,
@@ -1693,7 +1750,7 @@ impl NativeModel {
             );
             loaded_bytes.push(loaded / share);
         }
-        let peers = if let Some(cluster) = self.cluster() {
+        let peers = if let Some(cluster) = self.cluster().filter(|_| !probe) {
             agree.pool(crate::offload::shard::PoolOffer {
                 enabled: options.prefix_cache.pool.is_some(),
                 identity: if options.prefix_cache.pool.is_some() {
@@ -1719,7 +1776,7 @@ impl NativeModel {
             None
         };
         let mut pool_host_charge = 0u64;
-        if let Some(pool) = &options.prefix_cache.pool {
+        if let Some(pool) = options.prefix_cache.pool.as_ref().filter(|_| !probe) {
             let minimum = cores
                 .iter()
                 .map(|core| {
@@ -1850,13 +1907,13 @@ impl NativeModel {
                     let mib = |v: Option<u64>| {
                         v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
                     };
-                    eprintln!(
+                    if !probe { eprintln!(
                         "GPU {} pinned host memory: physical available {}, WDDM non-local budget {}, process usage {}",
                         rank.device,
                         mib(physical),
                         mib(non_local.map(|b| b.0)),
                         mib(non_local.map(|b| b.1))
-                    );
+                    ); }
                 }
                 available
             };
@@ -1926,6 +1983,7 @@ impl NativeModel {
         // Size, agree cluster-wide, and map any `Capacity::DEVICE_POOL` allocations before
         // choosing the final KV page count. Reserve the KV target across local ranks and
         // preserve the mandatory footprint of every pool.
+        let mut agreed_pools = Vec::new();
         let mut device_pool_integrated_bytes = 0u64;
         if !device_pool_names.is_empty() {
             let mut per_pool_bounds: Vec<(u64, Vec<(u64, u64)>)> =
@@ -1961,7 +2019,7 @@ impl NativeModel {
             }
             let preferred_tokens = match options.kv_cache_limit {
                 KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
-                _ if options.pool_vram_limit.is_none() => Some(128 * 1024),
+                _ if options.pool_vram_limit.is_none() => Some(DEFAULT_KV_TARGET),
                 _ => None,
             };
             let preferred_reserve = if let Some(tokens) = preferred_tokens {
@@ -2035,6 +2093,9 @@ impl NativeModel {
                         options.pool_vram_limit,
                     ) {
                         Ok(chosen) => chosen,
+                        Err(_) if can_decline_locally => {
+                            return Ok(CacheSizing::CandidateFits(false));
+                        }
                         Err(chosen) => {
                             return Err(invalid(format!(
                                 "device pool {pool_name} requires at least {} MiB, but only {} MiB are available",
@@ -2055,46 +2116,87 @@ impl NativeModel {
                 pool_alignments.push(*pool_align);
                 pool_minimums.push(pool_min_bytes);
             }
-            let agreed_pools = agree.device_pools(&local_pools)?;
+            agreed_pools = if probe {
+                local_pools.clone()
+            } else {
+                agree.device_pools(&local_pools)?
+            };
             validate_agreed_device_pools(
                 &agreed_pools,
                 &local_pools,
                 &pool_minimums,
                 &pool_alignments,
             )?;
-            for (pool_name, agreed_bytes) in device_pool_names.iter().zip(agreed_pools) {
-                let mapped_usize = usize::try_from(agreed_bytes)
-                    .map_err(|_| invalid("device pool size exceeds usize"))?;
-                for (idx, (rank, core)) in self.ranks.iter_mut().zip(cores.iter_mut()).enumerate() {
-                    let alloc = core
-                        .allocations
-                        .iter_mut()
-                        .find(|a| a.name == *pool_name)
-                        .unwrap();
-                    alloc.nbytes = mapped_usize;
-                    unsafe {
-                        rank.map_device_pool(alloc, mapped_usize)?;
-                    }
-                    if let Some(exec) = core.execution.as_mut() {
-                        for buf in &mut exec.buffers {
-                            if buf
-                                .reference
-                                .as_ref()
-                                .is_some_and(|r| r.allocation == *pool_name && r.offset == 0)
-                            {
-                                resize_device_pool_buffer(buf, agreed_bytes);
-                            }
-                        }
-                    }
-                    available[idx] = available[idx].saturating_sub(agreed_bytes);
-                    if rank.integrated {
-                        device_pool_integrated_bytes =
-                            device_pool_integrated_bytes.saturating_add(agreed_bytes);
-                    }
+            let per_rank = agreed_pools
+                .iter()
+                .try_fold(0u64, |total, &pool| total.checked_add(pool))
+                .ok_or_else(|| invalid("agreed device pool footprint overflow"))?;
+            for (budget, rank) in available.iter_mut().zip(&self.ranks) {
+                *budget = budget.saturating_sub(per_rank);
+                if rank.integrated {
+                    device_pool_integrated_bytes =
+                        device_pool_integrated_bytes.saturating_add(per_rank);
                 }
             }
         }
         let host_growth = capture_host_free(device_pool_integrated_bytes)?;
+        if automatic {
+            // Pool sizes can shrink when hosts agree. The local probe checks the mandatory
+            // floor; the shared target is checked against the agreed pool sizes below.
+            let pages = if probe {
+                minimum_pages
+            } else {
+                target_pages.max(minimum_pages)
+            };
+            let mut fits = true;
+            for (idx, (core, &budget)) in cores.iter().zip(&available).enumerate() {
+                let required = row_backing_bytes(core, execution_rows)?
+                    .checked_add(bytes(core, 1, pages)?)
+                    .and_then(|used| {
+                        used.checked_add(capture_cost(
+                            self.ranks[idx].integrated,
+                            pages,
+                            host_growth,
+                        )?)
+                    });
+                fits &= required.is_some_and(|used| used <= budget);
+            }
+            if probe {
+                return Ok(CacheSizing::CandidateFits(fits));
+            }
+            if let Some(cluster) = self.cluster() {
+                fits = agree.all_ranks_accept(fits, cluster.world)?;
+            }
+            if !fits {
+                return Ok(CacheSizing::CandidateFits(false));
+            }
+        }
+        for (pool_name, agreed_bytes) in device_pool_names.iter().zip(agreed_pools) {
+            let mapped = usize::try_from(agreed_bytes)
+                .map_err(|_| invalid("device pool size exceeds usize"))?;
+            for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
+                let alloc = core
+                    .allocations
+                    .iter_mut()
+                    .find(|a| a.name == *pool_name)
+                    .unwrap();
+                alloc.nbytes = mapped;
+                unsafe {
+                    rank.map_device_pool(alloc, mapped)?;
+                }
+                if let Some(exec) = core.execution.as_mut() {
+                    for buf in &mut exec.buffers {
+                        if buf
+                            .reference
+                            .as_ref()
+                            .is_some_and(|r| r.allocation == *pool_name && r.offset == 0)
+                        {
+                            resize_device_pool_buffer(buf, agreed_bytes);
+                        }
+                    }
+                }
+            }
+        }
         let (local_rows, local_pages, _) = capacities(
             cores,
             &available,
@@ -2108,19 +2210,12 @@ impl NativeModel {
         // the smallest capacity any rank can back fits every rank. Snapshot rows need no
         // dedicated backing; the alias layout below rejects rows the agreed pages cannot back.
         let (rows, pages) = agree.caches((local_rows, local_pages))?;
-        let virtual_pages = cores
-            .iter()
-            .flat_map(|p| &p.allocations)
-            .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
-            .map(|s| s.maximum)
-            .min()
-            .unwrap();
         let limiting = if ceiling.is_some_and(|limit| pages == limit.maximum) {
             match options.kv_cache_limit {
                 KvCacheLimit::Tokens(_) => "token limit".into(),
                 mode => mode.to_string(),
             }
-        } else if pages == virtual_pages {
+        } else if pages == extent {
             "prepared extent".into()
         } else {
             "memory".into()
@@ -2209,12 +2304,12 @@ impl NativeModel {
                 &limiting,
             )?
         };
-        Ok(PlannedHostBudgets {
+        Ok(CacheSizing::Allocated(PlannedHostBudgets {
             offload_host: planned_offload_host,
             max_sequence_pages,
             async_transfer_host_caps,
             capacity_publication,
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]

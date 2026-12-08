@@ -177,6 +177,10 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
     }
 
     fn pool_approved(&mut self, approved: bool, world: usize) -> flare_helios::Result<bool> {
+        self.all_ranks_accept(approved, world)
+    }
+
+    fn all_ranks_accept(&mut self, approved: bool, world: usize) -> flare_helios::Result<bool> {
         use flare_helios::execution::rendezvous;
         let records = match self {
             Membership::Zero(peers) => rendezvous::share_records(peers, vec![approved as u8])?,
@@ -318,6 +322,23 @@ mod pool_tests {
             assert_eq!(started.recv().unwrap(), peer_approved);
             assert_eq!(zero.join().unwrap(), peer_approved);
         }
+    }
+
+    #[test]
+    fn concurrency_selection_obeys_the_tightest_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let zero = listener.accept().unwrap().0;
+        let select = |mut member: Membership, limit: usize| {
+            (1..=8)
+                .rev()
+                .find(|&slots| member.all_ranks_accept(slots <= limit, 2).unwrap())
+                .unwrap()
+        };
+        let zero =
+            std::thread::spawn(move || select(Membership::Zero(vec![RankStream::Tcp(zero)]), 6));
+        assert_eq!(select(Membership::Peer(RankStream::Tcp(peer)), 3), 3);
+        assert_eq!(zero.join().unwrap(), 3);
     }
 
     #[test]

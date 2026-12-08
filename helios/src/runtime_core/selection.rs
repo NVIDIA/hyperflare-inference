@@ -351,28 +351,9 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
-            let generation_kind = if enabled { "speculative" } else { "decode" };
-            let max_batch = execution
-                .graphs
-                .iter()
-                .filter(|g| {
-                    g.kind == generation_kind
-                        && (!enabled || g.draft_source == 1)
-                        && g.batch_capacity >= active as u64
-                })
-                .map(|g| g.batch_capacity)
-                .min()
-                .unwrap_or(active as u64);
+            let max_batch = generation_batch(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                let packed_prefill =
-                    matches!(graph.kind.as_str(), "prefill" | "terminal_prefill")
-                        && graph.batch_capacity >= 2;
-                let limit = if (graph.kind == "mixed" || packed_prefill) && active < 2 {
-                    0
-                } else {
-                    max_batch
-                };
-                graph.batch_capacity <= limit
+                within_batch_limit(graph, active, max_batch)
                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
@@ -517,6 +498,81 @@ pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
     config
         .pointer("/model_contract/cache/codec_layout/gpu_module")
         .and_then(|v| v.as_str())
+}
+
+fn generation_batch(
+    graphs: &[super::protobuf::wire::ExecutionGraph],
+    speculative: bool,
+    active: usize,
+) -> u64 {
+    let kind = if speculative { "speculative" } else { "decode" };
+    graphs
+        .iter()
+        .filter(|g| {
+            g.kind == kind
+                && (!speculative || g.draft_source == 1)
+                && g.batch_capacity >= active as u64
+        })
+        .map(|g| g.batch_capacity)
+        .min()
+        .unwrap_or(active as u64)
+}
+
+fn within_batch_limit(
+    graph: &super::protobuf::wire::ExecutionGraph,
+    active: usize,
+    max_batch: u64,
+) -> bool {
+    let needs_multiple = graph.kind == "mixed"
+        || graph.batch_capacity >= 2
+            && matches!(graph.kind.as_str(), "prefill" | "terminal_prefill");
+    graph.batch_capacity <= max_batch && (active >= 2 || !needs_multiple)
+}
+
+/// Narrow a validated catalog during startup. Preserve all selected speculation widths,
+/// tuning producers and persistent workers still reachable at the smaller batch capacity.
+pub(super) fn reduce_batch_catalog(
+    core: &mut Core,
+    active: usize,
+    keep_module: Option<&str>,
+) -> Result<bool> {
+    let execution = core
+        .execution
+        .as_mut()
+        .ok_or_else(|| invalid("rank lacks serving contract"))?;
+    let speculative = execution.graphs.iter().any(|g| g.kind == "speculative");
+    let max_batch = generation_batch(&execution.graphs, speculative, active);
+    let before = execution.graphs.len();
+    execution
+        .graphs
+        .retain(|g| within_batch_limit(g, active, max_batch));
+    if execution.graphs.len() == before {
+        return Ok(false);
+    }
+    let producers: HashSet<_> = execution
+        .graphs
+        .iter()
+        .flat_map(|g| &g.tuned_bindings)
+        .map(|b| b.tuning_graph.as_str())
+        .collect();
+    execution
+        .tuning_graphs
+        .retain(|g| producers.contains(g.name.as_str()));
+    let names: HashSet<_> = execution
+        .graphs
+        .iter()
+        .map(|g| g.name.as_str())
+        .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
+        .chain(
+            execution
+                .persistent_workers
+                .iter()
+                .map(|w| w.graph.as_str()),
+        )
+        .collect();
+    core.graphs.retain(|g| names.contains(g.name.as_str()));
+    prune_kernels(core, keep_module)?;
+    Ok(true)
 }
 
 fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
@@ -818,6 +874,53 @@ mod tests {
 
     fn config() -> Value {
         serde_json::json!({"speculative_token_capacity": 24, "speculative_widths": [1,2,3,4,5,6], "speculative_fixed_width": null})
+    }
+
+    #[test]
+    fn narrowing_automatic_slots_matches_explicit_batch_catalogs() {
+        for drafts in [None, Some(0)] {
+            let options = LoadOptions {
+                mtp_draft_tokens: drafts,
+                ..Default::default()
+            };
+            let mut automatic = core();
+            options
+                .select(std::slice::from_mut(&mut automatic), &mut config())
+                .unwrap();
+            for slots in (1..=4).rev() {
+                let mut explicit = core();
+                LoadOptions {
+                    max_concurrency: Some(slots),
+                    ..options.clone()
+                }
+                .select(std::slice::from_mut(&mut explicit), &mut config())
+                .unwrap();
+                let reinitialize = reduce_batch_catalog(&mut automatic, slots, None).unwrap();
+                assert_eq!(reinitialize, matches!(slots, 1 | 2));
+                assert_eq!(automatic.execution, explicit.execution);
+                assert!(
+                    automatic
+                        .graphs
+                        .iter()
+                        .map(|g| &g.name)
+                        .eq(explicit.graphs.iter().map(|g| &g.name))
+                );
+                assert!(
+                    automatic
+                        .functions
+                        .iter()
+                        .map(|f| f.id)
+                        .eq(explicit.functions.iter().map(|f| f.id))
+                );
+                assert!(
+                    automatic
+                        .modules
+                        .iter()
+                        .map(|m| &m.name)
+                        .eq(explicit.modules.iter().map(|m| &m.name))
+                );
+            }
+        }
     }
 
     #[test]

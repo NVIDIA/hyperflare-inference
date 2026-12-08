@@ -983,7 +983,21 @@ impl DeploymentCapabilities {
         requested_rank: Option<u32>,
         options: &LoadOptions,
     ) -> Result<Feasibility> {
-        check_deployment_feasibility(self, devices, host_ram, requested_rank, options)
+        let result =
+            check_deployment_feasibility(self, devices, host_ram, requested_rank, options)?;
+        if options.max_concurrency.is_none()
+            && self.max_active > 1
+            && matches!(result, Feasibility::Infeasible { .. })
+        {
+            // The loader fits automatic concurrency against live memory. Reject a deployment
+            // here only if even its single-request footprint exceeds the pre-context budget.
+            let single = LoadOptions {
+                max_concurrency: Some(1),
+                ..options.clone()
+            };
+            return check_deployment_feasibility(self, devices, host_ram, requested_rank, &single);
+        }
+        Ok(result)
     }
 
     fn effective_active(&self, options: &LoadOptions) -> u64 {
@@ -1972,8 +1986,7 @@ pub fn select_deployment(
         &selection.options,
         "target GPU memory",
         |cand| {
-            match check_deployment_feasibility(
-                cand,
+            match cand.check_feasibility(
                 &selection.devices,
                 host_ram,
                 requested_rank,
@@ -2030,8 +2043,7 @@ pub fn select_cluster_deployment(
                     continue;
                 };
                 let host_ram = rank_cap.host_ram.unwrap_or_default();
-                if let Feasibility::Infeasible { reason, .. } = check_deployment_feasibility(
-                    cand,
+                if let Feasibility::Infeasible { reason, .. } = cand.check_feasibility(
                     std::slice::from_ref(&dev),
                     host_ram,
                     Some(rank_idx as u32),
@@ -2181,6 +2193,28 @@ mod tests {
 
     fn ram(free: u64, total: u64) -> MemorySnapshot {
         MemorySnapshot { free, total }
+    }
+
+    #[test]
+    fn automatic_deployment_can_fit_fewer_slots_while_explicit_capacity_is_required() {
+        let mut cap = qwen38_pooled(0);
+        cap.ranks[0].state_row_maximum = 5;
+        let device = discrete_gpu(32, 32);
+        let host = ram(100 * GIB, 128 * GIB);
+        assert_eq!(
+            cap.check_feasibility(&[device], host, None, &LoadOptions::default())
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        let fixed = LoadOptions {
+            max_concurrency: Some(8),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cap.check_feasibility(&[device], host, None, &fixed)
+                .unwrap(),
+            Feasibility::Infeasible { .. }
+        ));
     }
 
     #[test]
@@ -3290,6 +3324,7 @@ mod tests {
         ] {
             let options = LoadOptions {
                 kv_cache_limit: mode,
+                max_concurrency: Some(ACTIVE as usize),
                 mtp_draft_tokens,
                 ..Default::default()
             };
@@ -3375,7 +3410,7 @@ mod tests {
                     &[discrete_gpu(94, 96)],
                     ram(200 * GIB, 256 * GIB),
                     None,
-                    &LoadOptions::default(),
+                    &LoadOptions { max_concurrency: Some(ACTIVE as usize), ..Default::default() },
                 )
                 .unwrap(),
             Feasibility::Infeasible {
@@ -3391,7 +3426,7 @@ mod tests {
                     &[discrete_gpu(94, 96)],
                     ram(200 * GIB, 256 * GIB),
                     None,
-                    &LoadOptions::default(),
+                    &LoadOptions { max_concurrency: Some(ACTIVE as usize), ..Default::default() },
                 )
                 .unwrap(),
             Feasibility::Infeasible {

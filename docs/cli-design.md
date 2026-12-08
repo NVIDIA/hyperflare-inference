@@ -229,8 +229,7 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 `--kv-cache-limit memory` uses remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
-contexts even on batch-4 graphs). `--max-concurrency` stays unchanged so short
-requests share the pool in `context` mode. History caps round each context up
+contexts even on batch-4 graphs). Short requests share the pool in `context` mode. History caps round each context up
 to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
@@ -248,6 +247,11 @@ VRAM grows the device pools, and any remainder can grow KV up to its limit.
 An explicit token count replaces the 128K preference. With a numeric target,
 an explicit `--pool-vram` remains an upper bound on the device pool. With a
 named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
+If concurrency is automatic, the loader tries each request count from the prepared
+maximum downward. It keeps the highest count that fits the shared KV target or,
+if the target is out of reach, serves at one request with the capacity available.
+CLI and configuration values for `max_concurrency` keep the requested count.
+A smaller batch graph catalog can require reloading model weights during startup.
 Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{Result, execution::ExecutionManifest, startup::StartupProgress};
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use std::{collections::HashSet, num::NonZeroU64, thread};
+use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
     pub(super) ranks: Vec<NativeResources>,
@@ -30,6 +30,17 @@ pub struct NativeModel {
     roce: Vec<Option<RoceSpec>>,
     #[cfg(feature = "server")]
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
+}
+
+/// Authenticated metadata and pinned input files shared by startup catalog selections.
+struct LoadCatalog {
+    cores: Vec<Core>,
+    files: FilesRef,
+    config: serde_json::Value,
+    cluster: Option<ClusterRank>,
+    roce: Vec<Option<RoceSpec>>,
+    peer_memory: Vec<protobuf::wire::PeerMemory>,
+    engram: Option<protobuf::wire::Engram>,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -367,6 +378,13 @@ pub trait CacheAgreement {
         Ok(approved)
     }
 
+    /// Require unanimous approval for a startup decision before ranks advance.
+    fn all_ranks_accept(&mut self, local: bool, _world: usize) -> Result<bool> {
+        // Legacy agreements implement an elementwise minimum of positive capacities.
+        self.caches((1, if local { 2 } else { 1 }))
+            .map(|(_, vote)| vote == 2)
+    }
+
     /// Called immediately after local GPUs finish CUDA initialization and before
     /// model memory allocation or weight loading, with each rank's PCI bus ID.
     fn after_gpu_init(&mut self, _pci_bus_ids: &[String]) -> Result<()> {
@@ -439,7 +457,7 @@ impl NativeModel {
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
         }
-        let phase = progress.phase("Prepare model", None);
+        let mut phase = progress.phase("Prepare model", None);
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
             AuthorizedKind::Legacy { archive, index } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
@@ -573,20 +591,72 @@ impl NativeModel {
             }
         }
         server_config["assets"] = assets.into();
-        let active = options.select(&mut cores, &mut server_config)?;
-        let table_count = descriptor
-            .engram
-            .as_ref()
-            .map_or(0, |catalog| catalog.tables.len());
+        let prepared_active = options.select(&mut cores, &mut server_config)?;
+        let mut catalog = LoadCatalog {
+            cores,
+            files,
+            config: server_config,
+            cluster,
+            roce,
+            peer_memory: descriptor.peer_memory,
+            engram: descriptor.engram,
+        };
+        let mut active = prepared_active;
+        loop {
+            match unsafe {
+                Self::load_catalog(
+                    &mut catalog,
+                    devices,
+                    options,
+                    progress,
+                    agree,
+                    active,
+                    prepared_active,
+                    phase,
+                )
+            }? {
+                ControlFlow::Break(model) => return Ok(model),
+                ControlFlow::Continue(smaller) => {
+                    active = smaller;
+                    phase = progress.phase("Prepare smaller batch graphs", None);
+                }
+            }
+        }
+    }
+
+    /// CUDA can retain graph and module memory until context teardown. Measure each smaller
+    /// catalog in a fresh context so automatic sizing gets the same budget as an explicit run.
+    unsafe fn load_catalog(
+        catalog: &mut LoadCatalog,
+        devices: &[i32],
+        options: &LoadOptions,
+        progress: &StartupProgress,
+        agree: &mut dyn CacheAgreement,
+        active: usize,
+        prepared_active: usize,
+        phase: crate::startup::Phase,
+    ) -> Result<ControlFlow<Self, usize>> {
+        let LoadCatalog {
+            cores,
+            files,
+            config: server_config,
+            cluster,
+            roce,
+            peer_memory,
+            engram: tables,
+        } = catalog;
+        let files = &*files;
+        let device_labels = options.device_labels.as_deref().unwrap_or(devices);
+        let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
-        if let Some(catalog) = descriptor.engram.take() {
+        if let Some(catalog) = tables.as_ref() {
             for (local, core) in cores.iter().enumerate() {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
                 let index = super::engram::decode(
                     catalog.clone(),
-                    &files,
+                    files,
                     std::slice::from_ref(core),
                     rank,
                     world,
@@ -641,7 +711,7 @@ impl NativeModel {
             .as_u64()
             .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
             .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
-        for core in &cores {
+        for core in cores.iter() {
             core.validate()?;
             let pool = core
                 .execution
@@ -706,7 +776,7 @@ impl NativeModel {
         }
         let mut allocations = Vec::new();
         let mut ranges = Vec::new();
-        for core in &mut cores {
+        for core in cores.iter_mut() {
             // Peer allocations name storage another rank owns and are checked against the model index below.
             for allocation in core
                 .allocations
@@ -749,10 +819,10 @@ impl NativeModel {
             }
         }
         cores[0].reservations = merged;
-        validate_peer_memory(&cores, &descriptor.peer_memory)?;
-        let peer_readers = actual_peer_readers(&cores, &descriptor.peer_memory);
+        validate_peer_memory(cores, peer_memory)?;
+        let peer_readers = actual_peer_readers(cores, peer_memory);
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
-        Files::release_page_cache(&files);
+        Files::release_page_cache(files);
         phase.finish(format!(
             "{} rank{}",
             devices.len(),
@@ -796,13 +866,13 @@ impl NativeModel {
         let mut model = Self {
             _core_files: core_files,
             ranks: Vec::new(),
-            server_config,
+            server_config: server_config.clone(),
             engram: Vec::new(),
             offload: Default::default(),
             copy_gate: None,
             gpu_codec_cubins,
-            cluster,
-            roce,
+            cluster: cluster.clone(),
+            roce: roce.clone(),
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
@@ -927,7 +997,7 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            model.check_memory_limit(&cores, options, &initial, embedding_host_bytes)?;
+            model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
             let (
                 mut gpu_bytes,
                 mut host_bytes,
@@ -935,7 +1005,7 @@ impl NativeModel {
                 mut host_payload_bytes,
                 mut has_peer_allocations,
             ) = (0u64, 0u64, 0u64, 0u64, false);
-            for core in &cores {
+            for core in cores.iter() {
                 for allocation in &core.allocations {
                     let stored = allocation.stored_bytes() as u64;
                     match allocation.memory {
@@ -964,7 +1034,7 @@ impl NativeModel {
             if overlap_host_alloc {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes));
                 model.ranks[0].reserve(&cores[0])?;
-                model.parallel(&cores, &files, |rank, core, _| {
+                model.parallel(cores, files, |rank, core, _| {
                     rank.allocate_device(core, &phase)
                 })?;
                 phase.finish(format!(
@@ -975,7 +1045,7 @@ impl NativeModel {
             } else {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
                 model.ranks[0].reserve(&cores[0])?;
-                model.parallel(&cores, &files, |rank, core, _| {
+                model.parallel(cores, files, |rank, core, _| {
                     rank.allocate(core, &phase)
                 })?;
                 phase.finish(format!(
@@ -992,8 +1062,8 @@ impl NativeModel {
             let device_plans: Vec<super::payload::DeviceLoadPlan> = model
                 .ranks
                 .iter()
-                .zip(&cores)
-                .map(|(rank, core)| rank.collect_device_payload_plan(&files, core, devices.len()))
+                .zip(cores.iter())
+                .map(|(rank, core)| rank.collect_device_payload_plan(files, core, devices.len()))
                 .collect::<Result<Vec<_>>>()?;
             let device_planned_bytes: u64 = device_plans
                 .iter()
@@ -1012,7 +1082,7 @@ impl NativeModel {
                         .collect::<Vec<_>>(),
                 );
                 let device_plans_ref = &device_plans;
-                model.parallel(&cores, &files, |rank, core, path| {
+                model.parallel(cores, files, |rank, core, path| {
                     let pending = rank.load_device_overlapping_mapped_host(
                         path.path(),
                         core,
@@ -1031,7 +1101,7 @@ impl NativeModel {
                     .collect();
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
-                model.parallel(&cores, &files, |rank, core, path| {
+                model.parallel(cores, files, |rank, core, path| {
                     let peer_tables = rank.load_device_plan(
                         path.path(),
                         core,
@@ -1052,7 +1122,7 @@ impl NativeModel {
                     .sum::<u64>();
                 let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
                 let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
-                model.parallel(cores, &files, |rank, core, path| {
+                model.parallel(cores, files, |rank, core, path| {
                     rank.prepare_kernels(
                         path,
                         core,
@@ -1068,7 +1138,7 @@ impl NativeModel {
                     .map(|graph| graph.node_count as u64 + 1)
                     .sum();
                 let phase = stage_progress.phase("Prepare execution", Some(nodes));
-                model.parallel(cores, &files, |rank, core, files| {
+                model.parallel(cores, files, |rank, core, files| {
                     rank.prepare_graphs(files, core, &phase)
                 })?;
                 let has_peer_copy_nodes = model
@@ -1185,28 +1255,83 @@ impl NativeModel {
             let mut prepare_caches = |model: &mut Self,
                                       cores: &mut [Core],
                                       stage_progress: &StartupProgress|
-             -> Result<PreparedRuntime> {
-                Files::release_page_cache(&files);
-                let planned = model.allocate_caches(
-                    cores,
-                    stage_progress,
-                    active,
-                    agree,
-                    options,
-                    &initial,
-                    embedding_host_bytes,
-                )?;
+             -> Result<ControlFlow<PreparedRuntime, usize>> {
+                Files::release_page_cache(files);
+                use super::memory::CacheSizing;
+                let mut slots = active;
+                let planned = loop {
+                    let mut commit = true;
+                    if options.max_concurrency.is_none()
+                        && slots > 1
+                        && let Some(cluster) = model.cluster()
+                    {
+                        let world = cluster.world;
+                        let CacheSizing::CandidateFits(local) = model.size_caches(
+                            cores,
+                            stage_progress,
+                            slots,
+                            true,
+                            agree,
+                            options,
+                            &initial,
+                            embedding_host_bytes,
+                        )?
+                        else {
+                            unreachable!()
+                        };
+                        commit = agree.all_ranks_accept(local, world)?;
+                    }
+                    if commit
+                        && let CacheSizing::Allocated(planned) = model.size_caches(
+                            cores,
+                            stage_progress,
+                            slots,
+                            false,
+                            agree,
+                            options,
+                            &initial,
+                            embedding_host_bytes,
+                        )?
+                    {
+                        break planned;
+                    }
+                    slots -= 1;
+                    let mut smaller_catalog = false;
+                    for core in cores.iter_mut() {
+                        smaller_catalog |= super::selection::reduce_batch_catalog(
+                            core,
+                            slots,
+                            codec_gpu_module.as_deref(),
+                        )?;
+                    }
+                    let reuse = !smaller_catalog && !(commit && options.prefix_cache.pool.is_some());
+                    let reuse = match model.cluster() {
+                        Some(cluster) => agree.all_ranks_accept(reuse, cluster.world)?,
+                        None => reuse,
+                    };
+                    if !reuse {
+                        return Ok(ControlFlow::Continue(slots));
+                    }
+                };
+                if slots != prepared_active {
+                    model.server_config["max_active"] = slots.into();
+                    stage_progress
+                        .phase("Select concurrency", None)
+                        .finish(format!(
+                            "automatic {slots} of {prepared_active} for KV cache"
+                        ));
+                }
                 model.prepare_offload(
                     options,
                     stage_progress,
-                    active,
+                    slots,
                     planned.offload_host,
                     planned.max_sequence_pages,
                 )?;
-                Ok(PreparedRuntime {
+                Ok(ControlFlow::Break(PreparedRuntime {
                     async_transfer_host_caps: planned.async_transfer_host_caps,
                     capacity_publication: planned.capacity_publication,
-                })
+                }))
             };
             let prepared = if host_payload_bytes > 0 {
                 // MappedHost weight loading makes zero CUDA calls and writes only into
@@ -1228,12 +1353,12 @@ impl NativeModel {
                 let rank_host_plans: Vec<super::payload::HostLoadPlan> = model
                     .ranks
                     .iter()
-                    .zip(&cores)
+                    .zip(cores.iter())
                     .zip(&gates)
                     .map(|((rank, core), gate)| {
                         super::payload::collect_mapped_host_chunks(
                             rank,
-                            &files,
+                            files,
                             core,
                             devices.len(),
                             gate.as_ref(),
@@ -1269,7 +1394,7 @@ impl NativeModel {
                 let gates_ref = &gates;
                 let peer_intervals_ref = &rank_peer_intervals;
                 let alloc_counts_ref = &rank_alloc_counts;
-                let mut runtime_state = (&mut model, &mut cores);
+                let mut runtime_state = (&mut model, &mut *cores);
                 run_overlapped_host_startup(
                     &mut runtime_state,
                     has_peer_allocations,
@@ -1345,7 +1470,7 @@ impl NativeModel {
                         })
                     },
                     |(model, cores)| {
-                        model.parallel(cores, &files, |rank, core, _| {
+                        model.parallel(cores, files, |rank, core, _| {
                             let pending = pending_slots.lock().unwrap()[rank.rank]
                                 .take()
                                 .unwrap_or_default();
@@ -1374,14 +1499,17 @@ impl NativeModel {
                                     .map(|idx| core.allocations[idx].name.clone()),
                             );
                         }
-                        model.parallel(cores, &files, |rank, core, _| {
+                        model.parallel(cores, files, |rank, core, _| {
                             rank.apply_payload_relocations(core)
                         })?;
-                        Files::release_page_cache(&files);
+                        Files::release_page_cache(files);
                         Ok(())
                     },
                     |(model, _), prepared| {
-                        model.publish_cache_capacities(&prepared.capacity_publication)
+                        if let ControlFlow::Break(ready) = prepared {
+                            model.publish_cache_capacities(&ready.capacity_publication)?;
+                        }
+                        Ok(())
                     },
                 )?
             } else {
@@ -1392,28 +1520,34 @@ impl NativeModel {
                         .map(Some)
                         .collect::<Vec<_>>(),
                 );
-                model.parallel(&cores, &files, |rank, core, _| {
+                model.parallel(cores, files, |rank, core, _| {
                     let pending = pending_slots.lock().unwrap()[rank.rank]
                         .take()
                         .unwrap_or_default();
                     rank.register_pending_mapped_host(core, pending, None, &cancel)
                 })?;
-                model.parallel(&cores, &files, |rank, core, _| {
+                model.parallel(cores, files, |rank, core, _| {
                     rank.apply_payload_relocations(core)
                 })?;
-                Files::release_page_cache(&files);
+                Files::release_page_cache(files);
                 load_phase.finish(format!(
                     "{:.1} GiB",
                     actual_payload_bytes as f64 / (1u64 << 30) as f64
                 ));
-                prepare_execution(&mut model, &mut cores, progress)?;
-                let prepared = prepare_caches(&mut model, &mut cores, progress)?;
-                model.publish_cache_capacities(&prepared.capacity_publication)?;
+                prepare_execution(&mut model, cores, progress)?;
+                let prepared = prepare_caches(&mut model, cores, progress)?;
+                if let ControlFlow::Break(ready) = &prepared {
+                    model.publish_cache_capacities(&ready.capacity_publication)?;
+                }
                 prepared
             };
+            let prepared = match prepared {
+                ControlFlow::Break(ready) => ready,
+                ControlFlow::Continue(smaller) => return Ok(ControlFlow::Continue(smaller)),
+            };
             model.prepare_async_transfers(
-                &files,
-                &cores,
+                files,
+                cores,
                 &prepared.async_transfer_host_caps,
                 options.pool_ram_limit.is_none(),
                 progress,
@@ -1423,7 +1557,7 @@ impl NativeModel {
         {
             model.preloaded_frontend = frontend_preload.join();
         }
-        Ok(model)
+        Ok(ControlFlow::Break(model))
     }
 
     #[cfg(feature = "server")]
