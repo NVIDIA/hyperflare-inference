@@ -23,6 +23,14 @@ import pytest
 from ignition.preparation import capture
 
 
+@pytest.fixture(autouse=True)
+def _isolate_captured_cublas_pools(monkeypatch):
+    # Earlier CUDA tests in the same process record real MemPool IDs in
+    # capture._captured_cublas_pools, which can collide with the synthetic
+    # pool IDs (e.g. (0, 9)) used by these mocked tests.
+    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+
+
 def _capture_streams(monkeypatch):
     """Install stream mocks that record which stream each context used.
 
@@ -622,8 +630,7 @@ def test_compiled_capture_clears_once_and_discovers_lazy_retention_pool(monkeypa
     assert snapshot_calls == 2, f"expected 1 entry + 1 post-compile snapshot, got {snapshot_calls}"
 
 
-def test_has_live_captured_workspaces_checks_inactive_graph_ws_and_tracked_pools(monkeypatch):
-    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+def test_has_live_captured_workspaces_checks_inactive_graph_ws_and_tracked_pools():
     graph_pool = SimpleNamespace(id=(0, 51))
     ws_pool = SimpleNamespace(id=(0, 52))
     other_pool = SimpleNamespace(id=(0, 53))
