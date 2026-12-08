@@ -744,6 +744,10 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         }
     }
 
+    fn inbound_in_flight(&self) -> usize {
+        self.inner.inbound_in_flight() + self.restores.len()
+    }
+
     fn stats(&self) -> StoreStats {
         let mut stats = self.inner.stats();
         if let Some(counters) = &self.decode {

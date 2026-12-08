@@ -4145,6 +4145,10 @@ impl HostStore for DiskStore {
         self.inbound.len() < RECORDS_IN_FLIGHT
     }
 
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if hit.key != ticket.key {
             return Err(invalid(

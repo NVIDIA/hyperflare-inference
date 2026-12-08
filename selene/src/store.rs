@@ -388,6 +388,12 @@ pub trait HostStore {
     fn can_fetch(&self, _hit: &HostHit) -> bool {
         true
     }
+    /// Number of inbound restore transfers currently in flight.
+    ///
+    /// Lock-free alternative to [`Self::stats`] for admission gating.
+    fn inbound_in_flight(&self) -> usize {
+        0
+    }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}

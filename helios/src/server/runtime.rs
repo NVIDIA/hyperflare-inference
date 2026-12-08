@@ -336,8 +336,8 @@ struct Incoming {
     readmitted: bool,
     prompt_score_end: usize,
     prompt_scored: usize,
-    /// Retry capacity admission only after the scheduler's resources change.
-    blocked: Option<(crate::cache::Fence, usize, usize, usize)>,
+    /// Retry admission only after the relevant progress event occurs.
+    blocked: Option<AdmissionBlock>,
     /// Pool lookup started on arrival. A ticket that will never be answered is
     /// replaced when next selected for admission; pending tickets survive until
     /// prefill submission.
@@ -356,6 +356,30 @@ struct Incoming {
     /// `Some(true)` validates reasoning tokens on the host so speculation and
     /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
     grammar_reasoning_mode: Option<bool>,
+}
+
+/// Reason an [`Incoming`] request is parked until admission can make progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionBlock {
+    /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
+    Capacity((crate::cache::Fence, usize, usize, usize)),
+    /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
+    /// restore-wait deadline expiry, or pool-lookup completion.
+    StoreInbound,
+}
+
+impl AdmissionBlock {
+    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+        match self {
+            Self::Capacity(saved) => saved == resources,
+            Self::StoreInbound => true,
+        }
+    }
+}
+
+enum HostAdmission {
+    Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
+    DeferredStoreInbound,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -1901,7 +1925,10 @@ impl<'a> Worker<'a> {
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
-                incoming.blocked != Some(resources) && !incoming.awaits_pool(now)
+                !incoming
+                    .blocked
+                    .is_some_and(|block| block.is_blocked(resources))
+                    && !incoming.awaits_pool(now)
             };
             let parked = self
                 .parked
@@ -1981,12 +2008,6 @@ impl<'a> Worker<'a> {
                     self.metrics,
                     &mut incoming.restore_wait,
                 )
-                .map(|(handle, outcome)| {
-                    if outcome.is_some() {
-                        incoming.host_lookup_outcome = outcome;
-                    }
-                    handle
-                })
             } else {
                 admit_with_checkpoint_accounting(
                     &mut self.scheduler,
@@ -1994,12 +2015,26 @@ impl<'a> Worker<'a> {
                     &incoming.prompt.core_parameters,
                     checkpoint_accounting,
                 )
+                .map(|handle| HostAdmission::Admitted(handle, None))
             };
             let handle = match admission {
-                Ok(handle) => handle,
+                Ok(HostAdmission::Admitted(handle, outcome)) => {
+                    if outcome.is_some() {
+                        incoming.host_lookup_outcome = outcome;
+                    }
+                    handle
+                }
+                Ok(HostAdmission::DeferredStoreInbound) => {
+                    incoming.blocked = Some(AdmissionBlock::StoreInbound);
+                    match parked {
+                        Some(parked) => self.parked.insert(position, (incoming, parked)),
+                        None => self.pending.insert(position, incoming),
+                    }
+                    continue;
+                }
                 // Pages are short: wait for running requests to finish or yield theirs.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
-                    incoming.blocked = Some(resources);
+                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
                         None => self.pending.insert(position, incoming),
@@ -2046,7 +2081,7 @@ impl<'a> Worker<'a> {
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
-                    incoming.blocked = Some(resources);
+                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
                         Some(parked) => self.parked.insert(position, (incoming, parked)),
                         None => self.pending.insert(position, incoming),
@@ -3312,6 +3347,7 @@ impl<'a> Worker<'a> {
         let mut progress = !events.is_empty();
         let mut requeued = Vec::new();
         let mut released = false;
+        let mut fetched = false;
         for event in events {
             match event {
                 StoreEvent::Stored {
@@ -3341,6 +3377,7 @@ impl<'a> Worker<'a> {
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
                     released = true;
+                    fetched = true;
                 }
                 StoreEvent::ExportRequested {
                     export,
@@ -3379,13 +3416,20 @@ impl<'a> Worker<'a> {
         for key in self.scheduler.take_reused() {
             store.reused(key);
         }
-        if released {
+        if released || fetched {
             for incoming in self
                 .pending
                 .iter_mut()
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
-                incoming.blocked = None;
+                let clear = match incoming.blocked {
+                    Some(AdmissionBlock::Capacity(_)) => released,
+                    Some(AdmissionBlock::StoreInbound) => fetched,
+                    None => false,
+                };
+                if clear {
+                    incoming.blocked = None;
+                }
             }
         }
         struct PendingStore {
@@ -3728,7 +3772,11 @@ fn next_admission(
         .iter()
         .map(|(incoming, _)| incoming)
         .chain(pending)
-        .find(|incoming| incoming.blocked != Some(resources))
+        .find(|incoming| {
+            !incoming
+                .blocked
+                .is_some_and(|block| block.is_blocked(resources))
+        })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
             max_new_tokens: incoming.prompt.max_new_tokens,
@@ -3953,7 +4001,7 @@ fn admit_with_host_store(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
-) -> Result<(RequestHandle, Option<crate::offload::LookupOutcome>)> {
+) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
         prefill_spans,
@@ -3979,11 +4027,17 @@ fn admit_with_host_store(
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            return Ok((scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle, None));
+            return Ok(HostAdmission::Admitted(
+                scheduler
+                    .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
+                    .handle,
+                None,
+            ));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
         let mut outcome = LookupOutcome::NoMatch;
         let mut before = u64::MAX;
+        let mut cost_samples = Vec::new();
         let selected = loop {
             let Some(hit) =
                 store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
@@ -4007,7 +4061,7 @@ fn admit_with_host_store(
             } else {
                 hit.estimated_seconds
             };
-            metrics.host_lookup_cost(missing_tokens, transfer_seconds, prefill_saved_seconds);
+            cost_samples.push((missing_tokens, transfer_seconds, prefill_saved_seconds));
             if flare_selene::worth_restore(transfer_seconds, prefill_saved_seconds) {
                 break Some((hit, source, transfer_seconds, prefill_saved_seconds));
             }
@@ -4028,11 +4082,11 @@ fn admit_with_host_store(
                 } else {
                     local_hit.estimated_seconds
                 };
-                metrics.host_lookup_cost(
+                cost_samples.push((
                     missing_tokens,
                     local_transfer_seconds,
                     prefill_saved_seconds,
-                );
+                ));
                 if flare_selene::worth_restore(local_transfer_seconds, prefill_saved_seconds) {
                     break Some((
                         local_hit,
@@ -4045,29 +4099,34 @@ fn admit_with_host_store(
             outcome = LookupOutcome::CostRejected;
             before = hit.consumed_tokens;
         };
+        let record_cost_samples = |samples: &[(u64, f64, f64)]| {
+            for &(missing, transfer, saved) in samples {
+                metrics.host_lookup_cost(missing, transfer, saved);
+            }
+        };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
             let handle = scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle;
-            // Lookups count once per admitted request, not per attempt of a waiting one.
+            // Lookups and cost histograms count once per admitted request, not per waiting probe.
+            record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
-            return Ok((handle, Some(outcome)));
+            return Ok(HostAdmission::Admitted(handle, Some(outcome)));
         };
         if !scheduler.has_inbound_ticket(&hit.key) && !store.can_fetch(&hit) {
-            if store.stats().inbound_in_flight > 0
+            if store.inbound_in_flight() > 0
                 && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
             {
-                return Err(Error::Admission(AdmissionError::Capacity(
-                    crate::error::Failure::new("host store inbound restore slots are full"),
-                )));
+                return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = admit_with_checkpoint_accounting(
-                scheduler,
-                spec,
-                core_parameters,
-                accounting.clone(),
-            )?;
+            let handle = scheduler
+                .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
+                .handle;
+            record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
-            return Ok((handle, Some(LookupOutcome::EnqueueRejected)));
+            return Ok(HostAdmission::Admitted(
+                handle,
+                Some(LookupOutcome::EnqueueRejected),
+            ));
         }
         let inbound = crate::scheduler::InboundRequest {
             key: hit.key,
@@ -4091,14 +4150,22 @@ fn admit_with_host_store(
                     core_parameters,
                     accounting.clone(),
                 )?;
+                record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
-                return Ok((handle, Some(LookupOutcome::CapacityRejected)));
+                return Ok(HostAdmission::Admitted(
+                    handle,
+                    Some(LookupOutcome::CapacityRejected),
+                ));
             }
             Err(error) => return Err(error),
         };
+        record_cost_samples(&cost_samples);
         scheduler.record_host_lookup();
         let Some(ticket) = admitted.ticket else {
-            return Ok((admitted.handle, Some(LookupOutcome::Admitted)));
+            return Ok(HostAdmission::Admitted(
+                admitted.handle,
+                Some(LookupOutcome::Admitted),
+            ));
         };
         let key = ticket.key;
         let row_only = hit.pages == 0;
@@ -4119,11 +4186,14 @@ fn admit_with_host_store(
                 core_parameters,
                 Some(admitted_accounting),
             )
-            .map(|handle| (handle, Some(LookupOutcome::EnqueueRejected)));
+            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
         }
-        Ok((admitted.handle, Some(LookupOutcome::Admitted)))
+        Ok(HostAdmission::Admitted(
+            admitted.handle,
+            Some(LookupOutcome::Admitted),
+        ))
     })();
-    if result.is_ok() && let Some(key) = reused {
+    if matches!(result, Ok(HostAdmission::Admitted(..))) && let Some(key) = reused {
         store.reused(key);
     }
     result

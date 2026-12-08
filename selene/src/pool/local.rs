@@ -70,6 +70,10 @@ impl HostStore for Tiers {
         self.0.as_ref().is_none_or(|tiers| tiers.can_fetch(hit))
     }
 
+    fn inbound_in_flight(&self) -> usize {
+        self.0.as_ref().map_or(0, |tiers| tiers.inbound_in_flight())
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> crate::Result<()> {
         match &mut self.0 {
             Some(tiers) => tiers.fetch(hit, ticket),

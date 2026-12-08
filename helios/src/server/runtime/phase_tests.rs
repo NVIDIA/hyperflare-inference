@@ -2064,6 +2064,7 @@ struct FakeStore {
     pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
     max_inbound: Option<usize>,
+    lookup_calls: usize,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
     inbound_in_flight: usize,
@@ -2115,6 +2116,7 @@ impl FakeStore {
             copies: Default::default(),
             reject_fetch: false,
             max_inbound: None,
+            lookup_calls: 0,
             store_outcomes: VecDeque::new(),
             progress: 0,
             inbound_in_flight: 0,
@@ -2244,6 +2246,7 @@ impl flare_selene::HostStore for FakeStore {
         resident: u64,
         before: u64,
     ) -> Option<flare_selene::HostHit> {
+        self.lookup_calls += 1;
         self.hit.clone().filter(|hit| {
             history.key_at(hit.consumed_tokens) == Some(hit.key)
                 && hit.consumed_tokens > resident
@@ -2274,12 +2277,15 @@ impl flare_selene::HostStore for FakeStore {
         self.max_inbound
             .is_none_or(|limit| self.inbound_in_flight < limit)
     }
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound_in_flight
+    }
     fn fetch(
         &mut self,
         hit: flare_selene::HostHit,
         ticket: flare_selene::InboundTicket,
     ) -> flare_selene::Result<()> {
-        if self.reject_fetch {
+        if self.reject_fetch || !self.can_fetch(&hit) {
             return Err("fetch rejected".into());
         }
         self.fetched.push((hit, ticket));
@@ -3099,6 +3105,114 @@ fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
 }
 
 #[test]
+fn host_restore_store_inbound_waiter_stays_blocked_across_gpu_steps_and_stores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (waiter, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (runner, _g2) = fixture.incoming(vec![2; 70], 4);
+    let mut store = FakeStore::new(Some(hit0.clone()));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(vec![first]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker).inbound_in_flight = 1;
+    fake_store(&mut worker).hit = Some(hit1.clone());
+
+    sender.send(vec![waiter, runner]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    let lookups_after_defer = fake_store(&mut worker).lookup_calls;
+    let cost_samples = || -> u64 {
+        fixture
+            .metrics
+            .render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("flare_host_cache_missing_tokens_count ")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap()
+    };
+    // Only `first` (Admitted) recorded a lookup cost sample; `waiter` deferred and `runner` missed.
+    assert_eq!(cost_samples(), 1);
+
+    // Advance GPU steps on the unrelated running request until it publishes a checkpoint:
+    // `scheduler.completed()` increments must NOT wake or re-probe the store-inbound waiter.
+    let completed_before = worker.scheduler.completed();
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        fake_store(&mut worker)
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        let step = worker.plan().unwrap().0.expect("runner step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    assert!(worker.scheduler.completed() > completed_before);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // An unrelated StoreEvent::Stored unpin for a real copy-out checkpoint must NOT wake
+    // the store-inbound waiter.
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("runner must publish a checkpoint for copy-out");
+    fake_store(&mut worker).events.push_back(flare_selene::StoreEvent::Stored {
+        checkpoint: stored.id,
+        key: stored.key,
+        result: Ok(0),
+    });
+    worker.service_store().unwrap();
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // Completing the in-flight fetch wakes the store-inbound waiter, restores it, and records
+    // its host_lookup_cost sample exactly once.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit0.key,
+            result: Ok(hit0.bytes),
+        });
+    }
+    worker.service_store().unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
+    assert_eq!(cost_samples(), 2);
+}
+
+#[test]
 fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
@@ -3660,12 +3774,12 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     incoming.prompt_score_end = 70;
     let stats = worker.scheduler.stats();
-    incoming.blocked = Some((
+    incoming.blocked = Some(AdmissionBlock::Capacity((
         worker.scheduler.completed(),
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
-    ));
+    )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
     worker.pending[0].prompt_scored = 70;
@@ -3881,7 +3995,7 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
         stats.free_slots,
     );
     for incoming in &worker.pending {
-        assert_eq!(incoming.blocked, Some(resources));
+        assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
         incoming
             .pool_lookup
             .as_ref()
