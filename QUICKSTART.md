@@ -1,4 +1,4 @@
-# Serving quickstart
+# QUICKSTART
 
 Run a prepared Hyperflare model core with the `flare` CLI, either on
 [one machine](#single-machine) or on [a cluster through Orbit](#cluster-through-orbit).
@@ -9,13 +9,13 @@ and the CUDA toolkit are not required.
 These examples use Linux. Single-machine serving is also available through the
 [Windows CLI and desktop app](docs/windows.md), distributed in
 [binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
-require a Unix build.
+require a Linux build at the moment.
 
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start
 
-1. Install the Flare executable for your CPU architecture from a
+1. Download Flare for your CPU architecture from a
    [binary release](docs/packaging-and-release.md#binary-releases), extract the
    archive, and put its `flare` executable on your `PATH`. Alternatively, install a
    [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
@@ -53,7 +53,7 @@ flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 \
 
 Flare downloads the core if needed and detects the GPU's hardware revision.
 The [Qwen package](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE)
-provides single-GPU variants for DGX Spark (`gb10`) and RTX PRO 6000 Blackwell
+provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwell
 (`gb202`). If a revision contains several primary core files, add
 `--filename FILE`; `--revision REVISION` selects a revision explicitly.
 
