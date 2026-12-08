@@ -271,7 +271,7 @@ def test_packed_mapping_is_exported_as_fixed_storage(monkeypatch, packed_storage
     with storage:
         tensor = persistent_zeros((64,), torch.uint8, "cuda:0")
     storage.transports, storage.peer_storage = [], None
-    storage.graph_pool = SimpleNamespace(snapshot=lambda **kwargs: [])
+    storage.graph_pool = SimpleNamespace(id=(1, 1))
     storage.local_ranks, storage.integrated = 1, False
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **kwargs: [])
     monkeypatch.setattr(flare_heliopause, "current_context", lambda: (1, 0))
