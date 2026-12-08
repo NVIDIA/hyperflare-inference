@@ -73,12 +73,17 @@ Locking and routing in `gpu` mode:
   windows into maximal GPU-batched, CPU-batched, and singleton runs so
   interleaved `Literal` or CPU-routed pages do not disable GPU batching for
   following `GKV1` pages.
-- Foreground GPU restores non-blockingly try-lock the codec mutex and
-  `CopyEngineGate::try_enter_offload_batch`, falling back immediately to the CPU
-  worker pool without blocking or consuming a gate wave token when a background
-  capture or peer-copy graph holds the resource. Smaller (`< 256 KiB`)
-  non-matrix `GKV1` and all `ZKV1` restores decode on the CPU pool over async
-  H2D DMA.
+- Foreground GPU restores check `CopyEngineGate::would_wait_offload` and probe
+  `codec.try_lock()` before running CPU CRC32 verification and packet header
+  parsing (`PreparedDecodeUnit`/`PreparedDecodeBatch`) unlocked, stage packet
+  bytes and header tables into pinned host buffers under `codec.try_lock()`
+  without holding `CopyEngineGate`, and acquire
+  `CopyEngineGate::try_enter_offload_batch(OffloadPriority::Urgent)` strictly
+  around CUDA H2D upload, decode kernels, and stream synchronization. When a
+  background capture or peer-copy graph holds the resource, restores fall back
+  immediately to the CPU worker pool without blocking, repeating CRC32 work, or
+  consuming a gate wave token. Smaller (`< 256 KiB`) non-matrix `GKV1` and all
+  `ZKV1` restores decode on the CPU pool over async H2D DMA.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` across single-process local
 tiers, single-process pools (including single-host `TP >= 2`), and standalone
@@ -489,13 +494,24 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   peer-to-peer Copy Engine nodes (`Node::Copy` with `Memory::Peer`), or runs on
   a single-host PCIe multi-rank topology (lacking all-pairs NVLink) whose
   kernels, memsets, globals, or pointer tables access `Memory::Peer`, a
-  per-model `CopyEngineGate` pauses new 16 MiB offload batches while gated
-  graphs execute (120 s graph drain bound, with fairness turns under continuous
-  pipelining); models without gated graphs stay ungated. Offload threads run at
-  `SCHED_BATCH` with positive nice on Linux (inherited by scoped hashing
-  helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound polling
-  runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep on
-  `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
+  per-model `CopyEngineGate` serializes offload Copy Engine batches against
+  gated peer-access graphs (120 s drain bound); models without gated graphs stay
+  ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
+  (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
+  peer-copy admissions excluding concurrent background D2H while urgent batches
+  are active) from opportunistic outbound D2H checkpoint captures
+  (`OffloadPriority::Background`, 4 MiB gated quanta across raw transfers,
+  CPU-codec staging, and GPU-codec page batches, running immediately during idle
+  gaps and otherwise yielding every 64 peer-copy admissions unless GPU cache
+  unpin pressure promotes background captures to the 4-step urgent cadence).
+  When a gated submission fails after cross-rank commit or an executor closes
+  (including on `RankExecutor` drop) without confirming GPU drain,
+  `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
+  and offload admissions before Rust `PeerGraphGuard` leases drop. Offload
+  threads run at `SCHED_BATCH` with positive nice on Linux (inherited by scoped
+  hashing helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound
+  polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
+  on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
   cache from normal record writes; all queues and slab pools are fixed and
   bounded at startup. Manager write-back workers and 270 s shutdown budgeting are
   specified in
@@ -552,8 +568,13 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   in-flight writes) and memory evicts only durable records.
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
 - The model stream never waits on offload; the worker waits only for a bounded
-  16 MiB copy or GPU-codec batch drain before launching a gated peer-access
-  graph. Stalled peer sockets fail their job instead of delaying the worker.
+  in-flight offload batch (at most 16 MiB for inbound H2D restores or 4 MiB for
+  gated outbound D2H captures and GPU-codec capture batches) to drain before
+  launching a gated peer-access graph. If a gated submission fails post-commit
+  or executor teardown does not confirm GPU drain, `CopyEngineGate` is
+  terminally poisoned so dropping Rust leases cannot admit new Copy Engine
+  batches while peer-copy graphs remain live. Stalled peer sockets fail their
+  job instead of delaying the worker.
 - A transfer whose completion cannot be reported stops the store and worker so
   IDs and pins are never reused or released.
 - Offload issues are bounded and run below serving thread priority.

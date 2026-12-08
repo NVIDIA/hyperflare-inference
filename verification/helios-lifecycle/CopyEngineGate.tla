@@ -196,9 +196,10 @@ ToggleBgUrgent(before, after, urgent) ==
 
 Poison(before, after) ==
     /\ ~before.poisoned
-    /\ OffloadActive(before) = 0
     /\ after = [before EXCEPT !.poisoned = TRUE,
-                              !.unconfirmedPeerLive = TRUE,
+                              !.unconfirmedPeerLive = before.unconfirmedPeerLive
+                                  \/ before.peerActive > 0
+                                  \/ OffloadActive(before) = 0,
                               !.turn = PeerTurn,
                               !.waveRemaining = 0]
 

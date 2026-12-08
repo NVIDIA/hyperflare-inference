@@ -521,7 +521,8 @@ impl RankWorker {
                 )
             })
             .transpose()?;
-        let chunks = |bytes: u64| bytes.div_ceil(BATCH_BYTES as u64) as usize;
+        let min_batch_limit = copy_batch_limit(Direction::Out, copy_gate.is_some()) as u64;
+        let chunks = |bytes: u64| bytes.div_ceil(min_batch_limit) as usize;
         let window = geometry
             .planes
             .iter()

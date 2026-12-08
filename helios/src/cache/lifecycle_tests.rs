@@ -95,6 +95,11 @@ impl Fixture {
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
+                direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                topology_epoch: cache.topology_epoch,
+                cached_reclaimable_counts: std::cell::Cell::new(
+                    cache.cached_reclaimable_counts.get(),
+                ),
                 evicted_pages: cache.evicted_pages,
                 evicted_checkpoints: cache.evicted_checkpoints,
             },
@@ -416,6 +421,14 @@ impl Fixture {
         }
         assert_eq!(pages, self.cache.owned_pages);
         assert_eq!(snapshots, self.cache.owned_snapshots);
+        assert_eq!(
+            self.cache.has_pins(),
+            self.cache.nodes.values().any(|node| node.direct_pins != 0),
+            "has_pins drifted from direct_pins"
+        );
+        let first_counts = self.cache.reclaimable_counts();
+        let cached_counts = self.cache.reclaimable_counts();
+        assert_eq!(first_counts, cached_counts);
     }
 
     fn assert_rejections_transactional(&self) {
@@ -722,4 +735,52 @@ fn reclaimable_projection_matches_eviction_with_pins() {
     }
     assert!(cases >= 30);
     println!("CACHE_RECLAIMABLE_CASES {cases}");
+}
+
+#[test]
+fn reclaimable_counts_cache_invalidates_on_topology_changes() {
+    let mut fixture = Fixture::new();
+    assert!(!fixture.cache.has_pins());
+    assert_eq!(fixture.cache.reclaimable_counts(), (0, 0));
+    let epoch0 = fixture.cache.topology_epoch();
+
+    // Publish ready root checkpoint (1 page, 1 snapshot).
+    fixture.apply([1, 1, 0]);
+    let epoch1 = fixture.cache.topology_epoch();
+    assert_ne!(epoch1, epoch0);
+    assert_eq!(fixture.cache.reclaimable_counts(), (1, 1));
+    let id1 = fixture.ids[0].unwrap();
+
+    // Publish pending child checkpoint under root: root can compact (1 snapshot, 0 pages).
+    fixture.apply([1, 2, 1]);
+    let epoch2 = fixture.cache.topology_epoch();
+    assert_ne!(epoch2, epoch1);
+    assert_eq!(fixture.cache.reclaimable_counts(), (0, 1));
+    let id2 = fixture.ids[1].unwrap();
+
+    // Advance completed fence to make child ready: both become reclaimable.
+    fixture.cache.advance_completed(Fence(1)).unwrap();
+    let epoch3 = fixture.cache.topology_epoch();
+    assert_ne!(epoch3, epoch2);
+    assert_eq!(fixture.cache.reclaimable_counts(), (2, 2));
+
+    // Pin child: root can still compact (1 snapshot, 0 pages), child is pinned.
+    fixture.cache.pin(id2).unwrap();
+    let epoch4 = fixture.cache.topology_epoch();
+    assert_ne!(epoch4, epoch3);
+    assert!(fixture.cache.has_pins());
+    assert_eq!(fixture.cache.reclaimable_counts(), (0, 1));
+
+    // Compact root: zero reclaimable snapshots remain.
+    fixture.cache.evict_checkpoint(id1).unwrap();
+    let epoch5 = fixture.cache.topology_epoch();
+    assert_ne!(epoch5, epoch4);
+    assert_eq!(fixture.cache.reclaimable_counts(), (0, 0));
+
+    // Unpin child: both tail pages and snapshot become reclaimable.
+    fixture.cache.unpin(id2).unwrap();
+    let epoch6 = fixture.cache.topology_epoch();
+    assert_ne!(epoch6, epoch5);
+    assert!(!fixture.cache.has_pins());
+    assert_eq!(fixture.cache.reclaimable_counts(), (2, 1));
 }

@@ -1453,8 +1453,8 @@ mod tests {
                     record(11, u64::from(next_urgent), after_state);
                 }
 
-                // Action 12: terminal poison (post-commit submit error or unconfirmed peer drain).
-                if current.offload_active() == 0 {
+                // Action 12: terminal poison (post-commit submit error or unconfirmed drain).
+                {
                     gate.inner.lock().unwrap().state = current.clone();
                     gate.inner.lock().unwrap().poison_reason = None;
                     gate.poison("model transition");

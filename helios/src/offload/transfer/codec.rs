@@ -4,6 +4,7 @@ use super::{
     gpu_codec::{GpuRankCodec, PreparedGpuDecodeBatch, PreparedGpuDecodeUnit},
     *,
 };
+use super::super::OffloadPriority;
 use crate::cuda::PinnedHost;
 use flare_selene::{
     codec_copy::{DecodeCounters, DecodeStats, Window},
@@ -259,11 +260,8 @@ impl RankCodec {
                         // With CopyEngineGate attached, pace background D2H captures in
                         // bounded 4 MiB quanta and drop the gate lease immediately after
                         // D2H sync before CPU slab emission and literal hashing.
-                        let gated_batch_cap = batch_cap.min(
-                            (super::super::copy_gate::GATED_BACKGROUND_BATCH_BYTES
-                                / page_bytes.max(1))
-                            .max(1),
-                        );
+                        let gated_batch_cap = batch_cap
+                            .min((copy_batch_limit(Direction::Out, true) / page_bytes.max(1)).max(1));
                         for chunk in job.pages.chunks(gated_batch_cap) {
                             let mut units = Vec::with_capacity(chunk.len());
                             let mut spans_per_page = Vec::with_capacity(chunk.len());
@@ -284,7 +282,7 @@ impl RankCodec {
                             page_offset += chunk.len();
                             let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                                 copy_gate,
-                                super::super::OffloadPriority::Background,
+                                OffloadPriority::Background,
                                 &gpu.codec,
                                 |guard, ce| {
                                     let start = Instant::now();
@@ -375,7 +373,7 @@ impl RankCodec {
                         };
                         let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                             copy_gate,
-                            super::super::OffloadPriority::Background,
+                            OffloadPriority::Background,
                             &gpu.codec,
                             |guard, ce| {
                                 let start = Instant::now();
@@ -417,7 +415,7 @@ impl RankCodec {
                     };
                     let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                         copy_gate,
-                        super::super::OffloadPriority::Background,
+                        OffloadPriority::Background,
                         &gpu.codec,
                         |guard, ce| {
                             let start = Instant::now();
@@ -677,7 +675,7 @@ impl RankCodec {
             };
             let gpu_elapsed = try_with_gpu_codec_staged(
                 copy_gate,
-                super::super::OffloadPriority::Urgent,
+                OffloadPriority::Urgent,
                 &self.gpu.as_ref().unwrap().codec,
                 || {
                     PreparedGpuDecodeUnit::prepare(plan, chunks, u.stored_crc)
@@ -791,7 +789,7 @@ impl RankCodec {
                         .collect();
                     let gpu_elapsed = try_with_gpu_codec_staged(
                         copy_gate,
-                        super::super::OffloadPriority::Urgent,
+                        OffloadPriority::Urgent,
                         &self.gpu.as_ref().unwrap().codec,
                         || {
                             PreparedGpuDecodeBatch::prepare(&self.cpu.gpu_page, &packets)
@@ -973,7 +971,7 @@ fn partition_restore_pages_by(
 /// mutex for CPU slab emission out of pinned staging memory.
 fn with_gpu_codec_releasing_gate<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
-    priority: super::super::OffloadPriority,
+    priority: OffloadPriority,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T, &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>) -> Result<R>,
 ) -> Result<R> {
@@ -991,23 +989,21 @@ fn with_gpu_codec_locked<T, R>(
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    with_gpu_codec_releasing_gate(
-        copy_gate,
-        super::super::OffloadPriority::Background,
-        codec,
-        |guard, _ce| f(guard),
-    )
+    with_gpu_codec_releasing_gate(copy_gate, OffloadPriority::Background, codec, |guard, _ce| {
+        f(guard)
+    })
 }
 
 /// Runs CPU packet validation (`prepare`) outside both locks, stages into pinned host
 /// buffers (`stage`) under `codec.try_lock()` without holding `CopyEngineGate`, and
 /// acquires an immediate `CopyEngineGate` offload lease strictly around GPU H2D/kernel
-/// execution (`execute`). Returns `Ok(None)` without waiting or burning a wave token
-/// when another thread holds the codec mutex or a peer-copy graph blocks entry, allowing
-/// foreground restores to fall back immediately to CPU decoding without deadlock.
+/// execution (`execute`). Returns `Ok(None)` without waiting, running `prepare`, or
+/// burning a wave token when another thread already holds the codec mutex or a
+/// peer-copy graph blocks entry, allowing foreground restores to fall back immediately
+/// to CPU decoding without duplicate CRC32 work or deadlock.
 fn try_with_gpu_codec_staged<T, P, R>(
     copy_gate: Option<&TimedGate<'_>>,
-    priority: super::super::OffloadPriority,
+    priority: OffloadPriority,
     codec: &Mutex<T>,
     prepare: impl FnOnce() -> Result<P>,
     stage: impl FnOnce(&mut T, &P) -> Result<()>,
@@ -1016,6 +1012,11 @@ fn try_with_gpu_codec_staged<T, P, R>(
     if let Some(gate) = copy_gate
         && gate.would_wait_offload(priority)?
     {
+        return Ok(None);
+    }
+    // Bail before CPU CRC32 and header parsing when another thread already holds the
+    // codec mutex, dropping the probe guard immediately so `prepare` runs unlocked.
+    if codec.try_lock().is_err() {
         return Ok(None);
     }
     let prepared = prepare()?;
@@ -1897,14 +1898,19 @@ mod tests {
         assert!(finished.load(Ordering::Acquire));
         assert_eq!(*codec_mutex.lock().unwrap(), 1);
 
-        // Contended codec.try_lock() returns Ok(None) without blocking or touching CopyEngineGate.
+        // Contended codec.try_lock() returns Ok(None) immediately without running prepare,
+        // blocking, or touching CopyEngineGate.
         let held = codec_mutex.lock().unwrap();
+        let prepare_ran_contended = std::cell::Cell::new(false);
         assert!(
             try_with_gpu_codec_staged(
                 Some(&foreground_gate),
                 crate::offload::OffloadPriority::Urgent,
                 &codec_mutex,
-                || Ok(()),
+                || {
+                    prepare_ran_contended.set(true);
+                    Ok(())
+                },
                 |_count, ()| Ok(()),
                 |count, ()| {
                     *count += 1;
@@ -1913,6 +1919,10 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+        assert!(
+            !prepare_ran_contended.get(),
+            "contended codec mutex must bail before running CPU CRC32/header prepare"
         );
         let peer_after_contention = gate.enter_peer_graph().unwrap();
         drop(peer_after_contention);

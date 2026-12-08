@@ -2330,6 +2330,10 @@ impl RequestScheduler {
         self.cache.has_pins()
     }
 
+    pub(crate) fn cache_topology_epoch(&self) -> u64 {
+        self.cache.topology_epoch()
+    }
+
     pub(crate) fn reclaimable_counts(&self) -> (usize, usize) {
         self.cache.reclaimable_counts()
     }
