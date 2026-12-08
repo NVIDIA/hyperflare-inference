@@ -250,3 +250,51 @@ def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
     assert len(created) == 1
     assert first.allocator is sentinel_alloc
     assert first.id in storage._preparation_pools
+
+
+def test_pool_memory_snapshot_uses_unfiltered_snapshot_and_filters_pool_and_device(monkeypatch):
+    from ignition.preparation.core_storage import _pool_memory_snapshot
+
+    calls = []
+    segments = [
+        {"device": 0, "segment_pool_id": (0, 331), "address": 0x1000, "blocks": []},
+        {"device": 1, "segment_pool_id": (0, 331), "address": 0x2000, "blocks": []},
+        {"device": 0, "segment_pool_id": (0, 332), "address": 0x3000, "blocks": []},
+    ]
+
+    def fake_snapshot(*args, **kwargs):
+        calls.append((args, kwargs))
+        return segments
+
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
+
+    matched = _pool_memory_snapshot((0, 331), device=0)
+    assert calls == [((), {"include_traces": False})]
+    assert [segment["address"] for segment in matched] == [0x1000]
+
+    matched_all_devices = _pool_memory_snapshot((0, 331))
+    assert [segment["address"] for segment in matched_all_devices] == [0x1000, 0x2000]
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+                    reason="requires an explicitly assigned CUDA device")
+def test_pool_memory_snapshot_preserves_high_pool_id_refcount_cuda():
+    import sys
+    from ignition.preparation.core_storage import _pool_memory_snapshot
+
+    torch.cuda.set_device(0)
+    torch.empty(1, device="cuda")
+    pools = []
+    while not pools or pools[-1].id[1] <= 256:
+        pools.append(torch.cuda.MemPool())
+    pool = pools[-1]
+    pid = pool.id
+    assert pid[1] > 256
+    with torch.cuda.use_mem_pool(pool):
+        tensor = torch.empty(256, device="cuda")
+        before = sys.getrefcount(pid[1])
+        segments = _pool_memory_snapshot(pid, device=0)
+        after = sys.getrefcount(pid[1])
+        assert segments
+        assert after == before
+        del tensor

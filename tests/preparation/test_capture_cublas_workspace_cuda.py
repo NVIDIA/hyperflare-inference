@@ -24,8 +24,10 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 
 
 def _active_pool_blocks(pool):
+    from ignition.preparation.core_storage import _pool_memory_snapshot
+
     return {block["address"]: block
-            for segment in torch.cuda.memory_snapshot(pool, include_traces=False)
+            for segment in _pool_memory_snapshot(pool)
             for block in segment["blocks"]
             if block["state"] == "active_allocated"}
 
@@ -190,9 +192,9 @@ def check_export_warmup_pool(tmp_path):
                     assert _active_pool_blocks(warmup_pool.id), (
                         "seeded cuBLASLt workspace did not land inside CoreStorage.warmup_pool()"
                     )
-                    warmup_segments = torch.cuda.memory_snapshot(
-                        warmup_pool.id, include_traces=False
-                    )
+                    from ignition.preparation.core_storage import _pool_memory_snapshot
+
+                    warmup_segments = _pool_memory_snapshot(warmup_pool.id)
                     assert warmup_segments
                     mappings = list(storage.mappings.values())
                     for segment in warmup_segments:

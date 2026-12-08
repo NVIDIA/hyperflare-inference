@@ -15,6 +15,26 @@ import os
 from .runtime_core import _Cuda
 
 
+def _pool_memory_snapshot(pool_id, *, device=None):
+    """Return allocator segments for ``pool_id`` via the unfiltered snapshot path.
+
+    PyTorch 2.14.1's ``THCPModule_memorySnapshot`` wraps borrowed ``PyTuple_GetItem``
+    elements in owning ``THPObjectPtr`` locals, issuing an extra ``Py_DECREF`` on
+    each tuple entry. Passing ``mempool_id=None`` only passes immortal ``(0, 0, False)``
+    and avoids use-after-free heap corruption once MemPool IDs exceed CPython's
+    0..256 small-int cache.
+    """
+    import torch
+
+    target = tuple(pool_id)
+    return [
+        segment
+        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        if tuple(segment["segment_pool_id"]) == target
+        and (device is None or segment["device"] == device)
+    ]
+
+
 @dataclass
 class Mapping:
     address: int
@@ -282,7 +302,7 @@ class CoreStorage:
         def active_blocks():
             return [
                 (block["address"], block["requested_size"], block["state"])
-                for segment in torch.cuda.memory_snapshot(pool_id, include_traces=False)
+                for segment in _pool_memory_snapshot(pool_id, device=self.device)
                 for block in segment["blocks"]
                 if block["state"] != "inactive"
             ]
@@ -691,7 +711,7 @@ class ScratchPool:
         torch.cuda.synchronize(self.storage.device)
         mappings = self.storage.mappings
         try:
-            for segment in torch.cuda.memory_snapshot(self.pool_id, include_traces=False):
+            for segment in _pool_memory_snapshot(self.pool_id, device=self.storage.device):
                 address = segment["address"]
                 size = mappings[address].nbytes
                 self.storage.cuda.call("cuMemUnmap", C.c_uint64(address), C.c_size_t(size))
