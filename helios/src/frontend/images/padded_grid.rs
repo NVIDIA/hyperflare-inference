@@ -279,7 +279,7 @@ mod tests {
             let mut sequence = 0;
             for (image, geometry) in processed.geometry.iter().enumerate() {
                 let staging = super::super::packing::prepare(&config,
-                    crate::scheduler::RequestHandle {slot: 0, generation: 1}, &processed, image, 7).unwrap();
+                    crate::scheduler::RequestHandle {slot: 0, generation: 1}, &processed, image, 7, 65536).unwrap();
                 let uploads = staging.uploads();
                 let bytes = |name: &str| uploads.iter().find(|v| v.buffer == name).unwrap().bytes;
                 let packed_positions: Vec<i64> = bytes("vision_position_ids").chunks_exact(8)

@@ -421,6 +421,19 @@ impl Bootstrap {
             }
             None
         };
+        if matches!(
+            model.contract.frontend.image_layout,
+            Some(
+                crate::model::contract::ImageLayoutKind::Bracketed
+                    | crate::model::contract::ImageLayoutKind::Windowed
+            )
+        ) {
+            crate::frontend::images::layouts::bracketed::resolve_envelope(
+                &frontend,
+                images.as_ref(),
+                model.contract.frontend.image_tokens.as_ref(),
+            )?;
+        }
         let optional_text = |name: &str| match object.get(name) {
             None => Ok(String::new()),
             Some(Value::String(value)) => Ok(value.clone()),
@@ -1089,5 +1102,257 @@ mod tests {
             "{uncached_err}"
         );
         assert_eq!(cached_err, uncached_err);
+    }
+
+    #[test]
+    fn bracketed_and_windowed_bootstrap_enforces_envelope_contract() {
+        use crate::execution::{BufferDescriptor, GraphDescriptor, GraphKind, InputBinding, SamplingMode};
+        use crate::model::contract::{
+            GraphContract, GraphOperation, ImageLayoutKind, ImagePreparationKind, ImageSpan,
+            ImageTokenLayout, InputIndexing, ValueBinding, ValueSource,
+        };
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+
+        struct FixtureDirectory(PathBuf);
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+            "flare-bootstrap-windowed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer
+            .add_special_tokens(
+                ["<|patch|>", "<|image_start|>", "<|image_end|>"]
+                    .map(|text| tokenizers::AddedToken::from(text, true)),
+            )
+            .unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = directory.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes());
+        let template_asset = asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+        let patch_id = tokenizer.token_to_id("<|patch|>").unwrap();
+        let start_id = tokenizer.token_to_id("<|image_start|>").unwrap();
+        let end_id = tokenizer.token_to_id("<|image_end|>").unwrap();
+
+        let make_pair = |span: Option<ImageSpan>, image_settings: Value| {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: 1,
+                max_active: 1,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![1];
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            model.contract.vocabulary = 256;
+            model.contract.input_vocabulary = 256;
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 4,
+                features_per_request: 1024,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![1024],
+            };
+            model.contract.frontend.position_dimensions = 0;
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::Windowed);
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::WindowedPatch);
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: patch_id,
+                span,
+            });
+            model.contract.frontend.tools = None;
+            model.contract.frontend.reasoning = None;
+            model.contract.frontend.assistant_marker = "a".into();
+            model.contract.frontend.message_end_markers = vec!["e".into()];
+            let mut manifest = crate::model::testing::manifest(&model);
+            let mut address = 0x3000_0000usize;
+            let mut host = manifest.input_frame_bytes;
+            let mut add_buffer = |name: String, dtype: crate::execution::Dtype, elements: usize| {
+                let nbytes = elements * dtype.size();
+                manifest.buffers.push(BufferDescriptor {
+                    name: name.clone(),
+                    address,
+                    nbytes,
+                    dtype,
+                    shape: vec![elements],
+                    strides: vec![1],
+                });
+                let binding = InputBinding {
+                    buffer_name: name,
+                    host_offset: host,
+                    nbytes,
+                };
+                address += nbytes.next_multiple_of(8);
+                host += nbytes.next_multiple_of(8);
+                binding
+            };
+            let mut input_bindings: Vec<InputBinding> = manifest.graphs[0]
+                .input_bindings
+                .iter()
+                .filter(|b| b.buffer_name == "frame_index" || b.buffer_name == "submission_sequence")
+                .cloned()
+                .collect();
+            input_bindings.push(add_buffer(
+                "vision_image_slot".into(),
+                crate::execution::Dtype::Int32,
+                1,
+            ));
+            let mut graph_inputs = vec![ValueBinding {
+                buffer: "vision_image_slot".into(),
+                source: ValueSource::ImageFeatureSlot,
+                indexing: InputIndexing::Scalar,
+                tensor: String::new(),
+                value_offset: 0,
+                padding: 0,
+                parameter: String::new(),
+            }];
+            for tensor in [
+                "vision_pixel_values",
+                "vision_interpolation_indices",
+                "vision_interpolation_weights",
+                "vision_position_ids",
+                "vision_cu_seqlens",
+                "vision_cu_window_seqlens",
+                "vision_reverse_index",
+                "vision_num_patches",
+                "vision_feature_offset",
+            ] {
+                let (dtype, elements) = crate::frontend::images::packing::tensor_layout(
+                    ImageLayoutKind::Windowed,
+                    tensor,
+                    1024,
+                )
+                .unwrap();
+                let buffer = format!("vision1024_{tensor}");
+                input_bindings.push(add_buffer(buffer.clone(), dtype, elements));
+                graph_inputs.push(ValueBinding {
+                    buffer,
+                    source: ValueSource::ImageTensor,
+                    indexing: InputIndexing::Scalar,
+                    tensor: tensor.into(),
+                    value_offset: 0,
+                    padding: 0,
+                    parameter: String::new(),
+                });
+            }
+            model.contract.graphs.push(GraphContract {
+                graph: "vision1024".into(),
+                kind: GraphOperation::Vision,
+                inputs: graph_inputs,
+                state: Vec::new(),
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: Vec::new(),
+                pending_token: None,
+                tuned_bindings: Vec::new(),
+                outputs: Vec::new(),
+            });
+            manifest.graphs.push(GraphDescriptor {
+                name: "vision1024".into(),
+                kind: GraphKind::Vision,
+                sampling_mode: SamplingMode::General,
+                handle: 99,
+                draft_tokens: 0,
+                batch_capacity: 1,
+                token_capacity: 1024,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 1000,
+                input_bindings,
+                tuned_bindings: Vec::new(),
+                output_bindings: Vec::new(),
+            });
+            manifest.input_frame_bytes = host;
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let cfg = json!({
+                "model_id": "windowed_patch_test",
+                "identity": "0000000000000000000000000000000000000000000000000000000000000001",
+                "max_sequence_tokens": model.limits.max_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+                "frontend": {
+                    "tokenizer": {},
+                    "image": image_settings,
+                    "eos_token_ids": [1],
+                },
+            });
+            (cfg.to_string(), manifest)
+        };
+
+        let span = Some(ImageSpan {
+            start_token: start_id,
+            end_token: end_id,
+            max_tokens: 258,
+            interior_tokens: vec![],
+            unscoped_tokens: vec![],
+        });
+        let base_img = json!({"windowed_patch": {"max_image_tokens": 256, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}});
+        let markers_img = json!({"windowed_patch": {"max_image_tokens": 256, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "start_token": "<|image_start|>", "end_token": "<|image_end|>"}});
+
+        // Valid: span: Some with omitted markers.
+        let (cfg, manifest) = make_pair(span.clone(), base_img.clone());
+        Bootstrap::load(&cfg, &manifest).unwrap();
+
+        // Valid: span: None with paired distinct single-token markers.
+        let (cfg, manifest) = make_pair(None, markers_img.clone());
+        Bootstrap::load(&cfg, &manifest).unwrap();
+
+        // Invalid: span: Some AND markers present.
+        let (cfg, manifest) = make_pair(span.clone(), markers_img);
+        let err = Bootstrap::load(&cfg, &manifest).err().unwrap().to_string();
+        assert!(err.contains("must be omitted"), "{err}");
+
+        // Invalid: span: None AND markers omitted.
+        let (cfg, manifest) = make_pair(None, base_img);
+        let err = Bootstrap::load(&cfg, &manifest).err().unwrap().to_string();
+        assert!(err.contains("requires image_tokens.span or processor envelope markers"), "{err}");
+
+        // Invalid: span: None with multi-token marker.
+        let multi_img = json!({"windowed_patch": {"max_image_tokens": 256, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "start_token": "ab", "end_token": "<|image_end|>"}});
+        let (cfg, manifest) = make_pair(None, multi_img);
+        let err = Bootstrap::load(&cfg, &manifest).err().unwrap().to_string();
+        assert!(err.contains("one token"), "{err}");
+
+        // Invalid: span: None with marker colliding with feature_token.
+        let collide_img = json!({"windowed_patch": {"max_image_tokens": 256, "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "start_token": "<|patch|>", "end_token": "<|image_end|>"}});
+        let (cfg, manifest) = make_pair(None, collide_img);
+        let err = Bootstrap::load(&cfg, &manifest).err().unwrap().to_string();
+        assert!(err.contains("distinct"), "{err}");
     }
 }

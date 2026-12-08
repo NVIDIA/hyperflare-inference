@@ -377,12 +377,18 @@ impl Inputs {
             .flatten()
             .find(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
             .ok_or("vision submission lacks a prepared packing plan")?;
+        let layout = config
+            .contract
+            .frontend
+            .image_layout
+            .ok_or("image tensor has no prepared layout")?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
             handle,
             images,
             image,
             destination_feature_offset,
+            graph.tokens,
         )?;
         let tensors = tensors.uploads();
         self.staging.clear();
@@ -410,10 +416,22 @@ impl Inputs {
                         .iter()
                         .find(|t| t.buffer == input.binding.tensor)
                         .ok_or("image layout did not produce a required tensor")?;
-                    if tensor
-                        .offset
-                        .checked_add(tensor.bytes.len())
-                        .is_none_or(|end| end > input.elements * input.dtype.size())
+                    let (layout_dtype, layout_elements) =
+                        crate::frontend::images::packing::tensor_layout(
+                            layout,
+                            &input.binding.tensor,
+                            graph.tokens,
+                        )?;
+                    let max_bytes = input
+                        .elements
+                        .min(layout_elements)
+                        .checked_mul(input.dtype.size())
+                        .ok_or("image tensor capacity overflow")?;
+                    if input.dtype != layout_dtype
+                        || tensor
+                            .offset
+                            .checked_add(tensor.bytes.len())
+                            .is_none_or(|end| end > max_bytes)
                     {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
@@ -992,4 +1010,211 @@ fn write_raw(
         _ => return Err("integer source requires an integer input buffer".into()),
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "images"))]
+mod tests {
+    use super::*;
+    use crate::{
+        execution::{BufferDescriptor, GraphDescriptor, InputBinding, SamplingMode},
+        frontend::images::{ImageLimits, ImageProcessor, ImageSettings, RgbImage, WindowedPatchImageSettings},
+        scheduler::{RequestHandle, ScheduledStep},
+    };
+
+    #[test]
+    fn pack_vision_windowed_fits_per_capacity_buffers_on_non_maximal_graphs() {
+        let capacities = [1024usize, 4096, 16384];
+        let tensors = [
+            "vision_pixel_values",
+            "vision_interpolation_indices",
+            "vision_interpolation_weights",
+            "vision_position_ids",
+            "vision_cu_seqlens",
+            "vision_cu_window_seqlens",
+            "vision_reverse_index",
+            "vision_num_patches",
+            "vision_feature_offset",
+        ];
+        let mut contract = crate::model::testing::metadata();
+        contract.frontend.image_layout = Some(ImageLayoutKind::Windowed);
+        contract.frontend.image_preparation = Some(ImagePreparationKind::WindowedPatch);
+        contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 1,
+            span: None,
+        });
+        contract.vision.feature_slots = 4;
+        contract.vision.features_per_request = 16384;
+        contract.vision.max_images = 4;
+        contract.vision.patches_per_feature = 4;
+        contract.vision.patch_capacities = capacities.to_vec();
+
+        let mut config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 2048,
+            contract,
+            identity: [1; 32],
+            model_id: "windowed_patch".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            },
+            eos_token_ids: vec![1],
+            sampling_ranges: Default::default(),
+            sampling_defaults: crate::model::SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            device_pages: None,
+        };
+
+        let mut manifest = crate::model::testing::manifest(&config);
+        let mut address = 0x2000_0000usize;
+        let mut host = manifest.input_frame_bytes;
+        let mut add_buffer = |name: String, dtype: Dtype, elements: usize| -> InputBinding {
+            let nbytes = elements * dtype.size();
+            manifest.buffers.push(BufferDescriptor {
+                name: name.clone(),
+                address,
+                nbytes,
+                dtype,
+                shape: vec![elements],
+                strides: vec![1],
+            });
+            let binding = InputBinding {
+                buffer_name: name,
+                host_offset: host,
+                nbytes,
+            };
+            address += nbytes.next_multiple_of(8);
+            host += nbytes.next_multiple_of(8);
+            binding
+        };
+        let slot_binding = add_buffer("vision_image_slot".into(), Dtype::Int32, 1);
+        for capacity in capacities {
+            let name = format!("vision{capacity}");
+            let mut graph_inputs = vec![ValueBinding {
+                buffer: "vision_image_slot".into(),
+                source: ValueSource::ImageFeatureSlot,
+                indexing: InputIndexing::Scalar,
+                tensor: String::new(),
+                value_offset: 0,
+                padding: 0,
+                parameter: String::new(),
+            }];
+            let mut input_bindings = vec![slot_binding.clone()];
+            for tensor in tensors {
+                let (dtype, elements) = crate::frontend::images::packing::tensor_layout(
+                    ImageLayoutKind::Windowed,
+                    tensor,
+                    capacity,
+                )
+                .unwrap();
+                let buffer = format!("{name}_{tensor}");
+                input_bindings.push(add_buffer(buffer.clone(), dtype, elements));
+                graph_inputs.push(ValueBinding {
+                    buffer,
+                    source: ValueSource::ImageTensor,
+                    indexing: InputIndexing::Scalar,
+                    tensor: tensor.into(),
+                    value_offset: 0,
+                    padding: 0,
+                    parameter: String::new(),
+                });
+            }
+            config.contract.graphs.push(GraphContract {
+                graph: name.clone(),
+                kind: GraphOperation::Vision,
+                inputs: graph_inputs,
+                state: Vec::new(),
+                state_rows_per_request: 1,
+                draft_cursor: None,
+                embedding_tables: Vec::new(),
+                pending_token: None,
+                tuned_bindings: Vec::new(),
+                outputs: Vec::new(),
+            });
+            manifest.graphs.push(GraphDescriptor {
+                name,
+                kind: GraphKind::Vision,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                draft_tokens: 0,
+                batch_capacity: 1,
+                token_capacity: capacity,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 1000,
+                input_bindings,
+                tuned_bindings: Vec::new(),
+                output_bindings: Vec::new(),
+            });
+        }
+        manifest.input_frame_bytes = host;
+
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        let processor = ImageProcessor::load(
+            ImageSettings::WindowedPatch(WindowedPatchImageSettings {
+                max_image_tokens: 4096,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                start_token: Some("<|image_start|>".into()),
+                end_token: Some("<|image_end|>".into()),
+            }),
+            ImageLimits::default(),
+        )
+        .unwrap();
+        let pattern = |w: usize, h: usize| {
+            RgbImage::new(w, h, (0..w * h * 3).map(|i| ((i * 37 + 11) % 256) as u8).collect()).unwrap()
+        };
+        let images = processor.process(&[pattern(56, 28), pattern(532, 980)]).unwrap();
+        let handle = RequestHandle { slot: 1, generation: 7 };
+        let vision_step = |token_capacity: usize| ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Vision,
+            batch_capacity: 1,
+            token_capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: Vec::new(),
+            requires_feedback: false,
+        };
+
+        // 8-patch image into non-maximal vision1024 (per-capacity 18-element cu_window buffer).
+        inputs
+            .pack_vision(&vision_step(1024), &config, handle, 0, &images, 0, 0)
+            .unwrap();
+        let cu_1024 = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "vision1024_vision_cu_window_seqlens")
+            .unwrap();
+        assert_eq!(cu_1024.bytes.len(), (1024 / 64 + 2) * 4);
+
+        // 2660-patch image into non-maximal vision4096 (per-capacity 66-element cu_window buffer).
+        inputs
+            .pack_vision(&vision_step(4096), &config, handle, 1, &images, 1, 8)
+            .unwrap();
+        let cu_4096 = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "vision4096_vision_cu_window_seqlens")
+            .unwrap();
+        assert_eq!(cu_4096.bytes.len(), (4096 / 64 + 2) * 4);
+
+        // 2660-patch image rejected on vision1024.
+        assert!(
+            inputs
+                .pack_vision(&vision_step(1024), &config, handle, 1, &images, 1, 8)
+                .is_err()
+        );
+    }
 }
