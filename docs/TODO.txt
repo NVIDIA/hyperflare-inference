@@ -202,11 +202,6 @@
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
 
-[ ] Qualify pool-only host retention for ranks on separate hosts on live
-    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
-    now accept joined pool-only rank processes (covered by CPU tests); close
-    when a live multi-host pool-only launch serves and restores checkpoints.
-
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
     records under its own name (selene-manager/src/disk.rs). Close when the
