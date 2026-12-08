@@ -232,9 +232,9 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   (`run_varlen_op`) collectives post unpaced peers first, then interleave hairpin-transit
   writes across rails in `<= 64 KiB` signaled segments capped at `128 KiB` in flight per
   egress HCA across all multi-hop peers and lanes (inline 4-byte `seq` on each rail's final
-  segment), keeping intermediate ConnectX-7 hairpin RQ occupancy strictly below the `512 KiB`
-  hairpin RQ SRAM budget and eliminating `rx_out_of_buffer` drops on `mode legacy` with Global
-  Pause.
+  segment), targeting intermediate ConnectX-7 hairpin RQ occupancy below the `512 KiB`
+  hairpin RQ SRAM budget on `mode legacy` with Global Pause (see Qualification below for
+  hardware coverage of over-budget `KIND_ONESHOT` and multi-peer per-HCA pacing).
 - **Ring diagonal and chain rails:** In `Shape::HairpinRing`, two-rail equal-length diagonals
   (`0 <-> 2`, `1 <-> 3` on 4 ranks) split Rail 0 clockwise and Rail 1 counter-clockwise with
   disjoint HCAs, PCIe links, and physical ports at both ends. In `Shape::HairpinChain`,
@@ -343,9 +343,11 @@ and coordinated shutdown) and Qwen3.8-27B-NVFP4 / DeepSeek-V4.1-Flash TP4
 pacing in `mode legacy` using an out-of-band multi-hop TX Ethertype tagger and
 Global Pause, zero intermediate `rx_out_of_buffer` or RDMA errors). Not
 qualified: other recipes, other rank counts, live physical `--roce-chain`
-(`Shape::HairpinChain` is covered by route-planning unit tests), and x86_64 RDMA
-hardware. Neighbor-failure recovery is unsupported; stop and restart all ranks
-together.
+(`Shape::HairpinChain` is covered by route-planning unit tests), 3+/4-node hardware
+runs of per-egress-HCA multi-peer pacing and over-budget `KIND_ONESHOT` hairpin
+pacing (covered by FlashInfer's `test_roce_proxy.py` unit suite; 2-host TP2 runs
+have zero hairpin transit hops), and x86_64 RDMA hardware. Neighbor-failure
+recovery is unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
 | --- | --- |

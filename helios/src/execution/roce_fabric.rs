@@ -326,7 +326,7 @@ impl Shape {
         }
         if self.is_hairpin() && world > 4 {
             return Err(failure(
-                "hardware-hairpin RoCE ring/chain supports at most 4 ranks with current per-peer pacing; use --roce-proxy for 5..16 ranks",
+                "hardware-hairpin RoCE ring/chain supports at most 4 ranks; use --roce-proxy for 5..16 ranks",
             ));
         }
         Ok(())
@@ -2679,8 +2679,9 @@ mod tests {
                 }
             }
         }
-        // Per-peer hairpin pacing bounds ConnectX-7 hairpin RQ SRAM safely up to 4 ranks; larger
-        // rings and chains are rejected so operators use --roce-proxy until per-HCA pacing lands.
+        // Hardware hairpin is capped at 4 ranks (the qualified multi-hop envelope; larger rings and
+        // chains route distinct origin ranks through shared intermediate hairpin RQs and require
+        // --roce-proxy).
         for world in [5, 8] {
             let switched: Vec<Vec<Endpoint>> = (0..world)
                 .map(|rank| {

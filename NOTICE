@@ -14,7 +14,7 @@ Third-party code and attributions
 FlashInfer/b12x RoCE proxy
 -------------------------
 helios/native/roce_proxy.c was contributed by its original author from:
-https://github.com/local-inference-lab/flashinfer/blob/f5f5341d711f8210ce91af5731a0841570f70e53/flashinfer/experimental/b12x/comm/roce/_roce_proxy.c
+https://github.com/local-inference-lab/flashinfer/blob/31f0caf37e088a6dd9d99342b4923188ed1c949a/flashinfer/experimental/b12x/comm/roce/_roce_proxy.c
 The proxy is compiled into Linux aarch64 builds. Its implementation is unchanged
 from that revision; Flare adds a license and provenance preamble.
 The upstream Apache-2.0 license is reproduced in helios/licenses/FlashInfer.txt
