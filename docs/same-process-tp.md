@@ -13,9 +13,15 @@ rank-process preparation and Rust rank-thread serving. See
 CUDA unified addressing gives device, mapped host, and registered host allocations distinct
 process-wide addresses while tracking each owning device. Contexts own streams, events,
 modules, functions, and graph executables; each rank thread binds its context via
-`cuCtxSetCurrent` before CUDA calls, loading modules and one graph per rank. Storage uses
-CUDA VMM (`cuMemCreate`, `cuMemMap`, `cuMemSetAccess`) with one access descriptor per reader
-device and no CUDA IPC handle import. Peer traffic crosses PCIe identically across processes
+`cuCtxSetCurrent` before CUDA calls, loading modules and one graph per rank. On VMM-capable
+devices, storage uses CUDA VMM (`cuMemCreate`, `cuMemMap`, `cuMemSetAccess`) with one access
+descriptor per reader device and no CUDA IPC handle import. On non-VMM devices such as Windows
+TCC discrete GPUs (`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED == 0`), storage
+uses `cuMemAlloc_v2` with pairwise `cuDeviceCanAccessPeer` / `cuCtxEnablePeerAccess` and
+runtime address relocation via `RelocMap` (see
+[Native Windows serving](windows.md#non-vmm-tcc-execution)); peer-access graph detection
+(`CopyEngineGate`) evaluates relocated post-`bind` bytes so PCIe deadlock protection remains
+active. Peer traffic crosses PCIe identically across processes
 or threads. The b12x PCIe spin-barriers issue system-scope stores to peer signal slots, loads
 from local slots, and local-memory atomics; preparation must verify worker-grid residency on
 every GPU, and collective transport plus signal and payload buffers stay alive until all
@@ -52,12 +58,15 @@ creates every device context before mapping storage. Allocation, payload loading
 process-wide pinned staging bound), kernel loading, and graph upload run concurrently across
 ranks joined between stages, with common runtime-sized row/page capacity across ranks.
 
-- **Reader-group `cuMemSetAccess` grants:** Each mapping gets one `cuMemSetAccess` grant for
-  its owner and the ranks importing it as peer memory; signed reader declarations must cover
-  those ranks and may list unused ranks (keeping all-rank reader cores compatible without
-  granting outside the import group). Static mappings get access at allocation; runtime-sized
-  cache mappings get access after backing maps and before zeroing or graph use; continuation
-  aliases have permissions independent of the KV plane they borrow.
+- **Reader-group `cuMemSetAccess` grants (VMM) and pairwise P2P (non-VMM):** On VMM-capable
+  devices, each mapping gets one `cuMemSetAccess` grant for its owner and the ranks importing
+  it as peer memory; signed reader declarations must cover those ranks and may list unused
+  ranks (keeping all-rank reader cores compatible without granting outside the import group).
+  Static mappings get access at allocation; runtime-sized cache mappings get access after
+  backing maps and before zeroing or graph use; continuation aliases have permissions
+  independent of the KV plane they borrow. On non-VMM (Windows TCC) devices, pairwise peer
+  access is verified with `cuDeviceCanAccessPeer` and enabled once per context pair with
+  `cuCtxEnablePeerAccess`, and `Memory::Peer` allocations resolve through `RelocMap`.
 - **Shared-cache startup logging:** Logs each reader GPU's `cuMemGetInfo_v2` free bytes
   before/after mapping grants, signed used-byte delta, owner, address, backed size, mapping
   count, and reader rank/device pairs (physical backing is already allocated at first sample;

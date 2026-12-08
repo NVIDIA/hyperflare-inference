@@ -788,6 +788,53 @@ pub(super) fn page_ceiling(
     page_ceiling_for_draft(mode, context, active, contract.cache.page_tokens as u64, draft)
 }
 
+/// Clamp declared allocation alignment to `[256, 4096]` for `cuMemAlloc_v2` in non-VMM mode
+/// so large VMM-granularity declarations (e.g. 2 MiB) do not waste device memory per allocation
+/// while preserving GPU tensor/cache-line alignment.
+pub(super) fn legacy_align(declared: usize) -> u64 {
+    declared.clamp(256, 4096) as u64
+}
+
+fn bytes_legacy(core: &Core, capacity: i32, units: u64) -> Result<u64> {
+    core.allocations
+        .iter()
+        .filter_map(|a| {
+            a.sizing
+                .as_ref()
+                .filter(|s| s.capacity == capacity)
+                .map(|s| (a, s))
+        })
+        .try_fold(0u64, |total, (a, s)| {
+            let size = aligned_plane_bytes(units, s.unit_bytes, legacy_align(a.alignment), s.maximum)?;
+            total
+                .checked_add(size)
+                .ok_or_else(|| invalid("cache allocation size overflow"))
+        })
+}
+
+fn validate_legacy_cache_options(
+    multi_host: bool,
+    prefix_cache_enabled: bool,
+    has_async_transfers: bool,
+) -> Result<()> {
+    if multi_host {
+        return Err(invalid(
+            "multi-host cluster execution is not supported in non-VMM (TCC) mode",
+        ));
+    }
+    if prefix_cache_enabled {
+        return Err(invalid(
+            "prefix-cache offload and shared pools are not supported in non-VMM (TCC) mode",
+        ));
+    }
+    if has_async_transfers {
+        return Err(invalid(
+            "async-transfer channels are not supported in non-VMM (TCC) mode",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn aligned_plane_bytes(
     units: u64,
     unit_bytes: u64,
@@ -2261,6 +2308,433 @@ impl NativeModel {
         }
         Ok(())
     }
+
+    /// Allocate runtime-sized continuation and KV caches via `cuMemAlloc_v2` for non-VMM
+    /// (Windows TCC) devices before payload, kernel, and graph relocation.
+    pub(super) unsafe fn allocate_caches_legacy(
+        &mut self,
+        cores: &mut [Core],
+        progress: &StartupProgress,
+        active: usize,
+        agree: &mut dyn super::model::CacheAgreement,
+        options: &LoadOptions,
+        initial: &[MemorySnapshot],
+    ) -> Result<(Vec<super::reloc::RelocEntry>, PlannedHostBudgets)> {
+        let has_async_transfers = cores.iter().any(|core| {
+            core.execution
+                .as_ref()
+                .is_some_and(|ex| !ex.async_transfers.is_empty())
+        });
+        validate_legacy_cache_options(
+            self.cluster().is_some(),
+            options.prefix_cache.pool.is_some() || options.prefix_cache.enabled(),
+            has_async_transfers,
+        )?;
+        let reserve = headroom(&self.server_config)?;
+        let page_tokens = self.server_config["page_tokens"]
+            .as_u64()
+            .filter(|&tokens| tokens != 0)
+            .ok_or_else(|| invalid("model requires physical page geometry"))?;
+        let mut contract: crate::model::PreparedContract =
+            serde_json::from_value(self.server_config["model_contract"].clone())
+                .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+        contract.graphs.retain(|g| {
+            cores[0]
+                .execution
+                .as_ref()
+                .unwrap()
+                .graphs
+                .iter()
+                .any(|graph| graph.name == g.graph)
+        });
+        let width = cores[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .map(|graph| {
+                contract
+                    .graph(&graph.name)
+                    .map(|g| g.state_rows_per_request as u64)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(1);
+        let observations = self
+            .ranks
+            .iter()
+            .map(|rank| unsafe { rank.memory_snapshot() })
+            .collect::<Result<Vec<_>>>()?;
+        let context_limit = self.server_config["max_sequence_tokens"]
+            .as_u64()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
+        let context = context_limit.get();
+        let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let max_sequence_pages = max_sequence_pages(context_limit, contract.cache.page_tokens)?;
+        let minimum_pages = minimum_kv_pages(active as u64, page_tokens, ceiling)?;
+        let cfg = &options.prefix_cache;
+        let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
+        let codec_layout = if compression_requested {
+            let layout = contract.cache.codec_layout.as_ref().ok_or_else(|| {
+                invalid("checkpoint compression requested, but the core was exported without a codec layout")
+            })?;
+            Some(layout)
+        } else {
+            None
+        };
+        let mut available = Vec::with_capacity(self.ranks.len());
+        let mut loaded_bytes = Vec::with_capacity(self.ranks.len());
+        for (index, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
+            // Reserve headroom for subsequent CUBIN loading, graph instantiation, and runtime streams.
+            // On large Windows TCC GPUs (>= 48 GiB), reserve 4 GiB so cuGraphInstantiateWithFlags
+            // never hits CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES on Rank 1.
+            let post_cache_headroom = (4u64 << 30)
+                .min(observations[index].total / 12)
+                .max(512 << 20);
+            let loaded = fixed_bytes(core, false)?
+                .max(initial[index].free.saturating_sub(observations[index].free));
+            available.push(limited_budget(
+                observations[index],
+                loaded,
+                options.memory_limit,
+                reserve,
+                rank.integrated,
+                post_cache_headroom,
+            )?);
+            loaded_bytes.push(loaded);
+        }
+        let execution = (active as u64)
+            .checked_mul(width)
+            .and_then(|rows| rows.checked_add(1))
+            .filter(|&rows| rows < u32::MAX as u64)
+            .ok_or_else(|| invalid("cache execution row capacity exceeds state slot IDs"))?;
+        let mut max_snapshots = u32::MAX as u64 - execution;
+        let mut maximum_pages = ceiling.map_or(u64::MAX, |limit| limit.maximum);
+        for (rank, (core, &budget)) in cores.iter().zip(&available).enumerate() {
+            let row_allocs: Vec<_> = core
+                .allocations
+                .iter()
+                .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 0))
+                .collect();
+            let page_allocs: Vec<_> = core
+                .allocations
+                .iter()
+                .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+                .collect();
+            if row_allocs.len() != 1 || page_allocs.is_empty() {
+                return Err(invalid(
+                    "model requires continuation-row and KV-page allocations",
+                ));
+            }
+            if row_allocs[0].maximum < execution {
+                return Err(invalid(
+                    "continuation virtual extent cannot hold execution state",
+                ));
+            }
+            max_snapshots = max_snapshots.min(row_allocs[0].maximum - execution);
+            maximum_pages =
+                maximum_pages.min(page_allocs.iter().map(|s| s.maximum).min().unwrap());
+            let required = bytes_legacy(core, 0, execution)?
+                .checked_add(bytes_legacy(core, 1, minimum_pages)?)
+                .ok_or_else(|| invalid("cache footprint overflow"))?;
+            if required > budget {
+                return Err(invalid(format!(
+                    "available memory cannot hold execution state and minimum KV capacity: \
+                     rank {rank} needs {required} bytes for {execution} continuation rows and \
+                     {minimum_pages} KV pages, but only {budget} bytes are available"
+                )));
+            }
+        }
+        if maximum_pages < minimum_pages {
+            return Err(invalid(
+                "prepared virtual extent cannot hold minimum KV capacity",
+            ));
+        }
+        // Without VMM aliasing, snapshot rows use dedicated VRAM. Reserve at most 16 slots
+        // and at most 12.5% of the post-execution cache budget so KV capacity stays maximized.
+        let mut target_snapshots = max_snapshots.min(16);
+        while target_snapshots > 0 {
+            let fits_all = cores.iter().zip(&available).all(|(core, &budget)| {
+                let Ok(exec_bytes) = bytes_legacy(core, 0, execution) else {
+                    return false;
+                };
+                let Ok(row_bytes) = bytes_legacy(core, 0, execution + target_snapshots) else {
+                    return false;
+                };
+                let Ok(min_kv) = bytes_legacy(core, 1, minimum_pages) else {
+                    return false;
+                };
+                let extra = row_bytes.saturating_sub(exec_bytes);
+                let post_exec = budget.saturating_sub(exec_bytes);
+                extra <= post_exec / 8 && row_bytes.saturating_add(min_kv) <= budget
+            });
+            if fits_all {
+                break;
+            }
+            target_snapshots -= 1;
+        }
+        let local_rows = execution + target_snapshots;
+        let fits_pages = |pages: u64| {
+            cores.iter().zip(&available).all(|(core, &budget)| {
+                bytes_legacy(core, 0, local_rows)
+                    .and_then(|n| {
+                        n.checked_add(bytes_legacy(core, 1, pages)?)
+                            .ok_or_else(|| invalid("cache footprint overflow"))
+                    })
+                    .is_ok_and(|total| total <= budget)
+            })
+        };
+        let (mut low, mut high) = (minimum_pages, maximum_pages);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if fits_pages(mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let local_pages = low;
+        let (rows, pages) = agree.caches((local_rows, local_pages))?;
+        if rows > local_rows || pages > local_pages || rows < execution {
+            return Err(invalid(
+                "ranks agreed on a cache capacity this rank cannot back",
+            ));
+        }
+        let snapshots = rows - execution;
+        let virtual_pages = cores
+            .iter()
+            .flat_map(|p| &p.allocations)
+            .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+            .map(|s| s.maximum)
+            .min()
+            .unwrap();
+        let limiting = if ceiling.is_some_and(|limit| pages == limit.maximum) {
+            options.kv_cache_limit.to_string()
+        } else if pages == virtual_pages {
+            "prepared extent".into()
+        } else {
+            "memory".into()
+        };
+        let gib = |values: &[u64]| {
+            let format = |n: u64| format!("{:.2}", n as f64 / (1u64 << 30) as f64);
+            let low = format(*values.iter().min().unwrap());
+            let high = format(*values.iter().max().unwrap());
+            if low == high {
+                low
+            } else {
+                format!("{low}–{high}")
+            }
+        };
+        let summary = format!(
+            "per GPU: {} GiB loaded · {} GiB cache budget · non-VMM TCC mode · {pages} KV pages · {snapshots} dedicated snapshot slots",
+            gib(&loaded_bytes),
+            gib(&available),
+        );
+        progress.phase("Plan cache", None).finish(summary);
+        let logical_page_tokens = contract.cache.page_tokens as u64;
+        let total_cache_bytes: u64 = cores
+            .iter()
+            .try_fold(0u64, |total, core| -> Result<u64> {
+                Ok(total + bytes_legacy(core, 0, rows)? + bytes_legacy(core, 1, pages)?)
+            })?;
+        let phase = progress.phase("Allocate cache", Some(total_cache_bytes));
+        let mut entries = Vec::new();
+        let mut gpu_bytes = 0u64;
+        // Phase 1: allocate and zero every rank's cache buffers without mutating `cores`,
+        // retaining every live allocation in `rank.allocations` so Drop frees on error.
+        let mut staged_allocs: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(self.ranks.len());
+        for (rank, core) in self.ranks.iter_mut().zip(cores.iter()) {
+            let driver = rank.driver.clone();
+            let mut rank_staged = Vec::new();
+            unsafe {
+                driver.check("cuCtxSetCurrent", (driver.context_set)(rank.context))?;
+                for (alloc_idx, allocation) in core.allocations.iter().enumerate() {
+                    let Some(sizing) = allocation.sizing.as_ref() else {
+                        continue;
+                    };
+                    if sizing.capacity != 0 && sizing.capacity != 1 {
+                        return Err(invalid(
+                            "runtime-sized device pool allocations are not supported in non-VMM (TCC) mode",
+                        ));
+                    }
+                    let units = if sizing.capacity == 0 { rows } else { pages };
+                    let align = legacy_align(allocation.alignment);
+                    let alloc_bytes = aligned_plane_bytes(
+                        units,
+                        sizing.unit_bytes,
+                        align,
+                        sizing.maximum,
+                    )?;
+                    let request_bytes = usize::try_from(
+                        alloc_bytes
+                            .checked_add(align - 1)
+                            .ok_or_else(|| invalid("cache allocation size overflow"))?,
+                    )
+                    .map_err(|_| invalid("cache allocation exceeds usize"))?;
+                    let old_addr = allocation
+                        .address
+                        .ok_or_else(|| invalid("runtime-sized allocation lacks an address"))?;
+                    let old_extent = allocation.extent() as u64;
+                    let mut base = 0u64;
+                    driver.check(
+                        "cuMemAlloc_v2",
+                        (driver.allocate)(&mut base, request_bytes),
+                    )?;
+                    let address = base
+                        .checked_add(align - 1)
+                        .ok_or_else(|| invalid("aligned cache address overflow"))?
+                        & !(align - 1);
+                    driver.check(
+                        "cuMemsetD8_v2",
+                        (driver.zero)(address, 0, alloc_bytes as usize),
+                    )?;
+                    rank.allocations.insert(
+                        allocation.name.clone(),
+                        super::Storage {
+                            base,
+                            address,
+                            nbytes: alloc_bytes as usize,
+                            memory: Memory::Device,
+                            fixed: false,
+                            mappings: Vec::new(),
+                        },
+                    );
+                    entries.push(super::reloc::RelocEntry {
+                        old_start: old_addr,
+                        old_end: old_addr + old_extent,
+                        new_start: address,
+                        pure_scratch: true,
+                    });
+                    rank_staged.push((alloc_idx, address, alloc_bytes as usize));
+                    gpu_bytes += alloc_bytes;
+                    phase.advance(alloc_bytes);
+                }
+                driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+            }
+            staged_allocs.push(rank_staged);
+        }
+        // Validate paged history views and memory_capacity bindings across all ranks before
+        // publishing mutations to `cores`.
+        let mut capacity_targets = Vec::with_capacity(self.ranks.len());
+        for (rank_idx, (rank, core)) in self.ranks.iter().zip(cores.iter()).enumerate() {
+            let staged_sizes: HashMap<usize, usize> = staged_allocs[rank_idx]
+                .iter()
+                .map(|&(idx, _, nbytes)| (idx, nbytes))
+                .collect();
+            for buffer in &core.execution.as_ref().unwrap().buffers {
+                let Some(reference) = &buffer.reference else {
+                    continue;
+                };
+                if contract.cache.regions.iter().any(|r| {
+                    r.storage.buffer == buffer.name
+                        && matches!(
+                            r.kind,
+                            crate::model::contract::HistoryKind::PagedKeyValue
+                                | crate::model::contract::HistoryKind::PagedLatent
+                        )
+                }) {
+                    let alloc_idx = core
+                        .allocations
+                        .iter()
+                        .position(|a| a.name == reference.allocation)
+                        .unwrap();
+                    let alloc_nbytes = staged_sizes
+                        .get(&alloc_idx)
+                        .copied()
+                        .unwrap_or(core.allocations[alloc_idx].nbytes);
+                    let unit = buffer.nbytes / buffer.shape[0];
+                    if reference.offset != 0
+                        || pages
+                            .checked_mul(unit)
+                            .is_none_or(|end| end > alloc_nbytes as u64)
+                    {
+                        return Err(invalid("paged history view exceeds physical cache backing"));
+                    }
+                }
+            }
+            let binding = core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .find(|b| b.name == "memory_capacity")
+                .filter(|b| b.dtype == "int64" && b.shape == [2] && b.nbytes == 16)
+                .ok_or_else(|| invalid("model lacks runtime memory capacity binding"))?;
+            let reference = binding
+                .reference
+                .as_ref()
+                .ok_or_else(|| invalid("memory capacity lacks a storage reference"))?;
+            capacity_targets.push(rank.allocations[&reference.allocation].address + reference.offset);
+        }
+        // Phase 2: all ranks succeeded and validated; atomically publish core metadata and cache
+        // geometry.
+        for ((rank, core), rank_staged) in self
+            .ranks
+            .iter_mut()
+            .zip(cores.iter_mut())
+            .zip(staged_allocs)
+        {
+            for (alloc_idx, address, nbytes) in rank_staged {
+                core.allocations[alloc_idx].address = Some(address);
+                core.allocations[alloc_idx].nbytes = nbytes;
+            }
+            for buffer in &mut core.execution.as_mut().unwrap().buffers {
+                if buffer.reference.is_none() {
+                    continue;
+                }
+                if buffer.name == "state_pool" {
+                    buffer.shape[0] = rows;
+                    buffer.nbytes = rows * buffer.shape[1];
+                } else if contract.cache.regions.iter().any(|r| {
+                    r.storage.buffer == buffer.name
+                        && matches!(
+                            r.kind,
+                            crate::model::contract::HistoryKind::PagedKeyValue
+                                | crate::model::contract::HistoryKind::PagedLatent
+                        )
+                }) {
+                    let unit = buffer.nbytes / buffer.shape[0];
+                    buffer.shape[0] = pages;
+                    buffer.nbytes = pages * unit;
+                }
+            }
+            let mut geometry = cache_geometry(core, logical_page_tokens, rows, pages, codec_layout)?;
+            geometry.placement = cfg.compression;
+            // `snapshots > 0` with empty `snapshot_pages` is intentionally interpreted by
+            // `server/runtime.rs` and `scheduler/cache_memory.rs` as dedicated (non-aliased)
+            // snapshot rows backed by their own VRAM.
+            geometry.snapshot_pages = Vec::new();
+            rank.cache = Some(geometry);
+            rank.execution = core.execution.clone();
+            for allocation in &mut core.allocations {
+                allocation.sizing = None;
+            }
+        }
+        self.server_config["state_rows"] = (rows - 1).into();
+        self.server_config["snapshots"] = snapshots.into();
+        self.server_config["pages"] = pages.into();
+        phase.finish(format!(
+            "{:.1} GiB · {} KV tokens · {snapshots} dedicated snapshot slots · limited by {limiting}",
+            gpu_bytes as f64 / (1u64 << 30) as f64,
+            pages * logical_page_tokens,
+        ));
+        Ok((
+            entries,
+            PlannedHostBudgets {
+                offload_host: None,
+                max_sequence_pages,
+                async_transfer_host_caps: Vec::new(),
+                capacity_publication: PendingCapacityPublication {
+                    targets: capacity_targets,
+                    values: [rows, pages],
+                },
+            },
+        ))
+    }
 }
 
 /// Codec fields name execution buffers. Each rank binds those views to its own allocations.
@@ -3720,5 +4194,73 @@ SwapTotal:              0 kB
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
+    }
+
+    #[test]
+    fn legacy_align_and_bytes_legacy_validate_bounds() {
+        assert_eq!(legacy_align(1), 256);
+        assert_eq!(legacy_align(256), 256);
+        assert_eq!(legacy_align(512), 512);
+        assert_eq!(legacy_align(4096), 4096);
+        assert_eq!(legacy_align(2 << 20), 4096);
+
+        let mut p = core(4096, 4096, 16);
+        p.allocations = vec![
+            Allocation {
+                name: "kv_a".into(),
+                memory: Memory::Device,
+                address: Some(0x8000_0000_0000),
+                nbytes: 0,
+                alignment: 2 << 20,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                sizing: Some(Sizing {
+                    capacity: 1,
+                    unit_bytes: 5000,
+                    minimum: 1,
+                    maximum: 16,
+                }),
+            },
+            Allocation {
+                name: "state_a".into(),
+                memory: Memory::Device,
+                address: Some(0x8100_0000_0000),
+                nbytes: 0,
+                alignment: 128,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                sizing: Some(Sizing {
+                    capacity: 0,
+                    unit_bytes: 300,
+                    minimum: 1,
+                    maximum: 8,
+                }),
+            },
+        ];
+        // capacity 1: align=4096; 1*5000 rounds up to 8192; 16*5000=80000 rounds up to 81920.
+        assert_eq!(bytes_legacy(&p, 1, 1).unwrap(), 8192);
+        assert_eq!(bytes_legacy(&p, 1, 16).unwrap(), 81920);
+        // Exact alignment multiple (4096 * 1 == 4096) does not over-allocate an extra page.
+        p.allocations[0].sizing.as_mut().unwrap().unit_bytes = 4096;
+        assert_eq!(bytes_legacy(&p, 1, 1).unwrap(), 4096);
+        p.allocations[0].sizing.as_mut().unwrap().unit_bytes = 5000;
+        // Exceeding s.maximum is rejected.
+        assert!(bytes_legacy(&p, 1, 17).is_err());
+        // capacity 0: align=256 (clamped up from 128); 1*300 rounds up to 512.
+        assert_eq!(bytes_legacy(&p, 0, 1).unwrap(), 512);
+        // Overflow in units * unit_bytes is rejected.
+        p.allocations[0].sizing.as_mut().unwrap().unit_bytes = u64::MAX / 2;
+        assert!(bytes_legacy(&p, 1, 4).is_err());
+
+        // Non-VMM cache option guards reject multi-host, prefix-cache offload/pools,
+        // and async-transfer channels while allowing device-only single-host serving.
+        assert!(validate_legacy_cache_options(false, false, false).is_ok());
+        assert!(validate_legacy_cache_options(true, false, false).is_err());
+        assert!(validate_legacy_cache_options(false, true, false).is_err());
+        assert!(validate_legacy_cache_options(false, false, true).is_err());
     }
 }

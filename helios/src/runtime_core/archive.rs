@@ -1153,4 +1153,7 @@ impl super::payload::Files for Archive {
     ) -> Result<Box<dyn std::io::Read + 'a>> {
         Ok(Box::new(self.reader(core, key)?))
     }
+    fn is_legacy_archive(&self) -> bool {
+        true
+    }
 }
