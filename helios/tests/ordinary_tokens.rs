@@ -25,7 +25,7 @@
 //! pre-tokenizer uses prefix-prepending Metaspace (`prepend_scheme != Never`, matching the
 //! `Metaspace` arm of `pre_tokenizer_is_chunk_safe` in `helios/src/frontend/mod.rs`) would
 //! tokenize a region re-encoded without the added vocabulary differently from the first pass; none
-//! of the twelve tokenizers tested here uses one (asserted on load; `Metaspace(Never)` is
+//! of the thirteen tokenizers tested here uses one (asserted on load; `Metaspace(Never)` is
 //! allowed), and only Muse Spark in docs/TODO.txt remains unread.
 
 #[path = "support/templates.rs"]
@@ -514,6 +514,24 @@ fn check_native(
 #[ignore = "requires FLARE_GLM_TEST_SNAPSHOT with the GLM-5.3 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
 fn glm53_ordinary_tokens() {
     check("FLARE_GLM_TEST_SNAPSHOT", "glm53", "chat_template", "glm53", (&[], &[("multi", "</think>")]));
+}
+
+#[test]
+#[ignore = "requires FLARE_GLM53_FULL_TEST_SNAPSHOT with the GLM 5.3 tokenizer and FLARE_TEST_TEMPLATE_DIR"]
+fn glm53_full_ordinary_tokens() {
+    let root = snapshot_root("FLARE_GLM53_FULL_TEST_SNAPSHOT");
+    let template_name = template_fixtures::match_snapshot_template(
+        &root,
+        "glm53_full",
+        &["chat_template", "chat_template.nvfp4"],
+    );
+    check(
+        "FLARE_GLM53_FULL_TEST_SNAPSHOT",
+        "glm53_full",
+        template_name,
+        "glm53_full",
+        (&[], &[("multi", "</think>")]),
+    );
 }
 
 #[test]
