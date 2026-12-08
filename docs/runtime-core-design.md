@@ -391,6 +391,13 @@ halves each attempt. Windows uses the smaller decrements described in
 [Windows serving](windows.md#pinned-ram-for-asynchronous-transfers-on-discrete-gpus).
 Explicit `--pool-ram` values fail without step-down.
 
+While sizing automatic device pools, Helios reserves backing for up to 131,072
+shared KV tokens after required device-pool minima and execution storage. A
+numeric `--kv-cache-limit` sets both the preferred capacity and its ceiling in
+total tokens across all requests. Whole logical pages, the prepared extents,
+and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
+specify how explicit pool limits interact with the target.
+
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid
 `CopyEngineGate` deadlocks. `allocate_caches` enforces each `Sizing.minimum`
@@ -413,7 +420,7 @@ allocation, and `validate_agreed_device_pools`:
   above the minimum KV requirement, and
   `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
   unified budget before sizing `DEVICE_POOL`.
-- Each `DEVICE_POOL` leaves room for execution state rows and minimum KV, caps
+- Each `DEVICE_POOL` leaves room for execution state rows and the attainable KV target, caps
   at `--pool-vram`, agrees on the elementwise minimum across local and remote
   ranks via `CacheAgreement::device_pools`, maps at its fixed reserved VA, and
   truncates `Execution.buffers` views to `floor(agreed_bytes / row_bytes)`

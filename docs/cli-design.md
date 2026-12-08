@@ -235,7 +235,20 @@ to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
 in capped modes, and `8,192` tokens/request in `memory` mode; smaller pools
-fail startup. Prefix checkpoints borrow shared KV backing under shared eviction
+fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
+that many total tokens across the shared physical KV pool, including private
+draft storage. It rounds down to complete logical pages and uses fewer pages
+when memory or a prepared extent limits capacity. A value too small for the
+selected requests and their draft pages fails startup.
+
+When sizing device pools automatically, Flare first budgets for 131,072 shared
+KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
+staging and execution storage take precedence when VRAM is tight. Additional
+VRAM grows the device pools, and any remainder can grow KV up to its limit.
+An explicit token count replaces the 128K preference. With a numeric target,
+an explicit `--pool-vram` remains an upper bound on the device pool. With a
+named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
+Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,

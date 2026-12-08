@@ -1090,18 +1090,12 @@ pub struct ServingOptions {
         help_heading = "Serving options")]
     pub gpus: Vec<i32>,
 
-    /// Limit KV capacity by available memory, one context, or context times concurrency.
+    /// Shared KV capacity: memory, context, concurrency, or a positive token count (e.g. 262144).
     #[arg(
         long,
         default_value = "memory",
-        value_name = "MODE",
-        help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["concurrency", "context", "memory"])
-            .map(|value| match value.as_str() {
-                "concurrency" => KvCacheLimit::Concurrency,
-                "context" => KvCacheLimit::Context,
-                _ => KvCacheLimit::Memory,
-            })
+        value_name = "MODE|TOKENS",
+        help_heading = "Serving options"
     )]
     pub kv_cache_limit: KvCacheLimit,
 
@@ -2734,6 +2728,22 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn numeric_kv_limit_reaches_local_and_peer_load_options() {
+        let args = run(&["flare", "run", "core", "--kv-cache-limit", "262144"]);
+        let forwarded = args.rank_options();
+        let mut peer = vec!["flare", "run", "core"];
+        peer.extend(forwarded.iter().map(String::as_str));
+        for options in [args.load_options(), run(&peer).load_options()] {
+            assert_eq!(options.kv_cache_limit.to_string(), "262144");
+        }
+        for bad in ["0", "-1", "0.5", "18446744073709551616"] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "core", "--kv-cache-limit", bad]).is_err()
+            );
+        }
     }
 
     #[test]

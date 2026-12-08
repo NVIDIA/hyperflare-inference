@@ -121,6 +121,8 @@ pub struct DeploymentCapabilities {
     pub plain_draft_page_offset: u64,
     pub max_sequence_tokens: u64,
     pub page_tokens: u64,
+    /// Scheduler tokens per page, including all shards of a sequence-parallel KV page.
+    pub logical_page_tokens: u64,
     pub reserve_bytes: u64,
     pub engram: EngramMemoryProfile,
     pub input_window_bytes: u64,
@@ -204,6 +206,11 @@ impl DeploymentCapabilities {
                 .unwrap_or(0) as u64
         };
         let model_contract = contract.and_then(|c| c.model_contract.as_ref());
+        let logical_page_tokens = model_contract
+            .and_then(|model| model.cache.as_ref())
+            .map(|cache| cache.page_tokens)
+            .filter(|&tokens| tokens != 0)
+            .unwrap_or(page_tokens);
         let model_graphs = model_contract
             .map(|m| m.graphs.as_slice())
             .unwrap_or(&[]);
@@ -551,6 +558,7 @@ impl DeploymentCapabilities {
             plain_draft_page_offset,
             max_sequence_tokens,
             page_tokens,
+            logical_page_tokens,
             reserve_bytes,
             engram,
             input_window_bytes,
@@ -799,7 +807,7 @@ impl DeploymentCapabilities {
             .cluster_world
             .map(|world| (selected_ranks[0].rank as usize, world as usize));
         let max_seq_pages = NonZeroU64::new(self.max_sequence_tokens)
-            .map(|context| max_sequence_pages(context, self.page_tokens.max(1) as usize))
+            .map(|context| max_sequence_pages(context, self.logical_page_tokens as usize))
             .transpose()?;
         if !cfg.enabled() {
             return plan_prefix_cache_overhead(
@@ -857,7 +865,7 @@ impl DeploymentCapabilities {
                     rank.codec_fields.clone()
                 },
                 snapshot_pages: Vec::new(),
-                page_tokens: self.page_tokens.max(1),
+                page_tokens: self.logical_page_tokens,
                 page_capacity: 1,
                 row_capacity: execution_rows.max(1),
                 row: Plane {
@@ -1011,7 +1019,8 @@ impl DeploymentCapabilities {
             self.max_sequence_tokens,
             active,
             rows_per_request,
-            self.page_tokens.max(1),
+            self.page_tokens,
+            self.logical_page_tokens,
             draft_page_offset,
             rank.state_row_unit_bytes,
             rank.state_row_alignment,
@@ -1355,6 +1364,7 @@ fn check_device_pool_minimums(
         let chosen = match size_device_pool_step(
             rem,
             min_cache,
+            min_cache, // Pre-context selection checks mandatory capacity only.
             later_mins,
             device_total,
             pool.min_bytes,
@@ -2069,6 +2079,7 @@ mod tests {
             plain_draft_page_offset: 0,
             max_sequence_tokens: 262_144,
             page_tokens: 64,
+            logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
@@ -2121,6 +2132,7 @@ mod tests {
             plain_draft_page_offset: 0,
             max_sequence_tokens: 262_144,
             page_tokens: 64,
+            logical_page_tokens: 64,
             reserve_bytes: 2 * GIB,
             engram: EngramMemoryProfile::default(),
             input_window_bytes: 0,
@@ -3153,6 +3165,17 @@ mod tests {
             }),
             ..Default::default()
         };
+        let mut sharded = deployment.clone();
+        sharded.contract.as_mut().unwrap().model_contract.as_mut().unwrap()
+            .cache.as_mut().unwrap().page_tokens = 2 * PAGE_TOKENS;
+        let sharded_cap = DeploymentCapabilities::from_bodies(
+            0, "gb202", &sharded, std::slice::from_ref(&rank_body),
+        ).unwrap();
+        let token_limit = LoadOptions {
+            kv_cache_limit: (48 * PAGE_TOKENS).to_string().parse().unwrap(),
+            ..Default::default()
+        };
+        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], &token_limit).is_err());
         let cap = DeploymentCapabilities::from_bodies(0, "gb202", &deployment, &[rank_body])
             .unwrap();
         assert_eq!(cap.spec_draft_page_offset, 2);

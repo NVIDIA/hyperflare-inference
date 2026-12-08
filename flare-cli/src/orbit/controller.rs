@@ -5605,6 +5605,7 @@ mod tests {
             plain_draft_page_offset: 0,
             max_sequence_tokens: 262_144,
             page_tokens: 64,
+            logical_page_tokens: 64,
             reserve_bytes: 2 * GIB_U64,
             engram: runtime_core::EngramMemoryProfile::default(),
             input_window_bytes: 0,
