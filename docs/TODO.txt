@@ -31,10 +31,6 @@
     runs pass and the notes in docs/api.md and docs/direct-execution.md are
     updated.
 
-[ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
-    host memory admission. Its nine-worker assertion requires 296 GiB available
-    under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
-
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
     helios/proto/runtime_core.proto. Validate their original captured graphs
@@ -74,9 +70,8 @@
     reserve their full page extent; the resident-prompts case exercises pressure.
 
 [ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
-    with a loaded core on Linux, and through `flare run` and the desktop
-    application on Windows, where flare/src/mdns.rs is type-checked only. See
-    api.md#mdns-advertisement.
+    and the desktop application on Windows, where flare/src/mdns.rs is
+    type-checked only. See api.md#mdns-advertisement.
 
 [ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
