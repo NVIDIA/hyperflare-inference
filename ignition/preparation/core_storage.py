@@ -114,7 +114,14 @@ class CoreStorage:
         self.low_reservations = []
         # WDDM retains its low allocation pool; export rejects retained storage below the floor.
         if self.integrated and os.name != "nt":
-            self._reserve_low_window()
+            # cuMemAlloc_v2 inside _reserve_low_window requires a current CUDA context on self.device.
+            previous_device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
+            torch.cuda.set_device(self.device)
+            try:
+                self._reserve_low_window()
+            finally:
+                if previous_device is not None and previous_device != self.device:
+                    torch.cuda.set_device(previous_device)
         allocator = torch.cuda.memory.CUDAPluggableAllocator(
             native.__file__, "flare_core_allocate", "flare_core_free")
         self._allocator = allocator

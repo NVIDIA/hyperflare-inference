@@ -93,3 +93,67 @@ def test_windows_keeps_low_addresses_available_for_driver_allocations(monkeypatc
     space = AddressSpace([])
     storage(space).seal_low_window()
     assert space.calls == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows retains its low device allocation pool")
+def test_integrated_init_binds_device_context_before_reserving_low_window(monkeypatch):
+    import sys
+    import torch
+    from ignition.preparation import core_storage
+
+    events = []
+
+    class FakeLibrary:
+        flare_core_error = SimpleNamespace(restype=None)
+        flare_core_snapshot = SimpleNamespace(restype=None)
+        flare_core_initialize_window = SimpleNamespace(argtypes=None)
+
+        def __init__(self, _path):
+            self.flare_core_initialize_window = lambda *args: 0
+
+    class FakeCuda:
+        def call(self, name, *args):
+            if name == "cuDeviceGetAttribute":
+                C.cast(args[0], C.POINTER(C.c_int))[0] = 0
+
+    class StopAfterReserve(Exception):
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(flare_heliopause=SimpleNamespace(__file__="fake.so")),
+    )
+    monkeypatch.setattr(core_storage.C, "CDLL", FakeLibrary)
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=True, major=12, minor=1, total_memory=128 << 30),
+    )
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: events.append(("set_device", device)))
+    monkeypatch.setattr(
+        CoreStorage,
+        "_snapshot",
+        lambda self: dict(
+            granularity=GRANULE,
+            host_vmm=False,
+            host_reserved=False,
+            host_error=None,
+            host_base=CoreStorage.HOST_BASE,
+            host_extent=CoreStorage.HOST_RESERVATION_BYTES,
+        ),
+    )
+
+    def fake_reserve(self):
+        events.append(("reserve", self.device))
+        raise StopAfterReserve
+
+    monkeypatch.setattr(CoreStorage, "_reserve_low_window", fake_reserve)
+
+    owner = CoreStorage.__new__(CoreStorage)
+    with pytest.raises(StopAfterReserve):
+        CoreStorage.__init__(owner, rank=0, world=1, device=1)
+    assert events == [("set_device", 1), ("reserve", 1), ("set_device", 0)]
