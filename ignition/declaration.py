@@ -281,6 +281,7 @@ class Recipe:
     usage: Callable
     sampling_defaults: SamplingDefaults
     parameters: RecipeParameters = field(default_factory=RecipeParameters)
+    preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
     mapped_host_name: str = ""
     max_images: int = 0
     image_bytes: int = 0

@@ -593,7 +593,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
-    supported = tuple(gpu for gpu in gpus if gpu.supported)
+    capabilities = recipe.preparation_capabilities or SUPPORTED_CAPABILITIES
+    architectures = (SUPPORTED_ARCHITECTURES if capabilities == SUPPORTED_CAPABILITIES else
+                     ", ".join(f"SM{major}{minor}" for major, minor in capabilities))
+    supported = tuple(gpu for gpu in gpus if gpu.capability in capabilities)
     chosen = None
     if selected is not None:
         if any(index >= len(gpus) for index in selected):
@@ -601,8 +604,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
                              f" it has {len(gpus)}")
         chosen = tuple(gpus[index] for index in selected)
         for gpu in chosen:
-            if not gpu.supported:
-                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {SUPPORTED_ARCHITECTURES} device")
+            if gpu.capability not in capabilities:
+                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {architectures} device")
     filter_gpus = chosen if chosen is not None else supported
     plan_sizes = params.filter_world_sizes(world_sizes, replace(pre_context, gpus=filter_gpus))
     if not plan_sizes:
@@ -618,7 +621,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             example = format_gpus(range(first, first + size))
             raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
     elif len(supported) < plan_sizes[0]:
-        raise CapacityError(f"{checkpoint.alias} needs {sizes} {SUPPORTED_ARCHITECTURES} GPUs; this host has {len(supported)}")
+        raise CapacityError(f"{checkpoint.alias} needs {sizes} {architectures} GPUs; this host has {len(supported)}")
 
     def fitted(group: tuple[Gpu, ...], candidate_params: RecipeParameters = params, *,
                flags: frozenset[str] = explicit_flags) -> Plan:

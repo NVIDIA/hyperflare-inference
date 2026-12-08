@@ -129,9 +129,9 @@ class PreparedGraphBundle:
 
         with torch.cuda.device(self._device):
             capability = torch.cuda.get_device_capability(self._device)
-            if capability not in SUPPORTED_CAPABILITIES:
+            if capability not in (*SUPPORTED_CAPABILITIES, (8, 9)):
                 raise ValueError(f"CUDA device {self._device} is SM{capability[0]}{capability[1]};"
-                                 f" {SUPPORTED_ARCHITECTURES} is required")
+                                 f" SM89 or {SUPPORTED_ARCHITECTURES} is required")
             handles = []
             identities = []
             for name, graph in self._graphs.items():
