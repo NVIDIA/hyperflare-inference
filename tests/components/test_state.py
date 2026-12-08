@@ -149,3 +149,92 @@ def test_cuda_scatter_rows_dynamic_capacity_and_null_slot_protection():
     gathered = torch.empty((2, 4), dtype=torch.float32, device=device)
     gather_rows(retained, torch.tensor([4, 2], dtype=torch.int32, device=device), gathered)
     assert torch.equal(gathered, proposals[[1, 0]])
+
+
+def test_row_kernels_reject_widths_above_strided_int32_range():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from ignition.components.state import (
+        _MAX_GRID_Y,
+        _MAX_STRIDED_WIDTH,
+        _ROW_BLOCK,
+        _row_grid_y,
+        gather_rows,
+        gather_rows_three,
+        scatter_rows,
+    )
+
+    assert _row_grid_y(_MAX_GRID_Y * _ROW_BLOCK) == _MAX_GRID_Y
+    assert _row_grid_y(_MAX_GRID_Y * _ROW_BLOCK + 1) == _MAX_GRID_Y
+    assert _row_grid_y(_MAX_STRIDED_WIDTH) == _MAX_GRID_Y
+
+    overflow_width = _MAX_STRIDED_WIDTH + 1
+    with FakeTensorMode():
+        src = torch.empty((2, overflow_width), dtype=torch.uint8, device="cuda")
+        dst = torch.empty((2, overflow_width), dtype=torch.uint8, device="cuda")
+        small = torch.empty((2, 16), dtype=torch.uint8, device="cuda")
+        rows = torch.empty((2,), dtype=torch.int64, device="cuda")
+        active = torch.empty((2,), dtype=torch.bool, device="cuda")
+        with pytest.raises(ValueError, match="strided transfer offset range"):
+            gather_rows(src, rows, dst)
+        with pytest.raises(ValueError, match="strided transfer offset range"):
+            gather_rows_three((small, src, small), rows, (small, dst, small))
+        with pytest.raises(ValueError, match="strided transfer offset range"):
+            scatter_rows(src, rows, dst, active)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="requires CUDA",
+)
+def test_cuda_row_kernels_stride_beyond_grid_dim_y_ceiling():
+    import os
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    from ignition.components.state import _MAX_GRID_Y, _ROW_BLOCK, gather_rows, gather_rows_three, scatter_rows
+
+    device = torch.device("cuda")
+    # Exceed 65,535 * 1024 with a non-block-multiple tail so striding exercises both
+    # full second-pass tiles and partial end-of-row masking.
+    width = _MAX_GRID_Y * _ROW_BLOCK + _ROW_BLOCK + 17
+    tail = width - 1
+    sentinel_indices = torch.tensor(
+        [0, 1023, 1024, _MAX_GRID_Y * _ROW_BLOCK - 1, _MAX_GRID_Y * _ROW_BLOCK, tail],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    proposals = torch.zeros((2, width), dtype=torch.uint8, device=device)
+    proposals[0, sentinel_indices] = torch.tensor([11, 12, 13, 14, 15, 16], dtype=torch.uint8, device=device)
+    proposals[1, sentinel_indices] = torch.tensor([21, 22, 23, 24, 25, 26], dtype=torch.uint8, device=device)
+    retained = torch.zeros((3, width), dtype=torch.uint8, device=device)
+    scatter_rows(
+        proposals,
+        torch.tensor([2, 1], dtype=torch.int64, device=device),
+        retained,
+        torch.tensor([True, True], device=device),
+    )
+    assert torch.equal(retained[0, sentinel_indices], torch.zeros(6, dtype=torch.uint8, device=device))
+    assert torch.equal(retained[2, sentinel_indices], proposals[0, sentinel_indices])
+    assert torch.equal(retained[1, sentinel_indices], proposals[1, sentinel_indices])
+
+    gathered = torch.zeros((2, width), dtype=torch.uint8, device=device)
+    gather_rows(retained, torch.tensor([1, 2], dtype=torch.int64, device=device), gathered)
+    assert torch.equal(gathered[0, sentinel_indices], proposals[1, sentinel_indices])
+    assert torch.equal(gathered[1, sentinel_indices], proposals[0, sentinel_indices])
+
+    # Exercise gather_rows_three with one wide field (>65,535 tiles) and two narrow fields.
+    narrow_a = torch.arange(3 * 7, dtype=torch.uint8, device=device).view(3, 7)
+    narrow_b = (torch.arange(3 * 13, dtype=torch.uint8, device=device) + 100).view(3, 13)
+    out_a = torch.zeros((2, 7), dtype=torch.uint8, device=device)
+    out_mid = torch.zeros((2, width), dtype=torch.uint8, device=device)
+    out_b = torch.zeros((2, 13), dtype=torch.uint8, device=device)
+    gather_rows_three(
+        (narrow_a, retained, narrow_b),
+        torch.tensor([2, 1], dtype=torch.int64, device=device),
+        (out_a, out_mid, out_b),
+    )
+    assert torch.equal(out_a, narrow_a[[2, 1]])
+    assert torch.equal(out_mid[0, sentinel_indices], proposals[0, sentinel_indices])
+    assert torch.equal(out_mid[1, sentinel_indices], proposals[1, sentinel_indices])
+    assert torch.equal(out_b, narrow_b[[2, 1]])

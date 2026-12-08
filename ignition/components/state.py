@@ -11,6 +11,18 @@ import torch
 import triton
 import triton.language as tl
 
+_ROW_BLOCK = 1024
+# CUDA caps gridDim.y at 65,535 across all compute capabilities; rows wider than
+# 65,535 * _ROW_BLOCK elements stride tiles along program_id(1).
+_MAX_GRID_Y = 65_535
+_MAX_STRIDED_WIDTH = (1 << 31) - 1 - _MAX_GRID_Y * _ROW_BLOCK
+
+
+def _row_grid_y(width):
+    if width > _MAX_STRIDED_WIDTH:
+        raise ValueError(f"row width {width} exceeds the strided transfer offset range ({_MAX_STRIDED_WIDTH})")
+    return min(triton.cdiv(width, _ROW_BLOCK), _MAX_GRID_Y)
+
 
 @dataclass(frozen=True)
 class StateRegion:
@@ -99,8 +111,8 @@ def gather_rows(source, rows, destination):
     source = source.view(source.shape[0], -1)
     output = destination.view(destination.shape[0], -1)
     if source.is_cuda:
-        torch.library.wrap_triton(_gather_rows)[(output.shape[0], triton.cdiv(output.shape[1], 1024))](
-            source, rows, output, source.stride(0), output.stride(0), rows.stride(0), output.shape[1], 1024)
+        torch.library.wrap_triton(_gather_rows)[(output.shape[0], _row_grid_y(output.shape[1]))](
+            source, rows, output, source.stride(0), output.stride(0), rows.stride(0), output.shape[1], _ROW_BLOCK)
     else:
         output.copy_(source[rows, :output.shape[1]])
     return destination
@@ -110,10 +122,12 @@ def gather_rows(source, rows, destination):
 def _gather_rows(Source, Rows, Output, SS: tl.constexpr, OS: tl.constexpr,
                  RS: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     selected = tl.load(Rows + row * RS).to(tl.int64)
-    value = tl.load(Source + selected * SS + columns, columns < WIDTH, other=0)
-    tl.store(Output + row * OS + columns, value, columns < WIDTH)
+    step = tl.num_programs(1) * BLOCK
+    for offset in range(tl.program_id(1) * BLOCK, WIDTH, step):
+        columns = (offset + tl.arange(0, BLOCK)).to(tl.int64)
+        value = tl.load(Source + selected * SS + columns, columns < WIDTH, other=0)
+        tl.store(Output + row * OS + columns, value, columns < WIDTH)
 
 
 def gather_rows_three(sources, rows, destinations):
@@ -122,11 +136,11 @@ def gather_rows_three(sources, rows, destinations):
     out_first, out_second, out_third = (value.view(value.shape[0], -1) for value in destinations)
     if first.is_cuda:
         width = max(out_first.shape[1], out_second.shape[1], out_third.shape[1])
-        torch.library.wrap_triton(_gather_rows_three)[(out_first.shape[0], triton.cdiv(width, 1024))](
+        torch.library.wrap_triton(_gather_rows_three)[(out_first.shape[0], _row_grid_y(width))](
             first, second, third, rows, out_first, out_second, out_third,
             first.stride(0), second.stride(0), third.stride(0),
             out_first.stride(0), out_second.stride(0), out_third.stride(0), rows.stride(0),
-            out_first.shape[1], out_second.shape[1], out_third.shape[1], 1024)
+            out_first.shape[1], out_second.shape[1], out_third.shape[1], _ROW_BLOCK)
     else:
         for source, output in zip((first, second, third), (out_first, out_second, out_third), strict=True):
             gather_rows(source, rows, output)
@@ -138,14 +152,17 @@ def _gather_rows_three(First, Second, Third, Rows, OutFirst, OutSecond, OutThird
                        FO: tl.constexpr, SO: tl.constexpr, TO: tl.constexpr, RS: tl.constexpr,
                        FW: tl.constexpr, SW: tl.constexpr, TW: tl.constexpr, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     selected = tl.load(Rows + row * RS).to(tl.int64)
-    first = tl.load(First + selected * FS + columns, columns < FW, other=0)
-    second = tl.load(Second + selected * SS + columns, columns < SW, other=0)
-    third = tl.load(Third + selected * TS + columns, columns < TW, other=0)
-    tl.store(OutFirst + row * FO + columns, first, columns < FW)
-    tl.store(OutSecond + row * SO + columns, second, columns < SW)
-    tl.store(OutThird + row * TO + columns, third, columns < TW)
+    width: tl.constexpr = max(FW, max(SW, TW))
+    step = tl.num_programs(1) * BLOCK
+    for offset in range(tl.program_id(1) * BLOCK, width, step):
+        columns = (offset + tl.arange(0, BLOCK)).to(tl.int64)
+        first = tl.load(First + selected * FS + columns, columns < FW, other=0)
+        second = tl.load(Second + selected * SS + columns, columns < SW, other=0)
+        third = tl.load(Third + selected * TS + columns, columns < TW, other=0)
+        tl.store(OutFirst + row * FO + columns, first, columns < FW)
+        tl.store(OutSecond + row * SO + columns, second, columns < SW)
+        tl.store(OutThird + row * TO + columns, third, columns < TW)
 
 
 def save_hidden(source, destination, slots, active):
@@ -179,9 +196,9 @@ def scatter_rows(source, rows, destination, active, *, memory_capacity=None, all
             raise ValueError("memory_capacity must be a nonempty int64 tensor on the destination device")
     if source.is_cuda:
         capacity_tensor = rows if memory_capacity is None else memory_capacity
-        torch.library.wrap_triton(_scatter_rows)[(source.shape[0], triton.cdiv(source.shape[1], 1024))](
+        torch.library.wrap_triton(_scatter_rows)[(source.shape[0], _row_grid_y(source.shape[1]))](
             source, rows, output, active, capacity_tensor, source.stride(0), source.stride(1), output.stride(0),
-            source.shape[1], output.shape[0], 1024, memory_capacity is not None, bool(allow_zero))
+            source.shape[1], output.shape[0], _ROW_BLOCK, memory_capacity is not None, bool(allow_zero))
     else:
         limit = output.shape[0] if memory_capacity is None else int(memory_capacity[0].item())
         in_bounds = (rows >= 0) if allow_zero else (rows > 0)
@@ -194,13 +211,15 @@ def _scatter_rows(Source, Rows, Output, Active, MemoryCapacity, SS: tl.constexpr
                   OS: tl.constexpr, WIDTH: tl.constexpr, SLOTS: tl.constexpr, BLOCK: tl.constexpr,
                   HAS_CAPACITY: tl.constexpr, ALLOW_ZERO: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     selected = tl.load(Rows + row).to(tl.int64)
     limit = tl.load(MemoryCapacity).to(tl.int64) if HAS_CAPACITY else SLOTS
     in_bounds = (selected >= 0) if ALLOW_ZERO else (selected > 0)
     active = (tl.load(Active + row) != 0) & in_bounds & (selected < limit)
-    values = tl.load(Source + row * SS + columns * CS, active & (columns < WIDTH), other=0)
-    tl.store(Output + selected * OS + columns, values, active & (columns < WIDTH))
+    step = tl.num_programs(1) * BLOCK
+    for offset in range(tl.program_id(1) * BLOCK, WIDTH, step):
+        columns = (offset + tl.arange(0, BLOCK)).to(tl.int64)
+        values = tl.load(Source + row * SS + columns * CS, active & (columns < WIDTH), other=0)
+        tl.store(Output + selected * OS + columns, values, active & (columns < WIDTH))
 
 
 @triton.jit
