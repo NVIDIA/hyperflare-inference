@@ -352,6 +352,34 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
                     is_error: flag(&item, "is_error", false)?,
                 }],
             ),
+            "agent_message" => {
+                if present(&item, "author") {
+                    field(&item, "author")?;
+                }
+                if present(&item, "recipient") {
+                    field(&item, "recipient")?;
+                }
+                let has_encrypted = present(&item, "encrypted_content")
+                    || item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str)
+                                    == Some("encrypted_content")
+                                    || present(part, "encrypted_content")
+                            })
+                        });
+                if has_encrypted {
+                    return Err(unsupported(
+                        "encrypted agent_message content cannot be rendered",
+                    ));
+                }
+                (
+                    Role::User,
+                    plain_parts(&item["content"], Protocol::Responses)?,
+                )
+            }
             "reasoning" => {
                 let source = item
                     .get("content")
@@ -2939,5 +2967,132 @@ mod native_prompt_tests {
                 .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
             "{mixed_stop_err}"
         );
+    }
+
+    #[test]
+    fn responses_agent_message_decodes_plaintext_as_user_and_rejects_encrypted() {
+        let payload = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nInspect helios/src/server/protocol/decode.rs.";
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "instructions": "You are a subagent.",
+                "input": [
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Ready."}]},
+                    {
+                        "type": "agent_message",
+                        "id": "amsg_1",
+                        "author": "/root",
+                        "recipient": "/root/worker",
+                        "content": [{"type": "input_text", "text": payload}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1"}
+                    },
+                    {
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "recipient": "/root",
+                        "content": [
+                            {"type": "input_text", "text": "Part 1. "},
+                            {"type": "input_text", "text": "Part 2."}
+                        ]
+                    },
+                    {
+                        "type": "agent_message",
+                        "content": "Plain shorthand"
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(messages[2].parts, vec![Part::Text(payload.into())]);
+        assert_eq!(messages[3].role, Role::User);
+        assert_eq!(
+            messages[3].parts,
+            vec![Part::Text("Part 1. ".into()), Part::Text("Part 2.".into())]
+        );
+        assert_eq!(messages[4].role, Role::User);
+        assert_eq!(messages[4].parts, vec![Part::Text("Plain shorthand".into())]);
+
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!prepared.prompt.tokens.is_empty());
+
+        for encrypted_item in [
+            json!({
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"}
+                ]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "input_text", "text": "plain"}],
+                "encrypted_content": "opaque"
+            }),
+        ] {
+            let err = decode(
+                Protocol::Responses,
+                json!({"input": [encrypted_item]}),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported feature error, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("encrypted agent_message content cannot be rendered"),
+                "{err}"
+            );
+        }
+
+        for (bad_item, expected) in [
+            (
+                json!({"type": "agent_message", "author": 42, "content": "hi"}),
+                "author must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "recipient": ["worker"], "content": "hi"}),
+                "recipient must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "content": 123}),
+                "content must be text or an array",
+            ),
+        ] {
+            let err = decode(Protocol::Responses, json!({"input": [bad_item]}), false)
+                .err()
+                .unwrap();
+            assert!(
+                !matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected invalid request error, got {err:?}"
+            );
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 }

@@ -9860,6 +9860,10 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
             json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
         ),
         (
+            "/v1/responses",
+            json!({"input": [{"type": "agent_message", "author": "/root", "recipient": "/root/worker", "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"}, {"type": "encrypted_content", "encrypted_content": "opaque"}]}]}),
+        ),
+        (
             "/v1/messages",
             json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}], "max_tokens": 4}),
         ),

@@ -359,7 +359,9 @@ Output items keep stable IDs across SSE (`response.completed`,
 Responses echo `tools` and `text.format` (default `{"type":"text"}`);
 `function_call_output` / `custom_tool_call_output` honor optional boolean
 `is_error`. Readable reasoning emits as `reasoning_text` with empty summary;
-opaque encrypted-only histories are rejected.
+opaque encrypted-only histories are rejected. Plaintext `agent_message` input
+items decode as user turns; `agent_message` items carrying `encrypted_content`
+are rejected.
 
 ## Reasoning, sampling, and usage
 
