@@ -1052,16 +1052,53 @@ impl NativeModel {
                     .sum::<u64>();
                 let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
                 let phase = stage_progress.phase("Prepare kernels", Some(kernels + modules));
+                let gpu_codec_cubins = model.gpu_codec_cubins.clone();
                 model.parallel(cores, &files, |rank, core, path| {
-                    rank.prepare_kernels(
+                    let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
+                    rank.prepare_kernels_with_codec(
                         path,
                         core,
                         &phase,
                         codec_gpu_module.as_deref(),
                         reserve_codec_partition,
+                        codec_cubin,
                     )
                 })?;
-                phase.finish(format!("{kernels} kernels"));
+                let applied_stack_limits: Vec<_> = model
+                    .ranks
+                    .iter()
+                    .filter_map(|rank| rank.applied_stack_limit.as_ref())
+                    .collect();
+                if !applied_stack_limits.is_empty() {
+                    let target = applied_stack_limits
+                        .iter()
+                        .map(|s| s.target)
+                        .max()
+                        .unwrap_or(0);
+                    let largest = applied_stack_limits
+                        .iter()
+                        .map(|s| s.max_verified)
+                        .max()
+                        .unwrap_or(0);
+                    let recorded = applied_stack_limits
+                        .iter()
+                        .map(|s| s.recorded)
+                        .max()
+                        .unwrap_or(0);
+                    if applied_stack_limits.len() == cores.len() {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B (max {largest} B, recorded {recorded} B)"
+                        ));
+                    } else {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B ({}/{} ranks, max {largest} B, recorded {recorded} B)",
+                            applied_stack_limits.len(),
+                            cores.len(),
+                        ));
+                    }
+                } else {
+                    phase.finish(format!("{kernels} kernels"));
+                }
                 let nodes = cores
                     .iter()
                     .flat_map(|p| &p.graphs)

@@ -315,12 +315,21 @@ on any mismatch.
 ## 4. Rebuild and serving
 
 `NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
-rank in order: create the CUDA context with recorded flags, limits, and cache
-config; reserve address ranges and verify exact addresses; back device
+rank in order: create the CUDA context with recorded flags, non-stack limits,
+and cache config; reserve address ranges and verify exact addresses; back device
 allocations and map host regions; upload payloads or zero-fill; apply typed
-relocations; load modules and resolve functions (verifying parameter sizes);
-set function attributes; build graph nodes, attributes, and edges; instantiate
-and upload graphs; and rebase and validate the execution manifest.
+relocations; read and decompress module cubins once in `prepare_kernels`,
+automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph
+analysis (`helios/src/runtime_core/stack_limit.rs`) across all serving kernels
+and any embedded `kv_codec_gpu` cubin when GPU KV compression is enabled
+(because CUDA Green Contexts share `CU_LIMIT_STACK_SIZE` with the primary
+context, failing closed to the recorded limit if any serving or codec kernel
+cannot be statically bounded or if a codec partition is requested without
+supplying the codec cubin, and applying the verified bound uniformly across
+the primary, worker, compute, and codec contexts); load modules and
+resolve functions (verifying parameter sizes); set function attributes; build
+graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
+and validate the execution manifest.
 
 **Green Contexts, persistent workers, and teardown.** See
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and

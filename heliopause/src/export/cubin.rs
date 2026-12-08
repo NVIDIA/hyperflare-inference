@@ -335,8 +335,8 @@ fn filter_global_nvinfo(raw: &[u8], dead_syms: &BTreeSet<usize>) -> Option<Vec<u
     let records = parse_eiattr_records(raw)?;
     let mut out = Vec::with_capacity(raw.len());
     for rec in records {
-        // Global .nv.info carries per-symbol EIATTR_MIN_STACK_SIZE (0x11),
-        // EIATTR_FRAME_SIZE (0x12), EIATTR_MAX_STACK_SIZE (0x23), and
+        // Global .nv.info carries per-symbol EIATTR_FRAME_SIZE (0x11),
+        // EIATTR_MIN_STACK_SIZE (0x12), EIATTR_MAX_STACK_SIZE (0x23), and
         // EIATTR_REGCOUNT (0x2f) as (u32 sym_idx, u32 val).
         if rec.fmt == 4
             && rec.raw.len() == 12
