@@ -31,10 +31,6 @@
     runs pass and the notes in docs/api.md and docs/direct-execution.md are
     updated.
 
-[ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
-    host memory admission. Its nine-worker assertion requires 296 GiB available
-    under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
-
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
     helios/proto/runtime_core.proto. Validate their original captured graphs
@@ -69,14 +65,9 @@
     to host cache tiers and image-request preemption, cancellation, and shallower
     restore. See prefix-cache-offload.md.
 
-[ ] Make test_cache_memory.py's reservation workload force checkpoint backing
-    reclamation under growable admission. Large output limits alone do not
-    reserve their full page extent; the resident-prompts case exercises pressure.
-
 [ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
-    with a loaded core on Linux, and through `flare run` and the desktop
-    application on Windows, where flare/src/mdns.rs is type-checked only. See
-    api.md#mdns-advertisement.
+    and the desktop application on Windows, where flare/src/mdns.rs is
+    type-checked only. See api.md#mdns-advertisement.
 
 [ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
@@ -99,10 +90,14 @@
 [ ] Validate native runtime-core export on Windows, including unbuffered
     bulk I/O, positioned tails, and cache reuse.
 
-[ ] Resolve fixed external-address core loading collisions: cuInit's
-    randomized 8.0625 GiB host VA reservation can cover a recorded high 1 GiB
-    window. test_core_replays_without_python with fixed_core_fixture.py
-    and exec_handover reproduces with both Python and native exporters.
+[ ] Confirm fixed external-address core loading with the native exporter under
+    repeated `test_core_replays_without_python` + `exec_handover` runs
+    (`helios/src/runtime_core/va_guard.rs` now places best-effort exterior
+    one-page `PROT_NONE` bookends before `cuInit(0)` on Linux to block
+    contiguous `mmap(NULL, L)` placements larger than each `< 8.0625 GiB`
+    merged interval without mapping the recorded interiors; qualified live on
+    SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
+    `exec_handover` + 25x fresh-process replays).
 
 [ ] Qualify retained graph costs and funded remeasurement in live Helios:
     idle/resume, concurrent decode latency, cost-change recovery, and queued
@@ -131,10 +126,6 @@
 
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
-
-[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
-    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
-    emitted package contains every helios/licenses/*.txt file.
 
 [ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
     description in ignition/cli/__init__.py and ignition/cli/help.py reads
@@ -188,34 +179,16 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Qualify two Flare instances sharing a compressed pool namespace across
-    heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
-    instance and restore it through the other after arena release, comparing
-    with a raw restore.
-
-[ ] Qualify multi-host `--rank` local-disk compression (`--prefix-cache-disk`
-    + `--lossless-kv-compression cpu|gpu`) on a multi-host cluster; unit tests
-    cover sharded v4 store/fetch/truncate/agreement and mismatch rejection.
-
 [ ] Support `--lossless-kv-compression cpu|gpu` with multi-host `--rank` +
     `--prefix-cache-pool` by building world-wide packed offers and teaching
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
-
-[ ] Qualify pool-only host retention for ranks on separate hosts on live
-    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
-    now accept joined pool-only rank processes (covered by CPU tests); close
-    when a live multi-host pool-only launch serves and restores checkpoints.
 
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
     records under its own name (selene-manager/src/disk.rs). Close when the
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
-
-[ ] Add a two-host data-channel procedure over TCP and TLS, with pass
-    conditions, to selene-manager/README.md; the suites in
-    selene-manager/tests/ use loopback only.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:

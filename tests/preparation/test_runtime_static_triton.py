@@ -8,6 +8,8 @@ import ast
 import inspect
 import linecache
 import pickle
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from types import CodeType, FunctionType, SimpleNamespace
@@ -225,7 +227,22 @@ def test_unsupported_launch_attributes_are_rejected(patched, monkeypatch, device
     assert kernel._cubin_path == '/tmp/kernel.cubin'
 
 
-def test_installation_does_not_write_dependency_sources(monkeypatch):
+def test_installation_does_not_write_dependency_sources():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.preparation.test_runtime_static_triton import "
+            "check_installation_does_not_write_dependency_sources; "
+            "check_installation_does_not_write_dependency_sources()",
+        ],
+        check=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def check_installation_does_not_write_dependency_sources():
     import builtins
     import io
 
@@ -240,9 +257,10 @@ def test_installation_does_not_write_dependency_sources(monkeypatch):
             return opener(file, mode, *args, **kwargs)
         return open_file
 
-    monkeypatch.setattr(builtins, 'open', checked_open(original_open))
-    monkeypatch.setattr(io, 'open', checked_open(original_io_open))
-    _install(monkeypatch, static_triton.replacements())
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(builtins, 'open', checked_open(original_open))
+        monkeypatch.setattr(io, 'open', checked_open(original_io_open))
+        _install(monkeypatch, static_triton.replacements())
     assert not torch.cuda.is_initialized()
 
 

@@ -19,7 +19,7 @@ TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -360,6 +360,12 @@ def main():
                  "ToggleGrammar(before, after, slot) ==\n"
                  "    /\\ before.phase[slot] = Live",
                  "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle",
+                 "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
+                 "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
+                 "       /\\ TRUE",
+                 "FeedbackIsExclusive"),
                 ("CopyEngineGate",
                  "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
                  "PeerNeedsWait(st) ==\n    \\/ FALSE",
@@ -380,6 +386,11 @@ def main():
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
                  "0 \\in Head(before.queue).done", "RemovalRequiresEveryRank"),
+                ("RankProtocol",
+                 "    /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
+                 "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)",
+                 "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
                 ("DispatchRing",
@@ -541,6 +552,10 @@ def main():
                  "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
                  "        if request.phase == RequestPhase::Inbound {",
                  "finish_for_park accepted a request with pending GPU work"),
+                ("prefill tail chains behind decode",
+                 ".all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)",
+                 ".all(|step| !step.requires_feedback)",
+                 "prefill tail must require empty queue behind in-flight Decode"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
                 ("paused_for_park scheduling bypass",
@@ -589,6 +604,14 @@ def main():
                  "    dispatch_commit(peers, send)?;\n    local_submit()",
                  "    local_submit()?;\n    dispatch_commit(peers, send)",
                  "parallel commit must be dispatched to every peer before local CUDA submission"),
+                ("executor chains blocking prefill behind decode",
+                 "    let can_chain = (kind.pipelines() && !blocks_following)\n"
+                 "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
+                 "            && pending_all_non_feedback_prefill);",
+                 "    let can_chain = kind.pipelines()\n"
+                 "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
+                 "            && pending_all_non_feedback_prefill);",
+                 "Decode must not chain a blocking Prefill or TerminalPrefill step"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
                 ("drain before commit decision",
@@ -688,12 +711,38 @@ def main():
                 [
                     ("unconsumed checkpoint capture leaks copy_ns",
                      "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
-                     "                let capture = request.checkpoint_capture.take()?;\n"
+                     "                let capture = request.checkpoint_capture?;\n"
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }\n"
+                     "                request.checkpoint_capture = None;\n"
                      "                request.checkpoints.refund_copy(capture.copy_ns);\n"
                      "                Some(capture)\n"
                      "            });",
-                     "            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
+                     "                let capture = request.checkpoint_capture?;\n"
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }\n"
+                     "                request.checkpoint_capture = None;\n"
+                     "                Some(capture)\n"
+                     "            });",
                      "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                CHECKS[7][1],
+                [
+                    ("chained prefill completion drops future armed capture",
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "armed checkpoint capture must survive predecessor completion"),
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [

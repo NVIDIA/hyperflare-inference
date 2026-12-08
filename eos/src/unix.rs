@@ -521,6 +521,100 @@ fn read_compact_stall() -> Option<u64> {
     parse_vmstat_counter(&contents, "compact_stall")
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShmemThp {
+    Always,
+    WithinSize,
+    Advise,
+    Force,
+    Never,
+    Deny,
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_shmem_thp(contents: &str) -> ShmemThp {
+    match parse_active_sysfs_token(contents) {
+        Some("always") => ShmemThp::Always,
+        Some("within_size") => ShmemThp::WithinSize,
+        Some("advise") => ShmemThp::Advise,
+        Some("force") => ShmemThp::Force,
+        Some("never") => ShmemThp::Never,
+        Some("deny") => ShmemThp::Deny,
+        _ => ShmemThp::Unknown,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shmem_thp_needs_supply_check(shmem: ShmemThp, defrag: ThpDefrag) -> bool {
+    !matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown)
+        && !matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+        && !(matches!(
+            shmem,
+            ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
+        ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shmem_thp_advice_decision(
+    shmem: ShmemThp,
+    defrag: ThpDefrag,
+    required: Option<u64>,
+    free: Option<u64>,
+) -> crate::ThpAdvice {
+    if matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown) {
+        return crate::ThpAdvice::NoHuge;
+    }
+    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+        return crate::ThpAdvice::Huge;
+    }
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
+        // The kernel already uses THP for these shmem policies. Do not turn an
+        // opportunistic fault into a madvise-triggered direct-compaction fault.
+        return crate::ThpAdvice::Default;
+    }
+    if required
+        .zip(free)
+        .is_some_and(|(required, free)| free >= required)
+    {
+        crate::ThpAdvice::Huge
+    } else {
+        crate::ThpAdvice::NoHuge
+    }
+}
+
+/// Whether a shmem mapping may request transparent huge pages without risking
+/// synchronous compaction under the host's current THP policy.
+///
+/// Under a synchronous defrag policy, require enough free PMD-sized blocks for
+/// this mapping before advising it. This mirrors the anonymous `map_host`
+/// policy while accounting for the separate `shmem_enabled` control.
+#[cfg(target_os = "linux")]
+pub fn shmem_thp_advice(bytes: usize) -> crate::ThpAdvice {
+    let shmem = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+        .ok()
+        .map(|contents| parse_shmem_thp(&contents))
+        .unwrap_or(ShmemThp::Unknown);
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .ok()
+        .map(|contents| parse_thp_defrag(&contents))
+        .unwrap_or(ThpDefrag::Unknown);
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
+        return shmem_thp_advice_decision(shmem, defrag, None, None);
+    }
+    let base_page_size = page_size();
+    let Some(hpage_pmd_size) = read_hpage_pmd_size(base_page_size) else {
+        return crate::ThpAdvice::NoHuge;
+    };
+    let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let required = buddyinfo_required_hugepages(required, required);
+    let allowed_nodes = read_mems_allowed_list();
+    let free =
+        read_buddyinfo_free_hugepages(hpage_pmd_size, base_page_size, allowed_nodes.as_deref());
+    shmem_thp_advice_decision(shmem, defrag, Some(required), free)
+}
+
 #[cfg(target_os = "linux")]
 fn advise_range(ptr: *mut u8, len: usize, advice: libc::c_int) {
     if len == 0 {
@@ -1253,6 +1347,35 @@ mod tests {
         );
         assert_eq!(parse_thp_defrag("unexpected"), ThpDefrag::Unknown);
 
+        assert_eq!(
+            parse_shmem_thp("[always] within_size advise force never deny\n"),
+            ShmemThp::Always
+        );
+        assert_eq!(
+            parse_shmem_thp("always [within_size] advise force never deny\n"),
+            ShmemThp::WithinSize
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size [advise] force never deny\n"),
+            ShmemThp::Advise
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise [force] never deny\n"),
+            ShmemThp::Force
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force [never] deny\n"),
+            ShmemThp::Never
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force never [deny]\n"),
+            ShmemThp::Deny
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force never deny\n"),
+            ShmemThp::Unknown
+        );
+
         assert_eq!(default_hpage_pmd_size(4096), Some(2 << 20));
         assert_eq!(default_hpage_pmd_size(16384), Some(32 << 20));
         assert_eq!(default_hpage_pmd_size(65536), Some(512 << 20));
@@ -1310,6 +1433,58 @@ mod tests {
                     expected,
                     "enabled={enabled:?}, defrag={defrag:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shmem_thp_advice_decision_table_covers_all_policy_combinations() {
+        let supply_cases = [
+            (None, Some(2u64), false),
+            (Some(2), None, false),
+            (Some(2), Some(1), false),
+            (Some(2), Some(2), true),
+        ];
+        for shmem in [
+            ShmemThp::Always,
+            ShmemThp::WithinSize,
+            ShmemThp::Advise,
+            ShmemThp::Force,
+            ShmemThp::Never,
+            ShmemThp::Deny,
+            ShmemThp::Unknown,
+        ] {
+            for defrag in [
+                ThpDefrag::Always,
+                ThpDefrag::Defer,
+                ThpDefrag::DeferPlusMadvise,
+                ThpDefrag::Madvise,
+                ThpDefrag::Never,
+                ThpDefrag::Unknown,
+            ] {
+                let usable = !matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown);
+                let kernel_default = matches!(
+                    shmem,
+                    ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
+                ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise);
+                for (required, free, supply_ok) in supply_cases {
+                    let expected = if !usable {
+                        crate::ThpAdvice::NoHuge
+                    } else if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+                        crate::ThpAdvice::Huge
+                    } else if kernel_default {
+                        crate::ThpAdvice::Default
+                    } else if supply_ok {
+                        crate::ThpAdvice::Huge
+                    } else {
+                        crate::ThpAdvice::NoHuge
+                    };
+                    assert_eq!(
+                        shmem_thp_advice_decision(shmem, defrag, required, free),
+                        expected,
+                        "shmem={shmem:?}, defrag={defrag:?}, required={required:?}, free={free:?}"
+                    );
+                }
             }
         }
     }

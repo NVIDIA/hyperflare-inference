@@ -21,6 +21,7 @@ pub struct StartupProgress {
     terminal: bool,
     output: Arc<Mutex<Output>>,
     observation: Option<StartupObservation>,
+    started: Instant,
 }
 
 /// Stable identifiers for core loading stages; labels are presentation text.
@@ -154,6 +155,7 @@ impl StartupProgress {
             terminal: std::io::stderr().is_terminal(),
             output: Arc::new(Mutex::new(Output)),
             observation: None,
+            started: Instant::now(),
         }
     }
 
@@ -163,6 +165,7 @@ impl StartupProgress {
             terminal: false,
             output: Arc::new(Mutex::new(Output)),
             observation: None,
+            started: Instant::now(),
         }
     }
 
@@ -257,6 +260,29 @@ impl StartupProgress {
     ///
     /// The startup banner is static, so no background worker needs to settle.
     pub fn finish_animation(&mut self) {}
+
+    /// Emit the final wall-clock startup row after the server is ready.
+    pub fn complete(&self) {
+        let elapsed = self.started.elapsed();
+        let state = State {
+            stage: StartupStage::Other,
+            label: "Startup complete".into(),
+            detail: String::new(),
+            started: self.started,
+            elapsed: Some(elapsed),
+            completed: 0,
+            total: None,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Complete);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Ok);
+        }
+    }
 
     pub fn phase(&self, label: &str, total: Option<u64>) -> Phase {
         self.phase_named(StartupStage::from_label(label), label, total)
@@ -680,6 +706,18 @@ mod observation_tests {
         assert_eq!(s3.total, None);
         assert_eq!(s3.detail, "attaching store");
         phase.finish("ready");
+    }
+
+    #[test]
+    fn complete_publishes_the_final_startup_total() {
+        let (progress, observation) = StartupProgress::observed();
+        progress.phase("Start server", None).finish("ready");
+        progress.complete();
+        let snapshot = observation.snapshot().unwrap();
+        assert_eq!(snapshot.stage, StartupStage::Other);
+        assert_eq!(snapshot.status, StartupStatus::Complete);
+        assert_eq!(snapshot.label, "Startup complete");
+        assert!(snapshot.detail.is_empty());
     }
 }
 

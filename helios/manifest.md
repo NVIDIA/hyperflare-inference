@@ -315,10 +315,16 @@ events. A frame stays occupied until its transfer finishes and its completion is
 consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
 active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
-`terminal_prefill`, `scored_prefill`, `mixed`, `resume`, `vision`, and state
-operations drain the window before replay. Only grammar-constrained work
-requires an empty window; host string and token-sequence stops do not force
-single-frame serialization. Scheduler dependencies also serialize host-fed
+`terminal_prefill` and sampling `prefill` tail chunks block following steps
+until completion (`blocks_following = true`) but may chain behind an in-flight
+non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
+`ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
+already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
+is active (multi-process `TensorParallelExecutor` conservatively drains the
+window before replay). `scored_prefill`, `mixed`, `resume`, `vision`, and state
+operations drain the window before replay. Among stop constraints, only device
+grammar enforcement requires an empty window; host string and token-sequence
+stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,
 probes, and phase transitions.
 

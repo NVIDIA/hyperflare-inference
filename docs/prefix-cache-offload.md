@@ -138,8 +138,9 @@ record):
   host RAM while providing CPU-mapped `O_DIRECT` staging. Disk intake targets
   `2 × (WINDOW_PAGES + row_slots)` directly (never shrinks or warns); concurrent
   disk restores and stores serialize through those two streaming windows
-  (`StoreOutcome::Retry(StoreReason::Queue)` only when `RECORDS_IN_FLIGHT`
-  fills).
+  (`StoreOutcome::Retry(StoreReason::Queue)` for writes, and admission-side
+  inbound-slot waiting via `HostStore::can_fetch` for reads when
+  `RECORDS_IN_FLIGHT` fills).
 - **CPU image inputs and device page-table budget:** when a core declares image
   inputs, one eighth of the warm budget (rounded down to 4 KiB) goes to ordinary
   CPU memory for prepared inputs and the rest holds checkpoint slots (text-only
@@ -421,13 +422,22 @@ sliding-window tails, atomic spans, and partial fills, with a cold per-token
 fallback only before prefill graphs are measured) and fetches when effective
 transfer time is below half the saved prefill time; row-only restores
 (`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
+a distinct restore key cannot start immediately because the store has reached
+its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
+`!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
 capacity cannot reserve restore buffers while active work, tickets, pins, or
-retirement fences can still free them, admission waits as long as
+retirement fences can still free them, admission waits within one shared
+per-request `RestoreWait` budget as long as
 `wait + transfer < 0.5 × saved_prefill` (checking expiry even when resource
-counts stay unchanged, admitting other runnable requests meanwhile, falling back
-to recomputation on expiry, and waiting without timeout spinning if
-recomputation also lacks room). Failed restores requeue waiters at the front of
-the pending queue with host lookup disabled for that attempt.
+counts stay unchanged, keeping store-inbound waiters asleep across GPU steps
+and unrelated store events until `StoreEvent::Fetched` or expiry, admitting
+other runnable requests meanwhile, and falling back to recomputation on expiry
+as `enqueue_rejected` for busy inbound slots or `capacity_rejected` for GPU
+capacity, waiting without timeout spinning if recomputation also lacks room).
+Requests targeting a key that already has an active inbound ticket attach to
+that ticket immediately without needing another store fetch slot. Failed
+restores requeue waiters at the front of the pending queue with host lookup
+disabled for that attempt.
 
 **Pool lookup ticket ownership.** Each request owns one `LookupTicket`
 (`selene/src/pool/lookup.rs`); first lookups start even while capacity is
@@ -513,9 +523,13 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   duration. `flare_host_cache_slots_*` counts pages, row pieces, and staging
   slots together (including intake); deferred `Slabs` retries skipped by
   `can_retry_slabs` do not increment `flare_host_cache_store_skipped_total` or
-  `store_reasons_total`; disk gauges separate ready records
-  (`disk_records`/`disk_bytes`) from uncommitted reservations
-  (`disk_reserved_*`).
+  `store_reasons_total`; lookup cost histograms
+  (`flare_host_cache_missing_tokens`, `estimated_transfer_ns`,
+  `estimated_prefill_ns`) record once per resolved admission decision rather
+  than on deferred retries, and `enqueue_rejected` counts both direct
+  `store.fetch` refusals and requests whose inbound-slot wait expired; disk
+  gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
+  reservations (`disk_reserved_*`).
 
 ### 2.12 Invariants
 

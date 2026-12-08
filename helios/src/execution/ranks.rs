@@ -23,6 +23,31 @@ enum RankExecutorInner {
 }
 
 impl RankExecutorInner {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        match self {
+            Self::Local(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
+            // Multi-process / cross-node socket ranks (`RankPeers::Processes`) retain the
+            // single-flag wire protocol and conservatively drain the queue before any
+            // `blocks_following` step.
+            Self::Parallel(executor) => {
+                executor.submit(graph, uploads, requires_empty_queue || blocks_following)
+            }
+            Self::Threaded(executor) => {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn submit(
         &mut self,
         graph: usize,
@@ -70,11 +95,17 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
-    fn can_submit(&self, grammar: bool) -> bool {
+    fn can_submit_step(&self, graph: usize, requires_empty_queue: bool, blocks_following: bool) -> bool {
         match self {
-            Self::Local(executor) => executor.can_submit(grammar),
-            Self::Parallel(executor) => executor.can_submit(grammar),
-            Self::Threaded(executor) => executor.can_submit(grammar),
+            Self::Local(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+            Self::Parallel(executor) => {
+                executor.can_submit(requires_empty_queue || blocks_following)
+            }
+            Self::Threaded(executor) => {
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
         }
     }
 
@@ -144,6 +175,23 @@ impl RankExecutor {
         })
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let guard = self.leases.enter(graph)?;
+        let submitted =
+            self.inner
+                .submit_step(graph, uploads, requires_empty_queue, blocks_following)?;
+        self.leases.track(submitted, guard);
+        Ok(submitted)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn submit(
         &mut self,
         graph: usize,
@@ -179,8 +227,16 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn can_submit(&self, grammar: bool) -> bool {
-        !self.leases.should_drain_for_offload() && self.inner.can_submit(grammar)
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        !self.leases.should_drain_for_offload()
+            && self
+                .inner
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
     }
 
     #[cfg(feature = "server")]

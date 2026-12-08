@@ -4331,3 +4331,94 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
     assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
     assert!(s.finish(h).unwrap().is_some());
 }
+
+#[test]
+fn sampling_prefill_tail_chunk_chains_behind_non_feedback_prefill_and_blocks_following() {
+    let mut s = scheduler(2, 64, 8);
+    // 600-token prompt splits into two GraphKind::Prefill chunks (max chunk 512):
+    // chunk 0 (512 tokens, non-feedback) + chunk 1 (88 tokens, sampling tail with feedback).
+    let h = s.admit(spec(600, 8)).unwrap();
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+
+    // Chunk 0: non-feedback Prefill (tokens 0..512).
+    let chunk0 = s.plan().unwrap();
+    assert_eq!(chunk0.kind, GraphKind::Prefill);
+    assert_eq!(chunk0.lanes[0].tokens, 512);
+    assert!(!chunk0.requires_feedback);
+    assert!(!s.plan_requires_empty_queue(&chunk0));
+    s.commit(&chunk0, Fence(2)).unwrap();
+
+    // Chunk 1: sampling GraphKind::Prefill tail (tokens 512..600) must chain directly behind chunk 0
+    // (no empty-queue drain bubble), while still setting requires_feedback = true so nothing follows.
+    let chunk1 = s
+        .plan()
+        .expect("sampling Prefill tail chunk must chain behind non-feedback Prefill");
+    assert_eq!(chunk1.kind, GraphKind::Prefill);
+    assert_eq!(chunk1.lanes[0].start_position, 512);
+    assert_eq!(chunk1.lanes[0].tokens, 88);
+    assert!(chunk1.requires_feedback);
+    assert!(s.plan_requires_feedback(&chunk1));
+    assert!(!s.plan_requires_empty_queue(&chunk1));
+    s.commit(&chunk1, Fence(3)).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    // Chunk 1 armed the prompt-end anchor checkpoint capture at Fence(3).
+    let armed = s
+        .request(h)
+        .unwrap()
+        .checkpoint_capture
+        .expect("chained sampling prefill tail must arm prompt checkpoint capture");
+    assert_eq!(armed.fence, Fence(3));
+    assert!(!s.free_snapshots.contains(&armed.snapshot));
+    // Nothing may queue behind the sampling tail chunk until it completes.
+    assert!(s.plan().is_none());
+
+    // Completing chunk 0 leaves chunk 1 (requires_feedback = true) in flight -> still blocks,
+    // AND must preserve chunk 1's armed checkpoint capture without releasing its snapshot.
+    s.complete(Fence(2), &records(h, 2, 512, 0, -1, 1), Default::default())
+        .unwrap();
+    assert!(s.plan().is_none());
+    let preserved = s
+        .request(h)
+        .unwrap()
+        .checkpoint_capture
+        .expect("completing predecessor chunk must not drop chained tail's armed capture");
+    assert_eq!(preserved.snapshot, armed.snapshot);
+    assert_eq!(preserved.fence, Fence(3));
+    assert!(!s.free_snapshots.contains(&armed.snapshot));
+
+    // Completing chunk 1 consumes the armed capture and enters Snapshot.
+    s.complete(Fence(3), &records(h, 3, 600, 1, 7, 1), Default::default())
+        .unwrap();
+    assert_eq!(
+        s.request(h).unwrap().phase,
+        RequestPhase::Snapshot,
+        "chained sampling prefill tail must enter Snapshot to publish its prompt checkpoint"
+    );
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(4)).unwrap();
+    s.complete(Fence(4), &records(h, 4, 600, 1, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(s.request(h).unwrap().phase, RequestPhase::Decode);
+    assert!(
+        s.request(h).unwrap().prefix.is_some(),
+        "prompt checkpoint must publish into the prefix cache after chained tail Snapshot"
+    );
+
+    // Grammar-constrained sampling Prefill tail must still require an empty queue.
+    let mut s_gram = scheduler(2, 64, 8);
+    let mut gspec = spec(600, 8);
+    gspec.grammar_constrained = true;
+    let hg = s_gram.admit(gspec).unwrap();
+    let init_g = s_gram.plan().unwrap();
+    s_gram.commit(&init_g, Fence(1)).unwrap();
+    s_gram
+        .complete(Fence(1), &records(hg, 1, 0, 0, -1, 1), Default::default())
+        .unwrap();
+    let c0_g = s_gram.plan().unwrap();
+    assert!(s_gram.plan_requires_empty_queue(&c0_g));
+}

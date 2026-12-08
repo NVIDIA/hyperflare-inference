@@ -36,8 +36,10 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 identities, and two generations per slot. Its initial state represents two
 requests ready for ordinary decode. A slot is free, live, retiring, or paused
 for a checkpoint-preserving park. Each submission retains its fence,
-participating slots and generations, and whether it requires exclusive
-execution. Completion consumes the oldest submission.
+participating slots and generations, whether it sets a feedback barrier
+(`barrier = 1`, preventing subsequent submissions from queuing behind it), and
+whether it is a prefill step (`prefill = 1`).
+Completion consumes the oldest submission.
 
 | Model operation | Rust implementation |
 |---|---|
@@ -52,11 +54,15 @@ execution. Completion consumes the oldest submission.
 
 The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
-exclusive feedback-dependent submissions, and feedback-barrier enforcement
-whenever a live grammar-constrained slot is queued (`GrammarRequiresFeedbackBarrier`).
+trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
+queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
+slot 2 only when both it and the preceding queue slot 1 are prefill steps with
+slot 1 having `barrier = 0`), and exclusive feedback-barrier
+enforcement whenever a live grammar-constrained slot is queued
+(`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
-has no queued submission, and `Commit` requires `barrier = 1` whenever any
-selected slot has `grammar[s] = 1`. Submission and generation bounds stop
+has no queued submission, and `Commit` requires `barrier = 1` and an empty queue
+whenever any selected slot has `grammar[s] = 1`. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
 Confirmed drain clears ownership and grammar flags but does not prohibit later
 admission through the scheduler API.
@@ -76,10 +82,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through a 16-integer
+are connected through an 18-integer
 projection containing submitted/completed fences, slot phases, generations,
-last-use fences, queue fences, participant masks, feedback barriers, and
-per-slot grammar-constrained flags.
+last-use fences, queue fences, participant masks, feedback barriers,
+per-slot grammar-constrained flags, and per-queue prefill flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 
@@ -140,11 +146,16 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, two graph identities, and three ranks.
+`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
-the preceding frame to be committed. Feedback-dependent frames occupy the window
-exclusively. Queue removal requires every rank's completion for the oldest frame.
+the preceding frame to be committed and non-blocking (`barrier = 0`).
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
+frames) either occupy the window exclusively or chain in queue slot 2 behind a
+committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
+trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
+every rank's completion for the oldest frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by

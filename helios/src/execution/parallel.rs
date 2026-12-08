@@ -55,7 +55,7 @@ impl protocol::PendingFrame for Pending {
     fn graph(&self) -> usize {
         self.graph
     }
-    fn grammar(&self) -> bool {
+    fn blocks_following(&self) -> bool {
         self.grammar
     }
     fn committed(&self) -> bool {

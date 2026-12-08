@@ -303,6 +303,28 @@ addresses under three NVIDIA driver behaviors (characterized on driver
   move, whereas 128 MiB through 1 TiB requests are honored between 8 TiB and
   127 TiB. Cores therefore reserve GiB-aligned enclosing ranges and map
   allocations at recorded offsets inside them.
+- On Linux, `NativeResources::load_prepared` and `NativeModel::load` /
+  `NativeModel::load_agreeing` make a best-effort attempt to place one-page
+  exterior `PROT_NONE` bookend guards (`va_guard.rs`, using
+  `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE`)
+  immediately below and above each merged recorded fixed interval (device
+  reservations page-aligned outward, and fixed `Memory::MappedHost` ranges
+  aligned outward to at least 2 MiB for standard Linux CUDA VMM granules, since
+  `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) before
+  loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
+  (observed on CUDA 13.2 / driver 620.85.02), OS VMAs already mapped during
+  `cuInit(0)` are excluded from subsequent `cuMemAddressReserve` calls even
+  after `munmap`; bracketing only the exterior edges avoids mapping the
+  recorded interiors themselves while preventing any contiguous non-replacing
+  `mmap(NULL, L)` larger than the merged interval span (such as `cuInit`'s
+  randomized 8.0625 GiB host VA reservation over a `< 8.0625 GiB` merged high
+  external window) from overlapping that interval so long as both boundary
+  pages remain occupied. Smaller mappings can still fit inside, pre-existing
+  mappings are never displaced, earlier `cuInit(0)` calls (for example when
+  `NativeResources::visible_device_capabilities` falls back to `Driver::load()`
+  + `cuInit(0)` on integrated GPUs, MIG slices, heterogeneous `FASTEST_FIRST`
+  hosts, or hosts without NVML) cannot be steered, and every bookend installed
+  by `va_guard` is unmapped once `reserve` and `allocate` complete.
 - Host memory mapped with `MAP_FIXED_NOREPLACE` and registered with the driver
   receives the same device address across processes.
 - 128-byte tensor-map parameters and module constants/globals embed global
@@ -315,12 +337,21 @@ on any mismatch.
 ## 4. Rebuild and serving
 
 `NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
-rank in order: create the CUDA context with recorded flags, limits, and cache
-config; reserve address ranges and verify exact addresses; back device
+rank in order: create the CUDA context with recorded flags, non-stack limits,
+and cache config; reserve address ranges and verify exact addresses; back device
 allocations and map host regions; upload payloads or zero-fill; apply typed
-relocations; load modules and resolve functions (verifying parameter sizes);
-set function attributes; build graph nodes, attributes, and edges; instantiate
-and upload graphs; and rebase and validate the execution manifest.
+relocations; read and decompress module cubins once in `prepare_kernels`,
+automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph
+analysis (`helios/src/runtime_core/stack_limit.rs`) across all serving kernels
+and any embedded `kv_codec_gpu` cubin when GPU KV compression is enabled
+(because CUDA Green Contexts share `CU_LIMIT_STACK_SIZE` with the primary
+context, failing closed to the recorded limit if any serving or codec kernel
+cannot be statically bounded or if a codec partition is requested without
+supplying the codec cubin, and applying the verified bound uniformly across
+the primary, worker, compute, and codec contexts); load modules and
+resolve functions (verifying parameter sizes); set function attributes; build
+graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
+and validate the execution manifest.
 
 **Green Contexts, persistent workers, and teardown.** See
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and

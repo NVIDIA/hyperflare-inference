@@ -2152,6 +2152,14 @@ impl HostStore for CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && !self.backoff_active()
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len() + self.disk.inbound_in_flight()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);
@@ -3639,6 +3647,85 @@ mod tests {
             assert!(store.lookup(&full, 0, u64::MAX).is_some());
             store.close().unwrap();
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_fetch_gates_streamed_disk_chains_while_allowing_retained_chains() {
+        let Some(directory) = test_directory("composite", "can-fetch") else {
+            return;
+        };
+        let large_history = history(10000);
+        let mut small_history = PrefixHistory::new(IDENTITY);
+        let small_tokens: Vec<u32> = (0..1000u32)
+            .map(|t| t.wrapping_add(77).wrapping_mul(2654435761))
+            .collect();
+        small_history.append(&small_tokens, &[]).unwrap();
+        let mut ids = Ids::new();
+        let root = checkpoint(
+            &mut ids,
+            &large_history,
+            70 * PAGE_TOKENS,
+            None,
+            pages(0..70),
+            70,
+            StateSlotId(1),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &large_history,
+            140 * PAGE_TOKENS,
+            Some(70 * PAGE_TOKENS),
+            pages(0..140),
+            70,
+            StateSlotId(2),
+        );
+        let small = checkpoint(
+            &mut ids,
+            &small_history,
+            PAGE_TOKENS,
+            None,
+            pages(150..151),
+            1,
+            StateSlotId(3),
+        );
+        let mut store = composite(&directory, 192, 4, 1 << 30);
+        written(&mut store, &root, None, 1);
+        written(&mut store, &child, Some(root.key), 2);
+        written(&mut store, &small, None, 3);
+        store.close().unwrap();
+        drop(store);
+
+        // `large_hit` (140 pages) exceeds DRAM retention so it streams through `disk`;
+        // `small_hit` (1 page) remains retainable even while streamed disk reads hold intake slabs.
+        let mut store = composite(&directory, 120, 4, 1 << 30);
+        let large_hit = store.lookup(&large_history, 0, u64::MAX).unwrap();
+        let small_hit = store.lookup(&small_history, 0, u64::MAX).unwrap();
+        assert!(!store.retains_chain(&large_hit.chain));
+        assert!(store.retains_chain(&small_hit.chain));
+        let large_ticket = InboundTicket {
+            key: child.key,
+            pages: pages(200..340),
+            slot: StateSlotId(4),
+        };
+        for idx in 0..crate::disk_store::RECORDS_IN_FLIGHT {
+            assert!(store.can_fetch(&large_hit), "slot {idx} should be open");
+            assert!(store.can_fetch(&small_hit));
+            store.fetch(large_hit.clone(), large_ticket.clone()).unwrap();
+        }
+        assert_eq!(store.inbound_in_flight(), crate::disk_store::RECORDS_IN_FLIGHT);
+        assert!(store.retains_chain(&small_hit.chain));
+        assert!(!store.can_fetch(&large_hit));
+        assert!(store.can_fetch(&small_hit));
+        assert!(store.fetch(large_hit.clone(), large_ticket).is_err());
+
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.inbound_in_flight() < crate::disk_store::RECORDS_IN_FLIGHT
+        });
+        assert!(store.can_fetch(&large_hit));
+        poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
+        store.close().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
 

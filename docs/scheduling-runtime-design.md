@@ -404,10 +404,22 @@ The transport has two frame slots. Ordinary decode, complete speculative
 generation, and consecutive nonterminal `PREFILL` chunks may fill both only
 when neither reaching prompt completion/conditioned-window limit nor arming or
 landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `TERMINAL_PREFILL`,
+decoders re-compete after every prefill chunk. `RequestScheduler` separates
+empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
+barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
+tail chunks still set `requires_feedback = true` so nothing can follow them
+until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
+when no age-priced stream, grammar constraint, prompt-logprobs barrier,
+already-armed checkpoint capture, completion input, probe, or stale cost barrier
+is active. Armed checkpoint captures record their arming fence so completing an
+earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
+chunk (while still releasing unconsumed captures whose fence has completed).
 `SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, state ops, unknown/stale costs,
 grammar, copy-only proposals, host-fed pending tokens/committed cursors,
-history inputs, and phase transitions drain the window. Checkpoint cuts budget
+history inputs, and phase transitions drain the window before replay. Note that
+multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
+conservatively collapses both flags to an empty-queue drain; tail chaining
+applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at

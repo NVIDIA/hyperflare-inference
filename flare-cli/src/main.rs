@@ -654,6 +654,7 @@ fn serve_peer(
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
     let records = joined.records.take();
     manifest.collectives = Some(cluster::health(&joined.transport));
+    progress.complete();
     progress.finish_animation();
     eprintln!(
         "Serving rank {} of {} for rank zero at {address}",
@@ -759,6 +760,7 @@ fn serve(
         "http://{} · {context_tokens} tokens/request",
         server.address()
     ));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
@@ -827,6 +829,7 @@ fn serve_local(
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);

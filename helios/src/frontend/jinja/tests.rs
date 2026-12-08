@@ -449,6 +449,60 @@ fn checkpoint_hints_are_dropped_by_operations_that_return_part_of_a_string() {
         let expression = format!("messages[0].content.{expression}").replace(".[", "[");
         assert_eq!(hints("a", &expression), 0, "{expression}");
     }
+    for expression in ["messages[0].content|first", "messages[0].content|last"] {
+        assert_eq!(hints("a", expression), 0, "{expression}");
+    }
+}
+
+#[test]
+fn block_hints_survive_mapping_get_and_sequence_first_last_before_string_ops() {
+    let context = json!({
+        "messages": [{
+            "content": [
+                {"type": "text", "text": "  history  "},
+                {"type": "text", "text": "tail"}
+            ]
+        }]
+    });
+    for (source, expected_text, expected_marks) in [
+        // Gemma-4 accumulation pattern: dict.get('text') | default('') concatenated onto a namespace string.
+        (
+            "{% set ns = namespace(s='') %}{% for part in messages[0].content %}{% set ns.s = ns.s + (part.get('text') | default('')) %}{% endfor %}{{ ns.s }}",
+            "  history  tail",
+            vec![Mark::Hint("  history  ".len())],
+        ),
+        (
+            "{{ (messages[0].content[0].get('text', '') | trim) ~ messages[0].content[1].get('text', '') }}",
+            "historytail",
+            vec![Mark::Hint("history".len())],
+        ),
+        (
+            "{{ messages[0].content[0].get('text', '') | replace('his', 'HIS') }}{{ messages[0].content[1].get('text', '') }}",
+            "  HIStory  tail",
+            vec![Mark::Hint("  HIStory  ".len())],
+        ),
+        (
+            "{{ messages[0].content[0].get('missing', 'fallback') ~ messages[0].content[1].get('text', '') }}",
+            "fallbacktail",
+            vec![],
+        ),
+    ] {
+        let rendered = CompiledTemplate::compile(source)
+            .unwrap()
+            .render(context.as_object().unwrap(), &[(0, 1)])
+            .unwrap();
+        assert_eq!(rendered.text, expected_text, "{source}");
+        assert_eq!(rendered.marks, expected_marks, "{source}");
+    }
+    let string_parts = json!({"messages": [{"content": "  history  "}]});
+    let from_values = CompiledTemplate::compile(
+        "{{ (messages[0].values() | first | trim) ~ '!' }}",
+    )
+    .unwrap()
+    .render(string_parts.as_object().unwrap(), &[(0, 1)])
+    .unwrap();
+    assert_eq!(from_values.text, "history!");
+    assert_eq!(from_values.marks, vec![Mark::Hint("history".len())]);
 }
 
 #[test]

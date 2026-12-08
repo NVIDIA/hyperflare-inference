@@ -69,6 +69,7 @@ pub(super) struct ArmedCapture {
     pub endpoint: u64,
     pub role: RetentionRole,
     pub copy_ns: u64,
+    pub fence: Fence,
 }
 
 #[derive(Clone, Debug)]
@@ -1089,7 +1090,11 @@ impl RequestScheduler {
         Ok(())
     }
 
-    pub(super) fn commit_checkpoint_plans(&mut self, plans: &[CapturePlan]) -> Result<()> {
+    pub(super) fn commit_checkpoint_plans(
+        &mut self,
+        plans: &[CapturePlan],
+        fence: Fence,
+    ) -> Result<()> {
         for plan in plans {
             let handle = plan.handle;
             let mut accounting = plan.accounting.clone();
@@ -1156,6 +1161,7 @@ impl RequestScheduler {
                     endpoint: cut.endpoint as u64,
                     role: cut.role,
                     copy_ns: cut.copy_ns,
+                    fence,
                 };
                 self.request_mut(handle)?.checkpoint_capture = Some(capture);
             } else {
@@ -5631,6 +5637,7 @@ mod tests {
                 endpoint: 9999,
                 role: RetentionRole::Message,
                 copy_ns,
+                fence: Fence(2),
             });
         }
         let lane = &prefill.lanes[0];

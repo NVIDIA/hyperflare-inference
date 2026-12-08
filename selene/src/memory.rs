@@ -4211,6 +4211,10 @@ impl HostStore for MemoryStore {
         })
     }
 
+    fn inbound_in_flight(&self) -> usize {
+        self.core.inbound.len()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         self.fetch_chain(&hit.chain, ticket)
     }

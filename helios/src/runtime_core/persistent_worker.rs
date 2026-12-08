@@ -2743,12 +2743,14 @@ extern "C" __global__ void step_emit_completion(
                 ..Default::default()
             }),
             // Exercise PyTorch's cuCtxGetFlags() value (CU_CTX_MAP_HOST = 0x08), which
-            // cuDevicePrimaryCtxSetFlags_v2 rejects unless masked, and verify recorded
-            // CUDA context limits propagate into both Green Contexts.
+            // cuDevicePrimaryCtxSetFlags_v2 rejects unless masked, and verify both automatic
+            // ELF64 CU_LIMIT_STACK_SIZE lowering (4096 -> 32 B for 0-stack test kernels) and
+            // verbatim propagation of non-stack limits (CU_LIMIT_PRINTF_FIFO_SIZE) into both
+            // Green Contexts.
             context: Context {
                 flags: 0x08,
                 cache: 0,
-                limits: vec![[0, 4096]],
+                limits: vec![[0, 4096], [1, 2_097_152]],
             },
             events: vec![],
         };
@@ -2761,12 +2763,24 @@ extern "C" __global__ void step_emit_completion(
         let compute_stack_limit =
             unsafe { query_context_limit(&driver, partition.compute_context, 0) };
         assert_eq!(
-            worker_stack_limit, 4096,
-            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            worker_stack_limit, 32,
+            "worker Green Context did not receive automatically sized CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
-            compute_stack_limit, 4096,
-            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            compute_stack_limit, 32,
+            "compute Green Context did not receive automatically sized CU_LIMIT_STACK_SIZE"
+        );
+        let worker_printf_limit =
+            unsafe { query_context_limit(&driver, partition.worker_context, 1) };
+        let compute_printf_limit =
+            unsafe { query_context_limit(&driver, partition.compute_context, 1) };
+        assert_eq!(
+            worker_printf_limit, 2_097_152,
+            "worker Green Context did not receive recorded CU_LIMIT_PRINTF_FIFO_SIZE"
+        );
+        assert_eq!(
+            compute_printf_limit, 2_097_152,
+            "compute Green Context did not receive recorded CU_LIMIT_PRINTF_FIFO_SIZE"
         );
 
         let manifest = owner.execution_manifest().unwrap();
@@ -3421,7 +3435,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
-                .prepare_kernels(&files, &core, &phase, None, true)
+                .prepare_kernels_with_codec(&files, &core, &phase, None, true, Some(&codec_cubin))
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }
@@ -3436,20 +3450,33 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.offload_context(), partition.codec_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("3-way partition with bounded worker/compute/codec cubins must lower stack");
+        assert_eq!(applied.recorded, 4096);
+        assert_eq!(applied.target, 32);
+        // Green Contexts share CU_LIMIT_STACK_SIZE with the primary context; all four contexts
+        // must observe the unified lowered bound without codec_context clobbering back to 4096.
+        assert_eq!(
+            unsafe { query_context_limit(&driver, owner.context, 0) },
+            32,
+            "primary context did not keep lowered CU_LIMIT_STACK_SIZE"
+        );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.worker_context, 0) },
-            4096,
-            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "worker Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.compute_context, 0) },
-            4096,
-            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "compute Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.codec_context, 0) },
-            4096,
-            "codec Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "codec Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
 
         // 3. Load GpuRankCodec on codec_context BEFORE starting the persistent worker (#698).
@@ -3992,6 +4019,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.execution_context(), partition.compute_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
+        // Codec partition requested without passing codec_cubin fails closed to the recorded limit.
+        assert!(owner.applied_stack_limit.is_none());
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.compute_context, 0) },
             4096
