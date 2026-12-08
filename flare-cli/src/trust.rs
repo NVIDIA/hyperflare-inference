@@ -9,15 +9,23 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn load(
     root: &Path,
     args: &crate::cli::Run,
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    let (authorized, publisher, _) =
-        load_with(root, args, progress, origin, true, args.deployment.as_deref(), false)?;
+    let (authorized, publisher, _) = load_with(
+        root,
+        args,
+        progress,
+        origin,
+        true,
+        args.deployment.as_deref(),
+        false,
+        false,
+    )?;
     Ok((authorized, publisher))
 }
 fn build_capability_selection(
@@ -80,6 +88,7 @@ pub fn load_for_run(
         true,
         args.deployment.as_deref(),
         args.deployment.is_none(),
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
     )
 }
 pub fn load_deployment(
@@ -90,8 +99,16 @@ pub fn load_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
-        load_with(root, args, progress, origin, true, effective, false)?;
+    let (authorized, publisher, _) = load_with(
+        root,
+        args,
+        progress,
+        origin,
+        true,
+        effective,
+        false,
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+    )?;
     Ok((authorized, publisher))
 }
 pub fn load_metadata_deployment(
@@ -102,10 +119,19 @@ pub fn load_metadata_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
-        load_with(root, args, progress, origin, false, effective, false)?;
+    let (authorized, publisher, _) = load_with(
+        root,
+        args,
+        progress,
+        origin,
+        false,
+        effective,
+        false,
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+    )?;
     Ok((authorized, publisher))
 }
+#[allow(clippy::too_many_arguments)]
 fn load_with(
     root: &Path,
     args: &crate::cli::Run,
@@ -114,6 +140,7 @@ fn load_with(
     verify_payloads: bool,
     deployment_id: Option<&str>,
     probe_capabilities: bool,
+    interactive: bool,
 ) -> Result<(
     AuthorizedCore,
     Publisher,
@@ -199,7 +226,7 @@ fn load_with(
     } else if let Some(owner) = explicit {
         owner
     } else {
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        if !interactive {
             return Err("unattended first use requires --dangerously-approve-key FINGERPRINT --dangerously-accept-publisher NAMESPACE".into());
         }
         let namespace = &disclosure.namespace;
@@ -598,5 +625,34 @@ mod tests {
             .expect("conflicting --deployment and --tensor-parallel must fail")
             .to_string();
         assert!(err.contains("tensor-parallel"), "{err}");
+    }
+
+    #[test]
+    fn test_load_rejects_unapproved_key_without_prompting_on_tty() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, profile_path, _, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let trust_store = temp.path().join("trust.toml");
+        let argv = vec![
+            "flare".to_owned(),
+            "run".to_owned(),
+            core.display().to_string(),
+            "--publisher-keys".to_owned(),
+            profile_path.display().to_string(),
+            "--trust-store".to_owned(),
+            trust_store.display().to_string(),
+            "--offline".to_owned(),
+        ];
+        let run = match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Command::Run(run) => *run,
+            other => panic!("expected Run, got {other:?}"),
+        };
+        let mut progress = flare_helios::startup::StartupProgress::silent();
+        let err = load(&core, &run, &mut progress, None)
+            .err()
+            .expect("unapproved first use must fail without interactive prompt")
+            .to_string();
+        assert!(err.contains("unattended first use requires"), "{err}");
+        assert!(!trust_store.exists());
     }
 }
