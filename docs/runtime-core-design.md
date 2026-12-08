@@ -312,6 +312,21 @@ The loader compares every reserved virtual address and registered host device
 pointer against the recorded value before uploading any bytes, failing loudly
 on any mismatch.
 
+**Non-VMM fallback (Windows TCC).** When any selected GPU reports
+`CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED == 0`, the VMM
+reservation path above is unavailable. `NativeModel::load_agreeing` switches to
+a non-VMM allocation and relocation path for single-host, device-only
+payload-format cores: fixed allocations and runtime-sized state/KV caches are
+allocated via `cuMemAlloc_v2` before payload loading, a disjoint `RelocMap`
+(`helios/src/runtime_core/reloc.rs`) translates recorded addresses across
+`Memory::Peer` handles, `initial-state` payloads, `module.globals`, and kernel
+argument/attribute blobs (leaving explicit `Relocation` targets untouched and
+updating 128-byte `CUtensorMap` descriptors via `cuTensorMapReplaceAddress`,
+falling through to full-struct relocation on `CUDA_ERROR_INVALID_VALUE`), and
+pairwise peer access is enabled via `cuDeviceCanAccessPeer` +
+`cuCtxEnablePeerAccess`. See [Native Windows serving](windows.md#non-vmm-tcc-execution)
+for supported boundaries and host-staging rules.
+
 ## 4. Rebuild and serving
 
 `NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
@@ -590,9 +605,11 @@ checkpoint window—including a thread polling `cuEventQuery`.
 ## 8. Limitations
 
 - Full-model relocation requires complete pointer and tensor-map relocations in
-  parameters, persistent storage, and module globals; because the exporter
-  preserves addresses for opaque resources, cores load only at recorded
-  addresses.
+  parameters, persistent storage, and module globals; on VMM-capable hosts cores
+  load at recorded addresses without relocating opaque blobs, while on non-VMM
+  (Windows TCC) devices the loader uses a disjoint `RelocMap` compatibility path
+  restricted to single-host, device-only payload-format cores (see
+  [Native Windows serving](windows.md#non-vmm-tcc-execution)).
 - The `sm_120` TMA tile path links against driver-provided code and reserves
   about 3.6 GiB of device memory per context when loaded. Pre-context
   deployment selection reserves `3,688 MiB` beyond the `512 MiB` base

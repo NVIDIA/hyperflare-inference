@@ -565,6 +565,18 @@ impl super::payload::Files for FilesRef {
             FilesRef::Payload(source) => super::payload::Files::asset_path(source, span),
         }
     }
+    fn span_label<'a>(&'a self, span: &'a wire::Span) -> &'a str {
+        match self {
+            FilesRef::Legacy(archive) => super::payload::Files::span_label(archive, span),
+            FilesRef::Payload(source) => super::payload::Files::span_label(source, span),
+        }
+    }
+    fn is_legacy_archive(&self) -> bool {
+        match self {
+            FilesRef::Legacy(archive) => super::payload::Files::is_legacy_archive(archive),
+            FilesRef::Payload(source) => super::payload::Files::is_legacy_archive(source),
+        }
+    }
     fn release_page_cache(&self) {
         match self {
             FilesRef::Legacy(archive) => super::payload::Files::release_page_cache(archive),
@@ -2185,6 +2197,12 @@ impl super::payload::Files for PayloadSource {
                     .join(relative)
             })
         }
+    }
+    fn span_label<'a>(&'a self, span: &'a wire::Span) -> &'a str {
+        self.relative
+            .get(&span.filename)
+            .map(String::as_str)
+            .unwrap_or(&span.filename)
     }
     fn release_page_cache(&self) {
         for file in self.unique_files() {

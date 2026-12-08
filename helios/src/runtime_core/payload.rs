@@ -114,6 +114,15 @@ pub(super) trait Files: Sync {
     fn source_index(&self, span: &wire::Span) -> crate::Result<usize>;
     /// A filesystem path a child process or Windows API can open for this resource.
     fn asset_path(&self, span: &wire::Span) -> crate::Result<std::path::PathBuf>;
+    /// Relative or logical container filename for diagnostics and relocation filtering.
+    fn span_label<'a>(&'a self, span: &'a wire::Span) -> &'a str {
+        &span.filename
+    }
+    /// Returns true for legacy format-4/6 archives that do not carry payload-format container
+    /// labels (`initial-state`, etc.) needed for non-VMM (TCC) payload relocation.
+    fn is_legacy_archive(&self) -> bool {
+        false
+    }
     fn release_page_cache(&self);
     /// Files whose unbuffered read exclusion must outlive the model.
     fn retained_files(&self) -> crate::Result<Vec<std::sync::Arc<std::fs::File>>>;
@@ -192,6 +201,7 @@ pub(super) fn test_mapped_host_chunk(
         file,
         file_offset,
         nbytes,
+        relocate_candidate: false,
         target: ChunkTarget::Contiguous {
             destination,
             memory: Memory::MappedHost,
@@ -532,18 +542,33 @@ impl Drop for BounceLease<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StagingBacking {
+    Pinned,
+    Registered(std::alloc::Layout),
+    Pageable(std::alloc::Layout),
+}
+
 struct Staging<'a> {
     driver: &'a Driver,
     buffers: Vec<Handle>,
+    backings: Vec<StagingBacking>,
     events: Vec<Handle>,
     stream: Handle,
 }
 
 impl<'a> Staging<'a> {
-    unsafe fn new(driver: &'a Driver, count: usize, chunk: usize) -> Result<Self> {
+    unsafe fn new(
+        driver: &'a Driver,
+        count: usize,
+        chunk: usize,
+        allow_fallback: bool,
+    ) -> Result<Self> {
+        const HOST_REGISTER_PORTABLE: u32 = 1;
         let mut result = Self {
             driver,
             buffers: vec![],
+            backings: vec![],
             events: vec![],
             stream: null_mut(),
         };
@@ -554,13 +579,58 @@ impl<'a> Staging<'a> {
                 "cuStreamCreate",
                 (driver.stream_create)(&mut result.stream, 1),
             )?;
+            let mut current_ctx = null_mut();
+            let _ = (driver.context_get)(&mut current_ctx);
             for _ in 0..count {
+                if allow_fallback
+                    && !current_ctx.is_null()
+                    && let Some(prealloc) =
+                        crate::cuda::take_preallocated_raw_pinned(current_ctx as usize, chunk)
+                {
+                    result.buffers.push(prealloc);
+                    result.backings.push(StagingBacking::Pinned);
+                    let mut event = null_mut();
+                    driver.check("cuEventCreate", (driver.event_create)(&mut event, 2))?;
+                    result.events.push(event);
+                    continue;
+                }
                 let mut buffer = null_mut();
-                driver.check(
-                    "cuMemHostAlloc",
-                    (driver.host_allocate)(&mut buffer, chunk, 0),
-                )?;
-                result.buffers.push(buffer);
+                let pinned_status = (driver.host_allocate)(&mut buffer, chunk, 0);
+                if pinned_status == 0 {
+                    result.buffers.push(buffer);
+                    result.backings.push(StagingBacking::Pinned);
+                } else {
+                    if !allow_fallback {
+                        driver.check("cuMemHostAlloc", pinned_status)?;
+                    }
+                    // Non-VMM (TCC) fallback when pinned-memory allocation OOMs: try
+                    // 4 KiB-aligned OS memory + cuMemHostRegister_v2(PORTABLE), then plain
+                    // pageable host RAM (with an explicit warning).
+                    let alloc_size = chunk.max(BLOCK).next_multiple_of(BLOCK);
+                    let layout = std::alloc::Layout::from_size_align(alloc_size, BLOCK)
+                        .map_err(|_| invalid("invalid staging buffer layout"))?;
+                    let ptr = std::alloc::alloc_zeroed(layout);
+                    if ptr.is_null() {
+                        driver.check("cuMemHostAlloc", pinned_status)?;
+                    }
+                    let backing = if (driver.host_register)(
+                        ptr.cast(),
+                        alloc_size,
+                        HOST_REGISTER_PORTABLE,
+                    ) == 0
+                    {
+                        StagingBacking::Registered(layout)
+                    } else {
+                        eprintln!(
+                            "warning: cuMemHostAlloc (status {pinned_status}) and \
+                             cuMemHostRegister_v2 failed for payload staging in non-VMM mode; \
+                             using pageable host buffer ({chunk} bytes)"
+                        );
+                        StagingBacking::Pageable(layout)
+                    };
+                    result.buffers.push(ptr.cast());
+                    result.backings.push(backing);
+                }
                 let mut event = null_mut();
                 driver.check("cuEventCreate", (driver.event_create)(&mut event, 2))?;
                 result.events.push(event);
@@ -580,8 +650,25 @@ impl Drop for Staging<'_> {
             for event in &self.events {
                 (self.driver.event_destroy)(*event);
             }
-            for buffer in &self.buffers {
-                (self.driver.host_free)(*buffer);
+            for (buffer, backing) in self.buffers.iter().zip(&self.backings) {
+                match *backing {
+                    StagingBacking::Pinned => {
+                        (self.driver.host_free)(*buffer);
+                    }
+                    StagingBacking::Registered(layout) => {
+                        if (self.driver.host_unregister)(*buffer) == 0 {
+                            std::alloc::dealloc((*buffer).cast::<u8>(), layout);
+                        } else {
+                            eprintln!(
+                                "warning: cannot unregister staging buffer at {:#x}; retaining allocation",
+                                *buffer as usize
+                            );
+                        }
+                    }
+                    StagingBacking::Pageable(layout) => {
+                        std::alloc::dealloc((*buffer).cast::<u8>(), layout);
+                    }
+                }
             }
             if !self.stream.is_null() {
                 (self.driver.stream_destroy)(self.stream);
@@ -651,6 +738,7 @@ pub(super) struct Chunk {
     file: Arc<File>,
     file_offset: u64,
     nbytes: usize,
+    relocate_candidate: bool,
     target: ChunkTarget,
 }
 
@@ -769,6 +857,19 @@ impl Chunk {
         dst: *mut u8,
         capacity: usize,
     ) -> io::Result<&'a [u8]> {
+        Ok(unsafe { self.read_into_raw_mut(file, dst, capacity)? })
+    }
+
+    /// Mutable sibling of [`Self::read_into_raw`] exposing only the initialized payload slice.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::read_into_raw`].
+    unsafe fn read_into_raw_mut<'a>(
+        &self,
+        file: &File,
+        dst: *mut u8,
+        capacity: usize,
+    ) -> io::Result<&'a mut [u8]> {
         let (offset, skip, nbytes) = self.read_range();
         debug_assert!(capacity >= nbytes);
         let required = skip + self.nbytes;
@@ -777,7 +878,7 @@ impl Chunk {
             // SAFETY: `read_full_at_raw` filled at least `skip + self.nbytes` bytes
             // starting at `dst`, so `dst.add(skip)..dst.add(skip + self.nbytes)` is
             // initialized even on a partial-final-block read.
-            Ok(std::slice::from_raw_parts(dst.add(skip), self.nbytes))
+            Ok(std::slice::from_raw_parts_mut(dst.add(skip), self.nbytes))
         }
     }
 
@@ -830,6 +931,7 @@ fn push_span_chunks(
                 file: file.clone(),
                 file_offset,
                 nbytes: head,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination,
                     memory,
@@ -850,6 +952,7 @@ fn push_span_chunks(
                 file: file.clone(),
                 file_offset: file_offset + start as u64,
                 nbytes,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: destination + start as u64,
                     memory,
@@ -872,6 +975,7 @@ fn push_span_chunks(
             file: file.clone(),
             file_offset: file_offset + start as u64,
             nbytes,
+            relocate_candidate: false,
             target: ChunkTarget::Contiguous {
                 destination: destination + start as u64,
                 memory,
@@ -1032,6 +1136,7 @@ fn coalesce_strided_chunks(mut chunks: Vec<Chunk>, max_span: usize) -> Vec<Chunk
                     file,
                     file_offset: base_offset,
                     nbytes: merged_nbytes,
+                    relocate_candidate: false,
                     target: ChunkTarget::Strided {
                         record_stride: 0,
                         record_count: 1,
@@ -1126,6 +1231,7 @@ fn collect_tier_chunks<F: Files>(
         plan.chunk_bytes,
         plan.scratch_chunk_bytes,
         memory_filter,
+        owner.legacy_reloc.is_some(),
     )
 }
 
@@ -1144,6 +1250,7 @@ fn collect_tier_chunks_for_addresses<F: Files>(
         chunk_bytes,
         chunk_bytes,
         memory_filter,
+        false,
     )
 }
 
@@ -1154,6 +1261,7 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
     chunk_bytes: usize,
     scratch_chunk_bytes: usize,
     memory_filter: Memory,
+    legacy_reloc_mode: bool,
 ) -> Result<Vec<Chunk>> {
     let mut chunks = Vec::new();
     for (alloc_index, allocation) in core.allocations.iter().enumerate() {
@@ -1167,10 +1275,12 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
             for (source, [offset, nbytes]) in allocation.sources.iter().zip(allocation.spans()) {
                 let span = files.span(core, &source.resource)?;
                 let (file, base) = files.source(span)?;
+                let relocate_candidate = files.span_label(span).contains("initial-state");
                 let file_offset = base
                     .checked_add(source.offset)
                     .ok_or_else(|| invalid("allocation source offset overflow"))?;
                 let destination = base_address + offset as u64;
+                let chunk_start = chunks.len();
                 push_span_chunks(
                     &mut chunks,
                     &file.file,
@@ -1183,6 +1293,11 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
                     alloc_index,
                     offset,
                 );
+                if relocate_candidate {
+                    for chunk in &mut chunks[chunk_start..] {
+                        chunk.relocate_candidate = true;
+                    }
+                }
             }
             continue;
         }
@@ -1192,8 +1307,10 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
         let base_address = alloc_address(&allocation.name);
         let span = files.span(core, file)?;
         let (source, mut file_offset) = files.source(span)?;
+        let relocate_candidate = files.span_label(span).contains("initial-state");
         for [offset, nbytes] in allocation.spans() {
             let destination = base_address + offset as u64;
+            let chunk_start = chunks.len();
             push_span_chunks(
                 &mut chunks,
                 &source.file,
@@ -1206,6 +1323,11 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
                 alloc_index,
                 offset,
             );
+            if relocate_candidate {
+                for chunk in &mut chunks[chunk_start..] {
+                    chunk.relocate_candidate = true;
+                }
+            }
             file_offset += nbytes as u64;
         }
     }
@@ -1250,6 +1372,11 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
         }
         let has_other_tier = !other_tier_spans.is_empty();
         let span = files.span(core, &strided.resource)?;
+        if legacy_reloc_mode && files.span_label(span).contains("initial-state") {
+            return Err(invalid(
+                "strided initial-state initializers are not supported in non-VMM (TCC) mode",
+            ));
+        }
         let (file, base) = files.source(span)?;
         let base_offset = base
             .checked_add(strided.offset)
@@ -1302,6 +1429,7 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
                     file: file.file.clone(),
                     file_offset,
                     nbytes: count * strided.record_stride,
+                    relocate_candidate: false,
                     target: ChunkTarget::Strided {
                         record_stride: strided.record_stride,
                         record_count: count,
@@ -1343,6 +1471,7 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
                     file: file.file.clone(),
                     file_offset,
                     nbytes: (count - 1) * strided.record_stride + tier_record_span,
+                    relocate_candidate: false,
                     target: ChunkTarget::Strided {
                         record_stride: strided.record_stride,
                         record_count: count,
@@ -1405,6 +1534,7 @@ fn collect_tier_chunks_for_addresses_with_scratch<F: Files>(
                                 file: file.file.clone(),
                                 file_offset,
                                 nbytes: span_nbytes,
+                                relocate_candidate: false,
                                 target: ChunkTarget::Strided {
                                     record_stride: field.inner_source_stride,
                                     record_count: inner_batch,
@@ -1849,7 +1979,8 @@ pub(super) unsafe fn load_device_plan(
     let count = device_staging_slots(plan, chunks.len(), chunk_size);
     let readers = plan.readers.min(count).max(1);
     // SAFETY: The owning context is current throughout loading and cleanup.
-    let staging = unsafe { Staging::new(&owner.driver, count, chunk_size)? };
+    let staging =
+        unsafe { Staging::new(&owner.driver, count, chunk_size, owner.legacy_reloc.is_some())? };
     let buffers: Vec<_> = staging
         .buffers
         .iter()
@@ -1860,13 +1991,14 @@ pub(super) unsafe fn load_device_plan(
         let available = Arc::new(Mutex::new(available));
         let (ready, finished) = mpsc::sync_channel(count);
         for index in 0..readers {
-            let (available, chunks, buffers, ready, path, peer_flagged) = (
+            let (available, chunks, buffers, ready, path, peer_flagged, legacy_reloc) = (
                 available.clone(),
                 chunks,
                 &buffers,
                 ready.clone(),
                 path.to_path_buf(),
                 &peer_flagged,
+                owner.legacy_reloc.clone(),
             );
             thread::Builder::new()
                 .name(format!("flare-reader-{index}"))
@@ -1895,9 +2027,9 @@ pub(super) unsafe fn load_device_plan(
                             let (_, _, nbytes) = chunk.read_range();
                             // SAFETY: A slot has one reader and is returned only after its
                             // upload event completes; `buffers[slot]` owns at least `nbytes`
-                            // pinned writable bytes.
+                            // writable bytes.
                             let bytes = unsafe {
-                                chunk.read_into_raw(file, buffers[slot] as *mut u8, nbytes)
+                                chunk.read_into_raw_mut(file, buffers[slot] as *mut u8, nbytes)
                             }
                             .map_err(|error| {
                                 invalid(format!(
@@ -1906,6 +2038,11 @@ pub(super) unsafe fn load_device_plan(
                                     chunk.file_offset
                                 ))
                             })?;
+                            if chunk.relocate_candidate
+                                && let Some(reloc) = &legacy_reloc
+                            {
+                                reloc.relocate_slice_in_place(bytes);
+                            }
                             if !peer_intervals.is_empty() {
                                 // SAFETY: All `load_device_plan` chunks target `Memory::Device`,
                                 // so `apply_chunk_cpu` performs only peer-interval scanning.
@@ -2144,6 +2281,7 @@ mod tests {
                 file: Arc::new(reader.try_clone().unwrap()),
                 file_offset: offset,
                 nbytes: payload.len(),
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: 0,
                     memory: Memory::Device,
@@ -5381,6 +5519,7 @@ mod tests {
             file: pinned.clone(),
             file_offset: 137,
             nbytes: 300,
+            relocate_candidate: false,
             target: ChunkTarget::Contiguous {
                 destination: 0,
                 memory: Memory::MappedHost,
@@ -5402,6 +5541,7 @@ mod tests {
             file: pinned.clone(),
             file_offset: 100,
             nbytes: 6000,
+            relocate_candidate: false,
             target: ChunkTarget::Contiguous {
                 destination: 0,
                 memory: Memory::MappedHost,
@@ -5426,6 +5566,7 @@ mod tests {
             file: pinned.clone(),
             file_offset: tail_offset,
             nbytes: tail_len,
+            relocate_candidate: false,
             target: ChunkTarget::Contiguous {
                 destination: 0,
                 memory: Memory::MappedHost,
@@ -5448,6 +5589,7 @@ mod tests {
             file: pinned,
             file_offset: tail_offset,
             nbytes: tail_len + 1,
+            relocate_candidate: false,
             target: ChunkTarget::Contiguous {
                 destination: 0,
                 memory: Memory::MappedHost,
@@ -5485,6 +5627,7 @@ mod tests {
                 file: file.clone(),
                 file_offset: (i * stride) as u64,
                 nbytes: field_len,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: 0x1000_0000 + (i * field_len) as u64,
                     memory: Memory::MappedHost,
@@ -5577,6 +5720,7 @@ mod tests {
                 file: pinned.clone(),
                 file_offset: 137,
                 nbytes: BLOCK,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: dest.address as u64 + 19,
                     memory: Memory::MappedHost,
@@ -5589,6 +5733,7 @@ mod tests {
                 file: pinned.clone(),
                 file_offset: 200,
                 nbytes: BLOCK,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: dest.address as u64 + 2 * BLOCK as u64 + 19,
                     memory: Memory::MappedHost,
@@ -5601,6 +5746,7 @@ mod tests {
                 file: pinned,
                 file_offset: (4 * BLOCK) as u64,
                 nbytes: BLOCK,
+                relocate_candidate: false,
                 target: ChunkTarget::Contiguous {
                     destination: dest.address as u64 + 3 * BLOCK as u64,
                     memory: Memory::MappedHost,
@@ -5621,5 +5767,215 @@ mod tests {
             "unexpected error: {err}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_reloc_marks_large_initial_state_and_rejects_strided_initial_state() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use crate::runtime_core::format::{Allocation, Context, StridedField, StridedInitializer};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-payload-legacy-reloc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("initial-state-0.bin");
+        let weights_path = dir.join("weights-0.bin");
+        std::fs::write(&path, vec![0u8; BLOCK * 2]).unwrap();
+        std::fs::write(&weights_path, vec![0u8; BLOCK * 2]).unwrap();
+
+        struct LabeledFiles {
+            initial: PayloadFile,
+            weights: PayloadFile,
+            path: PathBuf,
+        }
+        impl Files for LabeledFiles {
+            fn span<'a>(&self, core: &'a Core, key: &str) -> Result<&'a wire::Span> {
+                core.resources.get(key).ok_or_else(|| invalid("missing"))
+            }
+            fn source(&self, span: &wire::Span) -> Result<(&PayloadFile, u64)> {
+                if span.filename.contains("initial-state") {
+                    Ok((&self.initial, span.offset))
+                } else {
+                    Ok((&self.weights, span.offset))
+                }
+            }
+            fn read(&self, _: &Core, _: &str) -> Result<Vec<u8>> {
+                unreachable!()
+            }
+            fn records<'a>(&'a self, _: &Core, _: &str) -> Result<RecordReader<'a>> {
+                unreachable!()
+            }
+            fn path(&self) -> &Path {
+                &self.path
+            }
+            fn source_index(&self, _: &wire::Span) -> Result<usize> {
+                Ok(0)
+            }
+            fn asset_path(&self, _: &wire::Span) -> Result<PathBuf> {
+                Ok(self.path.clone())
+            }
+            fn release_page_cache(&self) {}
+            fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
+                Box::new(std::iter::empty())
+            }
+            fn direct_file(&self, _: usize) -> Result<Arc<File>> {
+                unreachable!()
+            }
+            fn retained_files(&self) -> Result<Vec<Arc<File>>> {
+                Ok(vec![])
+            }
+            fn validate(&self, _: &Core) -> Result<()> {
+                Ok(())
+            }
+            fn resource_reader<'a>(
+                &'a self,
+                _: &Core,
+                _: &str,
+            ) -> Result<Box<dyn std::io::Read + 'a>> {
+                unreachable!()
+            }
+        }
+
+        let files = LabeledFiles {
+            initial: PayloadFile::new(Arc::new(File::open(&path).unwrap()), 0, (BLOCK * 2) as u64),
+            weights: PayloadFile::new(
+                Arc::new(File::open(&weights_path).unwrap()),
+                0,
+                (BLOCK * 2) as u64,
+            ),
+            path: path.clone(),
+        };
+        let mut resources = HashMap::new();
+        resources.insert(
+            "init".into(),
+            wire::Span {
+                filename: "initial-state-0.bin".into(),
+                offset: 0,
+                nbytes: 36 << 20,
+            },
+        );
+        resources.insert(
+            "weights".into(),
+            wire::Span {
+                filename: "weights-0.bin".into(),
+                offset: 0,
+                nbytes: 4096,
+            },
+        );
+        let mut core = Core {
+            resources,
+            architecture: [12, 0],
+            allocations: vec![
+                Allocation {
+                    name: "state_slab".into(),
+                    nbytes: 36 << 20,
+                    alignment: 4096,
+                    file: Some("init".into()),
+                    data_spans: vec![[0, 36 << 20]],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x8000_0000_000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "weight_slab".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: Some("weights".into()),
+                    data_spans: vec![[0, 4096]],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x8100_0000_000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+            ],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+            strided_initializers: vec![],
+            events: vec![],
+        };
+
+        // An initial-state span > 32 MiB (36 MiB) must still mark EVERY generated chunk as
+        // `relocate_candidate = true`, while weight spans stay `false`.
+        let chunks = collect_tier_chunks_for_addresses_with_scratch(
+            |name| if name == "state_slab" { 0x1000 } else { 0x9000_0000 },
+            &files,
+            &core,
+            8 << 20,
+            8 << 20,
+            Memory::Device,
+            true,
+        )
+        .unwrap();
+        let state_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| matches!(c.target, ChunkTarget::Contiguous { alloc_index: 0, .. }))
+            .collect();
+        let weight_chunks: Vec<_> = chunks
+            .iter()
+            .filter(|c| matches!(c.target, ChunkTarget::Contiguous { alloc_index: 1, .. }))
+            .collect();
+        assert!(state_chunks.len() >= 5);
+        assert!(state_chunks.iter().all(|c| c.relocate_candidate));
+        assert_eq!(weight_chunks.len(), 1);
+        assert!(!weight_chunks[0].relocate_candidate);
+
+        // A strided initializer referencing an initial-state resource must fail loudly in
+        // non-VMM mode (rather than silently uploading un-relocated pointers), while remaining
+        // allowed in VMM mode.
+        core.strided_initializers.push(StridedInitializer {
+            resource: "init".into(),
+            offset: 0,
+            record_stride: 64,
+            record_count: 2,
+            fields: vec![StridedField {
+                allocation: "state_slab".into(),
+                destination_offset: 0,
+                destination_stride: 64,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 1,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+        });
+        assert!(
+            collect_tier_chunks_for_addresses_with_scratch(
+                |_| 0x1000,
+                &files,
+                &core,
+                8 << 20,
+                8 << 20,
+                Memory::Device,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            collect_tier_chunks_for_addresses_with_scratch(
+                |_| 0x1000,
+                &files,
+                &core,
+                8 << 20,
+                8 << 20,
+                Memory::Device,
+                false,
+            )
+            .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

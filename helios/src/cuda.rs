@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::Library;
 
@@ -862,7 +863,7 @@ impl Stream {
             let first_entry = [0usize];
             // SAFETY: The arrays have equal validated lengths, the single attribute
             // applies from entry 0, and the caller guarantees every range's lifetime.
-            return self.driver.check("cuMemcpyBatchAsync_v2", unsafe {
+            let status = unsafe {
                 memcpy_batch(
                     destinations.as_ptr(),
                     sources.as_ptr(),
@@ -873,7 +874,18 @@ impl Stream {
                     1,
                     self.handle as Handle,
                 )
-            });
+            };
+            if status == 0 {
+                return Ok(());
+            }
+            // In non-VMM (TCC) mode, fallback host buffers may be pageable; CUDA 13.x
+            // `cuMemcpyBatchAsync_v2` rejects pageable endpoints with `CUDA_ERROR_INVALID_VALUE`
+            // (1) or `CUDA_ERROR_NOT_SUPPORTED` (801). Fall through to per-entry `cuMemcpyAsync`
+            // ONLY when non-VMM fallback is enabled on this context; on VMM hosts (Linux and
+            // Windows WDDM/MCDM), every non-zero status propagates unchanged.
+            if !should_fallback_copy_batch(is_legacy_host_fallback(self.context), status) {
+                self.driver.check("cuMemcpyBatchAsync_v2", status)?;
+            }
         }
         // Fallback for CUDA < 13.0 drivers (e.g. JetPack 6 / CUDA 12.6 on Jetson Orin
         // and discrete CUDA 12.x GPUs) where cuMemcpyBatchAsync_v2 is absent: issue
@@ -911,18 +923,92 @@ impl Stream {
                 "pinned host allocation requires a current CUDA context",
             ));
         }
-        let mut handle = std::ptr::null_mut();
-        self.driver.check("cuMemHostAlloc", unsafe {
-            (self.driver.host_alloc)(&mut handle, nbytes, flags)
-        })?;
-        unsafe {
-            std::ptr::write_bytes(handle.cast::<u8>(), 0, nbytes);
+        if flags == 0
+            && let Some(pinned) = take_preallocated_pinned(ctx as usize, nbytes)
+        {
+            return Ok(pinned);
         }
+        let mut handle = std::ptr::null_mut();
+        let status = unsafe { (self.driver.host_alloc)(&mut handle, nbytes, flags) };
+        if status == 0 {
+            unsafe {
+                std::ptr::write_bytes(handle.cast::<u8>(), 0, nbytes);
+            }
+            return Ok(PinnedHost {
+                driver: self.driver.clone(),
+                context: ctx as usize,
+                handle: handle as usize,
+                device_address: handle as usize,
+                nbytes,
+                backing: HostBacking::Pinned,
+            });
+        }
+        if !should_fallback_host_alloc(is_legacy_host_fallback(ctx as usize), flags) {
+            self.driver.check("cuMemHostAlloc", status)?;
+        }
+        self.allocate_fallback_host(ctx as usize, nbytes, status, true)
+    }
+
+    fn allocate_fallback_host(
+        &self,
+        ctx: usize,
+        nbytes: usize,
+        alloc_status: c_int,
+        try_register: bool,
+    ) -> Result<PinnedHost> {
+        // Non-VMM (TCC) fallback when `cuMemHostAlloc` fails after large multi-GPU VRAM
+        // allocations: try 4 KiB-aligned OS allocation + `cuMemHostRegister_v2(..., PORTABLE)` +
+        // `cuMemHostGetDevicePointer_v2` device alias, and if registration fails, fall back to
+        // plain pageable host RAM (with an explicit warning).
+        let alloc_size = nbytes.max(4096).next_multiple_of(4096);
+        let layout = std::alloc::Layout::from_size_align(alloc_size, 4096).map_err(|_| {
+            Error::execution(ExecutionError::State, "invalid host buffer layout")
+        })?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            self.driver.check("cuMemHostAlloc", alloc_status)?;
+        }
+        let (device_address, backing) = if try_register
+            && unsafe { (self.driver.host_register)(ptr.cast(), alloc_size, HOST_REGISTER_PORTABLE) }
+                == 0
+        {
+            let mut dev_ptr = 0u64;
+            let ptr_status = unsafe { (self.driver.host_pointer)(&mut dev_ptr, ptr.cast(), 0) };
+            if ptr_status == 0 {
+                (dev_ptr as usize, HostBacking::Registered(layout))
+            } else {
+                let unreg_status = unsafe { (self.driver.host_unregister)(ptr.cast()) };
+                if unreg_status != 0 {
+                    // Retain the buffer rather than deallocating memory still registered with CUDA.
+                    eprintln!(
+                        "warning: cuMemHostGetDevicePointer_v2 failed (status {ptr_status}) and \
+                         cuMemHostUnregister failed (status {unreg_status}); retaining host buffer at {:#x}",
+                        ptr as usize
+                    );
+                    self.driver.check("cuMemHostGetDevicePointer_v2", ptr_status)?;
+                }
+                eprintln!(
+                    "warning: cuMemHostGetDevicePointer_v2 failed in non-VMM fallback (status {ptr_status}); \
+                     using pageable host buffer ({nbytes} bytes)"
+                );
+                (ptr as usize, HostBacking::Pageable(layout))
+            }
+        } else {
+            if try_register {
+                eprintln!(
+                    "warning: cuMemHostAlloc (status {alloc_status}) and cuMemHostRegister_v2 failed \
+                     in non-VMM mode; using pageable host buffer ({nbytes} bytes)"
+                );
+            }
+            (ptr as usize, HostBacking::Pageable(layout))
+        };
         Ok(PinnedHost {
             driver: self.driver.clone(),
-            context: ctx as usize,
-            handle: handle as usize,
+            context: ctx,
+            handle: ptr as usize,
+            device_address,
             nbytes,
+            backing,
         })
     }
 
@@ -1410,16 +1496,190 @@ impl Drop for Event {
     }
 }
 
+enum HostBacking {
+    Pinned,
+    Registered(std::alloc::Layout),
+    Pageable(std::alloc::Layout),
+}
+
+struct PreallocPinned {
+    driver: Arc<Driver>,
+    context: usize,
+    handle: usize,
+    capacity: usize,
+}
+
+impl Drop for PreallocPinned {
+    fn drop(&mut self) {
+        if self.handle == 0 {
+            return;
+        }
+        let _ = unsafe {
+            self.driver.with_context(self.context, || {
+                self.driver.check(
+                    "cuMemFreeHost",
+                    (self.driver.host_free)(self.handle as Handle),
+                )
+            })
+        };
+    }
+}
+
+static LEGACY_HOST_FALLBACK_CONTEXTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+
+fn legacy_fallback_contexts() -> &'static Mutex<HashSet<usize>> {
+    LEGACY_HOST_FALLBACK_CONTEXTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(crate) fn set_legacy_host_fallback(context: usize, enabled: bool) {
+    let mut set = legacy_fallback_contexts().lock().unwrap();
+    if enabled {
+        set.insert(context);
+    } else {
+        set.remove(&context);
+    }
+}
+
+pub(crate) fn is_legacy_host_fallback(context: usize) -> bool {
+    legacy_fallback_contexts().lock().unwrap().contains(&context)
+}
+
+#[inline]
+fn should_fallback_copy_batch(legacy_fallback: bool, status: c_int) -> bool {
+    legacy_fallback && (status == 1 || status == 801)
+}
+
+#[inline]
+fn should_fallback_host_alloc(legacy_fallback: bool, flags: u32) -> bool {
+    legacy_fallback && flags == 0
+}
+
+#[inline]
+fn should_dealloc_after_unregister(unregister_ok: bool) -> bool {
+    unregister_ok
+}
+
+static PREALLOC_PINNED_POOL: OnceLock<Mutex<Vec<PreallocPinned>>> = OnceLock::new();
+
+fn prealloc_pool() -> &'static Mutex<Vec<PreallocPinned>> {
+    PREALLOC_PINNED_POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Pre-allocate pinned host buffers on `context` (via `cuMemHostAlloc`) before large GPU VRAM
+/// allocations exhaust Windows TCC pinned-mapping headroom. Returns total bytes pre-allocated.
+pub(crate) unsafe fn preallocate_pinned_pool(context: usize, sizes: &[usize]) -> Result<u64> {
+    let driver = Driver::load()?;
+    let mut created = Vec::with_capacity(sizes.len());
+    let mut total = 0u64;
+    unsafe {
+        driver.with_context(context, || {
+            for &size in sizes {
+                let capacity = size.max(4096);
+                let mut handle = std::ptr::null_mut();
+                driver.check(
+                    "cuMemHostAlloc(prealloc)",
+                    (driver.host_alloc)(&mut handle, capacity, 0),
+                )?;
+                std::ptr::write_bytes(handle.cast::<u8>(), 0, capacity);
+                created.push(PreallocPinned {
+                    driver: driver.clone(),
+                    context,
+                    handle: handle as usize,
+                    capacity,
+                });
+                total += capacity as u64;
+            }
+            Ok(())
+        })?;
+    }
+    prealloc_pool().lock().unwrap().extend(created);
+    Ok(total)
+}
+
+fn take_preallocated_entry(context: usize, nbytes: usize) -> Option<(Arc<Driver>, usize)> {
+    let mut pool = prealloc_pool().lock().unwrap();
+    let best = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.context == context && entry.capacity >= nbytes)
+        .min_by_key(|(_, entry)| entry.capacity)
+        .map(|(idx, _)| idx)?;
+    let mut entry = pool.swap_remove(best);
+    let driver = entry.driver.clone();
+    let handle = std::mem::replace(&mut entry.handle, 0);
+    drop(entry);
+    Some((driver, handle))
+}
+
+pub(crate) fn take_preallocated_pinned(context: usize, nbytes: usize) -> Option<PinnedHost> {
+    let (driver, handle) = take_preallocated_entry(context, nbytes)?;
+    unsafe {
+        std::ptr::write_bytes(handle as *mut u8, 0, nbytes);
+    }
+    Some(PinnedHost {
+        driver,
+        context,
+        handle,
+        device_address: handle,
+        nbytes,
+        backing: HostBacking::Pinned,
+    })
+}
+
+pub(crate) fn take_preallocated_raw_pinned(context: usize, nbytes: usize) -> Option<Handle> {
+    let (_, handle) = take_preallocated_entry(context, nbytes)?;
+    Some(handle as Handle)
+}
+
+/// Release unused pre-allocated buffers of at least `min_bytes` on `context` once a startup
+/// stage (such as weight staging) has finished so large staging buffers are not retained.
+pub(crate) fn clear_preallocated_pinned_at_least(context: usize, min_bytes: usize) {
+    let mut pool = prealloc_pool().lock().unwrap();
+    pool.retain(|entry| !(entry.context == context && entry.capacity >= min_bytes));
+}
+
+/// Allocate a temporary pinned host buffer on `context` (freed on drop) to reserve
+/// Windows TCC driver pinned-memory headroom before large VRAM allocations and release
+/// it right before kernel/graph instantiation.
+pub(crate) unsafe fn alloc_pinned_cushion(context: usize, nbytes: usize) -> Result<PinnedHost> {
+    let driver = Driver::load()?;
+    let capacity = nbytes.max(4096);
+    let mut handle = std::ptr::null_mut();
+    unsafe {
+        driver.with_context(context, || {
+            driver.check(
+                "cuMemHostAlloc(cushion)",
+                (driver.host_alloc)(&mut handle, capacity, 0),
+            )
+        })?;
+    }
+    Ok(PinnedHost {
+        driver,
+        context,
+        handle: handle as usize,
+        device_address: handle as usize,
+        nbytes: capacity,
+        backing: HostBacking::Pinned,
+    })
+}
+
+pub(crate) fn clear_preallocated_pinned(context: usize) {
+    let mut pool = prealloc_pool().lock().unwrap();
+    pool.retain(|entry| entry.context != context);
+}
+
 pub(crate) struct PinnedHost {
     driver: Arc<Driver>,
     context: usize,
     handle: usize,
+    device_address: usize,
     nbytes: usize,
+    backing: HostBacking,
 }
 
 impl PinnedHost {
     pub(crate) fn address(&self) -> usize {
-        self.handle
+        self.device_address
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.handle as *const u8, self.nbytes) }
@@ -1434,19 +1694,47 @@ impl Drop for PinnedHost {
         if self.handle == 0 {
             return;
         }
-        let result = unsafe {
-            self.driver.with_context(self.context, || {
-                self.driver.check(
-                    "cuMemFreeHost",
-                    (self.driver.host_free)(self.handle as Handle),
-                )
-            })
-        };
-        if let Err(error) = result {
-            eprintln!(
-                "warning: cannot free pinned host memory at {:#x}: {error}",
-                self.handle
-            );
+        match self.backing {
+            HostBacking::Pinned => {
+                let result = unsafe {
+                    self.driver.with_context(self.context, || {
+                        self.driver.check(
+                            "cuMemFreeHost",
+                            (self.driver.host_free)(self.handle as Handle),
+                        )
+                    })
+                };
+                if let Err(error) = result {
+                    eprintln!(
+                        "warning: cannot free pinned host memory at {:#x}: {error}",
+                        self.handle
+                    );
+                }
+            }
+            HostBacking::Registered(layout) => {
+                let result = unsafe {
+                    self.driver.with_context(self.context, || {
+                        self.driver.check(
+                            "cuMemHostUnregister",
+                            (self.driver.host_unregister)(self.handle as Handle),
+                        )
+                    })
+                };
+                if let Err(ref error) = result {
+                    eprintln!(
+                        "warning: cannot unregister host memory at {:#x}: {error}",
+                        self.handle
+                    );
+                }
+                if should_dealloc_after_unregister(result.is_ok()) {
+                    unsafe {
+                        std::alloc::dealloc(self.handle as *mut u8, layout);
+                    }
+                }
+            }
+            HostBacking::Pageable(layout) => unsafe {
+                std::alloc::dealloc(self.handle as *mut u8, layout);
+            },
         }
     }
 }
@@ -1889,6 +2177,157 @@ mod tests {
             loader
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_host_fallback_guards_gate_by_mode_and_status() {
+        assert!(!should_fallback_copy_batch(false, 1));
+        assert!(!should_fallback_copy_batch(false, 801));
+        assert!(should_fallback_copy_batch(true, 1));
+        assert!(should_fallback_copy_batch(true, 801));
+        assert!(!should_fallback_copy_batch(true, 0));
+        assert!(!should_fallback_copy_batch(true, 2));
+        assert!(!should_fallback_copy_batch(true, 700));
+
+        assert!(!should_fallback_host_alloc(false, 0));
+        assert!(!should_fallback_host_alloc(false, 3));
+        assert!(should_fallback_host_alloc(true, 0));
+        assert!(!should_fallback_host_alloc(true, 1));
+        assert!(!should_fallback_host_alloc(true, 3));
+
+        assert!(should_dealloc_after_unregister(true));
+        assert!(!should_dealloc_after_unregister(false));
+
+        let fake_ctx = 0xDEAD_BEEF_CAFE_0001usize;
+        assert!(!is_legacy_host_fallback(fake_ctx));
+        set_legacy_host_fallback(fake_ctx, true);
+        assert!(is_legacy_host_fallback(fake_ctx));
+        set_legacy_host_fallback(fake_ctx, false);
+        assert!(!is_legacy_host_fallback(fake_ctx));
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn pageable_host_buffer_roundtrip_on_driver() {
+        use crate::runtime_core::driver::Driver as Loader;
+        struct Cleanup {
+            loader: Loader,
+            context: Handle,
+            dev_buf: u64,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.context.is_null() {
+                        set_legacy_host_fallback(self.context as usize, false);
+                        clear_preallocated_pinned(self.context as usize);
+                    }
+                    if self.dev_buf != 0 {
+                        let _ = (self.loader.free)(self.dev_buf);
+                    }
+                    if !self.context.is_null() {
+                        let _ = (self.loader.context_destroy)(self.context);
+                    }
+                }
+            }
+        }
+
+        let loader = Loader::load().expect("load CUDA driver");
+        let mut guard = Cleanup {
+            loader,
+            context: std::ptr::null_mut(),
+            dev_buf: 0,
+        };
+        const NBYTES: usize = 65536;
+        unsafe {
+            guard.loader.check("cuInit", (guard.loader.init)(0)).unwrap();
+            let mut device = 0;
+            guard
+                .loader
+                .check("cuDeviceGet", (guard.loader.device)(&mut device, 0))
+                .unwrap();
+            guard
+                .loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (guard.loader.context_create)(&mut guard.context, 0, device),
+                )
+                .unwrap();
+            guard
+                .loader
+                .check("cuMemAlloc_v2", (guard.loader.allocate)(&mut guard.dev_buf, NBYTES))
+                .unwrap();
+        }
+        let ctx = guard.context as usize;
+        let stream = Stream::open(ctx, 0).unwrap();
+        let mut src = stream
+            .allocate_fallback_host(ctx, NBYTES, 2, false)
+            .unwrap();
+        let mut dst = stream
+            .allocate_fallback_host(ctx, NBYTES, 2, false)
+            .unwrap();
+        assert!(matches!(src.backing, HostBacking::Pageable(_)));
+        assert!(matches!(dst.backing, HostBacking::Pageable(_)));
+        for (i, b) in src.bytes_mut().iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        unsafe {
+            stream.upload(guard.dev_buf as usize, &src, 0, NBYTES).unwrap();
+            stream.download(&dst, guard.dev_buf as usize, NBYTES).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(dst.bytes(), src.bytes());
+
+        for b in src.bytes_mut().iter_mut() {
+            *b ^= 0x5A;
+        }
+        // Enable non-VMM fallback for this context so pageable copy_batch falls back cleanly.
+        set_legacy_host_fallback(ctx, true);
+        unsafe {
+            stream
+                .copy_batch(&[guard.dev_buf], &[src.address() as u64], &[NBYTES])
+                .unwrap();
+            stream.download(&dst, guard.dev_buf as usize, NBYTES).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(dst.bytes(), src.bytes());
+
+        // Exercise PORTABLE host registration + device-pointer alias resolution.
+        let reg = stream.allocate_fallback_host(ctx, NBYTES, 2, true).unwrap();
+        assert!(matches!(
+            reg.backing,
+            HostBacking::Registered(_) | HostBacking::Pageable(_)
+        ));
+        assert_ne!(reg.address(), 0);
+        drop(reg);
+
+        dst.bytes_mut().fill(0);
+        unsafe {
+            stream
+                .download_2d(&dst, guard.dev_buf as usize, 256, 64, 16)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        for row in 0..16 {
+            assert_eq!(
+                &dst.bytes()[row * 64..(row + 1) * 64],
+                &src.bytes()[row * 256..row * 256 + 64]
+            );
+        }
+
+        drop(src);
+        drop(dst);
+        drop(stream);
+        unsafe {
+            let pre_bytes = preallocate_pinned_pool(ctx, &[NBYTES, 16384]).unwrap();
+            assert_eq!(pre_bytes, (NBYTES + 16384) as u64);
+            let stream2 = Stream::open(ctx, 0).unwrap();
+            let buf = stream2.host_buffer(NBYTES).unwrap();
+            assert!(matches!(buf.backing, HostBacking::Pinned));
+            drop(buf);
+            drop(stream2);
         }
     }
 }

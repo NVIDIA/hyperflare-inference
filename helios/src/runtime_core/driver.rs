@@ -14,6 +14,8 @@ pub type Handle = *mut c_void;
 pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: c_int = 91;
 pub const CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 99;
+/// `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`: device supports CUDA VMM (`cuMemAddressReserve`).
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
 pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED: c_int = 116;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
@@ -307,6 +309,8 @@ macro_rules! driver {
     };
 }
 
+pub const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+
 driver! {
     init: "cuInit"(c_uint);
     device: "cuDeviceGet"(*mut c_int, c_int);
@@ -314,11 +318,13 @@ driver! {
     device_uuid: "cuDeviceGetUuid"(*mut [u8; 16], c_int);
     device_total_memory: "cuDeviceTotalMem_v2"(*mut usize, c_int);
     device_pci_bus_id: "cuDeviceGetPCIBusId"(*mut c_char, c_int, c_int);
+    device_can_access_peer: "cuDeviceCanAccessPeer"(*mut c_int, c_int, c_int);
     device_attribute: "cuDeviceGetAttribute"(*mut c_int, c_int, c_int);
     primary_ctx_retain: "cuDevicePrimaryCtxRetain"(*mut Handle, c_int);
     primary_ctx_release: "cuDevicePrimaryCtxRelease_v2"(c_int);
     primary_ctx_set_flags: "cuDevicePrimaryCtxSetFlags_v2"(c_int, c_uint);
     context_create: "cuCtxCreate_v2"(*mut Handle, c_uint, c_int);
+    context_enable_peer_access: "cuCtxEnablePeerAccess"(Handle, c_uint);
     context_set: "cuCtxSetCurrent"(Handle);
     context_pop: "cuCtxPopCurrent_v2"(*mut Handle);
     context_get: "cuCtxGetCurrent"(*mut Handle);

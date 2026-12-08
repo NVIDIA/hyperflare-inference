@@ -957,11 +957,169 @@ impl NativeModel {
                 host_payload_bytes = host_payload_bytes
                     .saturating_add(core.strided_read_bytes_for(Memory::MappedHost));
             }
-            let overlap_host_alloc = host_bytes > 0
+            let legacy_reloc_mode = model.ranks.iter().any(|rank| !rank.vmm_supported);
+            let overlap_host_alloc = !legacy_reloc_mode
+                && host_bytes > 0
                 && device_payload_bytes > 0
                 && model.ranks.iter().any(|rank| !rank.host_vmm);
-            // Reservations cover all ranks and must exist before parallel mapping.
-            if overlap_host_alloc {
+            let mut prealloc_cushions = Vec::new();
+            let mut legacy_staging_chunk_size = 0usize;
+            let mut legacy_planned = if legacy_reloc_mode {
+                if files.is_legacy_archive() {
+                    return Err(invalid(
+                        "legacy format-4/6 archives are not supported in non-VMM (TCC) mode; \
+                         use a payload-format (.safetensors) core",
+                    ));
+                }
+                if !engram.is_empty() {
+                    return Err(invalid(
+                        "embedding table offload is not supported in non-VMM (TCC) mode",
+                    ));
+                }
+                if host_bytes > 0 {
+                    return Err(invalid(
+                        "mapped host core allocations are not supported in non-VMM (TCC) mode",
+                    ));
+                }
+                for rank in &model.ranks {
+                    crate::cuda::set_legacy_host_fallback(rank.context as usize, true);
+                }
+                // On Windows TCC, pre-allocating pinned host staging BEFORE large multi-GPU
+                // cuMemAlloc_v2 calls avoids both Start Server cuMemHostAlloc OOM and Rank 1
+                // cuGraphInstantiateWithFlags (701, LAUNCH_OUT_OF_RESOURCES).
+                {
+                    let pre_phase = progress.phase("Pre-allocate pinned host", None);
+                    let chunk_size = (((4usize << 20) / model.ranks.len().max(1)).max(8) & !7)
+                        .saturating_add(8192);
+                    legacy_staging_chunk_size = chunk_size;
+                    let mut total_pinned = 0u64;
+                    let mut prealloc_ok = true;
+                    for (rank, core) in model.ranks.iter().zip(cores.iter()) {
+                        let input_bytes = core
+                            .execution
+                            .as_ref()
+                            .map(|ex| ex.input_frame_bytes as usize)
+                            .unwrap_or(0);
+                        let mut sizes = Vec::new();
+                        if input_bytes > 0 {
+                            sizes.push(input_bytes);
+                            sizes.push(input_bytes);
+                        }
+                        // Weight-loading staging slots (4 slots per rank).
+                        for _ in 0..4 {
+                            sizes.push(chunk_size);
+                        }
+                        // Output, logprobs, confidence, survival, and tuning readback buffers.
+                        for _ in 0..10 {
+                            sizes.push(1usize << 20);
+                        }
+                        match crate::cuda::preallocate_pinned_pool(rank.context as usize, &sizes) {
+                            Ok(bytes) => {
+                                total_pinned += bytes;
+                                // Reserve a 32 MiB temporary pinned cushion per rank that is
+                                // released right before Prepare kernels / Prepare execution so
+                                // cuGraphInstantiateWithFlags has fresh TCC pinned headroom.
+                                if let Ok(cushion) = crate::cuda::alloc_pinned_cushion(
+                                    rank.context as usize,
+                                    32usize << 20,
+                                ) {
+                                    total_pinned += 32u64 << 20;
+                                    prealloc_cushions.push(cushion);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "warning: pinned host pre-allocation failed ({err}); falling back to runtime host allocation"
+                                );
+                                prealloc_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if prealloc_ok {
+                        pre_phase.finish(format!(
+                            "{:.1} MiB pinned before VRAM allocation",
+                            total_pinned as f64 / (1u64 << 20) as f64,
+                        ));
+                    } else {
+                        prealloc_cushions.clear();
+                        for rank in &model.ranks {
+                            crate::cuda::clear_preallocated_pinned(rank.context as usize);
+                        }
+                        pre_phase.finish("skipped (fallback active)");
+                    }
+                }
+                if model.ranks.len() > 1 {
+                    let p2p_phase = progress.phase("Enable peer access", None);
+                    let driver = model.ranks[0].driver.clone();
+                    for i in 0..model.ranks.len() {
+                        driver.check(
+                            "cuCtxSetCurrent",
+                            (driver.context_set)(model.ranks[i].context),
+                        )?;
+                        for j in 0..model.ranks.len() {
+                            if i == j {
+                                continue;
+                            }
+                            let mut can_access = 0;
+                            driver.check(
+                                "cuDeviceCanAccessPeer",
+                                (driver.device_can_access_peer)(
+                                    &mut can_access,
+                                    model.ranks[i].device,
+                                    model.ranks[j].device,
+                                ),
+                            )?;
+                            if can_access == 0 {
+                                return Err(invalid(format!(
+                                    "CUDA peer-to-peer access is not available between GPU {} and GPU {} \
+                                     (verify both GPUs are in TCC mode and on a P2P-capable PCIe topology)",
+                                    devices[i], devices[j],
+                                )));
+                            }
+                            let status =
+                                (driver.context_enable_peer_access)(model.ranks[j].context, 0);
+                            if !is_peer_access_enable_ok(status) {
+                                driver.check("cuCtxEnablePeerAccess", status)?;
+                            }
+                        }
+                    }
+                    p2p_phase.finish(format!(
+                        "{} GPUs · P2P enabled (non-VMM TCC)",
+                        model.ranks.len()
+                    ));
+                }
+                let phase =
+                    progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
+                let reloc_entries = std::sync::Mutex::new(Vec::new());
+                model.parallel(&cores, &files, |rank, core, _| {
+                    let entries = rank.allocate_legacy(core, &phase)?;
+                    reloc_entries.lock().unwrap().extend(entries);
+                    Ok(())
+                })?;
+                phase.finish(format!(
+                    "{:.1} GiB GPU (non-VMM TCC)",
+                    gpu_bytes as f64 / (1u64 << 30) as f64,
+                ));
+                let (cache_entries, planned) = model.allocate_caches_legacy(
+                    &mut cores,
+                    progress,
+                    active,
+                    agree,
+                    options,
+                    &initial,
+                )?;
+                let mut all_entries = reloc_entries.into_inner().unwrap();
+                all_entries.extend(cache_entries);
+                let reloc_map =
+                    std::sync::Arc::new(super::reloc::RelocMap::from_entries(all_entries)?);
+                for rank in &mut model.ranks {
+                    rank.resolve_legacy_peers(&reloc_map)?;
+                    rank.legacy_reloc = Some(reloc_map.clone());
+                }
+                Some(planned)
+            } else if overlap_host_alloc {
+                // Reservations cover all ranks and must exist before parallel mapping.
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes));
                 model.ranks[0].reserve(&cores[0])?;
                 model.parallel(&cores, &files, |rank, core, _| {
@@ -972,7 +1130,9 @@ impl NativeModel {
                     gpu_bytes as f64 / (1u64 << 30) as f64,
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
+                None
             } else {
+                // Reservations cover all ranks and must exist before parallel mapping.
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
                 model.ranks[0].reserve(&cores[0])?;
                 model.parallel(&cores, &files, |rank, core, _| {
@@ -983,7 +1143,8 @@ impl NativeModel {
                     gpu_bytes as f64 / (1u64 << 30) as f64,
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
-            }
+                None
+            };
             if let Some(pool) = &options.prefix_cache.pool {
                 let phase = progress.phase("Reach prefix cache pool", None);
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
@@ -1042,6 +1203,18 @@ impl NativeModel {
                     Ok(())
                 })?;
             }
+            // Release any unused weight-staging buffers and temporary pinned cushions right
+            // before CUBIN loading and CUDA graph instantiation so TCC's internal pinned pool
+            // has fresh launch-resource headroom and large staging slots are not retained.
+            if legacy_staging_chunk_size > 0 {
+                for rank in &model.ranks {
+                    crate::cuda::clear_preallocated_pinned_at_least(
+                        rank.context as usize,
+                        legacy_staging_chunk_size,
+                    );
+                }
+            }
+            drop(prealloc_cushions);
             let mut prepare_execution = |model: &mut Self,
                                          cores: &mut [Core],
                                          stage_progress: &StartupProgress|
@@ -1224,15 +1397,19 @@ impl NativeModel {
                                       stage_progress: &StartupProgress|
              -> Result<PreparedRuntime> {
                 Files::release_page_cache(&files);
-                let planned = model.allocate_caches(
-                    cores,
-                    stage_progress,
-                    active,
-                    agree,
-                    options,
-                    &initial,
-                    embedding_host_bytes,
-                )?;
+                let planned = if let Some(planned) = legacy_planned.take() {
+                    planned
+                } else {
+                    model.allocate_caches(
+                        cores,
+                        stage_progress,
+                        active,
+                        agree,
+                        options,
+                        &initial,
+                        embedding_host_bytes,
+                    )?
+                };
                 model.prepare_offload(
                     options,
                     stage_progress,
@@ -3307,4 +3484,20 @@ mod identity_tests {
             ]
         );
     }
+
+    #[test]
+    fn peer_access_enable_guard_accepts_only_success_and_already_enabled() {
+        assert!(is_peer_access_enable_ok(0));
+        assert!(is_peer_access_enable_ok(
+            super::super::driver::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+        ));
+        assert!(!is_peer_access_enable_ok(1));
+        assert!(!is_peer_access_enable_ok(703));
+        assert!(!is_peer_access_enable_ok(705));
+    }
+}
+
+#[inline]
+fn is_peer_access_enable_ok(status: i32) -> bool {
+    status == 0 || status == super::driver::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
 }
