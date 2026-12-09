@@ -325,6 +325,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
     }
     Ok(ExecutionManifest {
         collectives: None,
+        async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
         cache: None,
         offload: None,

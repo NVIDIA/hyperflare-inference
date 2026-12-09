@@ -13925,3 +13925,105 @@ fn tml_frame_guard_multi_slot_concurrent_transitions_and_validate_prompt_rejecti
     assert!(!t1.contains(&4));
     assert!(!t1.contains(&ids.json_call));
 }
+
+#[test]
+fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
+    use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+    use crate::execution::{AsyncTransferHealth, RankPeers};
+    use std::sync::atomic::AtomicU32;
+
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let fault_check = fault.clone();
+    let health_hook = AsyncTransferHealth(Arc::new(move || {
+        let raw = fault_check.load(Ordering::Acquire);
+        let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
+        let state = if code.is_some() {
+            ChannelState::Stopped
+        } else {
+            ChannelState::Running
+        };
+        validate_channel_health("experts", 1, state, code)
+    }));
+
+    // Verify collect_async_transfer_health aggregates rank 0 and threaded peer manifests.
+    let mut fixture = Fixture::new();
+    let mut rank0 = crate::model::testing::manifest(&fixture.config);
+    let mut rank1 = rank0.clone();
+    rank0.async_transfers = Some(AsyncTransferHealth(Arc::new(|| Ok(()))));
+    rank1.async_transfers = Some(health_hook.clone());
+    let peers = RankPeers::Threads(vec![rank1]);
+    let collected = collect_async_transfer_health(&rank0, Some(&peers));
+    assert_eq!(collected.len(), 2);
+
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = collected;
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (incoming, mut generation) = fixture.incoming(vec![0, 1], 4);
+    worker.enqueue(vec![incoming]);
+    assert!(matches!(worker.admit().unwrap(), ControlFlow::Continue(true)));
+
+    // Healthy channel allows Init + Prefill completion and emits the first token.
+    let init = planned(&mut worker, GraphKind::Init, 1);
+    let init_frame = completion(&worker, &init, 1, None);
+    worker.complete(GraphKind::Init, init_frame).unwrap();
+
+    let prefill = planned(&mut worker, GraphKind::Prefill, 2);
+    let prefill_frame = completion(&worker, &prefill, 2, Some(2));
+    worker.complete(GraphKind::Prefill, prefill_frame).unwrap();
+    let mut emitted_before_fault = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(token) = event {
+            emitted_before_fault.push(token);
+        }
+    }
+    assert_eq!(emitted_before_fault, vec![2]);
+
+    // Complete the post-prefill Snapshot, then schedule Decode and fault the peer async transfer
+    // channel before the decode completion arrives.
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let decode = planned(&mut worker, GraphKind::Decode, 4);
+    let decode_frame = completion(&worker, &decode, 4, Some(3));
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+
+    // Health check degrades immediately (driving /health -> 503 and admission rejection).
+    let health_err = check_async_transfers_health(&fixture.metrics)
+        .expect_err("faulted async transfer channel must degrade runtime health");
+    assert!(health_err.to_string().contains("IoFailure"));
+
+    // Worker::complete must reject the completion BEFORE publishing token 3.
+    let err = worker
+        .complete(GraphKind::Decode, decode_frame)
+        .expect_err("Worker::complete must fail when an async transfer channel faulted");
+    assert!(err.to_string().contains("IoFailure"));
+    assert!(
+        generation.events.try_recv().is_err(),
+        "corrupted decode token must not be published after channel fault"
+    );
+
+    // Worker::run teardown fails all active requests with GenerationEvent::Error instead of tokens.
+    worker.fail_all(&err);
+    let terminal = generation
+        .events
+        .try_recv()
+        .expect("failed request must deliver GenerationEvent::Error");
+    assert!(
+        matches!(terminal, GenerationEvent::Error(ref e) if e.to_string().contains("IoFailure")),
+        "expected GenerationEvent::Error with IoFailure, got {terminal:?}"
+    );
+    assert!(
+        generation.events.try_recv().is_err(),
+        "failed request must not emit further events"
+    );
+    let recorded = generation.failure.lock().unwrap().clone();
+    assert!(
+        recorded
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("IoFailure")),
+        "active request must record the async transfer fault: {recorded:?}"
+    );
+    assert!(rank0.check_async_transfers().is_ok());
+}

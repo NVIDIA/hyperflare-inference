@@ -829,6 +829,7 @@ impl GraphExecutor {
         let completed = resources.model.event()?;
         let started = Instant::now();
         let result = (|| -> Result<()> {
+            self.manifest.check_async_transfers()?;
             // Pinned buffers remain alive until the event confirms all transfers.
             unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
             resources.model.launch(graph.handle)?;
@@ -839,8 +840,11 @@ impl GraphExecutor {
                     return Err("startup tuning graph completion deadline expired".into());
                 }
                 if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+                self.manifest.check_async_transfers()?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
+            if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+            self.manifest.check_async_transfers()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -1105,6 +1109,10 @@ impl GraphExecutor {
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
@@ -1170,6 +1178,10 @@ impl GraphExecutor {
                 ExecutionError::State,
                 "startup tuning has not completed",
             ));
+        }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
         let (must_be_empty, blocks_following) =
             self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
@@ -1375,6 +1387,10 @@ impl GraphExecutor {
                 self.poison = Some(error.clone());
                 return Err(error);
             }
+        }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
         let pending = frame.pending.take().unwrap();
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {

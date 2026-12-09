@@ -69,6 +69,16 @@ pub enum QueuedOp {
 
 impl QueuedOp {
     #[inline]
+    pub const fn op_id(&self) -> OpId {
+        match *self {
+            Self::DiskToHost { op_id, .. }
+            | Self::HostToDev { op_id, .. }
+            | Self::DiskToDevIo { op_id, .. }
+            | Self::DevToHost { op_id, .. } => op_id,
+        }
+    }
+
+    #[inline]
     pub const fn priority(&self) -> Priority {
         match *self {
             Self::DiskToHost { priority, .. }
@@ -175,7 +185,8 @@ pub struct TransferScheduler {
     max_total_dma: usize,
     max_bg_dma: usize,
     max_d2h: usize,
-    io_queues: [VecDeque<QueuedOp>; 3],
+    io_non_bounce_queues: [VecDeque<QueuedOp>; 3],
+    io_bounce_queues: [VecDeque<QueuedOp>; 3],
     dma_queues: [VecDeque<QueuedOp>; 3],
     d2h_queues: [VecDeque<QueuedOp>; 3],
     inflight_io: Vec<InflightIo>,
@@ -183,6 +194,7 @@ pub struct TransferScheduler {
     inflight_d2h: Vec<InflightD2h>,
     free_bounce_slots: Vec<usize>,
     total_bounce_slots: usize,
+    bg_bounce_in_qdma: usize,
     pub submitted_cmds: u64,
     pub completed_cmds: u64,
     pub canceled_cmds: u64,
@@ -209,7 +221,8 @@ impl TransferScheduler {
             max_total_dma,
             max_bg_dma: max_bg_dma.min(max_total_dma),
             max_d2h: 2,
-            io_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            io_non_bounce_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+            io_bounce_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             dma_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             d2h_queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             inflight_io: Vec::new(),
@@ -217,6 +230,7 @@ impl TransferScheduler {
             inflight_d2h: Vec::new(),
             free_bounce_slots: (0..bounce_slots).rev().collect(),
             total_bounce_slots: bounce_slots,
+            bg_bounce_in_qdma: 0,
             submitted_cmds: 0,
             completed_cmds: 0,
             canceled_cmds: 0,
@@ -357,7 +371,8 @@ impl TransferScheduler {
 
     #[inline]
     pub fn queued_io_count(&self) -> usize {
-        self.io_queues.iter().map(VecDeque::len).sum()
+        self.io_non_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
+            + self.io_bounce_queues.iter().map(VecDeque::len).sum::<usize>()
     }
 
     #[inline]
@@ -415,11 +430,7 @@ impl TransferScheduler {
 
     #[inline]
     pub fn bg_bounce_in_qdma(&self) -> usize {
-        [Priority::Prefetch.index(), Priority::Warm.index()]
-            .into_iter()
-            .flat_map(|idx| self.dma_queues[idx].iter())
-            .filter(|op| op.bounce_slot().is_some())
-            .count()
+        self.bg_bounce_in_qdma
     }
 
     #[inline]
@@ -471,14 +482,17 @@ impl TransferScheduler {
     /// without widening the TLA+ state projection.
     #[cfg(test)]
     pub(crate) fn queue_shape_key(&self) -> (usize, usize, usize, usize) {
-        let q_bg_io = self.io_queues[Priority::Prefetch.index()].len()
-            + self.io_queues[Priority::Warm.index()].len();
+        let q_bg_io = self.io_non_bounce_queues[Priority::Prefetch.index()].len()
+            + self.io_non_bounce_queues[Priority::Warm.index()].len()
+            + self.io_bounce_queues[Priority::Prefetch.index()].len()
+            + self.io_bounce_queues[Priority::Warm.index()].len();
         let q_fused_io = self
-            .io_queues
+            .io_non_bounce_queues
             .iter()
             .flatten()
             .filter(|op| matches!(op, QueuedOp::DiskToDevIo { .. }))
-            .count();
+            .count()
+            + self.io_bounce_queues.iter().map(VecDeque::len).sum::<usize>();
         let q_bg_dma = self.dma_queues[Priority::Prefetch.index()].len()
             + self.dma_queues[Priority::Warm.index()].len();
         let q_bg_d2h = self.d2h_queues[Priority::Prefetch.index()].len()
@@ -514,15 +528,20 @@ impl TransferScheduler {
         self.active_epoch = min_epoch;
         let mut dropped = 0u64;
         for prio in [Priority::Prefetch.index(), Priority::Warm.index()] {
-            let before_io = self.io_queues[prio].len();
-            self.io_queues[prio].retain(|op| op.epoch() >= min_epoch);
-            dropped += (before_io - self.io_queues[prio].len()) as u64;
+            let before_nb = self.io_non_bounce_queues[prio].len();
+            self.io_non_bounce_queues[prio].retain(|op| op.epoch() >= min_epoch);
+            dropped += (before_nb - self.io_non_bounce_queues[prio].len()) as u64;
+
+            let before_b = self.io_bounce_queues[prio].len();
+            self.io_bounce_queues[prio].retain(|op| op.epoch() >= min_epoch);
+            dropped += (before_b - self.io_bounce_queues[prio].len()) as u64;
 
             let mut kept = VecDeque::with_capacity(self.dma_queues[prio].len());
             while let Some(op) = self.dma_queues[prio].pop_front() {
                 if op.epoch() < min_epoch {
                     if let Some(slot) = op.bounce_slot() {
                         self.free_bounce_slots.push(slot);
+                        self.bg_bounce_in_qdma -= 1;
                     }
                     dropped += 1;
                 } else {
@@ -581,7 +600,7 @@ impl TransferScheduler {
                 }
                 let op_id = self.next_op_id;
                 self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
-                self.io_queues[priority.index()].push_back(QueuedOp::DiskToHost {
+                self.io_non_bounce_queues[priority.index()].push_back(QueuedOp::DiskToHost {
                     op_id,
                     priority,
                     extent,
@@ -636,7 +655,12 @@ impl TransferScheduler {
                 }
                 let op_id = self.next_op_id;
                 self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
-                self.io_queues[priority.index()].push_back(QueuedOp::DiskToDevIo {
+                let queue = if host_offset.is_none() {
+                    &mut self.io_bounce_queues[priority.index()]
+                } else {
+                    &mut self.io_non_bounce_queues[priority.index()]
+                };
+                queue.push_back(QueuedOp::DiskToDevIo {
                     op_id,
                     priority,
                     extent,
@@ -684,7 +708,10 @@ impl TransferScheduler {
     /// Non-bounce operations (`DiskToHost` and caller-staged `DiskToDev`) bypass bounce-blocked
     /// `DiskToDev` entries in the same priority queue rather than stalling behind them.
     pub fn pop_next_io(&mut self) -> Option<InflightIo> {
-        if self.state != ChannelState::Running || self.inflight_io.len() >= self.max_total_io {
+        if self.state != ChannelState::Running
+            || self.inflight_io.len() >= self.max_total_io
+            || self.queued_io_count() == 0
+        {
             return None;
         }
         let bg_used = self.bg_io_inflight();
@@ -697,79 +724,97 @@ impl TransferScheduler {
             }
             let bounce_allowed = !self.free_bounce_slots.is_empty()
                 && (!prio.is_background() || bg_bounce_used < max_bg_bounce);
-            let queue = &mut self.io_queues[prio.index()];
-            let mut idx = 0usize;
-            while idx < queue.len() {
-                let cand = queue[idx];
-                if prio.is_background() && cand.epoch() < self.active_epoch {
-                    queue.remove(idx);
+            let p = prio.index();
+            if prio.is_background() {
+                while self.io_non_bounce_queues[p]
+                    .front()
+                    .is_some_and(|op| op.epoch() < self.active_epoch)
+                {
+                    self.io_non_bounce_queues[p].pop_front();
                     self.canceled_cmds = self.canceled_cmds.saturating_add(1);
-                    continue;
                 }
-                let needs_bounce = matches!(
-                    cand,
-                    QueuedOp::DiskToDevIo {
-                        host_offset: None,
-                        ..
+                if bounce_allowed {
+                    while self.io_bounce_queues[p]
+                        .front()
+                        .is_some_and(|op| op.epoch() < self.active_epoch)
+                    {
+                        self.io_bounce_queues[p].pop_front();
+                        self.canceled_cmds = self.canceled_cmds.saturating_add(1);
                     }
-                );
-                if needs_bounce && !bounce_allowed {
-                    idx += 1;
-                    continue;
                 }
-                let op = queue.remove(idx).unwrap();
-                let bounce_slot = if needs_bounce {
-                    self.free_bounce_slots.pop()
-                } else {
-                    None
-                };
-                let inflight = match op {
-                    QueuedOp::DiskToHost {
-                        op_id,
-                        priority,
-                        extent,
-                        host_offset,
-                        epoch,
-                        completion_slot,
-                        signal_value,
-                    } => InflightIo {
-                        op_id,
-                        priority,
-                        extent,
-                        host_offset: Some(host_offset),
-                        bounce_slot: None,
-                        device_offset: None,
-                        epoch,
-                        completion_slot,
-                        signal_value,
-                        flushed: false,
-                    },
-                    QueuedOp::DiskToDevIo {
-                        op_id,
-                        priority,
-                        extent,
-                        host_offset,
-                        device_offset,
-                        epoch,
-                        completion_slot,
-                        signal_value,
-                    } => InflightIo {
-                        op_id,
-                        priority,
-                        extent,
-                        host_offset,
-                        bounce_slot,
-                        device_offset: Some(device_offset),
-                        epoch,
-                        completion_slot,
-                        signal_value,
-                        flushed: false,
-                    },
-                    QueuedOp::HostToDev { .. } | QueuedOp::DevToHost { .. } => unreachable!(),
-                };
-                self.inflight_io.push(inflight);
-                return Some(inflight);
             }
+            let (op, needs_bounce) = if bounce_allowed {
+                match (
+                    self.io_non_bounce_queues[p].front(),
+                    self.io_bounce_queues[p].front(),
+                ) {
+                    (Some(nb), Some(b)) => {
+                        if b.op_id() < nb.op_id() {
+                            (self.io_bounce_queues[p].pop_front().unwrap(), true)
+                        } else {
+                            (self.io_non_bounce_queues[p].pop_front().unwrap(), false)
+                        }
+                    }
+                    (Some(_), None) => (self.io_non_bounce_queues[p].pop_front().unwrap(), false),
+                    (None, Some(_)) => (self.io_bounce_queues[p].pop_front().unwrap(), true),
+                    (None, None) => continue,
+                }
+            } else if let Some(op) = self.io_non_bounce_queues[p].pop_front() {
+                (op, false)
+            } else {
+                continue;
+            };
+            let bounce_slot = if needs_bounce {
+                self.free_bounce_slots.pop()
+            } else {
+                None
+            };
+            let inflight = match op {
+                QueuedOp::DiskToHost {
+                    op_id,
+                    priority,
+                    extent,
+                    host_offset,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                } => InflightIo {
+                    op_id,
+                    priority,
+                    extent,
+                    host_offset: Some(host_offset),
+                    bounce_slot: None,
+                    device_offset: None,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                    flushed: false,
+                },
+                QueuedOp::DiskToDevIo {
+                    op_id,
+                    priority,
+                    extent,
+                    host_offset,
+                    device_offset,
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                } => InflightIo {
+                    op_id,
+                    priority,
+                    extent,
+                    host_offset,
+                    bounce_slot,
+                    device_offset: Some(device_offset),
+                    epoch,
+                    completion_slot,
+                    signal_value,
+                    flushed: false,
+                },
+                QueuedOp::HostToDev { .. } | QueuedOp::DevToHost { .. } => unreachable!(),
+            };
+            self.inflight_io.push(inflight);
+            return Some(inflight);
         }
         None
     }
@@ -791,6 +836,9 @@ impl TransferScheduler {
         if let Some(device_offset) = op.device_offset {
             let stale_bg = op.priority.is_background() && op.epoch < self.active_epoch;
             if ok && self.state == ChannelState::Running && !stale_bg {
+                if op.priority.is_background() && op.bounce_slot.is_some() {
+                    self.bg_bounce_in_qdma += 1;
+                }
                 self.dma_queues[op.priority.index()].push_back(QueuedOp::HostToDev {
                     op_id: op.op_id,
                     priority: op.priority,
@@ -857,6 +905,9 @@ impl TransferScheduler {
             }
             let queue = &mut self.dma_queues[prio.index()];
             while let Some(op) = queue.pop_front() {
+                if prio.is_background() && op.bounce_slot().is_some() {
+                    self.bg_bounce_in_qdma -= 1;
+                }
                 if prio.is_background() && op.epoch() < self.active_epoch {
                     if let Some(slot) = op.bounce_slot() {
                         self.free_bounce_slots.push(slot);
@@ -1100,7 +1151,11 @@ impl TransferScheduler {
             ChannelState::Running => {
                 self.state = ChannelState::Draining;
                 let mut dropped = 0u64;
-                for q in &mut self.io_queues {
+                for q in &mut self.io_non_bounce_queues {
+                    dropped += q.len() as u64;
+                    q.clear();
+                }
+                for q in &mut self.io_bounce_queues {
                     dropped += q.len() as u64;
                     q.clear();
                 }
@@ -1112,6 +1167,7 @@ impl TransferScheduler {
                         dropped += 1;
                     }
                 }
+                self.bg_bounce_in_qdma = 0;
                 for q in &mut self.d2h_queues {
                     dropped += q.len() as u64;
                     q.clear();
@@ -1662,5 +1718,124 @@ mod tests {
         let unblocked = sched.pop_next_io().unwrap();
         assert_eq!(unblocked.signal_value, 2);
         assert!(unblocked.bounce_slot.is_some());
+    }
+
+    #[test]
+    fn max_bg_bounce_slots_covers_small_and_large_bounce_pools() {
+        // 0 and 1 slots reserve all bounce capacity for Demand (0 for background).
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 0).max_bg_bounce_slots(), 0);
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 1).max_bg_bounce_slots(), 0);
+        // 2 and 3 slots reserve 1 slot for Demand.
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 2).max_bg_bounce_slots(), 1);
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 3).max_bg_bounce_slots(), 2);
+        // 4+ slots reserve half the pool for Demand, capped by max_bg_io.
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 4).max_bg_bounce_slots(), 2);
+        assert_eq!(TransferScheduler::new(16, 12, 16, 4, 16).max_bg_bounce_slots(), 8);
+        assert_eq!(TransferScheduler::new(16, 4, 16, 4, 16).max_bg_bounce_slots(), 4);
+    }
+
+    #[test]
+    fn split_io_queues_preserve_fifo_and_o1_bypass_under_deep_bounce_backlog() {
+        let mut sched = TransferScheduler::new(8, 4, 8, 2, 2);
+        sched.start().unwrap();
+
+        // Keep one Demand DMA in flight so background bounce DMAs stay queued in dma_queues.
+        sched.enqueue(ValidatedCommand::HostToDev {
+            priority: Priority::Demand,
+            host_offset: 0,
+            device_offset: 0,
+            nbytes: 4096,
+            epoch: 1,
+            completion_slot: Some(0),
+            signal_value: 1,
+        });
+        let dem_dma = sched.pop_next_dma().unwrap();
+
+        // Park one background bounce op in dma_queues[Prefetch], exhausting max_bg_bounce_slots (1).
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Prefetch,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 4096,
+            epoch: 1,
+            completion_slot: Some(1),
+            signal_value: 2,
+        });
+        let bg_first = sched.pop_next_io().unwrap();
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        assert!(sched.complete_io(bg_first.op_id, true).is_none());
+        assert_eq!(sched.bg_bounce_in_qdma(), 1);
+
+        // Enqueue 1,024 bounce-blocked Prefetch DiskToDev ops ahead of 3 non-bounce Prefetch ops.
+        for i in 0..1024u64 {
+            sched.enqueue(ValidatedCommand::DiskToDev {
+                priority: Priority::Prefetch,
+                extent: ext(4096),
+                host_offset: None,
+                device_offset: (i + 2) * 4096,
+                epoch: 1,
+                completion_slot: None,
+                signal_value: 100 + i,
+            });
+        }
+        for i in 0..3u64 {
+            sched.enqueue(ValidatedCommand::DiskToHost {
+                priority: Priority::Prefetch,
+                extent: ext(4096),
+                host_offset: i * 4096,
+                epoch: 1,
+                completion_slot: None,
+                signal_value: 5000 + i,
+            });
+        }
+        // All 3 non-bounce reads bypass the 1,024 bounce-blocked ops in O(1) FIFO order.
+        for i in 0..3u64 {
+            let op = sched.pop_next_io().unwrap();
+            assert_eq!(op.signal_value, 5000 + i);
+            assert!(op.bounce_slot.is_none());
+        }
+        assert!(sched.pop_next_io().is_none());
+
+        // Advancing epoch drops stale background bounce ops from both io_bounce_queues and dma_queues,
+        // resetting bg_bounce_in_qdma to 0 and reclaiming the bounce slot.
+        let dropped = sched.advance_epoch(2);
+        assert_eq!(dropped, 1025);
+        assert_eq!(sched.bg_bounce_in_qdma(), 0);
+        assert_eq!(sched.free_bounce_count(), 2);
+
+        // When bounce_allowed is true, bounce and non-bounce ops merge in exact FIFO op_id order.
+        sched.enqueue(ValidatedCommand::DiskToHost {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: 0,
+            epoch: 2,
+            completion_slot: None,
+            signal_value: 9001,
+        });
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 0,
+            epoch: 2,
+            completion_slot: None,
+            signal_value: 9002,
+        });
+        sched.enqueue(ValidatedCommand::DiskToHost {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: 4096,
+            epoch: 2,
+            completion_slot: None,
+            signal_value: 9003,
+        });
+        assert_eq!(sched.pop_next_io().unwrap().signal_value, 9001);
+        assert_eq!(sched.pop_next_io().unwrap().signal_value, 9002);
+        assert_eq!(sched.pop_next_io().unwrap().signal_value, 9003);
+
+        // Drain clears bg_bounce_in_qdma even when background bounce DMAs are still queued.
+        let _ = sched.complete_dma(dem_dma.op_id, true);
+        sched.begin_drain().unwrap();
+        assert_eq!(sched.bg_bounce_in_qdma(), 0);
     }
 }

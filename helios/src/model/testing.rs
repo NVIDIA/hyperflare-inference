@@ -411,6 +411,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         peer_copy_graphs: vec![],
         cache: None,
         collectives: None,
+        async_transfers: None,
         engram: None,
         offload: None,
     }

@@ -993,6 +993,57 @@ def main():
             ])
             check_mutations(
                 cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_complete_and_health_fail_active_request_on_faulted_async_transfer",
+                [
+                    ("worker complete skipped async transfer health check",
+                     "        // Reject completions if an async weight-transfer channel faulted during or before replay\n"
+                     "        // so outputs computed over stale or invalidated VRAM weights are never published.\n"
+                     "        self.check_async_transfers()?;",
+                     "        let _ = &self.metrics;",
+                     "Worker::complete must fail when an async transfer channel faulted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/manifest.rs",
+                "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
+                [
+                    ("manifest skipped per-rank async transfer health check",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        if let Some(health) = &self.async_transfers {\n"
+                     "            (health.0)()?;\n"
+                     "        }\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        let _ = &self.async_transfers;\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "expected coordinator error, got completion"),
+                ],
+            )
+            cargo_rc = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
+                        "--features", "runtime-core,server"]
+            if args.target_dir:
+                cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops",
+                [
+                    ("fail-stop drain skipped fatal sentinel broadcast",
+                     "    if let Some(code) = latched_fatal_error() {\n"
+                     "        let _ = broadcast_fatal_sentinel(code, &pending_d2h_events, &mut fatal_sentinel_broadcast);\n"
+                     "    }",
+                     "    if let Some(_code) = latched_fatal_error() {\n"
+                     "        fatal_sentinel_broadcast = true;\n"
+                     "    }",
+                     "device completion slot"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/model/packing.rs",
                 "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
                 [

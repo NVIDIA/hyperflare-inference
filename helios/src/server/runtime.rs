@@ -985,6 +985,42 @@ fn collect_engram_stats(
     stats
 }
 
+fn collect_async_transfer_health(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> Vec<crate::execution::AsyncTransferHealth> {
+    let mut checks = Vec::new();
+    if let Some(health) = &manifest.async_transfers {
+        checks.push(health.clone());
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(health) = &peer.async_transfers {
+                checks.push(health.clone());
+            }
+        }
+    }
+    checks
+}
+
+fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+    for health in &metrics.async_transfer_health {
+        (health.0)()?;
+    }
+    #[cfg(feature = "runtime-core")]
+    if let Some(channels) = metrics.async_transfers.get() {
+        for channel in channels {
+            crate::async_transfer::validate_channel_health(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_rank_process_offload(
     peers: Option<&crate::execution::RankPeers>,
     offload: Option<&crate::offload::Binding>,
@@ -1063,6 +1099,7 @@ impl ModelRuntime {
                 config.completion_token_capacity,
             );
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
+        metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
             .first()
@@ -1313,28 +1350,7 @@ impl ModelRuntime {
     pub fn healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
             && !self.stop.load(Ordering::Acquire)
-            && self.async_transfers_healthy()
-    }
-
-    #[cfg(feature = "runtime-core")]
-    fn async_transfers_healthy(&self) -> bool {
-        let Some(channels) = self.metrics.async_transfers.get() else {
-            return true;
-        };
-        channels.iter().all(|channel| {
-            validate_async_transfer_health(
-                channel.name(),
-                channel.rank(),
-                channel.state(),
-                channel.fatal_error(),
-            )
-            .is_ok()
-        })
-    }
-
-    #[cfg(not(feature = "runtime-core"))]
-    fn async_transfers_healthy(&self) -> bool {
-        true
+            && check_async_transfers_health(&self.metrics).is_ok()
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -1710,25 +1726,8 @@ impl<'a> Worker<'a> {
         }
     }
 
-    #[cfg(feature = "runtime-core")]
     fn check_async_transfers(&self) -> Result<()> {
-        let Some(channels) = self.metrics.async_transfers.get() else {
-            return Ok(());
-        };
-        for channel in channels {
-            validate_async_transfer_health(
-                channel.name(),
-                channel.rank(),
-                channel.state(),
-                channel.fatal_error(),
-            )?;
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "runtime-core"))]
-    fn check_async_transfers(&self) -> Result<()> {
-        Ok(())
+        check_async_transfers_health(self.metrics)
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
@@ -6109,6 +6108,7 @@ mod tests {
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
             collectives: None,
+            async_transfers: None,
             cache: None,
             offload: None,
             abi_version: 1,
@@ -6291,11 +6291,11 @@ mod tests {
 
     #[test]
     fn async_transfer_health_rejects_fatal_fault_or_non_running_channel() {
-        use crate::async_transfer::{ChannelState, ErrorCode};
+        use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
 
-        assert!(validate_async_transfer_health("experts", 0, ChannelState::Running, None).is_ok());
+        assert!(validate_channel_health("experts", 0, ChannelState::Running, None).is_ok());
 
-        let io_err = validate_async_transfer_health(
+        let io_err = validate_channel_health(
             "experts",
             1,
             ChannelState::Running,
@@ -6304,7 +6304,7 @@ mod tests {
         .expect_err("fatal IoFailure must fail step health check");
         assert!(io_err.to_string().contains("IoFailure"));
 
-        let cuda_err = validate_async_transfer_health(
+        let cuda_err = validate_channel_health(
             "experts",
             0,
             ChannelState::Draining,
@@ -6314,31 +6314,10 @@ mod tests {
         assert!(cuda_err.to_string().contains("CudaFailure"));
 
         let stopped_err =
-            validate_async_transfer_health("experts", 2, ChannelState::Stopped, None)
+            validate_channel_health("experts", 2, ChannelState::Stopped, None)
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
     }
-}
-
-fn validate_async_transfer_health(
-    name: &str,
-    rank: usize,
-    state: crate::async_transfer::ChannelState,
-    fatal_error: Option<crate::async_transfer::ErrorCode>,
-) -> Result<()> {
-    if let Some(code) = fatal_error {
-        return Err(Error::execution(
-            ExecutionError::Worker,
-            format!("async transfer channel {name:?} (rank {rank}) faulted with {code:?}"),
-        ));
-    }
-    if state != crate::async_transfer::ChannelState::Running {
-        return Err(Error::execution(
-            ExecutionError::Worker,
-            format!("async transfer channel {name:?} (rank {rank}) stopped unexpectedly (state={state:?})"),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

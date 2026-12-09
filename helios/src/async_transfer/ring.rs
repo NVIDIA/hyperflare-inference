@@ -185,6 +185,31 @@ impl ErrorCode {
     }
 }
 
+/// Validate that an `AsyncTransfer` channel has latched no fatal runtime fault and remains in
+/// [`ChannelState::Running`].
+pub fn validate_channel_health(
+    name: &str,
+    rank: usize,
+    state: ChannelState,
+    fatal_error: Option<ErrorCode>,
+) -> crate::Result<()> {
+    if let Some(code) = fatal_error {
+        return Err(crate::Error::execution(
+            crate::ExecutionError::Worker,
+            format!("async transfer channel {name:?} (rank {rank}) faulted with {code:?}"),
+        ));
+    }
+    if state != ChannelState::Running {
+        return Err(crate::Error::execution(
+            crate::ExecutionError::Worker,
+            format!(
+                "async transfer channel {name:?} (rank {rank}) stopped unexpectedly (state={state:?})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One validated, read-only byte extent backed by an opened core file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtentEntry {
@@ -698,14 +723,28 @@ mod tests {
             completion_error_sentinel(ErrorCode::CudaFailure),
             COMPLETION_ERROR_BIT | (ErrorCode::CudaFailure as u64)
         );
-        assert_eq!(ErrorCode::from_u32(ErrorCode::IoFailure as u32), Some(ErrorCode::IoFailure));
-        assert_eq!(ErrorCode::from_u32(999), None);
-        assert!(ErrorCode::IoFailure.is_fatal_transfer_fault());
-        assert!(ErrorCode::CudaFailure.is_fatal_transfer_fault());
-        assert!(ErrorCode::RingOverrun.is_fatal_transfer_fault());
-        assert!(!ErrorCode::Ok.is_fatal_transfer_fault());
-        assert!(!ErrorCode::ExtentOutOfRange.is_fatal_transfer_fault());
-        assert!(!ErrorCode::InvalidOpcode.is_fatal_transfer_fault());
+        let all_codes = [
+            (0, ErrorCode::Ok, false),
+            (1, ErrorCode::InvalidOpcode, false),
+            (2, ErrorCode::InvalidPriority, false),
+            (3, ErrorCode::ExtentOutOfRange, false),
+            (4, ErrorCode::CompletionSlotOutOfRange, false),
+            (5, ErrorCode::UnalignedOffsetOrLength, false),
+            (6, ErrorCode::HostRangeOutOfBounds, false),
+            (7, ErrorCode::DeviceRangeOutOfBounds, false),
+            (8, ErrorCode::LengthMismatch, false),
+            (9, ErrorCode::IoFailure, true),
+            (10, ErrorCode::CudaFailure, true),
+            (11, ErrorCode::RingOverrun, true),
+            (12, ErrorCode::InvalidSignalValue, false),
+        ];
+        for (raw, expected, is_fatal) in all_codes {
+            assert_eq!(ErrorCode::from_u32(raw), Some(expected));
+            assert_eq!(expected as u32, raw);
+            assert_eq!(expected.is_fatal_transfer_fault(), is_fatal);
+        }
+        assert_eq!(ErrorCode::from_u32(13), None);
+        assert_eq!(ErrorCode::from_u32(u32::MAX), None);
         // DevToHost enforces nonzero length, host bounds, device bounds, and signal_value bit 63.
         let mut d2h = TransferCommand {
             opcode: Opcode::DevToHost as u32,

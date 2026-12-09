@@ -153,13 +153,18 @@ non-bounce reads bypass bounce-blocked entries in the same priority queue).
 from older epochs while preserving `DEMAND`. Caller `signal_value` cookies
 occupy the low 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
 (`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
-(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure` or `CudaFailure`.
-Any runtime `IoFailure`, `CudaFailure`, or `RingOverrun` latches a fatal
-channel error, fail-stops the channel out of `Running` into bounded hardware
-drain (unblocking GPU waiters and preventing reuse of faulted completion
-slots), and causes the serving worker to fail active requests before publishing
-step completions. Malformed commands fail validation and increment
-`rejected_cmds` without stopping the channel.
+(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure`, `CudaFailure`,
+or `RingOverrun`. GPU consumers polling completion words must check bit 63
+(`COMPLETION_ERROR_BIT`) to reject faulted completion words on-device rather
+than treating them as satisfied sequence numbers. Any runtime `IoFailure`,
+`CudaFailure`, or `RingOverrun` latches a fatal channel error, broadcasts the
+fault sentinel across all completion slots, fail-stops the channel out of
+`Running` into bounded hardware drain (unblocking GPU waiters and preventing
+reuse of faulted completion slots), and causes the serving runtime and
+per-rank graph executors (including multi-host peer ranks and startup tuning
+graphs) to fail active requests before publishing step completions. Malformed
+commands fail validation and increment `rejected_cmds` without stopping the
+channel.
 
 Startup waits for every channel worker to bind its CUDA context, initialize its
 I/O backend, create its Copy Engine streams and event pool, and publish

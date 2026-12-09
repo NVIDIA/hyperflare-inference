@@ -239,6 +239,17 @@ impl std::fmt::Debug for CollectiveHealth {
     }
 }
 
+/// Per-rank health check for prepared `AsyncTransfer` channels: any latched fatal transfer fault
+/// or unexpected channel stop invalidates startup tuning, graph submission, and frame completions.
+#[derive(Clone)]
+pub struct AsyncTransferHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for AsyncTransferHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsyncTransferHealth")
+    }
+}
+
 /// Lifecycle state of a persistent worker graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
@@ -429,6 +440,9 @@ pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHealth>,
+    /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
+    /// startup tuning, graph submission, and frame completions.
+    pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
     /// Host prefix store resources shared by every rank, present when configured.
@@ -472,6 +486,14 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
+    pub fn check_async_transfers(&self) -> Result<()> {
+        if let Some(health) = &self.async_transfers {
+            (health.0)()?;
+        }
+        Ok(())
+    }
+
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
             return Err(Error::execution(

@@ -290,6 +290,7 @@ impl ParallelRankEngine for MockEngine {
         if graph >= self.manifest.graphs.len() {
             return Err(invalid("mock graph out of bounds"));
         }
+        self.manifest.check_async_transfers()?;
         let mut state = self.control.state.lock().unwrap();
         state.validate_calls += 1;
         state.parked_after_validate = false;
@@ -311,6 +312,7 @@ impl ParallelRankEngine for MockEngine {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        self.manifest.check_async_transfers()?;
         let barrier = {
             let mut state = self.control.state.lock().unwrap();
             state.submit_calls += 1;
@@ -353,12 +355,16 @@ impl ParallelRankEngine for MockEngine {
         let Some(completion) = state.ready_completions.pop_front() else {
             return Ok(None);
         };
+        drop(state);
+        self.manifest.check_async_transfers()?;
+        let mut state = self.control.state.lock().unwrap();
         state.outstanding = state.outstanding.saturating_sub(1);
         self.control.changed.notify_all();
         Ok(Some(completion))
     }
 
     fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+        self.manifest.check_async_transfers()?;
         let mut state = self.control.state.lock().unwrap();
         state.tuning_runs.push(index);
         if let Some((fail_index, message)) = &state.fail_tuning
@@ -1753,4 +1759,77 @@ fn startup_handshake_tuning_and_peer_failed_propagation_over_socket() {
         assert!(!shutdown1.drained && shutdown1.error.is_some());
         assert!(!shutdown2.drained && shutdown2.error.is_some());
     }
+}
+
+#[test]
+fn peer_rank_async_transfer_fault_aborts_before_sending_complete() {
+    use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+    use crate::execution::AsyncTransferHealth;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let manifest0 = pipelined_manifest();
+    let mut manifest1 = pipelined_manifest();
+    let peer_fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let peer_fault_reader = peer_fault.clone();
+    manifest1.async_transfers = Some(AsyncTransferHealth(Arc::new(move || {
+        let raw = peer_fault_reader.load(Ordering::Acquire);
+        let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
+        let state = if code.is_some() {
+            ChannelState::Stopped
+        } else {
+            ChannelState::Running
+        };
+        validate_channel_health("experts", 1, state, code)
+    })));
+
+    let local_ctrl = MockControl::new();
+    let peer_ctrl = MockControl::new();
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let m1 = manifest1.clone();
+    let c1 = peer_ctrl.clone();
+    let peer_thread = thread::spawn(move || {
+        serve_rank_with(
+            peer_stream,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m1, c1),
+        )
+    });
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(
+        manifest0.clone(),
+        vec![root_stream],
+        move |m| Ok(MockEngine::new(m, lc)),
+    )
+    .unwrap();
+
+    // Submit frame 1 across both ranks while rank 1's async transfer channel is healthy,
+    // and drive poll() until rank 1 sends READY and rank 0 sends COMMIT.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !coord.can_submit(false) {
+        assert!(Instant::now() < deadline, "frame 1 never committed");
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(2));
+    }
+    let _ = peer_ctrl.wait_submitted(1);
+
+    // Fault rank 1's async transfer channel before its GPU frame completion is published.
+    peer_fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+    local_ctrl.complete_frame(default_completion(&manifest0, Fence(1), 0, 100));
+    peer_ctrl.complete_frame(default_completion(&manifest1, Fence(1), 0, 100));
+
+    // Rank 1 must fail in poll() before sending COMPLETE and send FAILED to rank 0.
+    let err = poll_until_err(&mut coord);
+    assert!(
+        err.contains("async transfer channel") && err.contains("IoFailure"),
+        "rank 0 must receive peer async transfer fault instead of COMPLETE: {err}"
+    );
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(!shutdown0.drained && shutdown0.error.is_some());
+    let shutdown1 = peer_thread.join().unwrap();
+    assert!(!shutdown1.drained && shutdown1.error.is_some());
 }
