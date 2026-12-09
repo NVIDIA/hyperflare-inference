@@ -35,11 +35,32 @@ def test_indexed_checkpoint_accepts_total_size_at_or_above_payload_bytes(tmp_pat
     assert manifest.tensors["weight"].nbytes == payload_bytes
 
 
-@pytest.mark.parametrize("declared", [..., None, True, False, "16", 16.0, 15, 0, -1])
+@pytest.mark.parametrize("metadata", [None, {}])
+def test_indexed_checkpoint_accepts_omitted_total_size(tmp_path, metadata):
+    payload_bytes = _write_indexed(tmp_path, ...)
+    if metadata is not None:
+        index_path = tmp_path / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())
+        index["metadata"] = metadata
+        index_path.write_text(json.dumps(index))
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    assert manifest.tensors["weight"].nbytes == payload_bytes
+
+
+@pytest.mark.parametrize("declared", [None, True, False, "16", 16.0, 15, 0, -1])
 def test_indexed_checkpoint_rejects_invalid_or_undersized_total_size(tmp_path, declared):
     _write_indexed(tmp_path, declared)
     with pytest.raises(CheckpointError, match="index total_size is invalid"):
         inspect_indexed_checkpoint(tmp_path)
+
+
+def test_registry_stored_bytes_falls_back_to_shard_sizes_when_total_size_omitted(tmp_path):
+    from ignition.registry import _stored_bytes
+
+    _write_indexed(tmp_path, ...)
+    index_path = tmp_path / "model.safetensors.index.json"
+    expected = (tmp_path / "weights.safetensors").stat().st_size
+    assert _stored_bytes(index_path, str(tmp_path)) == expected
 
 
 @pytest.mark.parametrize("method", ["modelopt", "modelopt_mixed"])

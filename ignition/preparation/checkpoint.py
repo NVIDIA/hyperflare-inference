@@ -222,9 +222,11 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
     if missing:
         raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
     total = sum(tensor.nbytes for tensor in tensors.values())
-    declared = index["metadata"].get("total_size") if isinstance(index.get("metadata"), dict) else None
-    if type(declared) is not int or declared < total:
-        raise CheckpointError(f"index total_size is invalid for tensor payload bytes: {total}")
+    metadata = index.get("metadata")
+    if isinstance(metadata, dict) and "total_size" in metadata:
+        declared = metadata["total_size"]
+        if type(declared) is not int or declared < total:
+            raise CheckpointError(f"index total_size is invalid for tensor payload bytes: {total}")
     return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 
 

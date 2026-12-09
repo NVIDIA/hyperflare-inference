@@ -218,9 +218,13 @@ class ResolvedModel:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
-        stored = index.get("metadata", {}).get("total_size") if isinstance(index, dict) else None
-        if type(stored) is not int or stored <= 0:
-            raise UsageError(f"{snapshot} has an invalid safetensors total_size: {stored!r}")
+        metadata = index.get("metadata") if isinstance(index, dict) else None
+        if isinstance(metadata, dict) and "total_size" in metadata:
+            stored = metadata["total_size"]
+            if type(stored) is not int or stored <= 0:
+                raise UsageError(f"{snapshot} has an invalid safetensors total_size: {stored!r}")
+        elif not (isinstance(index, dict) and isinstance(index.get("weight_map"), dict) and index["weight_map"]):
+            raise UsageError(f"{snapshot} has an invalid safetensors index")
 
     def cached(self, hub_cache: Path) -> bool:
         """Report whether every required checkpoint file (and overlay payload, when set) is cached."""
@@ -293,12 +297,36 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
 
 def _stored_bytes(index_path: Path, source: str) -> int:
     try:
-        stored = json.loads(index_path.read_text())["metadata"]["total_size"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise UsageError(f"{source} has no readable model.safetensors.index.json total_size") from error
-    if type(stored) is not int or stored <= 0:
-        raise UsageError(f"{source} has an invalid safetensors total_size: {stored!r}")
-    return stored
+        index = json.loads(index_path.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"{source} has no readable model.safetensors.index.json") from error
+    if not isinstance(index, dict):
+        raise UsageError(f"{source} has an invalid model.safetensors.index.json")
+    metadata = index.get("metadata")
+    if isinstance(metadata, dict) and "total_size" in metadata:
+        stored = metadata["total_size"]
+        if type(stored) is not int or stored <= 0:
+            raise UsageError(f"{source} has an invalid safetensors total_size: {stored!r}")
+        return stored
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise UsageError(f"{source} has no readable model.safetensors.index.json total_size")
+    shard_names = sorted({name for name in weight_map.values() if isinstance(name, str)})
+    if len(shard_names) == 0 or any(not isinstance(name, str) or not name.endswith(".safetensors") for name in weight_map.values()):
+        raise UsageError(f"{source} has an invalid safetensors weight_map")
+    from ignition.declaration import validate_relative_path
+
+    total = 0
+    for shard in shard_names:
+        try:
+            validate_relative_path(shard, "indexed safetensors shard")
+            size = (index_path.parent / shard).stat().st_size
+        except (OSError, ValueError) as error:
+            raise UsageError(f"{source} lacks shard {shard} referenced by its safetensors index") from error
+        if size <= 0:
+            raise UsageError(f"{source} has an empty safetensors shard: {shard}")
+        total += size
+    return total
 
 
 def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_bytes: int) -> Checkpoint:
