@@ -401,6 +401,7 @@ fn completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        packed_grammar_drafts: None,
         fence: Fence(sequence),
         graph_index: worker
             .inputs
@@ -1836,6 +1837,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
                     prompt_logprobs: None,
                     proposal_confidence: None,
                     speculative_survival: None,
+                    packed_grammar_drafts: None,
                     records: invalid,
                     ..frame
                 }
@@ -12116,6 +12118,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
                 prompt_logprobs: None,
                 proposal_confidence: None,
                 speculative_survival: None,
+                packed_grammar_drafts: None,
                 fence: Fence(seq),
                 graph_index: worker
                     .inputs

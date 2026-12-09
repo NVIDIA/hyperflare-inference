@@ -3252,6 +3252,7 @@ mod tests {
                 prompt_logprobs: None,
                 proposal_confidence: None,
                 speculative_survival,
+                packed_grammar_drafts: None,
             });
             Ok(Some(fence))
         }
@@ -4196,6 +4197,7 @@ mod tests {
                         prompt_logprobs: None,
                         proposal_confidence: None,
                         speculative_survival: None,
+                        packed_grammar_drafts: None,
                     });
                 } else {
                     // Collective launch never completes because `fail_rank` never submits it.
