@@ -41,7 +41,7 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
-pub use memory::{KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
+pub use memory::{DEFAULT_KV_TARGET, KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
 mod payload;
 mod peer_access;
@@ -195,6 +195,8 @@ pub struct NativeResources {
     driver: Arc<Driver>,
     context: Handle,
     primary_context: bool,
+    #[cfg(windows)]
+    wddm_adapter: std::sync::OnceLock<Option<wddm::Adapter>>,
     device: i32,
     rank: usize,
     // Allocation base -> (local rank, CUDA device) readers, including the owner.
@@ -810,6 +812,8 @@ impl NativeResources {
                 driver,
                 context,
                 primary_context,
+                #[cfg(windows)]
+                wddm_adapter: Default::default(),
                 device,
                 rank: 0,
                 peer_readers: HashMap::new(),

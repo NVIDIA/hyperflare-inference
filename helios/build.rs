@@ -5,6 +5,16 @@
  */
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let source = "native/queued_upload_sm89.ptx";
+        println!("cargo:rerun-if-changed={source}");
+        let image = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join("queued_upload_sm89.cubin");
+        let status = std::process::Command::new("ptxas")
+            .args(["-arch=sm_89", source, "-o"]).arg(image).status()
+            .expect("Windows Helios builds require CUDA ptxas on PATH (scripts/setup_windows.ps1)");
+        assert!(status.success(), "ptxas failed to assemble {source}");
+    }
     #[cfg(feature = "runtime-core")]
     {
         println!("cargo:rerun-if-changed=proto/runtime_core.proto");

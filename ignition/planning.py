@@ -39,8 +39,17 @@ MINIMUM_REQUEST_TOKENS = 8192
 # virtual capacity for about four recent exchanges per concurrent request.
 CACHE_STATES_PER_REQUEST = 8
 SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (11, 0), (12, 0), (12, 1))
+ENGINE_CAPABILITIES = (*SUPPORTED_CAPABILITIES, (8, 9))
 SUPPORTED_ARCHITECTURES = "SM87, SM103, SM110, SM120, or SM121"
 _GIB = 1 << 30
+
+
+def preparation_capabilities(recipe: Recipe) -> tuple[tuple[int, int], ...]:
+    capabilities = (SUPPORTED_CAPABILITIES if recipe.preparation_capabilities is None
+                    else recipe.preparation_capabilities)
+    if any(capability not in ENGINE_CAPABILITIES for capability in capabilities):
+        raise UsageError(f"{recipe.name} declares an unsupported preparation capability")
+    return capabilities
 
 
 @dataclass(frozen=True)
@@ -55,7 +64,8 @@ class Gpu:
 
     @property
     def supported(self) -> bool:
-        return self.capability in SUPPORTED_CAPABILITIES
+        """Whether Ignition can prepare this device for a recipe that declares it."""
+        return self.capability in ENGINE_CAPABILITIES
 
 
 def base_headroom_bytes(gpus: tuple[Gpu, ...]) -> int:
@@ -593,7 +603,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
-    capabilities = recipe.preparation_capabilities or SUPPORTED_CAPABILITIES
+    capabilities = preparation_capabilities(recipe)
     architectures = (SUPPORTED_ARCHITECTURES if capabilities == SUPPORTED_CAPABILITIES else
                      ", ".join(f"SM{major}{minor}" for major, minor in capabilities))
     supported = tuple(gpu for gpu in gpus if gpu.capability in capabilities)

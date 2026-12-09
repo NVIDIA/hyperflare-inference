@@ -201,7 +201,9 @@
             auto kv=runtime_original_[L"kv"];
             int kvMode=kv==L"context"?1:kv==L"concurrency"?2:kv==L"memory"?0:3;
             control<ComboBox>(L"RuntimeKvLimit").SelectedIndex(kvMode);
-            control<TextBox>(L"RuntimeKvTokens").Text(kvMode==3?kv:L"131072");
+            auto defaultTokens=std::to_wstring(flare_default_kv_target());
+            control<TextBox>(L"RuntimeKvTokens").Text(kvMode==3?kv:defaultTokens);
+            text(L"RuntimeKvNote",L"Serving memory includes the model and runtime. Automatic expert sizing prioritizes up to "+defaultTokens+L" shared KV tokens before growing the expert pool.");
             control<ToggleSwitch>(L"RuntimeConcurrencyAuto").IsOn(!value.has_max_concurrency);
             control<NumberBox>(L"RuntimeConcurrency").Maximum(std::max(64.0,static_cast<double>(value.max_concurrency)));
             control<NumberBox>(L"RuntimeConcurrency").Value(value.has_max_concurrency?static_cast<double>(value.max_concurrency):1);

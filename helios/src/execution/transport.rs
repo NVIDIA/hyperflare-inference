@@ -708,6 +708,9 @@ impl GraphExecutor {
             && model.is_single_engine_wddm_sm89(manifest.device)?;
         #[cfg(not(windows))]
         let queued_sm_uploads = false;
+        #[cfg(not(windows))]
+        let queued_copy = None;
+        #[cfg(windows)]
         let queued_copy = queued_sm_uploads
             .then(|| crate::queued_copy::QueuedCopy::new(&model))
             .transpose()?;
@@ -1284,10 +1287,10 @@ impl GraphExecutor {
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
-            let compute = resources.queued_copy.as_ref().filter(|_| queued);
+            let compute = if queued { resources.queued_copy.as_ref() } else { None };
             if let Some(copy_kernel) = compute {
                 // Leave the copy engine available for expert fetches by the preceding graph.
-                for copy in resolved.copies() {
+                for copy in coalesced_uploads(resolved.copies()) {
                     unsafe {
                         copy_kernel.copy(
                             &resources.model,
@@ -1645,6 +1648,29 @@ pub(super) struct ResolvedUpload {
     pub(super) host_offset: usize,
     pub(super) device_address: usize,
     pub(super) nbytes: usize,
+}
+
+fn coalesced_uploads(copies: impl Iterator<Item = ResolvedUpload>) -> impl Iterator<Item = ResolvedUpload> {
+    let mut copies = copies.filter(|copy| copy.nbytes != 0).peekable();
+    std::iter::from_fn(move || {
+        let mut run = copies.next()?;
+        while let Some(next) = copies.next_if(|next| {
+            run.host_offset.checked_add(run.nbytes) == Some(next.host_offset)
+                && run.device_address.checked_add(run.nbytes) == Some(next.device_address)
+        }) {
+            run.nbytes += next.nbytes;
+        }
+        Some(run)
+    })
+}
+
+#[test]
+fn queued_uploads_merge_only_contiguous_source_and_destination_ranges() {
+    let span = |host_offset, device_address, nbytes| ResolvedUpload { host_offset, device_address, nbytes };
+    let copies = [span(0, 64, 4), span(4, 68, 0), span(4, 68, 8), span(12, 100, 4),
+                  span(24, 104, 4), span(28, 108, 2)];
+    assert_eq!(coalesced_uploads(copies.into_iter()).collect::<Vec<_>>(),
+               [span(0, 64, 12), span(12, 100, 4), span(24, 104, 6)]);
 }
 
 /// Borrowed descriptors are consumed synchronously; CUDA retains only frame bytes.

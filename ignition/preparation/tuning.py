@@ -66,10 +66,14 @@ def _prepare_compiler_toolchain():
 
 
 def with_autotune_effort(prepare):
-    """Apply the preparation config's effort throughout bootstrap declarations."""
+    """Apply the rank's tuning effort and bind its recipe architectures to captured bundles."""
+    from .graphs import capture_capabilities
+
     @wraps(prepare)
     def scoped(snapshot, config, *args, **kwargs):
-        with b12x_autotune_effort(config.autotune_effort):
+        with b12x_autotune_effort(config.autotune_effort), capture_capabilities(
+            getattr(config, "preparation_capabilities", None)
+        ):
             return prepare(snapshot, config, *args, **kwargs)
 
     return scoped

@@ -23,7 +23,8 @@ use crate::{
 // Graphs are uploaded before sizing caches; leave room for driver bookkeeping
 // and the execution streams and events created when the server starts.
 pub(super) const HEADROOM_BYTES: u64 = 64 << 20;
-const DEFAULT_KV_TARGET: u64 = 128 * 1024;
+/// Preferred shared KV capacity when automatically sizing an expert device pool.
+pub const DEFAULT_KV_TARGET: u64 = 128 * 1024;
 
 pub(super) fn preferred_kv_tokens(options: &LoadOptions, has_device_pool: bool) -> Option<u64> {
     match options.kv_cache_limit {
@@ -899,10 +900,12 @@ pub(super) fn min_cache_requirement(
     let execution_rows = execution_row_count(active, rows_per_request)?;
     let ceiling = page_ceiling_for_draft(mode, context, active, logical_page_tokens, draft_page_offset)?;
     let mut minimum_pages = minimum_kv_pages(active, physical_page_tokens, ceiling)?;
+    let maximum_pages = kv_planes.iter().map(|plane| plane.maximum)
+        .fold(ceiling.map_or(u64::MAX, |limit| limit.maximum), u64::min);
     if let Some(tokens) = preferred_tokens {
         let width = NonZeroU64::new(logical_page_tokens)
             .ok_or_else(|| invalid("model requires a positive logical KV page size"))?;
-        let pages = tokens.div_ceil(width.get()).min(ceiling.map_or(u64::MAX, |limit| limit.maximum));
+        let pages = tokens.div_ceil(width.get()).min(maximum_pages);
         minimum_pages = minimum_pages.max(pages);
     }
     let state_bytes = if state_row_unit_bytes > 0 {
@@ -916,10 +919,6 @@ pub(super) fn min_cache_requirement(
         0
     };
     let kv_bytes = if !kv_planes.is_empty() {
-        let mut maximum_pages = ceiling.map_or(u64::MAX, |limit| limit.maximum);
-        for plane in kv_planes {
-            maximum_pages = maximum_pages.min(plane.maximum);
-        }
         if maximum_pages < minimum_pages {
             return Err(invalid(
                 "prepared virtual extent cannot hold minimum KV capacity",
@@ -1494,6 +1493,7 @@ impl NativeModel {
     pub(super) unsafe fn size_caches(
         &mut self,
         cores: &mut [Core],
+        prepared: &crate::model::PreparedContract,
         progress: &StartupProgress,
         active: usize,
         mode: CacheSizingMode,
@@ -1512,9 +1512,7 @@ impl NativeModel {
             .as_u64()
             .filter(|&tokens| tokens != 0)
             .ok_or_else(|| invalid("model requires physical page geometry"))?;
-        let mut contract: crate::model::PreparedContract =
-            serde_json::from_value(self.server_config["model_contract"].clone())
-                .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+        let mut contract = prepared.clone();
         // The core also declares graphs excluded by runtime reductions. Their storage
         // requirements must not enlarge the selected cache budget.
         contract.graphs.retain(|g| {
@@ -1955,7 +1953,9 @@ impl NativeModel {
                     {
                         continue;
                     }
-                    let non_local = super::wddm::Adapter::open(rank.device)
+                    let non_local = rank.wddm_adapter
+                        .get_or_init(|| super::wddm::Adapter::open(rank.device))
+                        .as_ref()
                         .and_then(|adapter| adapter.non_local_memory());
                     if options.pool_ram_limit.is_none() {
                         available = wddm_host_budget(available, host_future, non_local);

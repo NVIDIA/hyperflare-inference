@@ -15,7 +15,8 @@ bundles its runtime files.
 
 ## Build from Linux
 
-Install Rust, Clang/LLVM (`lld-link`), CMake, Ninja, NASM, and `protoc`, then
+Install Rust, Clang/LLVM (`lld-link`), CMake, Ninja, NASM, `protoc`, and CUDA
+`ptxas` on the build host’s `PATH`, then
 cross-compile with `cargo-xwin` (`--release` only; the default cross-toolchain
 cache omits the debug CRT requested by `libjpeg-turbo`):
 
@@ -37,6 +38,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup_windows.ps
 & ./scripts/dev_windows.ps1 -Action Build
 & ./scripts/dev_windows.ps1 -Action Test
 ```
+
+Windows builds assemble the two queued-frame SM89 kernels from
+`helios/native/queued_upload_sm89.ptx` and embed the resulting cubin. The
+setup script installs the offline assembler on development and CI machines.
 
 The scripts keep tool caches, Cargo targets, and development caches under a
 short physical directory (`%LOCALAPPDATA%\FlareDev`, or `-DevRoot PATH` saved

@@ -14,8 +14,14 @@ pub(crate) struct QueuedCopy {
 }
 
 impl QueuedCopy {
+    #[cfg(windows)]
     pub(crate) fn new(stream: &Stream) -> Result<Self> {
-        let module = stream.load_module(include_bytes!("../native/queued_upload_sm89.cubin"))?;
+        Self::load(stream, include_bytes!(concat!(env!("OUT_DIR"), "/queued_upload_sm89.cubin")))
+    }
+
+    #[cfg(any(windows, all(test, feature = "runtime-core")))]
+    fn load(stream: &Stream, image: &[u8]) -> Result<Self> {
+        let module = stream.load_module(image)?;
         let function = module.function(c"copy_mapped_bytes")?;
         let wait_generation = module.function(c"wait_embedding_generation")?;
         Ok(Self {
@@ -109,7 +115,19 @@ mod tests {
         }
         {
             let stream = Stream::open(ctx as usize, device).unwrap();
+            #[cfg(windows)]
             let kernels = QueuedCopy::new(&stream).unwrap();
+            #[cfg(not(windows))]
+            let kernels = {
+                let image = std::env::temp_dir().join(format!("flare-queued-{}.cubin", std::process::id()));
+                let source = concat!(env!("CARGO_MANIFEST_DIR"), "/native/queued_upload_sm89.ptx");
+                let status = std::process::Command::new("ptxas")
+                    .args(["-arch=sm_89", source, "-o"]).arg(&image).status().unwrap();
+                assert!(status.success());
+                let bytes = std::fs::read(&image).unwrap();
+                std::fs::remove_file(image).unwrap();
+                QueuedCopy::load(&stream, &bytes).unwrap()
+            };
             let flag = stream.mapped_host_buffer(4).unwrap();
             let mut rows = stream.mapped_host_buffer(BYTES).unwrap();
             let actual = stream.host_buffer(BYTES).unwrap();

@@ -733,6 +733,7 @@ impl NativeModel {
         progress: &StartupProgress,
         maximum: usize,
         estimate_first: bool,
+        contract: &crate::model::PreparedContract,
         options: &LoadOptions,
         initial: &[super::memory::MemorySnapshot],
         embedding_host_bytes: u64,
@@ -747,6 +748,7 @@ impl NativeModel {
             let result = unsafe {
                 model.size_caches(
                     std::slice::from_mut(core),
+                    contract,
                     progress,
                     slots,
                     CacheSizingMode::Probe {
@@ -1511,6 +1513,7 @@ impl NativeModel {
                         stage_progress,
                         active,
                         active == prepared_active,
+                        &prepared,
                         options,
                         &initial,
                         embedding_host_bytes,
@@ -1572,6 +1575,7 @@ impl NativeModel {
                     {
                         let CacheSizing::CandidateFits(local) = model.size_caches(
                             cores,
+                            &prepared,
                             stage_progress,
                             slots,
                             CacheSizingMode::Probe {
@@ -1593,6 +1597,7 @@ impl NativeModel {
                     if commit
                         && let CacheSizing::Allocated(planned) = model.size_caches(
                             cores,
+                            &prepared,
                             stage_progress,
                             slots,
                             CacheSizingMode::Allocate,

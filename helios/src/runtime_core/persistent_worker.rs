@@ -3103,7 +3103,7 @@ extern "C" __global__ void worker_ignore_stop(
         use std::sync::atomic::{AtomicBool, AtomicU64};
 
         let driver = Driver::load().unwrap();
-        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
+        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin, sm_resource) = unsafe {
             driver.check("cuInit", (driver.init)(0)).unwrap();
             let mut device = 0;
             driver
@@ -3119,9 +3119,12 @@ extern "C" __global__ void worker_ignore_stop(
                     .unwrap();
                 val
             };
-            (attr(75), attr(76), attr(16), attr(81), attr(97))
+            let mut resource = DevResource::zeroed();
+            let gc = driver.green_ctx.as_ref().unwrap();
+            driver.check("cuDeviceGetDevResource(SM)",
+                (gc.device_get_dev_resource)(device, &mut resource, CU_DEV_RESOURCE_TYPE_SM)).unwrap();
+            (attr(75), attr(76), attr(16), attr(81), attr(97), resource.sm().unwrap())
         };
-        assert!(driver.green_ctx.is_some());
         assert!(total_sms >= 24, "3-way test requires >= 24 SMs, got {total_sms}");
         let one_block_smem = ((max_smem_per_sm as u32) / 2 + 4096).min(max_smem_optin as u32);
 
@@ -3443,7 +3446,9 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         }
         let partition = owner.green_partition.as_ref().unwrap();
         assert!(partition.worker_sm_count >= 8);
-        assert!(partition.codec_sm_count >= 8);
+        let alignment = sm_resource.sm_coscheduled_alignment.max(2);
+        assert!(partition.codec_sm_count >= sm_resource.min_sm_partition_size.max(alignment));
+        assert_eq!(partition.codec_sm_count % alignment, 0);
         assert!(partition.compute_sm_count > 0);
         assert!(
             partition.worker_sm_count + partition.codec_sm_count + partition.compute_sm_count

@@ -497,7 +497,9 @@ Infeasible plans fail pre-load naming required vs available per-GPU memory
 (weights + graphs + live state + `8,192` tokens/request minimum pages) and
 single-option fixes (lower `[memory] reserve`, lower `--max-concurrency`,
 `--no-mtp`, or more GPUs). Mid-preparation OOMs, invalid GPU counts, and HTTP
-admission rejections use the same contract naming the limit and setting.
+admission rejections use the same contract naming the limit and setting. During
+serving deployment selection, automatic concurrency rejects a deployment for
+insufficient capacity only if a single request also exceeds the budget.
 
 ## 7. Caches and model resolution
 

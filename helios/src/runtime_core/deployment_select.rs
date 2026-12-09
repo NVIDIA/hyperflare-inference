@@ -2275,6 +2275,29 @@ mod tests {
     }
 
     #[test]
+    fn preferred_cache_is_limited_to_each_deployments_prepared_extent() {
+        let mut resident = qwen38_resident(0);
+        let mut pooled = qwen38_pooled(1);
+        for cap in [&mut resident, &mut pooled] {
+            cap.max_active = 8;
+        }
+        let mut candidates = [resident, pooled];
+        let select = |caps: &[DeploymentCapabilities], limit| {
+            select_deployment(caps, Some(1), None, &CapabilitySelection {
+                devices: vec![discrete_gpu(94, 96)],
+                host_ram: Some(ram(96 * GIB, 128 * GIB)),
+                options: LoadOptions { kv_cache_limit: limit, max_concurrency: Some(8), ..Default::default() },
+            }).unwrap().index
+        };
+        // Eight active requests require 1024 pages of 64 tokens each.
+        candidates[0].ranks[0].kv_planes[0].maximum = 1024;
+        assert_eq!(select(&candidates, "memory".parse().unwrap()), 0);
+        assert_eq!(select(&candidates, "262144".parse().unwrap()), 0);
+        candidates[0].ranks[0].kv_planes[0].maximum = 1023;
+        assert_eq!(select(&candidates, "memory".parse().unwrap()), 1);
+    }
+
+    #[test]
     fn a_one_slot_feasibility_retry_does_not_displace_a_full_width_deployment() {
         let mut resident = qwen38_resident(0);
         resident.ranks[0].state_row_maximum = 2;
