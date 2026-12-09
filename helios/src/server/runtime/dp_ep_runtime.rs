@@ -1450,12 +1450,13 @@ fn execute_active_single_phase<B: RankBackend>(
                 .scheduler
                 .conditioned_inputs_ready(request.request, false)?;
         } else {
-            crate::model::pack_inputs(
+            crate::model::pack_inputs_for_graph(
                 inputs,
                 worker.config,
                 &worker.scheduler,
                 plan,
                 &worker.admissions,
+                graph_index,
             )?;
         }
     }
@@ -2237,6 +2238,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 1024,
                 ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         };
         config.contract.vocabulary = 260;
@@ -4834,16 +4836,20 @@ mod tests {
             effective_tokens: batch * width,
             single_strip: true,
             packed_prefill: false,
+            is_narrow: false,
         };
         let catalog = DpEpCatalog {
             world_size: 4,
             ep_hetero_recv_tokens: 1024,
+            dp_ep_narrow_max_fleet_concurrency: 0,
             graphs: vec![
                 make_spec(0, 1, 1),
                 make_spec(1, 1, 2),
                 make_spec(2, 1, 4),
                 make_spec(3, 8, 1),
             ],
+            wide_indices: vec![0, 1, 2, 3],
+            narrow_indices: vec![],
             zero_live_full_main: Some(0),
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
