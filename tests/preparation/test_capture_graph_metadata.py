@@ -194,10 +194,30 @@ def test_shared_capture_records_after_all_warmups_without_reinstantiation(monkey
     assert recorder.events == ["record", "record"]
 
 
-def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
-    import flare_heliopause
+@pytest.mark.parametrize("flags", [0, 1, 8, 9])
+@pytest.mark.parametrize("path", ["known-template", "unknown-state", "eager"])
+def test_explicit_export_mask_survives_executable_transitions(recorder, flags, path):
+    class GraphWithState(Graph):
+        @property
+        def _has_graph_exec(self):
+            return self.executable != 0
 
-    monkeypatch.setattr(flare_heliopause, "current_context", lambda: (100, 0))
+    storage = SimpleNamespace(pool=SimpleNamespace(id=(0, 1)), graph_pool=SimpleNamespace(id=(0, 2)))
+    graph = (Graph if path == "unknown-state" else GraphWithState)(keep_graph=True)
+    graph.pools = lambda: [(0, 2)]
+    graph.capture_end()
+    record_export_graph(graph, storage, instantiation_flags=flags, defer_instantiation=path != "eager")
+    record = [dict(name="decode", graph=11, instantiate_flags=flags)]
+    assert graph.instantiations == (0 if path == "known-template" else 1)
+    assert _graphs({"decode": graph}) == record
+    if path == "known-template":
+        graph.instantiate()
+        assert _graphs({"decode": graph}) == record
+        graph.reset()
+        assert not hasattr(graph, "_flare_instantiation_flags")
+
+
+def test_export_instantiates_and_retains_executable(recorder):
     storage = SimpleNamespace(pool=SimpleNamespace(id=(0, 1)), graph_pool=SimpleNamespace(id=(0, 2)))
     graph = Graph(keep_graph=True)
     graph.pools = lambda: [(0, 2)]
@@ -228,11 +248,11 @@ def test_export_instantiates_and_retains_executable(monkeypatch, recorder):
         dict(name="decode", graph=11, instantiate_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY)
     ]
 
-    preserved_only = Graph(keep_graph=True, exec_flags=CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
-    preserved_only.pools = lambda: [(0, 2)]
-    preserved_only.capture_end()
-    record_export_graph(preserved_only, storage, owners=(kernel_owner,), instantiation_flags=0)
-    assert preserved_only._flare_instantiation_flags == CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+    explicit_zero = Graph(keep_graph=True, exec_flags=CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+    explicit_zero.pools = lambda: [(0, 2)]
+    explicit_zero.capture_end()
+    record_export_graph(explicit_zero, storage, owners=(kernel_owner,), instantiation_flags=0)
+    assert _graphs({"decode": explicit_zero}) == [dict(name="decode", graph=11, instantiate_flags=0)]
 
     plain = Graph(keep_graph=True)
     plain.pools = lambda: [(0, 2)]

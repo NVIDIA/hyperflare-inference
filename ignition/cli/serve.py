@@ -576,6 +576,7 @@ def export(args) -> int:
     )
     with export_options(export_cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
                         reuse_weights=reuse_weights,
+                        deferred_graph_flags=getattr(args, 'deferred_graph_flags', None),
                         kernel_cache=configuration.directory('kernel_cache'),
                         lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
                         lcm_shards=getattr(args, 'lcm_shards', None)):

@@ -13,6 +13,7 @@ import torch
 from fixture_frontend import server_config
 from signing import publisher
 from ignition.preparation.capture import capture_forwards
+from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.execution import GraphSignature, PreparedExecution, TuningGraph
 from ignition.preparation.module_images import ModuleImages
@@ -21,10 +22,11 @@ from ignition.preparation.scratch import ScratchArena
 
 
 @torch.no_grad()
-def prepare(root: Path) -> None:
+def prepare(root: Path, *, deferred=False) -> None:
     root.mkdir(parents=True, exist_ok=True)
     torch.cuda.set_device(0)
-    with ModuleImages() as images, CoreStorage() as storage:
+    with (ModuleImages() as images, CoreStorage() as storage,
+          export_options(None, deferred_graph_flags=9 if deferred else None)):
         scratch = ScratchArena(device=0, overlap=True)
         source = torch.arange(1024, device="cuda", dtype=torch.float32)
         main_output = torch.zeros_like(source)
@@ -56,6 +58,8 @@ def prepare(root: Path) -> None:
             retain_graphs=True,
             compile_decoder=False,
         )
+        if deferred and not storage.integrated:
+            assert not graphs["decode"]._has_graph_exec
         tuner = capture_graph(retain_graphs=True)
         with torch.cuda.graph(tuner, pool=storage.graph_pool.id, stream=stream):
             selector.fill_(7)
@@ -89,4 +93,4 @@ def prepare(root: Path) -> None:
 
 
 if __name__ == "__main__":
-    prepare(Path(sys.argv[1]))
+    prepare(Path(sys.argv[1]), deferred="--deferred" in sys.argv[2:])

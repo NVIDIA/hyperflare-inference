@@ -16,6 +16,7 @@ from ignition.progress import graph_catalog, phase
 from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
+from .core_snapshot import _OPTIONS as _EXPORT_OPTIONS
 from .host_memory import release_unused
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
@@ -695,6 +696,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 stage.update(advance=1)
         stream.wait_stream(warm)
         seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
+        export_options = _EXPORT_OPTIONS.get()
+        deferred_flags = None if export_options is None else export_options.deferred_graph_flags
         if seal_low:
             # On Linux unified-memory GPUs (e.g., Jetson SM87), the first CUDA graph capture trims
             # CUDA's pre-init low allocation slab, reopening free spans below EXTERNAL_FLOOR.
@@ -820,7 +823,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             function()
                     min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                     if exporting:
-                        graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                        if deferred_flags is None:
+                            graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                        else:
+                            graph = record_export_graph(graph, warmup_storage, owners=(function,),
+                                instantiation_flags=deferred_flags, defer_instantiation=not seal_low)
                         if seal_low:
                             warmup_storage.seal_low_window()
                     elif retain_graphs:

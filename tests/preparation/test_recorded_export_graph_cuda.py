@@ -12,15 +12,16 @@ import pytest
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
-def test_export_capture_retains_cuda_handles_and_preserves_storage(tmp_path):
+@pytest.mark.parametrize("flags", [None, 0, 1, 8, 9])
+def test_export_capture_retains_cuda_handles_and_preserves_storage(tmp_path, flags):
     subprocess.run([sys.executable, "-c",
         "from pathlib import Path; import sys; "
         "from tests.preparation.test_recorded_export_graph_cuda import check_export; "
-        "check_export(Path(sys.argv[1]))", str(tmp_path)],
+        f"check_export(Path(sys.argv[1]), {flags!r})", str(tmp_path)],
         check=True, timeout=120, cwd=Path(__file__).resolve().parents[2])
 
 
-def check_export(tmp_path):
+def check_export(tmp_path, flags):
     from contextlib import nullcontext
     from types import SimpleNamespace
     import torch
@@ -28,12 +29,13 @@ def check_export(tmp_path):
     from ignition.preparation.execution import GraphSignature, PreparedExecution, TuningGraph
     from ignition.preparation.module_images import ModuleImages
     from ignition.preparation.core_file import read_sources
+    from ignition.preparation.core_snapshot import export_options
     from ignition.preparation.core_storage import CoreStorage
     from ignition.preparation.runtime_core import (
         Allocation, RuntimeCore, capture_graph, instantiate_graph,
     )
 
-    with ModuleImages() as images:
+    with ModuleImages() as images, export_options(None, deferred_graph_flags=flags):
         torch.cuda.set_device(0)
         storage = CoreStorage()
         with storage:
@@ -70,9 +72,11 @@ def check_export(tmp_path):
                 tuning_graphs={"tune": TuningGraph(tuner, ("selector",), "status")})
             manifest = bundle.export_manifest()
             assert all("handle" not in value for value in (*manifest["graphs"], *manifest["tuning_graphs"]))
-            runtime_manifest = bundle.manifest()
-            assert runtime_manifest["graphs"][0]["kind"] == "decode"
-            assert "handle" in runtime_manifest["graphs"][0]
+            deferred = flags is not None and not (storage.integrated and os.name != "nt")
+            if deferred:
+                assert not graph._has_graph_exec
+                with pytest.raises(ValueError, match="instantiated"):
+                    bundle.manifest()
             path = tmp_path / "rank.json"
             allocations = [Allocation(name, tensor.data_ptr(), tensor.nbytes)
                            for name, tensor in buffers.items()]
@@ -83,15 +87,23 @@ def check_export(tmp_path):
             package.write(path, bundle.graphs, execution=manifest, sources=True)
             index, _ = read_sources(path)
             flags_by_name = {value.name: value.flags for value in index.ranks[0].graphs}
-            assert flags_by_name == {"decode": 9, "tune": 1}
+            assert flags_by_name == {"decode": 9 if flags is None else flags, "tune": 1}
             assert all(value.node_count > 0 for value in index.ranks[0].graphs)
+            if deferred:
+                graph.instantiate()
+            runtime_manifest = bundle.manifest()
+            assert runtime_manifest["graphs"][0]["handle"] == graph.raw_cuda_graph_exec() > 0
             graph.reset()
+            if deferred:
+                with pytest.raises(ValueError, match="instantiated"):
+                    bundle.export_manifest()
             graph.reset()
             tuner.reset()
 
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
-def test_exported_node_priority_core_loads_and_replays_in_helios(tmp_path):
+@pytest.mark.parametrize("deferred", [False, True])
+def test_exported_node_priority_core_loads_and_replays_in_helios(tmp_path, deferred):
     from ignition.preparation.module_images import cupti_library
 
     root = Path(__file__).resolve().parents[2]
@@ -99,6 +111,7 @@ def test_exported_node_priority_core_loads_and_replays_in_helios(tmp_path):
         filter(None, [str(root), str(root / "helios/tests"), os.environ.get("PYTHONPATH")]))}
     subprocess.run([
         sys.executable, str(root / "helios/tests/node_priority_core_fixture.py"), str(tmp_path),
+        *(["--deferred"] if deferred else []),
     ], check=True, cwd=root, timeout=120, env=fixture_env)
     subprocess.run([
         "cargo", "test", "--locked", "--release", "--manifest-path", str(root / "helios/Cargo.toml"),

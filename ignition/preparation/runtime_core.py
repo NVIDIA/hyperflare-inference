@@ -201,11 +201,34 @@ PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS = (
     CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
     | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
 )
+_DEFAULT_EXPORT_FLAGS = object()
+
+
+def _export_template(graph, flags):
+    if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
+        raise ValueError("graph instantiation flags may only select automatic free and node priority")
+    if getattr(graph, "_flare_graph_metadata", None) is not None:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    try:
+        handle = int(graph.raw_cuda_graph())
+    except RuntimeError as error:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
+    if handle <= 0:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    return handle
+
+
+def _clear_export_flags(reference):
+    graph = reference()
+    if graph is not None:
+        vars(graph).pop("_flare_instantiation_flags", None)
 
 
 def _executable_instantiation_flags(graph) -> int:
     """Read the CUDA instantiation bitmask recorded on a live ``CUgraphExec`` handle."""
-    executable = int(graph.raw_cuda_graph_exec())
+    executable = graph.raw_cuda_graph_exec()
+    if type(executable) is not int or executable <= 0:
+        raise ValueError("graph has no instantiated executable handle")
     flags = C.c_uint64(0)
     _cuda_driver().call("cuGraphExecGetFlags", C.c_void_p(executable), C.byref(flags))
     return int(flags.value)
@@ -216,35 +239,23 @@ def record_export_graph(
     storage,
     *,
     owners=(),
-    instantiation_flags=CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY,
+    instantiation_flags=_DEFAULT_EXPORT_FLAGS,
+    defer_instantiation=False,
 ):
-    """Retain a captured template, its executable and external export resources.
+    """Retain the CUDA resources needed to serialize a graph template.
 
     Owners must not reference the graph: Torch's destruction finalizer retains
     them independently. Native replay callers must drain before resetting graphs.
-    When ``instantiation_flags`` is an integer bitmask, the graph must retain a
-    live CUDA template without post-instantiation release metadata; export
-    combines ``instantiation_flags`` with any permitted flags already present on
-    the instantiated executable so Helios instantiates the graph with matching
-    flags while honoring per-node stream priorities. Passing ``None`` clears any
-    prior ``_flare_instantiation_flags`` override so export reads flags from the
-    live executable or recorded metadata.
+    By default export preserves live executable flags and adds node priority.
+    An explicit integer specifies the exact mask for Helios; None reads flags
+    from the live executable or recorded metadata. Only an explicit mask and
+    a known uninstantiated template permit deferring driver instantiation.
     """
+    default_flags = instantiation_flags is _DEFAULT_EXPORT_FLAGS
+    if default_flags:
+        instantiation_flags = CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
     if instantiation_flags is not None:
-        if (
-            type(instantiation_flags) is not int
-            or instantiation_flags < 0
-            or instantiation_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-        ):
-            raise ValueError("graph instantiation flags may only select automatic free and node priority")
-        if getattr(graph, "_flare_graph_metadata", None) is not None:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
-        try:
-            template = int(graph.raw_cuda_graph())
-        except RuntimeError as error:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
-        if not template:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
+        _export_template(graph, instantiation_flags)
     pools = (storage.pool, storage.graph_pool)
     ws_pool = getattr(storage, "_cublas_workspace_pool", None)
     if ws_pool is not None:
@@ -255,9 +266,15 @@ def record_export_graph(
     # Device pointers in captured nodes do not retain their Python resource owners.
     # Release these references only when the graph is reset or collected.
     graph.retain_object((pools, tuple(owners)), synchronize_before_release=True)
-    instantiate_graph(graph)
+    has_exec = getattr(graph, "_has_graph_exec", None)
     if hasattr(graph, "_flare_instantiation_flags"):
         delattr(graph, "_flare_instantiation_flags")
+    if defer_instantiation and not default_flags and instantiation_flags is not None and has_exec is False:
+        graph._flare_instantiation_flags = instantiation_flags
+        graph.register_destroy_callback(partial(_clear_export_flags, weakref.ref(graph)))
+        return graph
+    if not defer_instantiation or has_exec is not True or getattr(graph, "_flare_graph_metadata", None) is not None:
+        instantiate_graph(graph)
     if instantiation_flags is not None:
         prior_flags = _executable_instantiation_flags(graph)
         if (
@@ -266,7 +283,7 @@ def record_export_graph(
             or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
         ):
             raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
-        graph._flare_instantiation_flags = prior_flags | instantiation_flags
+        graph._flare_instantiation_flags = prior_flags | instantiation_flags if default_flags else instantiation_flags
     return graph
 
 
@@ -333,11 +350,7 @@ def _graphs(graphs, *, recorder=None):
             continue
         flags = getattr(graph, "_flare_instantiation_flags", None)
         if flags is not None:
-            if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
-                raise ValueError("graph instantiation flags may only select automatic free and node priority")
-            template = int(graph.raw_cuda_graph())
-            if not template:
-                raise ValueError("graph instantiation flags require a retained CUDA graph template")
+            template = _export_template(graph, flags)
             result.append(dict(name=name, graph=template, instantiate_flags=flags, **extra))
             continue
         executable = int(graph.raw_cuda_graph_exec())

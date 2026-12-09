@@ -62,6 +62,10 @@ channels, and publication. Ordinary export retains each captured CUDA template,
 an instantiated executable, and its external pool and kernel owners until
 native CUDA work drains (retaining them on failed drain). The Python executable
 is not stored in the core; Helios reconstructs and instantiates graphs at load.
+With [`--deferred-graph-flags`](cli-design.md#31-ignition-command-line-flags),
+export can serialize a retained serving template with explicit instantiation
+flags but no Python executable. Its storage and kernel owners have the same
+drain requirement. Raw replay still requires an instantiated executable.
 
 **Storage and arena layout.** PyTorch's persistent device allocations come from
 one virtual range reserved before model loading through a `MemPool` backed by

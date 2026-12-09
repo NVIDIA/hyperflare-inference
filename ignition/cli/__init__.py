@@ -104,6 +104,8 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
         return subparser
 
     exporting = command("export", serve.export, "prepare a native model core in the shared cache")
+    exporting.add_argument("--deferred-graph-flags", type=int, choices=(0, 1, 8, 9),
+                           help="defer serving graph instantiation to core load with this exact CUDA flag mask")
     weights = exporting.add_mutually_exclusive_group()
     weights.add_argument("--no-weights", action="store_true",
                          help="require cached stored-data blobs; export execution resources and metadata")

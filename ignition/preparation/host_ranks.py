@@ -690,6 +690,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 remote_cache=True if prep_options is None else prep_options.remote_cache,
                 lcm_atom_dir=None if prep_options is None else prep_options.lcm_atom_dir,
                 lcm_shards=prep_lcm_shards,
+                deferred_graph_flags=None if prep_options is None else prep_options.deferred_graph_flags,
             )
             if (prep_options is not None or prep_lcm_shards is not None)
             else contextlib.nullcontext()

@@ -111,6 +111,19 @@ def _gpu(index, free_gib=80, capability=(12, 0)):
                         96 * GIB, free_gib * GIB, capability)
 
 
+def test_deferred_graph_flags_are_exact_and_export_only():
+    recipes = (_fixture_recipe(),)
+    model = "fixture-tp-model"
+    assert parse_args(["export", model], recipes=recipes).deferred_graph_flags is None
+    for mask in (0, 1, 8, 9):
+        args = parse_args(["export", "--deferred-graph-flags", str(mask), model], recipes=recipes)
+        assert args.deferred_graph_flags == mask
+    for command, mask in [("export", "2"), ("debug-serve", "0")]:
+        with pytest.raises(SystemExit) as exc:
+            parse_args([command, model, "--deferred-graph-flags", mask], recipes=recipes)
+        assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("command", ["export", "debug-serve", "bench"])
 def test_bare_help_stays_recipe_free_and_model_help_is_dynamic(command, capsys):
     recipe = _fixture_recipe()

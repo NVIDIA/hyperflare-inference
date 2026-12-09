@@ -22,6 +22,7 @@ class ExportOptions:
     remote_cache: bool = False
     lcm_atom_dir: Path | None = None
     lcm_shards: int | None = None
+    deferred_graph_flags: int | None = None
 
 
 def current_lcm_shards() -> int | None:
@@ -45,7 +46,7 @@ def bind_export_options(options: ExportOptions | None):
 
 @contextmanager
 def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False,
-                   lcm_atom_dir=None, lcm_shards=None):
+                   lcm_atom_dir=None, lcm_shards=None, deferred_graph_flags=None):
     token = _OPTIONS.set(
         ExportOptions(
             None if cache is None else Path(cache),
@@ -55,6 +56,7 @@ def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=
             remote_cache,
             None if lcm_atom_dir is None else Path(lcm_atom_dir),
             lcm_shards,
+            deferred_graph_flags,
         )
     )
     try:

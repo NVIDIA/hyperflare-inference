@@ -105,6 +105,14 @@ four Helios `GraphOperation` ABI groups (`SpeculationParameters`,
 Recipes declare model-specific groups directly; undeclared flags raise usage
 errors, and resolved values serialize into `PreparationManifest`.
 
+- **Deferred CUDA graph instantiation (`--deferred-graph-flags MASK`, `export` only).**
+  Ordinary export instantiates each serving graph during capture. The opt-in
+  retains its template and owners without a Python graph executable when Torch
+  reports an uninstantiated template. The mask for native load is exact: `0`
+  selects neither flag, `1` automatic free on launch, `8` per-node priority,
+  and `9` both. Linux integrated-device captures keep eager instantiation for
+  low-address-window sealing. Deferred graphs expose driver instantiation
+  errors at core load, not export; startup tuning and raw replay remain eager.
 - **Weight caching (`--no-weights` vs `--reuse-weights`, `export` only).**
   Mutually exclusive, and both are rejected during unified multi-deployment
   (`--tp` or recipe-declared multi-variant) export. Normal export hashes live
