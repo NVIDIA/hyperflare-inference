@@ -23,26 +23,26 @@ def initialize_inductor_worker(orig_ppid, close_fds=()):
     apply()
 
 
-def register_hooks() -> None:
+def _optional_b12x_preparation_hook(name: str):
     try:
-        from b12x.preparation import register_worker_initializer
+        import b12x.preparation as b12x_preparation
     except ModuleNotFoundError as error:
-        if error.name == "b12x" or (error.name and error.name.startswith("b12x.")):
-            return
+        if error.name in ("b12x", "b12x.preparation"):
+            return None
         raise
+    return getattr(b12x_preparation, name)
 
-    register_worker_initializer(apply_triton)
+
+def register_hooks() -> None:
+    hook = _optional_b12x_preparation_hook("register_worker_initializer")
+    if hook is not None:
+        hook(apply_triton)
 
 
 def unregister_hooks() -> None:
-    try:
-        from b12x.preparation import unregister_worker_initializer
-    except ModuleNotFoundError as error:
-        if error.name == "b12x" or (error.name and error.name.startswith("b12x.")):
-            return
-        raise
-
-    unregister_worker_initializer(apply_triton)
+    hook = _optional_b12x_preparation_hook("unregister_worker_initializer")
+    if hook is not None:
+        hook(apply_triton)
 
 
 def replacements():

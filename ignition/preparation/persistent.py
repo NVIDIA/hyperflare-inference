@@ -6,7 +6,7 @@
 from contextvars import ContextVar
 import ctypes as C
 import math
-from threading import Lock
+from threading import RLock
 
 import torch
 
@@ -15,7 +15,7 @@ _ACTIVE_STORAGE = ContextVar("flare_persistent_storage", default=None)
 _DLPACK_CPU = 1
 _DLPACK_CUDA = 2
 _DLPACK_UINT = 1
-_LIVE_DLPACK_LOCK = Lock()
+_LIVE_DLPACK_LOCK = RLock()
 _LIVE_DLPACK: dict[int, tuple] = {}
 
 
@@ -86,7 +86,11 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
 
 
 def _storage_from_pointer_dlpack(pointer: int, device: torch.device, nbytes: int):
-    """Wrap an externally owned host or CUDA address in a non-owning Torch UntypedStorage via DLPack."""
+    """Wrap an externally owned host or CUDA address in a non-owning Torch UntypedStorage via DLPack.
+
+    Used as a fallback on PyTorch builds (such as older JetPack/Jetson wheels) that do not expose
+    the private ``torch._C._construct_storage_from_data_pointer`` binding.
+    """
     if device.type == "cpu":
         dl_device = (_DLPACK_CPU, 0)
     elif device.type == "cuda":
@@ -110,14 +114,20 @@ def _storage_from_pointer_dlpack(pointer: int, device: torch.device, nbytes: int
         manager_ctx=None,
         deleter=_release_dlpack_managed,
     )
+    entry = (managed, shape_arr, strides_arr)
     address = C.addressof(managed)
-    with _LIVE_DLPACK_LOCK:
-        _LIVE_DLPACK[address] = (managed, shape_arr, strides_arr)
 
     class _ExternalDLPack:
         def __dlpack__(self, stream=None):
             del stream
-            return _PYCAPSULE_NEW(address, b"dltensor", _release_unused_dlpack_capsule)
+            with _LIVE_DLPACK_LOCK:
+                _LIVE_DLPACK[address] = entry
+            try:
+                return _PYCAPSULE_NEW(address, b"dltensor", _release_unused_dlpack_capsule)
+            except BaseException:
+                with _LIVE_DLPACK_LOCK:
+                    _LIVE_DLPACK.pop(address, None)
+                raise
 
         def __dlpack_device__(self):
             return dl_device

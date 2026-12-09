@@ -246,9 +246,10 @@ def record_export_graph(
         if not template:
             raise ValueError("graph instantiation flags require a retained CUDA graph template")
     pools = (storage.pool, storage.graph_pool)
-    ws_pool = getattr(storage, "_cublas_workspace_pool", None)
-    if ws_pool is not None:
-        pools = (*pools, ws_pool)
+    for attr in ("_cublas_workspace_pool", "_retained_pool"):
+        extra_pool = getattr(storage, attr, None)
+        if extra_pool is not None:
+            pools = (*pools, extra_pool)
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")

@@ -372,11 +372,78 @@ def test_tensor_from_pointer_primary_and_dlpack_fallback_without_b12x(monkeypatc
     assert persistent_mod._LIVE_DLPACK == {}
 
 
+def test_storage_from_pointer_dlpack_cuda_device_and_error_cleanup(monkeypatch):
+    import gc
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    observed = []
+
+    def fake_from_dlpack(obj):
+        observed.append(obj.__dlpack_device__())
+        capsule = obj.__dlpack__()
+        assert len(persistent_mod._LIVE_DLPACK) == 1
+        managed, shape_arr, strides_arr = next(iter(persistent_mod._LIVE_DLPACK.values()))
+        assert managed.dl_tensor.device.device_type == persistent_mod._DLPACK_CUDA
+        assert managed.dl_tensor.device.device_id == observed[-1][1]
+        assert managed.dl_tensor.data == 0x123400
+        assert shape_arr[0] == 256 and strides_arr[0] == 1
+        del capsule
+        gc.collect()
+        assert persistent_mod._LIVE_DLPACK == {}
+        return torch.empty(0, dtype=torch.uint8)
+
+    monkeypatch.setattr(torch, "from_dlpack", fake_from_dlpack)
+    persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda", 2), 256)
+    persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda"), 256)
+    assert observed == [(persistent_mod._DLPACK_CUDA, 2), (persistent_mod._DLPACK_CUDA, 3)]
+    assert persistent_mod._LIVE_DLPACK == {}
+
+    # Early torch.from_dlpack failure before __dlpack__() does not leak _LIVE_DLPACK.
+    def fail_before_dlpack(obj):
+        raise RuntimeError("rejected before capsule creation")
+
+    monkeypatch.setattr(torch, "from_dlpack", fail_before_dlpack)
+    with pytest.raises(RuntimeError, match="rejected before capsule creation"):
+        persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda", 2), 256)
+    assert persistent_mod._LIVE_DLPACK == {}
+
+    # Failure inside PyCapsule_New also cleans up _LIVE_DLPACK.
+    monkeypatch.setattr(torch, "from_dlpack", lambda obj: obj.__dlpack__())
+    monkeypatch.setattr(
+        persistent_mod,
+        "_PYCAPSULE_NEW",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("capsule alloc failed")),
+    )
+    with pytest.raises(RuntimeError, match="capsule alloc failed"):
+        persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cpu"), 64)
+    assert persistent_mod._LIVE_DLPACK == {}
+
+
 def test_runtime_patches_workers_guard_missing_b12x(monkeypatch):
     import sys
+    import types
     from ignition.runtime_patches import workers
 
     monkeypatch.setitem(sys.modules, "b12x", None)
     monkeypatch.setitem(sys.modules, "b12x.preparation", None)
     workers.register_hooks()
     workers.unregister_hooks()
+
+    # A transitive ModuleNotFoundError inside an installed b12x package must propagate.
+    class BrokenB12xFinder:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "b12x.preparation":
+                raise ModuleNotFoundError("missing internal b12x module", name="b12x._lib.missing")
+            return None
+
+    pkg = types.ModuleType("b12x")
+    pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "b12x", pkg)
+    monkeypatch.delitem(sys.modules, "b12x.preparation", raising=False)
+    finder = BrokenB12xFinder()
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
+        workers.register_hooks()
+    with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
+        workers.unregister_hooks()

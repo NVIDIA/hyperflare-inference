@@ -559,11 +559,7 @@ class RecordedPreparationSession(PreparationSession):
             from .persistent import active_core_storage
 
             storage = active_core_storage()
-            finalizing_pool = (
-                nullcontext()
-                if storage is None or storage._retention_scope
-                else storage.retained_storage()
-            )
+            finalizing_pool = nullcontext() if storage is None else storage.retained_storage()
             with finalizing_pool:
                 if self._scratch_arena is not None:
                     if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
@@ -573,7 +569,7 @@ class RecordedPreparationSession(PreparationSession):
                     parallel = self._scratch_arena.parallel_nbytes(lambda plan:
                         plan.memory_requirements().scratch_nbytes)
                     required = max(selected.scratch_nbytes, parallel)
-                    self._scratch_arena.trim(required)
+                    self._scratch_arena.trim(required, reallocate=storage is not None)
                     if self._coordinator is None:
                         self._scratch_arena.freeze()
                     self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
