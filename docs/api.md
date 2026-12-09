@@ -253,7 +253,14 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   or closed by `</tool_call>`), Gemma 4 (balanced `{...}` without `<tool_call|>`),
   MiniMax XML (≥1 closed parameter without `</invoke>` or closed by
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
-  object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
+  object/JSON-object string/null/omitted `{}`; trailing commas before `}` or
+  `]` outside JSON string literals are tolerated in the outer object and
+  stringified `arguments`, while lone/repeated commas such as `{,}`, `[,]`, or
+  `[1,,]` remain rejected). Closed empty or whitespace-only `TAGGED_JSON`
+  envelopes (`<open><close>`) are ignored as no-ops during non-structured
+  streaming (preserving surrounding content); empty envelopes remain rejected
+  at natural EOS and whenever `response_format` structured output is active.
+  Bare headers, undecided openers,
   unclosed args, strict calls, and limit/stop-truncated calls never recover.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from

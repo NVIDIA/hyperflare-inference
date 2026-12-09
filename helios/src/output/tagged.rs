@@ -252,15 +252,19 @@ enum EosDecision {
     ParseEos,
 }
 
+pub(super) fn step_json_string_byte(b: u8, in_string: &mut bool, escaped: &mut bool) {
+    if *escaped {
+        *escaped = false;
+    } else if *in_string && b == b'\\' {
+        *escaped = true;
+    } else if b == b'"' {
+        *in_string = !*in_string;
+    }
+}
+
 fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
     for &b in bytes {
-        if *escaped {
-            *escaped = false;
-        } else if *in_string && b == b'\\' {
-            *escaped = true;
-        } else if b == b'"' {
-            *in_string = !*in_string;
-        }
+        step_json_string_byte(b, in_string, escaped);
     }
 }
 
@@ -335,12 +339,8 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                 while self.search_from < self.buffer.len() {
                     let b = self.buffer.as_bytes()[self.search_from];
                     self.search_from += 1;
-                    if self.escaped {
-                        self.escaped = false;
-                    } else if b == b'\\' {
-                        self.escaped = true;
-                    } else if b == b'"' {
-                        self.in_json_string = false;
+                    step_json_string_byte(b, &mut self.in_json_string, &mut self.escaped);
+                    if !self.in_json_string {
                         break;
                     }
                 }
@@ -702,6 +702,15 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     } else {
                         self.tool.as_mut().unwrap().push(Input::Text(&text))?
                     };
+                    if !reasoning
+                        && self.structured
+                        && progress.remainder.is_some()
+                        && progress.events.is_empty()
+                    {
+                        return Err(
+                            format!("empty {} tool call in structured output", D::NAME).into(),
+                        );
+                    }
                     self.calls += progress
                         .events
                         .iter()
