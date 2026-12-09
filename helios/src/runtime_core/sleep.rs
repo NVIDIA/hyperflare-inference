@@ -168,30 +168,14 @@ impl RankVmmState {
     }
 
     fn validate_sleepable(&self, level: SleepLevel) -> Result<()> {
-        if self.poisoned {
-            return Err(invalid(
-                "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
-            ));
-        }
-        if self.has_non_vmm_device_allocations {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "GPU sleep requires fixed-address CUDA VMM device allocations; non-VMM cuMemAlloc_v2 allocations are unsupported",
-            ));
-        }
-        if matches!(self.sleeping_level, Some(SleepLevel::Level2)) && level == SleepLevel::Level1 {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "server is already sleeping at level 2; wake before sleeping at level 1",
-            ));
-        }
-        if level == SleepLevel::Level2 && self.reload_plan.is_none() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "level-2 GPU sleep requires retained local core reload metadata",
-            ));
-        }
-        Ok(())
+        validate_sleepable_state(
+            self.poisoned,
+            self.has_non_vmm_device_allocations,
+            !self.async_transfers.is_empty(),
+            self.sleeping_level,
+            self.reload_plan.is_some(),
+            level,
+        )
     }
 
     fn pause_workers(&self) -> Result<()> {
@@ -314,9 +298,9 @@ impl RankVmmState {
                             (self.driver.unmap)(address, nbytes),
                         )?;
                         unmapped_any = true;
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(nbytes as u64);
                     }
                 }
-                reclaimed_bytes = reclaimed_bytes.saturating_add(alloc.nbytes as u64);
             }
             if let Some(shared) = self.shared_cache.as_ref() {
                 for name in &shared.allocation_names {
@@ -353,36 +337,28 @@ impl RankVmmState {
         })
     }
 
-    fn downgrade_to_level2(&mut self) -> Result<SleepOutcome> {
+    fn prepare_downgrade_to_level2(&self) -> Result<Vec<(u64, Vec<u8>)>> {
         self.validate_sleepable(SleepLevel::Level2)?;
-        // Extract any tuning output spans that lived inside `host_backups` before freeing the
-        // full host weight copies, so level-2 wake still restores startup tuning outputs.
-        if let Some(reload) = self.reload_plan.as_ref() {
-            for &(address, nbytes) in &reload.tuning_output_spans {
-                if nbytes == 0
-                    || self
-                        .tuning_backups
-                        .iter()
-                        .any(|(addr, b)| *addr == address && b.len() == nbytes)
-                {
-                    continue;
-                }
-                if let Some(slice) = slice_from_backups(&self.host_backups, address, nbytes) {
-                    let mut copy = allocate_host_backup(nbytes)?;
-                    copy.copy_from_slice(slice);
-                    self.tuning_backups.push((address, copy));
-                }
-            }
-        }
+        // Extract any tuning output spans that lived inside `host_backups` into fresh buffers
+        // without mutating `self`, so a host OOM on any rank leaves every rank untouched at L1.
+        let spans = self
+            .reload_plan
+            .as_ref()
+            .map_or(&[][..], |reload| reload.tuning_output_spans.as_slice());
+        prepare_downgrade_tuning_spans(spans, &self.tuning_backups, &self.host_backups)
+    }
+
+    fn commit_downgrade_to_level2(&mut self, extracted_tuning: Vec<(u64, Vec<u8>)>) -> SleepOutcome {
+        self.tuning_backups.extend(extracted_tuning);
         self.host_backups.clear();
         self.host_backup_bytes = 0;
         self.sleeping_level = Some(SleepLevel::Level2);
-        Ok(SleepOutcome {
+        SleepOutcome {
             level: SleepLevel::Level2.as_u8(),
             reclaimed_bytes: self.reclaimed_bytes,
             kept_mapped_bytes: self.kept_mapped_bytes,
             host_backup_bytes: 0,
-        })
+        }
     }
 
     fn grant_access_for(&self, name: &str) -> Result<()> {
@@ -620,6 +596,111 @@ impl RankVmmState {
     }
 }
 
+fn validate_sleepable_state(
+    poisoned: bool,
+    has_non_vmm_device_allocations: bool,
+    has_async_transfers: bool,
+    sleeping_level: Option<SleepLevel>,
+    has_reload_plan: bool,
+    level: SleepLevel,
+) -> Result<()> {
+    if poisoned {
+        return Err(invalid(
+            "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
+        ));
+    }
+    if has_non_vmm_device_allocations {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "GPU sleep requires fixed-address CUDA VMM device allocations; non-VMM cuMemAlloc_v2 allocations are unsupported",
+        ));
+    }
+    if has_async_transfers {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "GPU sleep is unsupported for cores declaring Execution.async_transfers",
+        ));
+    }
+    if matches!(sleeping_level, Some(SleepLevel::Level2)) && level == SleepLevel::Level1 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "server is already sleeping at level 2; wake before sleeping at level 1",
+        ));
+    }
+    if level == SleepLevel::Level2 && !has_reload_plan {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "level-2 GPU sleep requires retained local core reload metadata",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_downgrade_tuning_spans(
+    tuning_output_spans: &[(u64, usize)],
+    existing_tuning: &[(u64, Vec<u8>)],
+    host_backups: &[(u64, Vec<u8>)],
+) -> Result<Vec<(u64, Vec<u8>)>> {
+    let mut extracted = Vec::new();
+    for &(address, nbytes) in tuning_output_spans {
+        if nbytes == 0
+            || existing_tuning
+                .iter()
+                .any(|(addr, b)| *addr == address && b.len() == nbytes)
+            || extracted
+                .iter()
+                .any(|(addr, b): &(u64, Vec<u8>)| *addr == address && b.len() == nbytes)
+        {
+            continue;
+        }
+        if let Some(slice) = slice_from_backups(host_backups, address, nbytes) {
+            let mut copy = allocate_host_backup(nbytes)?;
+            copy.copy_from_slice(slice);
+            extracted.push((address, copy));
+        }
+    }
+    Ok(extracted)
+}
+
+fn aggregate_rank_sleep_status(
+    ranks: impl IntoIterator<Item = (Option<SleepLevel>, u64, u64, u64)>,
+) -> SleepStatus {
+    let mut first_level: Option<Option<SleepLevel>> = None;
+    let mut mixed = false;
+    let mut any_sleeping = false;
+    let mut reclaimed_bytes = 0u64;
+    let mut kept_mapped_bytes = 0u64;
+    let mut host_backup_bytes = 0u64;
+    for (rank_level, reclaimed, kept, backup) in ranks {
+        if rank_level.is_some() {
+            any_sleeping = true;
+        }
+        match first_level {
+            None => first_level = Some(rank_level),
+            Some(expected) if expected != rank_level => mixed = true,
+            Some(_) => {}
+        }
+        reclaimed_bytes = reclaimed_bytes.saturating_add(reclaimed);
+        kept_mapped_bytes = kept_mapped_bytes.saturating_add(kept);
+        host_backup_bytes = host_backup_bytes.saturating_add(backup);
+    }
+    let (is_sleeping, level) = if mixed {
+        // Fail closed when ranks disagree: never report awake and never fabricate a single level.
+        (true, None)
+    } else if any_sleeping {
+        (true, first_level.flatten().map(SleepLevel::as_u8))
+    } else {
+        (false, None)
+    };
+    SleepStatus {
+        is_sleeping,
+        level,
+        reclaimed_bytes,
+        kept_mapped_bytes,
+        host_backup_bytes,
+    }
+}
+
 fn is_cuda_oom(err: &Error) -> bool {
     matches!(
         err,
@@ -734,28 +815,15 @@ impl SleepController for ModelSleepController {
         let Ok(ranks) = self.upgrade_ranks() else {
             return SleepStatus::default();
         };
-        let mut is_sleeping = false;
-        let mut level = None;
-        let mut reclaimed_bytes = 0u64;
-        let mut kept_mapped_bytes = 0u64;
-        let mut host_backup_bytes = 0u64;
-        for rank in &ranks {
+        aggregate_rank_sleep_status(ranks.iter().map(|rank| {
             let state = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rank_level) = state.sleeping_level {
-                is_sleeping = true;
-                level = Some(rank_level.as_u8());
-            }
-            reclaimed_bytes = reclaimed_bytes.saturating_add(state.reclaimed_bytes);
-            kept_mapped_bytes = kept_mapped_bytes.saturating_add(state.kept_mapped_bytes);
-            host_backup_bytes = host_backup_bytes.saturating_add(state.host_backup_bytes);
-        }
-        SleepStatus {
-            is_sleeping,
-            level,
-            reclaimed_bytes,
-            kept_mapped_bytes,
-            host_backup_bytes,
-        }
+            (
+                state.sleeping_level,
+                state.reclaimed_bytes,
+                state.kept_mapped_bytes,
+                state.host_backup_bytes,
+            )
+        }))
     }
 
     fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
@@ -786,17 +854,21 @@ impl SleepController for ModelSleepController {
                 host_backup_bytes,
             });
         }
-        // Level-1 -> Level-2 downgrade while already sleeping: extract tuning outputs from host
-        // backups and drop host weight copies only.
+        // Level-1 -> Level-2 downgrade while already sleeping: prepare tuning backups across
+        // every rank before committing any rank so a host OOM leaves all ranks intact at level 1.
         if level == SleepLevel::Level2
             && states
                 .iter()
                 .all(|s| s.sleeping_level == Some(SleepLevel::Level1))
         {
+            let prepared: Vec<Vec<(u64, Vec<u8>)>> = states
+                .iter()
+                .map(|state| state.prepare_downgrade_to_level2())
+                .collect::<Result<_>>()?;
             let mut reclaimed_bytes = 0u64;
             let mut kept_mapped_bytes = 0u64;
-            for state in &mut states {
-                let outcome = state.downgrade_to_level2()?;
+            for (state, extracted) in states.iter_mut().zip(prepared) {
+                let outcome = state.commit_downgrade_to_level2(extracted);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(outcome.reclaimed_bytes);
                 kept_mapped_bytes = kept_mapped_bytes.saturating_add(outcome.kept_mapped_bytes);
             }
@@ -807,14 +879,29 @@ impl SleepController for ModelSleepController {
                 host_backup_bytes: 0,
             });
         }
+        // Guard against falling through into fresh-sleep DtoH backup / unmap if any rank is
+        // already sleeping (for example, inconsistent per-rank levels).
+        if states.iter().any(|s| s.sleeping_level.is_some()) {
+            for state in &mut states {
+                state.poisoned = true;
+            }
+            return Err(invalid(
+                "VMM sleep ranks have inconsistent sleep states before entering sleep",
+            ));
+        }
         // Run all CUDA context transitions on scoped worker threads so the caller's thread-local
         // CUDA context (e.g., rank 0's execution context in same-process TP) is never clobbered,
         // while also parallelizing multi-GPU synchronization, backup, and unmapping across ranks.
         // Phase 1 barrier: pause background workers and synchronize every rank BEFORE any unmap.
-        run_across_ranks(&mut states, |state| {
+        if let Err(err) = run_across_ranks(&mut states, |state| {
             state.pause_workers()?;
             state.sync_context()
-        })?;
+        }) {
+            for state in &mut states {
+                state.poisoned = true;
+            }
+            return Err(err);
+        }
         // Phase 2: copy host backups before unmapping any rank so host OOM rolls back cleanly.
         let backup_results: Vec<Result<()>> = std::thread::scope(|scope| {
             let handles: Vec<_> = states
@@ -1079,5 +1166,63 @@ mod tests {
             description: "illegal address".into(),
         }));
         assert!(!is_cuda_oom(&cuda_other));
+    }
+
+    #[test]
+    fn validate_sleepable_rejects_async_transfers_and_poisoned_states() {
+        let err = validate_sleepable_state(false, false, true, None, true, SleepLevel::Level1)
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
+        let err = validate_sleepable_state(false, false, true, None, true, SleepLevel::Level2)
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
+        let err = validate_sleepable_state(true, false, false, None, true, SleepLevel::Level1)
+            .unwrap_err();
+        assert!(matches!(err, Error::Execution(_)));
+        assert!(validate_sleepable_state(false, false, false, None, true, SleepLevel::Level1).is_ok());
+        assert!(validate_sleepable_state(false, false, false, None, true, SleepLevel::Level2).is_ok());
+    }
+
+    #[test]
+    fn prepare_downgrade_tuning_spans_extracts_missing_spans_without_mutating_inputs() {
+        let backups = vec![(0x1000, vec![1, 2, 3, 4, 5, 6, 7, 8])];
+        let existing = vec![(0x1000, vec![1, 2])];
+        let spans = vec![(0x1000, 2), (0x1004, 4), (0x1004, 4), (0x2000, 4)];
+        let extracted = prepare_downgrade_tuning_spans(&spans, &existing, &backups).unwrap();
+        assert_eq!(extracted, vec![(0x1004, vec![5, 6, 7, 8])]);
+        // Original backups and existing tuning slices remain untouched until commit.
+        assert_eq!(backups[0].1.len(), 8);
+        assert_eq!(existing.len(), 1);
+    }
+
+    #[test]
+    fn aggregate_rank_sleep_status_fails_closed_on_mixed_rank_levels() {
+        let awake = aggregate_rank_sleep_status([(None, 0, 0, 0), (None, 0, 0, 0)]);
+        assert!(!awake.is_sleeping);
+        assert_eq!(awake.level, None);
+
+        let l1 = aggregate_rank_sleep_status([
+            (Some(SleepLevel::Level1), 100, 10, 50),
+            (Some(SleepLevel::Level1), 200, 20, 60),
+        ]);
+        assert!(l1.is_sleeping);
+        assert_eq!(l1.level, Some(1));
+        assert_eq!(l1.reclaimed_bytes, 300);
+        assert_eq!(l1.kept_mapped_bytes, 30);
+        assert_eq!(l1.host_backup_bytes, 110);
+
+        let mixed_levels = aggregate_rank_sleep_status([
+            (Some(SleepLevel::Level2), 100, 10, 0),
+            (Some(SleepLevel::Level1), 200, 20, 60),
+        ]);
+        assert!(mixed_levels.is_sleeping);
+        assert_eq!(mixed_levels.level, None);
+
+        let mixed_awake = aggregate_rank_sleep_status([
+            (Some(SleepLevel::Level1), 100, 10, 50),
+            (None, 0, 0, 0),
+        ]);
+        assert!(mixed_awake.is_sleeping);
+        assert_eq!(mixed_awake.level, None);
     }
 }

@@ -12,7 +12,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -40,6 +40,9 @@ use super::{
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_NONE: u8 = 0;
+const DRAIN_PAUSE: u8 = 1;
+const DRAIN_STOP: u8 = 2;
 const ACTIVE_SPIN_WINDOW: Duration = Duration::from_millis(50);
 const BUSY_SPIN_LIMIT: u32 = 512;
 const IDLE_SPIN_LIMIT: u32 = 4096;
@@ -462,7 +465,7 @@ enum WorkerExit {
 
 struct WorkerStateInner {
     state: ChannelState,
-    stop_requested: Arc<AtomicBool>,
+    drain_mode: Arc<AtomicU8>,
     join_handle: Option<JoinHandle<WorkerExit>>,
     io_backend: Option<Box<dyn IoBackend>>,
     copy_stream: Handle,
@@ -481,7 +484,8 @@ unsafe impl Send for WorkerStateInner {}
 /// Thread-safe runtime owner for one stateless `AsyncTransfer` channel.
 pub struct AsyncTransferRuntime {
     config: ChannelConfig,
-    driver: Arc<Driver>,
+    cuda: WorkerCudaOps,
+    driver: Option<Arc<Driver>>,
     context: Handle,
     atomic_state: Arc<AtomicU32>,
     fatal_error: Arc<AtomicU32>,
@@ -666,16 +670,18 @@ impl AsyncTransferRuntime {
         }
 
         let control = ControlRegionGuard::new(config.control_address);
+        let cuda = WorkerCudaOps::from_driver(&driver);
         Ok(Arc::new(Self {
             config,
-            driver,
+            cuda,
+            driver: Some(driver),
             context,
             atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
             fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
             control,
             inner: Mutex::new(WorkerStateInner {
                 state: ChannelState::Idle,
-                stop_requested: Arc::new(AtomicBool::new(false)),
+                drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
                 join_handle: None,
                 io_backend: Some(io_backend),
                 copy_stream,
@@ -781,13 +787,13 @@ impl AsyncTransferRuntime {
                 "async transfer I/O backend missing",
             )
         })?;
-        inner.stop_requested.store(false, Ordering::Release);
+        inner.drain_mode.store(DRAIN_NONE, Ordering::Release);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
 
         let args = WorkerThreadArgs {
             config: self.config.clone(),
-            cuda: WorkerCudaOps::from_driver(&self.driver),
-            driver: Some(self.driver.clone()),
+            cuda: self.cuda,
+            driver: self.driver.clone(),
             context: self.context as usize,
             copy_stream: inner.copy_stream as usize,
             d2h_stream: inner.d2h_stream as usize,
@@ -798,7 +804,7 @@ impl AsyncTransferRuntime {
             bounce_slot_bytes: inner.bounce_slot_bytes,
             bounce_slots: inner.bounce_slots,
             use_write_value64: inner.use_write_value64,
-            stop_requested: inner.stop_requested.clone(),
+            drain_mode: inner.drain_mode.clone(),
             atomic_state: self.atomic_state.clone(),
             fatal_error: self.fatal_error.clone(),
             io_backend,
@@ -874,7 +880,7 @@ impl AsyncTransferRuntime {
         inner.state = ChannelState::Draining;
         self.atomic_state
             .store(ChannelState::Draining as u32, Ordering::Release);
-        inner.stop_requested.store(true, Ordering::Release);
+        inner.drain_mode.store(DRAIN_PAUSE, Ordering::Release);
 
         let (drained, returned_backend) = match inner.join_handle.take() {
             Some(handle) => match handle.join() {
@@ -900,18 +906,19 @@ impl AsyncTransferRuntime {
                     ),
                 ));
             }
+            // `worker_main` already finalized `TransferScheduler::finish_pause` and published
+            // `ChannelState::Idle` into `ControlHeader::worker_state` and `self.atomic_state`.
             inner.io_backend = Some(backend);
             inner.state = ChannelState::Idle;
-            self.atomic_state
-                .store(ChannelState::Idle as u32, Ordering::Release);
-            self.control.store_worker_state(ChannelState::Idle);
             Ok(())
         } else {
             inner.state = ChannelState::FailedDrain;
             self.atomic_state
                 .store(ChannelState::FailedDrain as u32, Ordering::Release);
             self.control.store_worker_state(ChannelState::FailedDrain);
-            std::mem::forget(self.driver.clone());
+            if let Some(driver) = self.driver.as_ref() {
+                std::mem::forget(driver.clone());
+            }
             Err(Error::execution(
                 ExecutionError::Drain,
                 format!(
@@ -962,7 +969,7 @@ impl AsyncTransferRuntime {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        inner.stop_requested.store(true, Ordering::Release);
+        inner.drain_mode.store(DRAIN_STOP, Ordering::Release);
 
         let drained = match inner.join_handle.take() {
             Some(handle) => match handle.join() {
@@ -987,7 +994,9 @@ impl AsyncTransferRuntime {
             self.control.store_worker_state(ChannelState::FailedDrain);
             // Retain driver and pinned memory until process termination so in-flight hardware
             // operations never access unmapped addresses.
-            std::mem::forget(self.driver.clone());
+            if let Some(driver) = self.driver.as_ref() {
+                std::mem::forget(driver.clone());
+            }
             Err(Error::execution(
                 ExecutionError::Drain,
                 format!(
@@ -1005,22 +1014,24 @@ impl AsyncTransferRuntime {
         }
         inner.released = true;
         inner.io_backend = None;
-        unsafe {
-            let mut prev = null_mut();
-            let had_prev = (self.driver.context_get)(&mut prev) == 0;
-            if (self.driver.context_set)(self.context) == 0 {
-                for s in [&mut inner.copy_stream, &mut inner.d2h_stream] {
-                    if !s.is_null() {
-                        let _ = (self.driver.stream_destroy)(*s);
-                        *s = null_mut();
+        if let Some(driver) = self.driver.as_ref() {
+            unsafe {
+                let mut prev = null_mut();
+                let had_prev = (driver.context_get)(&mut prev) == 0;
+                if (driver.context_set)(self.context) == 0 {
+                    for s in [&mut inner.copy_stream, &mut inner.d2h_stream] {
+                        if !s.is_null() {
+                            let _ = (driver.stream_destroy)(*s);
+                            *s = null_mut();
+                        }
                     }
                 }
+                if had_prev && prev != self.context {
+                    let _ = (driver.context_set)(prev);
+                }
+                inner.bounce_pool.release(driver, self.context);
+                inner.host_pool.release(driver, self.context);
             }
-            if had_prev && prev != self.context {
-                let _ = (self.driver.context_set)(prev);
-            }
-            inner.bounce_pool.release(&self.driver, self.context);
-            inner.host_pool.release(&self.driver, self.context);
         }
     }
 
@@ -1103,7 +1114,7 @@ struct WorkerThreadArgs {
     bounce_slot_bytes: u64,
     bounce_slots: usize,
     use_write_value64: bool,
-    stop_requested: Arc<AtomicBool>,
+    drain_mode: Arc<AtomicU8>,
     atomic_state: Arc<AtomicU32>,
     fatal_error: Arc<AtomicU32>,
     io_backend: Box<dyn IoBackend>,
@@ -1278,8 +1289,14 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     // Track the highest completion value already queued per slot across all CUDA streams so
     // priority preemption (for example, a Demand transfer jumping ahead of a queued Prefetch
     // transfer reusing the same slot) cannot regress `device_completions[slot]` backwards.
-    let stream_comp_max: Vec<std::cell::Cell<u64>> =
-        vec![std::cell::Cell::new(0); args.config.completion_slots as usize];
+    // Seed from `host_comp_base` so monotonic non-regression holds across `pause()` -> `start()`.
+    let stream_comp_max: Vec<std::cell::Cell<u64>> = (0..args.config.completion_slots as usize)
+        .map(|slot| {
+            // SAFETY: `host_comp_base` holds `completion_slots` live 64-bit completion words.
+            let prior = unsafe { (*host_comp_base.add(slot)).load(Ordering::Acquire) };
+            std::cell::Cell::new(prior)
+        })
+        .collect();
     let should_write_stream_comp = |slot: u32, value: u64| -> bool {
         value >= stream_comp_max[slot as usize].get()
     };
@@ -1468,7 +1485,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         );
     };
 
-    while !args.stop_requested.load(Ordering::Acquire) && !has_fatal_error() {
+    while args.drain_mode.load(Ordering::Acquire) == DRAIN_NONE && !has_fatal_error() {
         let mut did_work = false;
 
         // 1. Observe out-of-band GPU epoch advancement before dispatching queued work.
@@ -2198,11 +2215,27 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         None
     };
 
-    let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
-    let final_state = if ok {
-        ChannelState::Stopped
+    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();
+    let (ok, final_state) = if pause {
+        let ok = scheduler.finish_pause(io_drained && stream_drained).is_ok();
+        (
+            ok,
+            if ok {
+                ChannelState::Idle
+            } else {
+                ChannelState::FailedDrain
+            },
+        )
     } else {
-        ChannelState::FailedDrain
+        let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
+        (
+            ok,
+            if ok {
+                ChannelState::Stopped
+            } else {
+                ChannelState::FailedDrain
+            },
+        )
     };
     header
         .worker_state
@@ -3144,10 +3177,11 @@ mod unit_tests {
     mod worker_main_cpu_tests {
         use super::*;
         use crate::async_transfer::ring::{
-            BOUNCE_HOST_OFFSET, Opcode, required_control_bytes,
+            BOUNCE_HOST_OFFSET, Opcode, required_control_bytes, validate_channel_health_paused,
         };
         use std::collections::HashSet;
         use std::ffi::{c_int, c_uint, c_void};
+        use std::sync::atomic::AtomicBool;
 
         struct FakeCudaState {
             fail_write_value64: AtomicBool,
@@ -3368,7 +3402,7 @@ mod unit_tests {
             cuda_state: Box<FakeCudaState>,
             ring_capacity: u32,
             completion_slots: u32,
-            stop_requested: Arc<AtomicBool>,
+            drain_mode: Arc<AtomicU8>,
             atomic_state: Arc<AtomicU32>,
             fatal_error: Arc<AtomicU32>,
         }
@@ -3389,7 +3423,7 @@ mod unit_tests {
                     cuda_state: FakeCudaState::new(),
                     ring_capacity,
                     completion_slots,
-                    stop_requested: Arc::new(AtomicBool::new(false)),
+                    drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
                     atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
                     fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
                 }
@@ -3467,7 +3501,7 @@ mod unit_tests {
                     bounce_slot_bytes: 4096,
                     bounce_slots,
                     use_write_value64,
-                    stop_requested: self.stop_requested.clone(),
+                    drain_mode: self.drain_mode.clone(),
                     atomic_state: self.atomic_state.clone(),
                     fatal_error: self.fatal_error.clone(),
                     io_backend,
@@ -3476,6 +3510,70 @@ mod unit_tests {
                 let handle = thread::spawn(move || worker_main(args));
                 ready_rx.recv().unwrap().unwrap();
                 handle
+            }
+
+            fn runtime(
+                &self,
+                io_backend: Box<dyn IoBackend>,
+                bounce_slots: usize,
+                use_write_value64: bool,
+            ) -> Arc<AsyncTransferRuntime> {
+                let stream_ptr = (&*self.cuda_state as *const FakeCudaState) as Handle;
+                let extents = vec![
+                    ExtentEntry { file_index: 0, offset: 0, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 4096, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 8192, nbytes: 4096 },
+                ];
+                let config = ChannelConfig {
+                    name: "cpu-runtime-test".into(),
+                    rank: 0,
+                    device_pool_base: self.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: self.dev_pool.len() as u64,
+                    host_pool_bytes: self.host_pool.len() as u64,
+                    control_address: self.control_addr(),
+                    control_bytes: required_control_bytes(
+                        self.ring_capacity,
+                        self.completion_slots,
+                    )
+                    .unwrap() as usize,
+                    device_completions_base: self.dev_comp.as_ptr() as u64,
+                    completion_slots: self.completion_slots,
+                    ring_capacity: self.ring_capacity,
+                    alignment: 4096,
+                    extents,
+                };
+                let control = ControlRegionGuard::new(config.control_address);
+                Arc::new(AsyncTransferRuntime {
+                    config,
+                    cuda: fake_cuda_ops(),
+                    driver: None,
+                    context: 1usize as Handle,
+                    atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+                    fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
+                    control,
+                    inner: Mutex::new(WorkerStateInner {
+                        state: ChannelState::Idle,
+                        drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
+                        join_handle: None,
+                        io_backend: Some(io_backend),
+                        copy_stream: stream_ptr,
+                        d2h_stream: stream_ptr,
+                        host_pool: PinnedHostRegion {
+                            ptr: self.host_pool.as_ptr() as *mut u8,
+                            nbytes: self.host_pool.len(),
+                            cuda_registered: false,
+                        },
+                        bounce_pool: PinnedHostRegion {
+                            ptr: self.bounce_pool.as_ptr() as *mut u8,
+                            nbytes: self.bounce_pool.len(),
+                            cuda_registered: false,
+                        },
+                        bounce_slot_bytes: 4096,
+                        bounce_slots,
+                        use_write_value64,
+                        released: false,
+                    }),
+                })
             }
         }
 
@@ -3679,7 +3777,7 @@ mod unit_tests {
             assert_eq!(rig.dev_comp(2), 0);
 
             // Request clean stop while DMA is still in pending_dma_events.
-            rig.stop_requested.store(true, Ordering::Release);
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
             let exit = handle.join().unwrap();
             assert!(matches!(exit, WorkerExit::Drained(true, _)));
             assert_eq!(rig.fatal_error.load(Ordering::Acquire), ErrorCode::Ok as u32);
@@ -3688,6 +3786,185 @@ mod unit_tests {
             assert_eq!(rig.dev_comp(2), 777);
             // Stream drain ran once initially and a second time after HostAndDevice upload_async.
             assert!(rig.cuda_state.stream_queries.load(Ordering::Acquire) >= 4);
+        }
+
+        #[test]
+        fn async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch() {
+            let rig = TestRig::new(4, 2);
+            let runtime = rig.runtime(Box::new(ScriptedIoBackend::new()), 2, true);
+            assert_eq!(runtime.state(), ChannelState::Idle);
+            runtime.start().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Running);
+
+            // Execute one transfer so telemetry counters and slot 1 completion advance.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 500,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 500);
+            assert_eq!(rig.dev_comp(1), 500);
+
+            // Observe state concurrently across pause() to prove `worker_main` calls
+            // `TransferScheduler::finish_pause` and never transiently publishes `Stopped`.
+            let done = Arc::new(AtomicBool::new(false));
+            let saw_stopped = Arc::new(AtomicBool::new(false));
+            let paused_health_failed = Arc::new(AtomicBool::new(false));
+            let observer = {
+                let runtime = runtime.clone();
+                let done = done.clone();
+                let saw_stopped = saw_stopped.clone();
+                let paused_health_failed = paused_health_failed.clone();
+                let ctrl_addr = rig.control_addr();
+                thread::spawn(move || {
+                    let header = unsafe { &*(ctrl_addr as *const ControlHeader) };
+                    while !done.load(Ordering::Acquire) {
+                        let st = runtime.state();
+                        let hdr_st =
+                            ChannelState::from_u32(header.worker_state.load(Ordering::Acquire));
+                        if st == ChannelState::Stopped || hdr_st == ChannelState::Stopped {
+                            saw_stopped.store(true, Ordering::Release);
+                        }
+                        if validate_channel_health_paused(
+                            runtime.name(),
+                            runtime.rank(),
+                            st,
+                            runtime.fatal_error(),
+                        )
+                        .is_err()
+                        {
+                            paused_health_failed.store(true, Ordering::Release);
+                        }
+                        thread::yield_now();
+                    }
+                })
+            };
+
+            runtime.pause().unwrap();
+            done.store(true, Ordering::Release);
+            observer.join().unwrap();
+
+            assert!(
+                !saw_stopped.load(Ordering::Acquire),
+                "pause() must transition directly Draining -> Idle via finish_pause without publishing Stopped"
+            );
+            assert!(
+                !paused_health_failed.load(Ordering::Acquire),
+                "validate_channel_health_paused must stay healthy throughout pause()"
+            );
+            assert_eq!(runtime.state(), ChannelState::Idle);
+            assert_eq!(
+                ChannelState::from_u32(rig.header().worker_state.load(Ordering::Acquire)),
+                ChannelState::Idle
+            );
+            let snap_paused = runtime.snapshot();
+            assert_eq!(snap_paused.completed_cmds, 1);
+
+            // Resume on a fresh worker thread and verify monotonic completion & telemetry.
+            runtime.start().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Running);
+
+            // Lower cookie (400 < 500) must not regress `dev_comp(1)` because `stream_comp_max`
+            // is seeded from `host_comp_base` on restart.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 400,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.snapshot().completed_cmds < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(runtime.snapshot().completed_cmds, 2);
+            assert_eq!(rig.host_comp(1), 500);
+            assert_eq!(
+                rig.dev_comp(1),
+                500,
+                "lower completion cookie after pause() -> start() must not regress device_completions"
+            );
+
+            // Higher cookie (600 > 500) advances slot 1 normally.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 600,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 600);
+            assert_eq!(rig.dev_comp(1), 600);
+            let snap_resumed = runtime.snapshot();
+            assert!(
+                snap_resumed.completed_cmds >= 3,
+                "ControlHeader telemetry must stay monotonic across pause -> start, got {}",
+                snap_resumed.completed_cmds
+            );
+
+            runtime.stop().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Stopped);
+        }
+
+        #[test]
+        fn async_transfer_runtime_pause_fail_stops_when_fatal_fault_latches() {
+            let rig = TestRig::new(4, 2);
+            let mut io = ScriptedIoBackend::new();
+            io.fail_offsets.insert(8192);
+            let runtime = rig.runtime(Box::new(io), 2, true);
+            runtime.start().unwrap();
+
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 2,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 10,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.fatal_error().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(runtime.fatal_error(), Some(ErrorCode::IoFailure));
+
+            let err = runtime.pause().unwrap_err();
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert_eq!(runtime.state(), ChannelState::Stopped);
+            assert_eq!(
+                ChannelState::from_u32(rig.header().worker_state.load(Ordering::Acquire)),
+                ChannelState::Stopped
+            );
+            assert!(runtime.start().is_err());
         }
     }
 }

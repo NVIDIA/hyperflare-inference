@@ -983,6 +983,7 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    sleep_transitioning: Arc<AtomicBool>,
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -1035,7 +1036,7 @@ fn collect_async_transfer_health(
 
 fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
-        (health.0)()?;
+        health.check()?;
     }
     #[cfg(feature = "runtime-core")]
     if let Some(channels) = metrics.async_transfers.get() {
@@ -1051,42 +1052,44 @@ fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()>
     Ok(())
 }
 
-/// While the runtime is in VMM sleep, `AsyncTransfer` channels are intentionally paused in `Idle`.
-/// Still fail health immediately if any channel latched a fatal fault or failed drain.
+/// While the runtime is in VMM sleep or a sleep/wake transition, `AsyncTransfer` channels may
+/// intentionally be `Draining` or `Idle`. Still fail health immediately if any channel latched
+/// a fatal fault or entered `Stopped` / `FailedDrain`.
 fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
+    for health in &metrics.async_transfer_health {
+        health.check_allowing_paused()?;
+    }
     #[cfg(feature = "runtime-core")]
     if let Some(channels) = metrics.async_transfers.get() {
         for channel in channels {
-            let state = channel.state();
-            if let Some(code) = channel.fatal_error() {
-                return Err(Error::execution(
-                    ExecutionError::Worker,
-                    format!(
-                        "async transfer channel {:?} (rank {}) faulted with {code:?}",
-                        channel.name(),
-                        channel.rank()
-                    ),
-                ));
-            }
-            if matches!(
-                state,
-                crate::async_transfer::ChannelState::Stopped
-                    | crate::async_transfer::ChannelState::FailedDrain
-            ) {
-                return Err(Error::execution(
-                    ExecutionError::Worker,
-                    format!(
-                        "async transfer channel {:?} (rank {}) stopped unexpectedly (state={state:?})",
-                        channel.name(),
-                        channel.rank()
-                    ),
-                ));
-            }
+            crate::async_transfer::validate_channel_health_paused(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
         }
     }
-    #[cfg(not(feature = "runtime-core"))]
-    let _ = metrics;
     Ok(())
+}
+
+struct SleepTransitionGuard<'a>(Option<&'a AtomicBool>);
+
+impl<'a> SleepTransitionGuard<'a> {
+    fn new(flag: Option<&'a AtomicBool>) -> Self {
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Release);
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for SleepTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
+    }
 }
 
 fn validate_rank_process_offload(
@@ -1158,11 +1161,13 @@ impl ModelRuntime {
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
         let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_transitioning = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
         let worker_config = config.clone();
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
+        let worker_sleep_transitioning = sleep_transitioning.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics =
@@ -1346,6 +1351,7 @@ impl ModelRuntime {
                 );
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
+                worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1404,6 +1410,7 @@ impl ModelRuntime {
                 metrics,
                 sleep_controller,
                 sleep_state,
+                sleep_transitioning,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -1432,7 +1439,7 @@ impl ModelRuntime {
         if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             return false;
         }
-        if self.sleep_status().is_sleeping {
+        if self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire) {
             return check_async_transfers_fatal_only(&self.metrics).is_ok();
         }
         check_async_transfers_health(&self.metrics).is_ok()
@@ -1819,6 +1826,7 @@ struct Worker<'a> {
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
     worker_health: Option<&'a AtomicBool>,
+    sleep_transitioning: Option<&'a AtomicBool>,
     draining_for_sleep: bool,
     scheduler: RequestScheduler,
     pending: VecDeque<Incoming>,
@@ -1896,6 +1904,7 @@ impl<'a> Worker<'a> {
             sleep_controller,
             sleep_state,
             worker_health: None,
+            sleep_transitioning: None,
             draining_for_sleep: false,
             queue_capacity,
             store: None,
@@ -1944,6 +1953,10 @@ impl<'a> Worker<'a> {
 
     fn attach_health(&mut self, healthy: &'a AtomicBool) {
         self.worker_health = Some(healthy);
+    }
+
+    fn attach_sleep_transitioning(&mut self, transitioning: &'a AtomicBool) {
+        self.sleep_transitioning = Some(transitioning);
     }
 
     fn sleeping_level(&self) -> Option<crate::execution::SleepLevel> {
@@ -2176,8 +2189,23 @@ impl<'a> Worker<'a> {
             // Level 1 -> Level 2 downgrade while already sleeping.
             controller.validate(level)?;
             executor.validate_peers_sleep(level)?;
-            let peer = executor.sleep_peers(level, timeout)?;
+            let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+            // Run local downgrade first: rank 0 prepares all tuning slices before mutating, so a
+            // recoverable host OOM leaves rank 0 and every peer untouched at level 1.
             let local = controller.sleep(level)?;
+            let peer = match executor.downgrade_peers(timeout) {
+                Ok(peer) => peer,
+                Err(err) => {
+                    // Rank 0 already dropped its level-1 host backups; fail closed rather than
+                    // leaving rank 0 at level 2 while peers stay at level 1.
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "multi-rank level-1 -> level-2 downgrade failed on peers after rank 0 committed: {err}"
+                        ),
+                    ));
+                }
+            };
             let reclaimed_bytes = local
                 .reclaimed_bytes
                 .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
@@ -2299,6 +2327,7 @@ impl<'a> Worker<'a> {
         }
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
+        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.sleep_peers(level, timeout)?;
         let local = match controller.sleep(level) {
             Ok(local) => local,
@@ -2309,7 +2338,12 @@ impl<'a> Worker<'a> {
                     && matches!(err, Error::Admission(_))
                     && let Err(wake_err) = executor.wake_peers(std::time::Duration::from_secs(600))
                 {
-                    return Err(wake_err);
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                        ),
+                    ));
                 }
                 return Err(err);
             }
@@ -2357,6 +2391,7 @@ impl<'a> Worker<'a> {
                 )
             })?;
         let wake_timeout = std::time::Duration::from_secs(600);
+        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
         let peer = executor.wake_peers(wake_timeout)?;
         let local = match controller.wake() {
             Ok(local) => local,
@@ -2367,7 +2402,12 @@ impl<'a> Worker<'a> {
                     && matches!(err, Error::Admission(_))
                     && let Err(resleep_err) = executor.sleep_peers(current_level, wake_timeout)
                 {
-                    return Err(resleep_err);
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "wake rollback failed to re-sleep already-awake peers after rank 0 rejected ({err}): {resleep_err}"
+                        ),
+                    ));
                 }
                 return Err(err);
             }

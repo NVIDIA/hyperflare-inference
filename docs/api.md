@@ -192,26 +192,27 @@ paused or sleeping server (`helios/src/server.rs`,
   Pauses HTTP admission, waits up to `timeout_seconds` for in-flight requests and
   any attached Selene offload transfers to drain (returning HTTP 409 Conflict
   and resuming admission on drain timeout or pinned-checkpoint conflict), evicts
-  GPU prefix-cache checkpoints, pauses persistent and `AsyncTransfer` workers,
-  synchronizes CUDA contexts across ranks, and unmaps unpinned CUDA VMM physical
-  allocations while preserving fixed device virtual address reservations,
-  captured `CUgraphExec` instances, mapped-host buffers (including RoCE RDMA
-  memory regions), and RoCE device counters. Returns
+  GPU prefix-cache checkpoints, pauses persistent workers, synchronizes CUDA
+  contexts across ranks, and unmaps unpinned CUDA VMM physical allocations
+  while preserving fixed device virtual address reservations, captured
+  `CUgraphExec` instances, mapped-host buffers (including RoCE RDMA memory
+  regions), and RoCE device counters. Returns
   `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "elapsed_ms"}`.
   Level `1` backs up weight slabs to host RAM for H2D restore on wake (rolling
   back with HTTP 503 if host RAM allocation fails); level `2` drops weight
   backing and reloads from local core files on wake. Transitioning from level
   `1` to level `2` while sleeping drops the host backup without waking; level
   `2` to level `1` returns HTTP 400. Cores using non-VMM device allocations
-  (`cuMemAlloc_v2`) reject sleep with HTTP 400. While sleeping, generation
+  (`cuMemAlloc_v2`) or declaring `Execution.async_transfers` channels reject
+  sleep with HTTP 400 (`unsupported_feature`). While sleeping, generation
   routes return HTTP 503 (`server is sleeping`).
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
   pools and cross-GPU P2P access grants), restores weights (host RAM for level
   `1`, direct-I/O core reload plus relocations and saved startup tuning outputs
-  for level `2`), zeroes scratch/KV/state pools, restarts `AsyncTransfer` and
-  persistent workers, and resumes HTTP admission if sleep paused it (preserving
-  any explicit `Server::pause_admission()`). If CUDA memory allocation fails
+  for level `2`), zeroes scratch/KV/state pools, restarts persistent workers,
+  and resumes HTTP admission if sleep paused it (preserving any explicit
+  `Server::pause_admission()`). If CUDA memory allocation fails
   with OOM during wake, newly mapped ranges roll back cleanly and backups stay
   intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when
   already awake.

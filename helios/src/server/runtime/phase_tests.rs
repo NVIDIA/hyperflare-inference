@@ -4338,6 +4338,7 @@ fn group_runtime(
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller: Arc::new(Mutex::new(None)),
             sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
@@ -4862,6 +4863,7 @@ fn http_state_for(
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
         sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
@@ -13967,7 +13969,7 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
 
     let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
     let fault_check = fault.clone();
-    let health_hook = AsyncTransferHealth(Arc::new(move || {
+    let health_hook = AsyncTransferHealth::new(Arc::new(move || {
         let raw = fault_check.load(Ordering::Acquire);
         let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
         let state = if code.is_some() {
@@ -13982,7 +13984,7 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
     let mut fixture = Fixture::new();
     let mut rank0 = crate::model::testing::manifest(&fixture.config);
     let mut rank1 = rank0.clone();
-    rank0.async_transfers = Some(AsyncTransferHealth(Arc::new(|| Ok(()))));
+    rank0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
     rank1.async_transfers = Some(health_hook.clone());
     let peers = RankPeers::Threads(vec![rank1]);
     let collected = collect_async_transfer_health(&rank0, Some(&peers));
@@ -14059,6 +14061,101 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
         "active request must record the async transfer fault: {recorded:?}"
     );
     assert!(rank0.check_async_transfers().is_ok());
+}
+
+#[test]
+fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fails_stopped_or_fault()
+{
+    use crate::async_transfer::{
+        ChannelState, ErrorCode, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::sync::atomic::AtomicU32;
+
+    let state = Arc::new(AtomicU32::new(ChannelState::Running as u32));
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let hook = {
+        let state = state.clone();
+        let fault = fault.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let st = ChannelState::from_u32(state.load(Ordering::Acquire));
+            let code = ErrorCode::from_u32(fault.load(Ordering::Acquire))
+                .filter(|c| c.is_fatal_transfer_fault());
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, st, code)
+            } else {
+                validate_channel_health("experts", 0, st, code)
+            }
+        }))
+    };
+
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = vec![hook];
+
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let model = ModelRuntime {
+        sender,
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: sleep_state.clone(),
+        sleep_transitioning: sleep_transitioning.clone(),
+        config: Arc::new(fixture.config.clone()),
+        event_capacity: 16,
+        capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: fixture.metrics.clone(),
+        input_store: None,
+    };
+
+    // Running is healthy in both awake and paused checks.
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+    assert!(model.healthy());
+
+    // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
+    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    for paused_state in [ChannelState::Draining, ChannelState::Idle] {
+        state.store(paused_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+        assert!(!model.healthy());
+        {
+            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            assert!(model.healthy());
+        }
+        assert!(!model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = true;
+        assert!(model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = false;
+    }
+
+    // Stopped and FailedDrain fail both checks even during sleep or transition.
+    for terminal_state in [ChannelState::Stopped, ChannelState::FailedDrain] {
+        state.store(terminal_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        assert!(!model.healthy());
+    }
+
+    // A latched fatal error fails both checks even if state reports Idle while sleeping.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+    sleep_state.lock().unwrap().is_sleeping = true;
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
 }
 
 #[tokio::test]
@@ -14212,6 +14309,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
@@ -14539,6 +14637,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
         sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),

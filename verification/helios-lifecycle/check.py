@@ -1099,7 +1099,7 @@ def main():
                     ("manifest skipped per-rank async transfer health check",
                      "    pub fn check_async_transfers(&self) -> Result<()> {\n"
                      "        if let Some(health) = &self.async_transfers {\n"
-                     "            (health.0)()?;\n"
+                     "            health.check()?;\n"
                      "        }\n"
                      "        Ok(())\n"
                      "    }",
@@ -1127,6 +1127,17 @@ def main():
                      "        fatal_sentinel_broadcast = true;\n"
                      "    }",
                      "device completion slot"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch",
+                [
+                    ("worker pause fell back to finish_drain",
+                     "    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();",
+                     "    let pause = false;",
+                     "Stopped"),
                 ],
             )
             check_mutations(

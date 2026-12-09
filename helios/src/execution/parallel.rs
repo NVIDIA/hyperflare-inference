@@ -435,6 +435,10 @@ impl TensorParallelExecutor {
         self.0.sleep_peers(level, timeout)
     }
 
+    pub(crate) fn downgrade_peers(&mut self, timeout: Duration) -> Result<SleepOutcome> {
+        self.0.downgrade_peers(timeout)
+    }
+
     pub(crate) fn wake_peers(&mut self, timeout: Duration) -> Result<WakeOutcome> {
         self.0.wake_peers(timeout)
     }
@@ -749,16 +753,53 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             SLEPT,
             TIMEOUT,
         )?;
+        let mut recoverable_err: Option<Error> = None;
         for (index, reply) in replies.iter().enumerate() {
-            decode_recoverable_status(index + 1, reply)?;
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => {
+                    if let Err(err) = Reader(payload).end() {
+                        self.poison = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => {
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(err) = recoverable_err {
+            return Err(err);
         }
         Ok(())
     }
 
     fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<SleepOutcome> {
+        self.sleep_peers_inner(level, timeout, false)
+    }
+
+    /// Downgrade already-sleeping peers from level 1 to level 2 without ever invoking `wake_peers`
+    /// on failure. If every peer rejects with a recoverable admission error, peers stay at level 1
+    /// and the coordinator remains healthy; if any peer already dropped level-1 backups while
+    /// another peer failed, poison the coordinator and fail closed.
+    fn downgrade_peers(&mut self, timeout: Duration) -> Result<SleepOutcome> {
+        self.sleep_peers_inner(SleepLevel::Level2, timeout, true)
+    }
+
+    fn sleep_peers_inner(
+        &mut self,
+        level: SleepLevel,
+        timeout: Duration,
+        is_downgrade: bool,
+    ) -> Result<SleepOutcome> {
         let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
         let replies = self.exchange_idle_peers(
-            true,
+            !is_downgrade,
             SLEEP,
             &[SLEEP_OP_EXECUTE, level.as_u8()],
             SLEPT,
@@ -773,25 +814,56 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             match decode_recoverable_status(index + 1, reply) {
                 Ok(payload) => {
                     any_slept = true;
-                    let mut reader = Reader(payload);
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(reader.number()? as u64);
-                    kept_mapped_bytes = kept_mapped_bytes.saturating_add(reader.number()? as u64);
-                    host_backup_bytes = host_backup_bytes.saturating_add(reader.number()? as u64);
-                    reader.end()?;
+                    let parsed = (|| -> Result<(u64, u64, u64)> {
+                        let mut reader = Reader(payload);
+                        let reclaimed = reader.number()? as u64;
+                        let kept = reader.number()? as u64;
+                        let backup = reader.number()? as u64;
+                        reader.end()?;
+                        Ok((reclaimed, kept, backup))
+                    })();
+                    match parsed {
+                        Ok((reclaimed, kept, backup)) => {
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(reclaimed);
+                            kept_mapped_bytes = kept_mapped_bytes.saturating_add(kept);
+                            host_backup_bytes = host_backup_bytes.saturating_add(backup);
+                        }
+                        Err(err) => {
+                            self.poison = Some(err.clone());
+                            return Err(err);
+                        }
+                    }
                 }
-                Err(err) => {
+                Err(err @ Error::Admission(_)) => {
                     if recoverable_err.is_none() {
                         recoverable_err = Some(err);
                     }
                 }
+                Err(err) => {
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
             }
         }
         if let Some(err) = recoverable_err {
+            if is_downgrade {
+                if any_slept {
+                    let split = invalid(format!(
+                        "partial level-1 -> level-2 downgrade split peer ranks: {err}"
+                    ));
+                    self.poison = Some(split.clone());
+                    return Err(split);
+                }
+                return Err(err);
+            }
             if any_slept {
                 // Roll back peers that already slept so the cluster remains awake and consistent.
                 if let Err(wake_err) = self.wake_peers(WAKE_TIMEOUT) {
-                    self.poison = Some(wake_err.clone());
-                    return Err(wake_err);
+                    let fatal = invalid(format!(
+                        "sleep rollback failed to wake already-sleeping peers: {wake_err}"
+                    ));
+                    self.poison = Some(fatal.clone());
+                    return Err(fatal);
                 }
             }
             return Err(err);
@@ -812,14 +884,30 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         for (index, reply) in replies.iter().enumerate() {
             match decode_recoverable_status(index + 1, reply) {
                 Ok(payload) => {
-                    let mut reader = Reader(payload);
-                    restored_bytes = restored_bytes.saturating_add(reader.number()? as u64);
-                    reader.end()?;
+                    let parsed = (|| -> Result<u64> {
+                        let mut reader = Reader(payload);
+                        let restored = reader.number()? as u64;
+                        reader.end()?;
+                        Ok(restored)
+                    })();
+                    match parsed {
+                        Ok(restored) => {
+                            restored_bytes = restored_bytes.saturating_add(restored);
+                        }
+                        Err(err) => {
+                            self.poison = Some(err.clone());
+                            return Err(err);
+                        }
+                    }
                 }
-                Err(err) => {
+                Err(err @ Error::Admission(_)) => {
                     if recoverable_err.is_none() {
                         recoverable_err = Some(err);
                     }
+                }
+                Err(err) => {
+                    self.poison = Some(err.clone());
+                    return Err(err);
                 }
             }
         }

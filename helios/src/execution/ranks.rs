@@ -153,6 +153,16 @@ impl RankExecutorInner {
         }
     }
 
+    fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.downgrade_peers(timeout).map(Some),
+        }
+    }
+
     fn wake_peers(&mut self, timeout: std::time::Duration) -> Result<Option<WakeOutcome>> {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(None),
@@ -326,6 +336,14 @@ impl RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<Option<SleepOutcome>> {
         self.inner.sleep_peers(level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        self.inner.downgrade_peers(timeout)
     }
 
     #[cfg(feature = "server")]
