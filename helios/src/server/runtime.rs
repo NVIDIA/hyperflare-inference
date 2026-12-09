@@ -2678,6 +2678,8 @@ impl<'a> Worker<'a> {
                         .text_stops
                         .as_ref()
                         .and_then(|s| s.matched().map(str::to_owned)),
+                    arrival_ns: request.incoming.arrival_ns,
+                    times: request.incoming.record.times,
                 },
                 super::metrics::CompletedRequest {
                     prompt_tokens,
@@ -2807,6 +2809,8 @@ impl<'a> Worker<'a> {
                                                 .text_stops
                                                 .as_ref()
                                                 .and_then(|s| s.matched().map(str::to_owned)),
+                                            arrival_ns: request.incoming.arrival_ns,
+                                            times: request.incoming.record.times,
                                         },
                                         super::metrics::CompletedRequest {
                                             prompt_tokens,

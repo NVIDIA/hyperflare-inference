@@ -328,6 +328,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "api_key"): '"secret"',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
+        ("server", "per_request_metrics"): "true",
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
         ("defaults", "max_concurrency"): "4",
         ("models", "max_concurrency"): "2",
