@@ -1392,6 +1392,7 @@ mod tests {
                     graphs: vec![],
                     reservations: vec![],
                     execution: None,
+                    tensor_contract: None,
                     context: Context::default(),
                     allocations: vec![],
                     strided_initializers: vec![],
@@ -1658,6 +1659,7 @@ mod tests {
                     .unwrap();
             }
             let mut core = Core {
+                tensor_contract: None,
                 resources: Default::default(),
                 events: vec![],
                 architecture,

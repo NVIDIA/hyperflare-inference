@@ -1308,6 +1308,7 @@ mod tests {
             &[],
         );
         let core = Core {
+            tensor_contract: None,
             resources: HashMap::new(),
             architecture: [12, 0],
             context: Context {

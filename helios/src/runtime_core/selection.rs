@@ -633,6 +633,7 @@ mod tests {
             functions,
             modules,
             execution: Some(execution),
+            tensor_contract: None,
             context: Context::default(),
             strided_initializers: vec![],
             external_extents: vec![],

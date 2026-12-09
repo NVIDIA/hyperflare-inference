@@ -125,6 +125,13 @@ venv packages are not shadowed. Patch sources hash into Ignition forward cache
 keys and `torch.compiler.config.cache_key_tag`; exported cores execute natively
 without these patches.
 
+Binary addition, subtraction, multiplication, and division metadata retain
+scalar operands when deriving output strides. Reshape uses native stride
+calculation for backed shapes that permit a view, preserving singleton strides
+that affect memory-format selection. Unbacked shapes, zero-sized and scalar
+tensors, copies, and errors retain their existing handling. FakeTensor metadata
+cache identities also include the runtime patches.
+
 ## Runtime core export
 
 `ignition.preparation.runtime_core` passes live graph handles, typed storage

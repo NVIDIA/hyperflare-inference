@@ -1383,6 +1383,7 @@ mod tests {
             events: vec![],
             roce: None,
             rebuild_weights: None,
+            tensor_contract: None,
         };
         let value = rank_json(
             2,
@@ -1760,6 +1761,7 @@ mod tests {
             ..Default::default()
         };
         let dummy_core = || Core {
+            tensor_contract: None,
             resources: Default::default(),
             architecture: [12, 0],
             allocations: vec![crate::runtime_core::format::Allocation {

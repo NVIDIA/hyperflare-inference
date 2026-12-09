@@ -526,6 +526,7 @@ pub(super) fn validate_async_transfers(core: &Core, execution: &wire::Execution)
 }
 
 pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
+    let tensor_contract = super::tensor_contract::validate_bundle(&value)?;
     normalize_execution(&mut value.execution)?;
     let context = required(value.context, "CUDA context")?;
     let core = Core {
@@ -603,6 +604,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
         execution: value.execution,
         external_extents: vec![],
         strided_initializers: vec![],
+        tensor_contract,
     };
     Ok(core)
 }
@@ -1610,6 +1612,7 @@ pub(super) fn payload_rank(
             })
         })?,
         execution,
+        tensor_contract: super::tensor_contract::validate_rank(rank)?,
         context: Context {
             flags: context.flags,
             cache: context.cache,
@@ -1732,6 +1735,7 @@ mod payload_tests {
             compressed_prepared_weights: None,
             external_extents: vec![],
             strided_initializers: vec![],
+            tensor_contract: None,
         }
     }
 
@@ -1922,6 +1926,7 @@ mod payload_tests {
                 ..Default::default()
             };
             Core {
+                tensor_contract: None,
                 resources: HashMap::new(),
                 events: vec![],
                 architecture: [10, 3],
@@ -2280,6 +2285,7 @@ mod payload_tests {
 
         // Non-cooperative kernel declaring a nonzero policy fails Core::validate_node.
         let core = Core {
+            tensor_contract: None,
             architecture: [12, 0],
             allocations: vec![],
             modules: vec![Module {

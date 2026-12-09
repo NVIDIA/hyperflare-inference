@@ -164,6 +164,23 @@ immutable cache blob can be hardlinked across model entries.
 `ExternalExtentTable`. Byte counts, offsets, and extents are unsigned 64-bit
 integers with checked conversions at every host and CUDA boundary.
 
+For [fixed tensor requests](runtime-core-design.md#fixed-tensor-requests),
+`RankBody.tensor_contract` carries a signed `TensorContract`: ordered graph names
+and named input/output bindings with dtype, shape, and allocation-relative
+references. It is mutually exclusive with token-serving execution metadata.
+
+A physical graph core omits frontend, sampling, and frontend assets; each
+deployment omits the serving contract and Engram state, and each rank contains
+graphs without token-serving execution metadata. Token-serving cores retain
+paired frontend and sampling metadata and a serving contract in every
+deployment; rank execution remains optional in the container schema.
+Publication, authenticated reads, and conversion reject partial or mixed forms.
+Both forms use the same signature and resource checks. Fixed tensor execution
+requires a signed tensor contract on one independent rank with fixed allocations
+and device-resident bindings. Graph containers without that contract remain
+valid for inspection and conversion but cannot run through `--tensor-request`;
+token-serving entry points require a serving contract.
+
 Each `CoreBody`, `DeploymentBody`, and `RankBody` is signed with Ed25519 over
 its exact serialized bytes under the frozen domain separator
 `flare-package-signature-v5` (`helios/src/core/protection.rs`), with parent

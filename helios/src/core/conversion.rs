@@ -563,6 +563,7 @@ impl Verified {
             if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("deployment body differs from its commitment"));
             }
+            schema::validate_deployment_contract(&core, &body)?;
             schema::validate_deployment(&body, &mut catalog)?;
             if wanted(signed.index as usize) {
                 scope.insert_all(&body.payloads)?;
@@ -625,6 +626,7 @@ impl Verified {
             if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("rank body differs from its commitment"));
             }
+            schema::validate_rank_contract(deployment, &body)?;
             if !covered
                 .entry(signed.deployment)
                 .or_default()
@@ -2245,6 +2247,12 @@ fn inject_dependency_descriptors_with_limit(
     }
     let mut bodies: Vec<(u32, Vec<u8>)> = Vec::with_capacity(deployments.len());
     for (position, mut body) in deployments {
+        schema::validate_deployment_contract(&core, &body)?;
+        if let Some(ranks) = ranks_by_deployment.get(&position) {
+            for rank in ranks {
+                schema::validate_rank_contract(&body, rank)?;
+            }
+        }
         if let Some(engram) = &body.engram {
             for id in engram_payload_ids(engram) {
                 if body.payloads.iter().any(|descriptor| descriptor.id == id) {
