@@ -76,6 +76,7 @@ pub use protection::{
 };
 use std::path::Path;
 mod selection;
+mod sleep;
 mod stack_limit;
 mod serving;
 #[cfg(test)]
@@ -239,6 +240,8 @@ pub struct NativeResources {
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
+    shared_cache_plan: Option<cache_memory::SharedCachePlan>,
+    vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -844,6 +847,8 @@ impl NativeResources {
                 persistent_worker: None,
                 async_transfers: Vec::new(),
                 applied_stack_limit: None,
+                shared_cache_plan: None,
+                vmm_sleep: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -2523,6 +2528,21 @@ impl NativeResources {
         Ok(())
     }
 
+    /// Pause and drain all prepared `AsyncTransfer` channel workers while retaining streams,
+    /// pinned pools, and I/O backends for wake restart.
+    pub fn pause_async_transfers(&self) -> Result<()> {
+        let mut first_err = None;
+        for channel in self.async_transfers.iter().rev() {
+            if let Err(err) = channel.pause() {
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Stop and drain all prepared `AsyncTransfer` channel workers on this rank.
     pub fn stop_async_transfers(&self) -> Result<()> {
         let mut first_err = None;
@@ -2554,6 +2574,15 @@ impl NativeResources {
     pub fn start_persistent_worker(&self) -> Result<()> {
         match self.persistent_worker.as_ref() {
             Some(worker) => worker.start(),
+            None => Ok(()),
+        }
+    }
+
+    /// Signal the mapped-host stop flag, drain the persistent worker stream, and return to `Idle`
+    /// so `start_persistent_worker()` can relaunch it on wake.
+    pub fn pause_persistent_worker(&self) -> Result<()> {
+        match self.persistent_worker.as_ref() {
+            Some(worker) => worker.pause(),
             None => Ok(()),
         }
     }
@@ -2756,21 +2785,39 @@ impl NativeResources {
             for channel in &self.async_transfers {
                 channel.invalidate_control();
             }
-            for (_, allocation) in std::mem::take(&mut self.allocations) {
-                if allocation.nbytes == 0 {
-                    continue;
+            if let Some(vmm) = self.vmm_sleep.take() {
+                let remaining = vmm
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_teardown_mappings();
+                for (address, bytes) in remaining {
+                    (self.driver.unmap)(address, bytes);
                 }
-                match (allocation.memory, allocation.fixed) {
-                    (Memory::Device, false) => {
+                for (_, allocation) in std::mem::take(&mut self.allocations) {
+                    if allocation.nbytes == 0 {
+                        continue;
+                    }
+                    if matches!(allocation.memory, Memory::Device) && !allocation.fixed {
                         (self.driver.free)(allocation.base);
                     }
-                    (Memory::Device, true) => {
-                        for &(address, bytes) in &allocation.mappings {
-                            (self.driver.unmap)(address, bytes);
-                        }
+                }
+            } else {
+                for (_, allocation) in std::mem::take(&mut self.allocations) {
+                    if allocation.nbytes == 0 {
+                        continue;
                     }
-                    (Memory::MappedHost, _) => {}
-                    (Memory::Peer, _) => {}
+                    match (allocation.memory, allocation.fixed) {
+                        (Memory::Device, false) => {
+                            (self.driver.free)(allocation.base);
+                        }
+                        (Memory::Device, true) => {
+                            for &(address, bytes) in &allocation.mappings {
+                                (self.driver.unmap)(address, bytes);
+                            }
+                        }
+                        (Memory::MappedHost, _) => {}
+                        (Memory::Peer, _) => {}
+                    }
                 }
             }
             #[cfg(unix)]

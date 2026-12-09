@@ -19,14 +19,49 @@ use std::{
 };
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, Upload,
+    ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, SleepController,
+    SleepLevel, SleepOutcome, Upload, WakeOutcome,
     threaded::protocol,
     watchdog::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
     },
 };
-use crate::{Error, Result, Shutdown, cache::Fence};
+use crate::{AdmissionError, Error, Result, Shutdown, cache::Fence};
 use wire::*;
+
+fn encode_recoverable_error(err: &Error) -> Vec<u8> {
+    let code = match err {
+        Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
+            REPLY_RECOVERABLE_CAPACITY
+        }
+        _ => REPLY_RECOVERABLE_INVALID,
+    };
+    let msg = err.to_string();
+    let mut out = Vec::with_capacity(1 + msg.len());
+    out.push(code);
+    out.extend_from_slice(msg.as_bytes());
+    out
+}
+
+fn decode_recoverable_status<'a>(rank: usize, reply: &'a [u8]) -> Result<&'a [u8]> {
+    let (&status, rest) = reply
+        .split_first()
+        .ok_or_else(|| invalid(format!("rank {rank} returned empty sleep/wake reply")))?;
+    match status {
+        REPLY_OK => Ok(rest),
+        REPLY_RECOVERABLE_INVALID => Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
+        REPLY_RECOVERABLE_CAPACITY => Err(Error::admission(
+            AdmissionError::Capacity,
+            format!("rank {rank}: {}", String::from_utf8_lossy(rest)),
+        )),
+        other => Err(invalid(format!(
+            "rank {rank} returned unknown sleep/wake status {other}"
+        ))),
+    }
+}
 
 struct Peer {
     channel: Channel,
@@ -130,6 +165,9 @@ trait ParallelRankEngine {
     fn finish_startup(&mut self) -> Result<()> {
         Ok(())
     }
+    fn synchronize_idle(&self) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -174,6 +212,9 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
+    }
+    fn synchronize_idle(&self) -> Result<()> {
+        GraphExecutor::synchronize_idle(self)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -376,6 +417,26 @@ impl TensorParallelExecutor {
 
     pub(crate) fn is_poisoned(&self) -> bool {
         self.0.poison.is_some()
+    }
+
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        self.0.synchronize_idle()
+    }
+
+    pub(crate) fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.0.validate_peers_sleep(level)
+    }
+
+    pub(crate) fn sleep_peers(
+        &mut self,
+        level: SleepLevel,
+        timeout: Duration,
+    ) -> Result<SleepOutcome> {
+        self.0.sleep_peers(level, timeout)
+    }
+
+    pub(crate) fn wake_peers(&mut self, timeout: Duration) -> Result<WakeOutcome> {
+        self.0.wake_peers(timeout)
     }
 
     pub fn close(&mut self) -> Shutdown {
@@ -624,6 +685,150 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(Some(root))
     }
 
+    fn synchronize_idle(&self) -> Result<()> {
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot synchronize parallel executor while frames are outstanding",
+            ));
+        }
+        self.local.synchronize_idle()
+    }
+
+    /// Broadcast an idle control message to every peer and collect every reply within `timeout`.
+    ///
+    /// Transport/framing failures poison the coordinator. Recoverable peer rejections encoded in
+    /// the reply body are returned without poisoning so callers can roll back or retry cleanly.
+    fn exchange_idle_peers(
+        &mut self,
+        sync_local: bool,
+        send_tag: u8,
+        payload: &[u8],
+        reply_tag: u8,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<u8>>> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot run idle rank control while frames are outstanding",
+            ));
+        }
+        if sync_local {
+            self.local.synchronize_idle()?;
+        }
+        let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
+        let operation = (|| -> Result<Vec<Vec<u8>>> {
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(false)?;
+                peer.channel.send(send_tag, payload)?;
+            }
+            let mut replies = Vec::with_capacity(self.peers.len());
+            for peer in &mut self.peers {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(|| invalid("tensor-parallel control deadline expired"))?;
+                replies.push(peer.channel.receive_with_timeout(reply_tag, remaining)?);
+            }
+            Ok(replies)
+        })();
+        match operation {
+            Ok(replies) => Ok(replies),
+            Err(error) => {
+                self.poison = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        let replies = self.exchange_idle_peers(
+            false,
+            SLEEP,
+            &[SLEEP_OP_VALIDATE, level.as_u8()],
+            SLEPT,
+            TIMEOUT,
+        )?;
+        for (index, reply) in replies.iter().enumerate() {
+            decode_recoverable_status(index + 1, reply)?;
+        }
+        Ok(())
+    }
+
+    fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<SleepOutcome> {
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let replies = self.exchange_idle_peers(
+            true,
+            SLEEP,
+            &[SLEEP_OP_EXECUTE, level.as_u8()],
+            SLEPT,
+            wait,
+        )?;
+        let mut reclaimed_bytes = 0u64;
+        let mut kept_mapped_bytes = 0u64;
+        let mut host_backup_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        let mut any_slept = false;
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => {
+                    any_slept = true;
+                    let mut reader = Reader(payload);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(reader.number()? as u64);
+                    kept_mapped_bytes = kept_mapped_bytes.saturating_add(reader.number()? as u64);
+                    host_backup_bytes = host_backup_bytes.saturating_add(reader.number()? as u64);
+                    reader.end()?;
+                }
+                Err(err) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = recoverable_err {
+            if any_slept {
+                // Roll back peers that already slept so the cluster remains awake and consistent.
+                if let Err(wake_err) = self.wake_peers(WAKE_TIMEOUT) {
+                    self.poison = Some(wake_err.clone());
+                    return Err(wake_err);
+                }
+            }
+            return Err(err);
+        }
+        Ok(SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes,
+            kept_mapped_bytes,
+            host_backup_bytes,
+        })
+    }
+
+    fn wake_peers(&mut self, timeout: Duration) -> Result<WakeOutcome> {
+        let wait = timeout.max(WAKE_TIMEOUT);
+        let replies = self.exchange_idle_peers(false, WAKE, &[], WOKEN, wait)?;
+        let mut restored_bytes = 0u64;
+        let mut recoverable_err: Option<Error> = None;
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(payload) => {
+                    let mut reader = Reader(payload);
+                    restored_bytes = restored_bytes.saturating_add(reader.number()? as u64);
+                    reader.end()?;
+                }
+                Err(err) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = recoverable_err {
+            return Err(err);
+        }
+        Ok(WakeOutcome { restored_bytes })
+    }
+
     fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
@@ -782,6 +987,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     leases: &mut crate::offload::PeerGraphLeases,
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
+    sleep_controller: Option<&Arc<dyn SleepController>>,
 ) -> Result<()> {
     let mut prepared: Option<(Fence, usize, bool, Vec<OwnedUpload>)> = None;
     let mut ready_pending = false;
@@ -800,6 +1006,12 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
+            } else if tag == SLEEP || tag == WAKE {
+                // Sleep backup and level-2 disk reload can legitimately exceed the 150 s step
+                // watchdog stall timeout; keep the watchdog idle across idle VMM transitions
+                // while retaining peer-exit and active-step stall detection.
+                watchdog_state.mark_idle();
+                watchdog_state.record_progress();
             } else {
                 watchdog_state.mark_busy();
                 watchdog_state.record_progress();
@@ -868,6 +1080,85 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     started.push_back(Instant::now());
                     watchdog_state.record_progress();
                 }
+                SLEEP => {
+                    if active {
+                        return Err(invalid("rank sleep arrived with outstanding frames"));
+                    }
+                    if bytes.len() != 2 {
+                        return Err(invalid("invalid rank sleep payload"));
+                    }
+                    let op = bytes[0];
+                    let level = SleepLevel::from_u8(bytes[1])?;
+                    let Some(controller) = sleep_controller else {
+                        let reply = encode_recoverable_error(&Error::admission(
+                            crate::AdmissionError::Invalid,
+                            "peer rank has no VMM sleep controller",
+                        ));
+                        channel.send(SLEPT, &reply)?;
+                        watchdog_state.record_progress();
+                        continue;
+                    };
+                    match op {
+                        SLEEP_OP_VALIDATE => {
+                            let reply = match controller.validate(level) {
+                                Ok(()) => vec![REPLY_OK],
+                                Err(err) if matches!(err, Error::Admission(_)) => {
+                                    encode_recoverable_error(&err)
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            channel.send(SLEPT, &reply)?;
+                        }
+                        SLEEP_OP_EXECUTE => {
+                            executor.synchronize_idle()?;
+                            let reply = match controller.sleep(level) {
+                                Ok(outcome) => {
+                                    let mut out = Vec::with_capacity(25);
+                                    out.push(REPLY_OK);
+                                    number(&mut out, outcome.reclaimed_bytes as usize);
+                                    number(&mut out, outcome.kept_mapped_bytes as usize);
+                                    number(&mut out, outcome.host_backup_bytes as usize);
+                                    out
+                                }
+                                Err(err) if matches!(err, Error::Admission(_)) => {
+                                    encode_recoverable_error(&err)
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            channel.send(SLEPT, &reply)?;
+                        }
+                        _ => return Err(invalid("invalid rank sleep operation")),
+                    }
+                    watchdog_state.record_progress();
+                }
+                WAKE if bytes.is_empty() => {
+                    if active {
+                        return Err(invalid("rank wake arrived with outstanding frames"));
+                    }
+                    let Some(controller) = sleep_controller else {
+                        let reply = encode_recoverable_error(&Error::admission(
+                            crate::AdmissionError::Invalid,
+                            "peer rank has no VMM sleep controller",
+                        ));
+                        channel.send(WOKEN, &reply)?;
+                        watchdog_state.record_progress();
+                        continue;
+                    };
+                    let reply = match controller.wake() {
+                        Ok(outcome) => {
+                            let mut out = Vec::with_capacity(9);
+                            out.push(REPLY_OK);
+                            number(&mut out, outcome.restored_bytes as usize);
+                            out
+                        }
+                        Err(err) if matches!(err, Error::Admission(_)) => {
+                            encode_recoverable_error(&err)
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
                 _ => return Err(invalid("unexpected rank command")),
             }
         }
@@ -915,6 +1206,20 @@ pub unsafe fn serve_rank(
     rank: usize,
     world: usize,
 ) -> Shutdown {
+    unsafe { serve_rank_with_sleep(manifest, socket, rank, world, None) }
+}
+
+/// Run a peer's native control loop with optional VMM sleep/wake control.
+///
+/// # Safety
+/// Same ownership and drain obligations as [`serve_rank`].
+pub unsafe fn serve_rank_with_sleep(
+    manifest: ExecutionManifest,
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    sleep_controller: Option<Arc<dyn SleepController>>,
+) -> Shutdown {
     if !manifest.persistent_workers.is_empty() {
         return Shutdown {
             drained: true,
@@ -940,15 +1245,27 @@ pub unsafe fn serve_rank(
         }
     };
     executor.copy_logprobs = false;
-    serve_rank_with(socket, rank, world, leases, executor)
+    serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
 }
 
+#[cfg(test)]
 fn serve_rank_with<E: ParallelRankEngine>(
     socket: RankStream,
     rank: usize,
     world: usize,
     leases: crate::offload::PeerGraphLeases,
     executor: E,
+) -> Shutdown {
+    serve_rank_with_controller(socket, rank, world, leases, executor, None)
+}
+
+fn serve_rank_with_controller<E: ParallelRankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+    sleep_controller: Option<Arc<dyn SleepController>>,
 ) -> Shutdown {
     // Rebind in original serve_rank declaration order so local-variable LIFO drop
     // guarantees executor always drops before leases on return, error, or unwind.
@@ -1004,6 +1321,7 @@ fn serve_rank_with<E: ParallelRankEngine>(
                 &mut leases,
                 &watchdog_state,
                 TIMEOUT,
+                sleep_controller.as_ref(),
             )
         })();
         if let Err(error) = &result {

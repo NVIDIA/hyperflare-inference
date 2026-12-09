@@ -457,7 +457,7 @@ struct UntrackedFaultedDma {
 
 enum WorkerExit {
     StartupFailed(Box<dyn IoBackend>),
-    Drained(bool),
+    Drained(bool, Option<Box<dyn IoBackend>>),
 }
 
 struct WorkerStateInner {
@@ -841,6 +841,88 @@ impl AsyncTransferRuntime {
         }
     }
 
+    /// Pause the worker thread and drain all in-flight storage I/O and Copy Engine work while
+    /// retaining CUDA streams, pinned host pools, and the I/O backend so `start()` can resume it.
+    pub fn pause(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match inner.state {
+            ChannelState::Idle => return Ok(()),
+            ChannelState::Running => {}
+            ChannelState::Draining => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "async transfer channel is already draining",
+                ));
+            }
+            ChannelState::Stopped => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "async transfer channel has already been stopped",
+                ));
+            }
+            ChannelState::FailedDrain => {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "async transfer channel failed to drain",
+                ));
+            }
+        }
+
+        inner.state = ChannelState::Draining;
+        self.atomic_state
+            .store(ChannelState::Draining as u32, Ordering::Release);
+        inner.stop_requested.store(true, Ordering::Release);
+
+        let (drained, returned_backend) = match inner.join_handle.take() {
+            Some(handle) => match handle.join() {
+                Ok(WorkerExit::Drained(ok, backend)) => (ok, backend),
+                Ok(WorkerExit::StartupFailed(backend)) => (true, Some(backend)),
+                Err(_) => (false, None),
+            },
+            None => (true, None),
+        };
+
+        if drained && let Some(backend) = returned_backend {
+            if let Some(code) = self.fatal_error() {
+                inner.state = ChannelState::Stopped;
+                self.atomic_state
+                    .store(ChannelState::Stopped as u32, Ordering::Release);
+                self.control.store_worker_state(ChannelState::Stopped);
+                drop(backend);
+                return Err(Error::execution(
+                    ExecutionError::Worker,
+                    format!(
+                        "async transfer channel {:?} faulted with {code:?} during pause",
+                        self.config.name
+                    ),
+                ));
+            }
+            inner.io_backend = Some(backend);
+            inner.state = ChannelState::Idle;
+            self.atomic_state
+                .store(ChannelState::Idle as u32, Ordering::Release);
+            self.control.store_worker_state(ChannelState::Idle);
+            Ok(())
+        } else {
+            inner.state = ChannelState::FailedDrain;
+            self.atomic_state
+                .store(ChannelState::FailedDrain as u32, Ordering::Release);
+            self.control.store_worker_state(ChannelState::FailedDrain);
+            std::mem::forget(self.driver.clone());
+            Err(Error::execution(
+                ExecutionError::Drain,
+                format!(
+                    "async transfer channel {:?} did not confirm hardware drain within {} ms",
+                    self.config.name,
+                    DRAIN_TIMEOUT.as_millis()
+                ),
+            ))
+        }
+    }
+
     /// Signal the worker to stop, drain all in-flight storage I/O and Copy Engine work within a
     /// bounded deadline, join the thread, and destroy the copy stream and pinned host pools.
     ///
@@ -884,7 +966,7 @@ impl AsyncTransferRuntime {
 
         let drained = match inner.join_handle.take() {
             Some(handle) => match handle.join() {
-                Ok(WorkerExit::Drained(ok)) => ok,
+                Ok(WorkerExit::Drained(ok, _)) => ok,
                 Ok(WorkerExit::StartupFailed(_)) => true,
                 Err(_) => false,
             },
@@ -1352,19 +1434,29 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
+    // Preserve monotonic command counters across pause()/start() restarts instead of regressing
+    // ControlHeader telemetry back to zero when a fresh TransferScheduler is instantiated.
+    let base_submitted = header.submitted_cmds.load(Ordering::Relaxed);
+    let base_completed = header.completed_cmds.load(Ordering::Relaxed);
+    let base_canceled = header.canceled_cmds.load(Ordering::Relaxed);
+    let base_rejected = header.rejected_cmds.load(Ordering::Relaxed);
     let sync_telemetry = |sched: &TransferScheduler| {
-        header
-            .submitted_cmds
-            .store(sched.submitted_cmds, Ordering::Relaxed);
-        header
-            .completed_cmds
-            .store(sched.completed_cmds, Ordering::Relaxed);
-        header
-            .canceled_cmds
-            .store(sched.canceled_cmds, Ordering::Relaxed);
-        header
-            .rejected_cmds
-            .store(sched.rejected_cmds, Ordering::Relaxed);
+        header.submitted_cmds.store(
+            base_submitted.saturating_add(sched.submitted_cmds),
+            Ordering::Relaxed,
+        );
+        header.completed_cmds.store(
+            base_completed.saturating_add(sched.completed_cmds),
+            Ordering::Relaxed,
+        );
+        header.canceled_cmds.store(
+            base_canceled.saturating_add(sched.canceled_cmds),
+            Ordering::Relaxed,
+        );
+        header.rejected_cmds.store(
+            base_rejected.saturating_add(sched.rejected_cmds),
+            Ordering::Relaxed,
+        );
         header.active_inflight.store(
             (sched.inflight_io_count()
                 + sched.inflight_dma_count()
@@ -2087,7 +2179,6 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
         }
     }
-
     // Ensure host completion words hold the latched fatal fault sentinel even if Copy Engine
     // drain failed or host completions were routed through `host_comp_gpu_base`.
     if let Some(code) = latched_fatal_error() {
@@ -2096,11 +2187,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             update_host_comp(slot, sentinel);
         }
     }
-    if !io_drained {
+    let returned_backend = if !io_drained {
         // Retain the storage backend handle until process exit so dropping `IoUring` cannot block
         // thread join on uninterruptible kernel I/O after `DRAIN_TIMEOUT` already expired.
         std::mem::forget(args.io_backend);
-    }
+        None
+    } else if stream_drained {
+        Some(args.io_backend)
+    } else {
+        None
+    };
 
     let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
     let final_state = if ok {
@@ -2114,7 +2210,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     args.atomic_state
         .store(final_state as u32, Ordering::Release);
     sync_telemetry(&scheduler);
-    WorkerExit::Drained(ok)
+    WorkerExit::Drained(ok, returned_backend)
 }
 
 #[cfg(all(test, unix))]
@@ -3459,7 +3555,7 @@ mod unit_tests {
             });
 
             let exit = handle.join().unwrap();
-            assert!(matches!(exit, WorkerExit::Drained(true)));
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
             assert_eq!(
                 rig.fatal_error.load(Ordering::Acquire),
                 ErrorCode::IoFailure as u32
@@ -3495,7 +3591,7 @@ mod unit_tests {
             rig.header().cmd_tail.store(32, Ordering::Release);
 
             let exit = handle.join().unwrap();
-            assert!(matches!(exit, WorkerExit::Drained(true)));
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
             assert_eq!(
                 rig.fatal_error.load(Ordering::Acquire),
                 ErrorCode::RingOverrun as u32
@@ -3538,7 +3634,7 @@ mod unit_tests {
             });
 
             let exit = handle.join().unwrap();
-            assert!(matches!(exit, WorkerExit::Drained(true)));
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
             assert_eq!(
                 rig.fatal_error.load(Ordering::Acquire),
                 ErrorCode::IoFailure as u32
@@ -3585,7 +3681,7 @@ mod unit_tests {
             // Request clean stop while DMA is still in pending_dma_events.
             rig.stop_requested.store(true, Ordering::Release);
             let exit = handle.join().unwrap();
-            assert!(matches!(exit, WorkerExit::Drained(true)));
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
             assert_eq!(rig.fatal_error.load(Ordering::Acquire), ErrorCode::Ok as u32);
             assert_eq!(rig.header().last_error.load(Ordering::Acquire), 0);
             assert_eq!(rig.host_comp(2), 777);
