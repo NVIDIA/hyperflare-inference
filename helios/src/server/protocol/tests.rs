@@ -1006,9 +1006,11 @@ fn all_completion_prompt_forms_and_choice_counts() {
 fn unsupported_controls_are_rejected_before_generation() {
     for field in [
         json!({"store":true}),
-        json!({"previous_response_id":"r"}),
         json!({"conversation":"c"}),
         json!({"background":true}),
+        json!({"previous_response_id":""}),
+        json!({"store":"yes"}),
+        json!({"generate":"no"}),
         json!({"tool_choice":{"type":"function","name":"lookup"}}),
         json!({"truncation":"auto"}),
         json!({"tools":[{"type":"custom","name":"f","strict":true}]}),
@@ -1021,6 +1023,37 @@ fn unsupported_controls_are_rejected_before_generation() {
             .extend(field.as_object().unwrap().clone());
         assert!(decode(Protocol::Responses, body, false).is_err());
     }
+    let stateful = decode(
+        Protocol::Responses,
+        json!({
+            "instructions": "Be brief.",
+            "previous_response_id": "resp-1",
+            "store": false,
+            "generate": false,
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(!stateful.generate);
+    assert_eq!(stateful.previous_response_id.as_deref(), Some("resp-1"));
+    assert_eq!(stateful.instructions.as_deref(), Some("Be brief."));
+    let Input::Conversation(delta) = stateful.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].role, inference::Role::Tool);
+
+    let empty_delta = decode(
+        Protocol::Responses,
+        json!({"previous_response_id": "resp-1"}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_delta.generate);
+    assert_eq!(empty_delta.previous_response_id.as_deref(), Some("resp-1"));
+    assert!(matches!(empty_delta.request.input, Input::Conversation(ref m) if m.is_empty()));
+
     for field in [
         json!({"suffix":"tail"}),
         json!({"best_of":2}),

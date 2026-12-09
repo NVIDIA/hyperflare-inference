@@ -6398,6 +6398,31 @@
     ]
   },
   {
+    "name": "sha1",
+    "version": "0.10.7",
+    "license": "MIT OR Apache-2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/sha1/0.10.7/download",
+    "targets": {
+      "x86_64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "aarch64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "sha1-0.10.7/LICENSE-APACHE",
+      "sha1-0.10.7/LICENSE-MIT"
+    ]
+  },
+  {
     "name": "sha2",
     "version": "0.10.9",
     "license": "MIT OR Apache-2.0",
@@ -7398,6 +7423,30 @@
     ]
   },
   {
+    "name": "tokio-tungstenite",
+    "version": "0.29.0",
+    "license": "MIT",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/tokio-tungstenite/0.29.0/download",
+    "targets": {
+      "x86_64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "aarch64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "tokio-tungstenite-0.29.0/LICENSE"
+    ]
+  },
+  {
     "name": "tokio-util",
     "version": "0.7.20",
     "license": "MIT",
@@ -7808,6 +7857,31 @@
     },
     "license_files": [
       "try-lock-0.2.5/LICENSE"
+    ]
+  },
+  {
+    "name": "tungstenite",
+    "version": "0.29.0",
+    "license": "MIT OR Apache-2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "source_url": "https://crates.io/api/v1/crates/tungstenite/0.29.0/download",
+    "targets": {
+      "x86_64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "aarch64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "tungstenite-0.29.0/LICENSE-APACHE",
+      "tungstenite-0.29.0/LICENSE-MIT"
     ]
   },
   {

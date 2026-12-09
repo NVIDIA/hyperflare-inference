@@ -5,9 +5,10 @@
  */
 
 use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
+use super::websocket::CachedResponse;
 use super::*;
-use futures_util::StreamExt;
-use std::{io::Read, task::Poll};
+use futures_util::{Stream, StreamExt};
+use std::{io::Read, pin::Pin, task::Poll};
 
 pub(super) fn error(
     protocol: Protocol,
@@ -16,17 +17,24 @@ pub(super) fn error(
 ) -> Response {
     (status, Json(protocol.error(status, message))).into_response()
 }
-pub(super) async fn no_websocket() -> Response {
-    error(
-        Protocol::Responses,
-        StatusCode::BAD_REQUEST,
-        "GET /v1/responses and WebSocket transport are not supported; use POST /v1/responses with HTTP JSON or SSE",
-    )
+pub(super) fn previous_response_not_found_body(id: &str) -> Value {
+    json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": format!("Previous response with id '{id}' not found."),
+            "param": "previous_response_id",
+            "code": "previous_response_not_found",
+        }
+    })
 }
-fn failure_response(state: &HttpState, protocol: Protocol, failure: Error) -> Response {
+pub(super) fn failure_body(state: &HttpState, protocol: Protocol, failure: Error) -> (StatusCode, Value) {
     let mut body = protocol.failure(&failure);
     let (status, message) = rejection_details(state, failure);
     body["error"]["message"] = message.into();
+    (status, body)
+}
+fn failure_response(state: &HttpState, protocol: Protocol, failure: Error) -> Response {
+    let (status, body) = failure_body(state, protocol, failure);
     (status, Json(body)).into_response()
 }
 fn rejection(
@@ -45,7 +53,7 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
         .insert("x-request-id", id.parse().unwrap());
     response
 }
-fn log_failure(id: &str, stage: &str, failure: &Error) {
+pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
 fn failure_log(at: SystemTime, id: &str, stage: &str, failure: &Error) -> String {
@@ -146,9 +154,22 @@ fn decode_request(
     }
     Ok(decoded)
 }
-enum PreparationError {
+pub(super) enum PreparationError {
     Http(StatusCode, String),
     Failure(Error),
+    PreviousResponseNotFound(String),
+}
+
+impl PreparationError {
+    pub(super) fn into_http_parts(self, state: &HttpState, protocol: Protocol) -> (StatusCode, Value) {
+        match self {
+            Self::Http(status, message) => (status, protocol.error(status, message)),
+            Self::Failure(failure) => failure_body(state, protocol, failure),
+            Self::PreviousResponseNotFound(id) => {
+                (StatusCode::BAD_REQUEST, previous_response_not_found_body(&id))
+            }
+        }
+    }
 }
 
 fn preparation_error(error: Error) -> PreparationError {
@@ -161,77 +182,123 @@ fn preparation_error(error: Error) -> PreparationError {
     }
 }
 
-enum Delivery {
+pub(super) enum Delivery {
     Frame(Frame),
+    Cached(Arc<CachedResponse>),
     Complete(Value),
     Failed(Error, Frame),
 }
 
-pub(super) async fn generate(
-    State(state): State<Arc<HttpState>>,
-    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
-    request: Request,
-) -> Response {
-    let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at);
-    let ingress_ns = observation::monotonic_ns();
-    let protocol = Protocol::from_path(request.uri().path());
-    let count = request.uri().path() == "/v1/messages/count_tokens";
-    let metric = if count {
-        4
-    } else {
-        match protocol {
-            Protocol::Chat => 0,
-            Protocol::Completions => 1,
-            Protocol::Messages => 2,
-            Protocol::Responses => 3,
-        }
-    };
-    state.model.metrics().http_requests[metric].fetch_add(1, Ordering::Relaxed);
+pub(super) enum StartGenerationResult {
+    Count(usize),
+    Started(StartedGeneration),
+    Error {
+        status: StatusCode,
+        body: Value,
+        request_id: Option<String>,
+    },
+}
 
-    if protocol == Protocol::Messages
-        && request
-            .headers()
-            .get("anthropic-version")
-            .and_then(|v| v.to_str().ok())
-            != Some("2023-06-01")
-    {
-        return error(
-            protocol,
-            StatusCode::BAD_REQUEST,
-            "anthropic-version must be 2023-06-01",
-        );
+pub(super) struct StartedGeneration {
+    pub id: String,
+    pub streaming: bool,
+    pub delivery: Pin<Box<dyn Stream<Item = Delivery> + Send>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartMode {
+    Http,
+    CountTokens,
+    WebSocket,
+}
+
+impl StartMode {
+    fn is_count(self) -> bool {
+        self == Self::CountTokens
     }
-    let encoding = request
-        .headers()
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("identity")
-        .to_owned();
-    let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
-    )
-    .await
+
+    fn is_websocket(self) -> bool {
+        self == Self::WebSocket
+    }
+}
+
+fn push_or_merge_message(messages: &mut Vec<inference::Message>, message: inference::Message) {
+    if message.role == inference::Role::Assistant
+        && messages
+            .last()
+            .is_some_and(|m| m.role == inference::Role::Assistant)
     {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
-        Err(_) => {
-            return error(
-                protocol,
-                StatusCode::REQUEST_TIMEOUT,
-                "request body read timed out",
-            );
-        }
-    };
+        messages.last_mut().unwrap().parts.extend(message.parts);
+    } else {
+        messages.push(message);
+    }
+}
+
+fn splice_responses_conversation(
+    instructions: Option<&str>,
+    previous: &[inference::Message],
+    delta: Vec<inference::Message>,
+) -> (Vec<inference::Message>, Vec<inference::Message>) {
+    let mut canonical = previous.to_vec();
+    for message in delta {
+        push_or_merge_message(&mut canonical, message);
+    }
+    let mut with_instructions =
+        Vec::with_capacity(canonical.len() + usize::from(instructions.is_some()));
+    if let Some(text) = instructions {
+        with_instructions.push(inference::Message {
+            role: inference::Role::System,
+            parts: vec![inference::Part::Text(text.to_owned())],
+            phase: None,
+        });
+    }
+    with_instructions.extend(canonical.iter().cloned());
+    (canonical, with_instructions)
+}
+
+fn finalize_cached_response(
+    id: &str,
+    capture_state: bool,
+    encoder: &Encoder,
+    canonical_conversation: &mut Vec<inference::Message>,
+    prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
+) -> Option<Arc<CachedResponse>> {
+    if !capture_state {
+        return None;
+    }
+    if let Some(assistant) = encoder.assistant_message() {
+        push_or_merge_message(canonical_conversation, assistant);
+    }
+    Some(Arc::new(CachedResponse::new(
+        id.to_owned(),
+        std::mem::take(canonical_conversation),
+        prefix,
+    )))
+}
+
+pub(super) async fn start_generation(
+    state: Arc<HttpState>,
+    protocol: Protocol,
+    mode: StartMode,
+    bytes: Vec<u8>,
+    encoding: String,
+    ingress: Arc<OwnedSemaphorePermit>,
+    ws_local_cache: Option<Arc<CachedResponse>>,
+    ingress_ns: u64,
+) -> StartGenerationResult {
+    let count = mode.is_count();
+    let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            return error(
-                protocol,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "native frontend is shutting down",
-            );
+            return StartGenerationResult::Error {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: protocol.error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "native frontend is shutting down",
+                ),
+                request_id: None,
+            };
         }
     };
     let prepare_state = state.clone();
@@ -241,6 +308,45 @@ pub(super) async fn generate(
         let _ingress = preparation_ingress;
         let mut decoded =
             decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        if is_websocket {
+            decoded.stream = true;
+        }
+        let mut canonical_conversation = Vec::new();
+        let mut previous_prefix = None;
+        if protocol == Protocol::Responses {
+            if let Some(prev_id) = decoded.previous_response_id.as_deref() {
+                if !is_websocket {
+                    return Err(PreparationError::Failure(inference::unsupported(
+                        "previous_response_id is only supported over WebSocket GET /v1/responses",
+                    )));
+                }
+                let found = ws_local_cache
+                    .as_ref()
+                    .filter(|entry| entry.id == prev_id)
+                    .cloned()
+                    .ok_or_else(|| PreparationError::PreviousResponseNotFound(prev_id.to_owned()))?;
+                let delta = match std::mem::replace(
+                    &mut decoded.request.input,
+                    inference::Input::Conversation(Vec::new()),
+                ) {
+                    inference::Input::Conversation(messages) => messages,
+                    inference::Input::Raw(_) => unreachable!(),
+                };
+                let (canonical, full) = splice_responses_conversation(
+                    decoded.instructions.as_deref(),
+                    &found.conversation,
+                    delta,
+                );
+                canonical_conversation = canonical;
+                decoded.request.input = inference::Input::Conversation(full);
+                previous_prefix = found.prefix.clone();
+            } else if is_websocket {
+                if let inference::Input::Conversation(messages) = &decoded.request.input {
+                    let skip = usize::from(decoded.instructions.is_some());
+                    canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
+                }
+            }
+        }
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -295,47 +401,90 @@ pub(super) async fn generate(
             &decoded.request,
         )
         .map_err(preparation_error)?;
+        let capture_prefix = protocol == Protocol::Responses && is_websocket;
+        let warmup_only = protocol == Protocol::Responses && !decoded.generate;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
             prepared.push(
-                request::prepare_validated_inference(
+                request::prepare_validated_inference_with_prefix(
                     &prepare_state.frontend,
                     prepare_state.images.as_deref(),
                     &prepare_state.grammar,
                     prepare_state.model.config(),
                     &decoded.request,
                     index,
-                    count,
+                    count || warmup_only,
                     prepare_state.model.input_store(),
+                    if index == 0 {
+                        previous_prefix.as_deref()
+                    } else {
+                        None
+                    },
+                    capture_prefix && index == 0,
                 )
                 .map_err(preparation_error)?,
             );
         }
-        Ok((decoded, prepared, extra, tool_grammars, strict_validators))
+        Ok((
+            decoded,
+            prepared,
+            extra,
+            tool_grammars,
+            strict_validators,
+            canonical_conversation,
+            capture_prefix,
+        ))
     })
     .await;
-    let (decoded, prepared, extra, tool_grammars, strict_validators) = match preparation {
+    let (
+        decoded,
+        mut prepared,
+        extra,
+        tool_grammars,
+        strict_validators,
+        mut canonical_conversation,
+        capture_state,
+    ) = match preparation {
         Ok(Ok(v)) => v,
-        Ok(Err(PreparationError::Http(status, message))) => return error(protocol, status, message),
-        Ok(Err(PreparationError::Failure(failure))) => {
-            return failure_response(&state, protocol, failure);
+        Ok(Err(err)) => {
+            let (status, body) = err.into_http_parts(&state, protocol);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: None,
+            };
         }
-        Err(e) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            return StartGenerationResult::Error {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                request_id: None,
+            };
+        }
     };
     if count {
-        return Json(json!({"input_tokens":prepared[0].prompt.tokens.len()})).into_response();
+        return StartGenerationResult::Count(prepared[0].prompt.tokens.len());
     }
+    let captured_prefix = prepared
+        .first_mut()
+        .and_then(|p| p.prefix.take())
+        .map(Arc::new);
     let prompt_usage = prepared
         .iter()
         .step_by(decoded.request.choices)
         .map(|p| PromptUsage {
             tokens: p.prompt.tokens.len(),
-            image_tokens: p.prompt.conditioned_inputs.iter()
-                .map(|input| input.geometry.tokens).sum(),
+            image_tokens: p
+                .prompt
+                .conditioned_inputs
+                .iter()
+                .map(|input| input.geometry.tokens)
+                .sum(),
         })
         .collect();
     let observation = decoded.observation;
-    let continuous_usage = decoded.stream && observation.continuous_usage
+    let continuous_usage = decoded.stream
+        && observation.continuous_usage
         && matches!(protocol, Protocol::Chat | Protocol::Completions);
     let ingress_ns = observation.timestamps.then_some(ingress_ns);
     let prompt_ids = observation
@@ -347,13 +496,18 @@ pub(super) async fn generate(
     let mut prompts = vec![];
     let mut zero = vec![];
     let mut echo_chars = vec![];
+    let warmup_only = protocol == Protocol::Responses && !decoded.generate;
     for (i, p) in prepared.into_iter().enumerate() {
         configs.push(p.output);
         if decoded.request.options.prompt_logprobs.is_some() {
-            echo_chars.push(if decoded.echo { p.echo.chars().count() } else { 0 });
+            echo_chars.push(if decoded.echo {
+                p.echo.chars().count()
+            } else {
+                0
+            });
         }
         echoes.push(p.echo);
-        if p.prompt.max_new_tokens == 0 && !p.prompt.prompt_logprobs {
+        if warmup_only || (p.prompt.max_new_tokens == 0 && !p.prompt.prompt_logprobs) {
             zero.push(i);
         } else {
             prompts.push(p.prompt);
@@ -379,12 +533,30 @@ pub(super) async fn generate(
     };
     let mut generation = match submitted {
         Ok(g) => g,
-        Err(e) => return rejection(&state, protocol, &id, "admission", e),
+        Err(e) => {
+            if state.log_to_stderr {
+                log_failure(&id, "admission", &e);
+            }
+            let (status, body) = failure_body(&state, protocol, e);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: Some(id),
+            };
+        }
     };
     if !decoded.stream
         && let Err(e) = runtime::await_admission(&mut generation).await
     {
-        return rejection(&state, protocol, &id, "admission", e);
+        if state.log_to_stderr {
+            log_failure(&id, "admission", &e);
+        }
+        let (status, body) = failure_body(&state, protocol, e);
+        return StartGenerationResult::Error {
+            status,
+            body,
+            request_id: Some(id),
+        };
     }
     let enqueue_ns = generation.first().and_then(|g| g.enqueue_ns);
     let mut iter = generation.into_iter();
@@ -408,6 +580,7 @@ pub(super) async fn generate(
         observation.include_usage,
         decoded.metadata,
     );
+    encoder.set_previous_response_id(decoded.previous_response_id);
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -415,8 +588,12 @@ pub(super) async fn generate(
         decoded.stream,
     );
     if decoded.request.options.prompt_logprobs.is_some() {
-        encoder.set_prompt_logprobs(decoded.request.options.prompt_logprobs, state.frontend.clone(),
-            decoded.echo && decoded.request.options.logprobs.is_some(), echo_chars);
+        encoder.set_prompt_logprobs(
+            decoded.request.options.prompt_logprobs,
+            state.frontend.clone(),
+            decoded.echo && decoded.request.options.logprobs.is_some(),
+            echo_chars,
+        );
     }
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
@@ -429,6 +606,7 @@ pub(super) async fn generate(
         let state = stream_state;
         let _ingress = ingress;
         let _extra = extra;
+        let mut captured_prefix = captured_prefix;
         let mut decoders: Vec<_> = configs
             .into_iter()
             .map(|config| {
@@ -497,8 +675,24 @@ pub(super) async fn generate(
             }
         }
         for i in zero {
-            match encoder.finish(i, crate::output::Termination::OutputLimit, 0, 0, None) {
+            let frames = if warmup_only {
+                Ok(encoder.finish_warmup())
+            } else {
+                encoder.finish(i, crate::output::Termination::OutputLimit, 0, 0, None)
+            };
+            match frames {
                 Ok(frames) => {
+                    if protocol == Protocol::Responses
+                        && let Some(cached) = finalize_cached_response(
+                            &id,
+                            capture_state,
+                            &encoder,
+                            &mut canonical_conversation,
+                            captured_prefix.take(),
+                        )
+                    {
+                        yield Delivery::Cached(cached);
+                    }
                     for frame in frames {
                         yield Delivery::Frame(frame)
                     }
@@ -538,6 +732,7 @@ pub(super) async fn generate(
             {
                 continue;
             }
+            let mut cached_ready = None;
             let result = match event {
                 GenerationEvent::PromptLogprobs { start, tokens, values } => encoder.prompt_logprobs(index, start, &tokens, &values),
                 GenerationEvent::LogprobToken(value) => decoders[index]
@@ -639,6 +834,15 @@ pub(super) async fn generate(
                             Err(_) => generation.fail_output(),
                         }
                     }
+                    if result.is_ok() && protocol == Protocol::Responses {
+                        cached_ready = finalize_cached_response(
+                            &id,
+                            capture_state,
+                            &encoder,
+                            &mut canonical_conversation,
+                            captured_prefix.take(),
+                        );
+                    }
                     result
                 }
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
@@ -650,6 +854,9 @@ pub(super) async fn generate(
             }
             match result {
                 Ok(frames) => {
+                    if let Some(cached) = cached_ready {
+                        yield Delivery::Cached(cached);
+                    }
                     for frame in frames {
                         yield Delivery::Frame(frame)
                     }
@@ -684,6 +891,97 @@ pub(super) async fn generate(
         }
         yield Delivery::Complete(response);
     };
+    StartGenerationResult::Started(StartedGeneration {
+        id,
+        streaming,
+        delivery: Box::pin(delivery),
+    })
+}
+
+pub(super) async fn generate(
+    State(state): State<Arc<HttpState>>,
+    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
+    request: Request,
+) -> Response {
+    let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
+    let mut first_response = state.first_response.observe(admitted_at);
+    let ingress_ns = observation::monotonic_ns();
+    let protocol = Protocol::from_path(request.uri().path());
+    let count = request.uri().path() == "/v1/messages/count_tokens";
+    state.model.metrics().http_requests[protocol.request_metric(count)]
+        .fetch_add(1, Ordering::Relaxed);
+
+    if protocol == Protocol::Messages
+        && request
+            .headers()
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            != Some("2023-06-01")
+    {
+        return error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "anthropic-version must be 2023-06-01",
+        );
+    }
+    let encoding = request
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+        .to_owned();
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes.to_vec(),
+        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
+        Err(_) => {
+            return error(
+                protocol,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            );
+        }
+    };
+    let StartedGeneration {
+        id,
+        streaming,
+        mut delivery,
+    } = match start_generation(
+        state.clone(),
+        protocol,
+        if count {
+            StartMode::CountTokens
+        } else {
+            StartMode::Http
+        },
+        bytes,
+        encoding,
+        ingress,
+        None,
+        ingress_ns,
+    )
+    .await
+    {
+        StartGenerationResult::Count(tokens) => {
+            return Json(json!({"input_tokens": tokens})).into_response();
+        }
+        StartGenerationResult::Error {
+            status,
+            body,
+            request_id,
+        } => {
+            let response = (status, Json(body)).into_response();
+            return match request_id {
+                Some(id) => with_request_id(response, &id),
+                None => response,
+            };
+        }
+        StartGenerationResult::Started(started) => started,
+    };
     if streaming {
         let request_id = id.clone();
         let log_to_stderr = state.log_to_stderr;
@@ -697,7 +995,7 @@ pub(super) async fn generate(
                     if log_to_stderr { log_failure(&request_id, "stream", &error); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
-                Delivery::Complete(_) => None,
+                Delivery::Cached(_) | Delivery::Complete(_) => None,
             };
             std::future::ready(event)
         });
@@ -708,7 +1006,6 @@ pub(super) async fn generate(
             &id,
         )
     } else {
-        futures_util::pin_mut!(delivery);
         while let Some(event) = delivery.next().await {
             match event {
                 Delivery::Complete(body) => {
@@ -723,7 +1020,7 @@ pub(super) async fn generate(
                     return Response::from_parts(parts, axum::body::Body::from_stream(body));
                 }
                 Delivery::Failed(e, _) => return rejection(&state, protocol, &id, "generation", e),
-                _ => {}
+                Delivery::Frame(_) | Delivery::Cached(_) => {}
             }
         }
         error(
@@ -790,8 +1087,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_responses_returns_bad_request_with_http_json_and_sse_guidance() {
-        let response = no_websocket().await;
+    async fn non_websocket_get_responses_returns_bad_request_with_guidance() {
+        let response = super::websocket::non_websocket_error();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -800,7 +1097,7 @@ mod tests {
             json!({
                 "error": {
                     "type": "invalid_request_error",
-                    "message": "GET /v1/responses and WebSocket transport are not supported; use POST /v1/responses with HTTP JSON or SSE",
+                    "message": "GET /v1/responses requires a WebSocket upgrade; use POST /v1/responses for HTTP JSON or SSE",
                     "param": null,
                     "code": "invalid_request_error"
                 }
@@ -852,6 +1149,9 @@ mod tests {
                         "expected typed failure for {expected_code}, got HTTP {status}: {message}"
                     );
                 }
+                PreparationError::PreviousResponseNotFound(id) => {
+                    panic!("unexpected previous_response_not_found: {id}");
+                }
             }
         }
         for (input, expected_message) in [
@@ -873,6 +1173,9 @@ mod tests {
                 }
                 PreparationError::Failure(failure) => {
                     panic!("expected HTTP 400 invalid_request_error, got typed failure: {failure}");
+                }
+                PreparationError::PreviousResponseNotFound(id) => {
+                    panic!("unexpected previous_response_not_found: {id}");
                 }
             }
         }
@@ -966,6 +1269,9 @@ mod tests {
                 Err(PreparationError::Http(code, msg)) => {
                     panic!("expected typed invalid_grammar failure, got HTTP {code}: {msg}");
                 }
+                Err(PreparationError::PreviousResponseNotFound(id)) => {
+                    panic!("unexpected previous_response_not_found: {id}");
+                }
                 Ok(_) => panic!("unrepresentable raw decimal bound must be rejected"),
             }
         }
@@ -1022,6 +1328,9 @@ mod tests {
             }
             PreparationError::Http(code, msg) => {
                 panic!("expected typed invalid_grammar failure, got HTTP {code}: {msg}");
+            }
+            PreparationError::PreviousResponseNotFound(id) => {
+                panic!("unexpected previous_response_not_found: {id}");
             }
         }
     }

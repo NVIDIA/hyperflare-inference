@@ -156,6 +156,7 @@ pub(crate) struct Encoder {
     responses_tools: Value,
     text_format: Option<Value>,
     incomplete_item: Option<usize>,
+    previous_response_id: Option<String>,
 }
 impl Encoder {
     pub fn new(
@@ -216,7 +217,44 @@ impl Encoder {
             responses_tools,
             text_format: None,
             incomplete_item: None,
+            previous_response_id: None,
         }
+    }
+    pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
+        self.previous_response_id = previous_response_id;
+    }
+    pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
+        use crate::server::inference::{Message, Part, Role};
+        let mut parts = Vec::new();
+        for block in &self.outputs[0].blocks {
+            match block {
+                Block::Text(text) => parts.push(Part::Text(text.clone())),
+                Block::Reasoning(text) => parts.push(Part::Reasoning(text.clone())),
+                Block::Tool {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    let parsed = serde_json::from_str::<Value>(arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    let is_custom = self.tool(name).is_some_and(|t| t.custom);
+                    parts.push(Part::ToolCall {
+                        id: Some(id.clone()),
+                        name: name.clone(),
+                        arguments: parsed,
+                        arguments_source: (!is_custom).then(|| arguments.clone()),
+                    });
+                }
+            }
+        }
+        (!parts.is_empty()).then_some(Message {
+            role: Role::Assistant,
+            parts,
+            phase: None,
+        })
     }
     pub fn set_text_format(&mut self, format: Option<Value>) {
         self.text_format = format;
@@ -667,6 +705,12 @@ impl Encoder {
         }
         Ok(frames)
     }
+    pub fn finish_warmup(&mut self) -> Vec<Frame> {
+        self.reasons[0] = Some("stop");
+        self.usage[0] = Usage::default();
+        let response = self.response();
+        vec![self.named("response.completed", json!({"response": response}))]
+    }
     pub fn finish(
         &mut self,
         index: usize,
@@ -853,7 +897,7 @@ impl Encoder {
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

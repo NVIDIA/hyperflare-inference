@@ -18,6 +18,8 @@ use std::sync::atomic::AtomicUsize;
 
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
+#[path = "responses_websocket_tests.rs"]
+mod responses_websocket_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -4880,6 +4882,7 @@ fn http_state_for(
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
     })
 }
 

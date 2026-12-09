@@ -23,6 +23,7 @@ mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
 mod stops;
+mod websocket;
 #[cfg(feature = "runtime-core")]
 mod session;
 #[cfg(feature = "runtime-core")]
@@ -91,10 +92,11 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Request, State},
+    handler::Handler,
     http::{HeaderMap, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
-    routing::{get, post},
+    routing::{MethodRouter, get, post},
 };
 use serde_json::{Value, json};
 use std::{
@@ -108,7 +110,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 pub struct ServerConfig {
     /// Write operational diagnostics to stderr for command-line callers.
@@ -175,6 +177,7 @@ struct HttpState {
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
+    shutdown_tx: watch::Sender<bool>,
 }
 /// Distinguishes one server start from another; the standard hasher's keys are random.
 fn run_id() -> u64 {
@@ -311,6 +314,7 @@ impl Server {
                 config.log_to_stderr,
             )?
         });
+        let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
@@ -333,6 +337,7 @@ impl Server {
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
+            shutdown_tx: shutdown_watch_tx,
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -394,6 +399,7 @@ impl Server {
                     }
                     shutdown_state.frontend_slots.close();
                     shutdown_state.ingress_slots.close();
+                    let _ = shutdown_state.shutdown_tx.send(true);
                     let _ = drain_tx.send(());
                     match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
                         Ok(result) => result
@@ -552,6 +558,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
+            let _ = self.state.shutdown_tx.send(true);
         }
         if let Some(stop) = control.stop.take() {
             let _ = stop.send(());
@@ -596,7 +603,12 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages/count_tokens", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/responses", post(http::generate).get(http::no_websocket).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route(
+            "/v1/responses",
+            MethodRouter::new()
+                .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+                .get(websocket::responses_websocket),
+        )
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
@@ -809,22 +821,21 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
-async fn admit_http(
-    State(state): State<Arc<HttpState>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let protocol = protocol::Protocol::from_path(request.uri().path());
+fn admit_generation(
+    state: &HttpState,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
     if !state.model.healthy() {
-        return http::error(
-            protocol,
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "prepared model runtime is unavailable",
-        );
+            "prepared model runtime is unavailable".into(),
+        ));
     }
-    let ingress = match acquire_ingress(&state.accepting, &state.ingress_slots) {
-        Err(IngressRejection::Paused) => return http::error(protocol, StatusCode::SERVICE_UNAVAILABLE, "HTTP admission is paused"),
-        Ok(permit) => Arc::new(permit),
+    match acquire_ingress(&state.accepting, &state.ingress_slots) {
+        Ok(permit) => Ok(Arc::new(permit)),
+        Err(IngressRejection::Paused) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HTTP admission is paused".into(),
+        )),
         Err(IngressRejection::Full) => {
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
@@ -833,8 +844,20 @@ async fn admit_http(
             if !state.capacity_hint.is_empty() {
                 message = format!("{message}; {}", state.capacity_hint);
             }
-            return http::error(protocol, StatusCode::TOO_MANY_REQUESTS, message);
+            Err((StatusCode::TOO_MANY_REQUESTS, message))
         }
+    }
+}
+
+async fn admit_http(
+    State(state): State<Arc<HttpState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let protocol = protocol::Protocol::from_path(request.uri().path());
+    let ingress = match admit_generation(&state) {
+        Ok(permit) => permit,
+        Err((status, message)) => return http::error(protocol, status, message),
     };
     request.extensions_mut().insert(ingress);
     request.extensions_mut().insert(AdmittedAt(Instant::now()));

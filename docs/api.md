@@ -13,6 +13,7 @@ in subsequent turns.
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
 | `POST /v1/messages/count_tokens` | Anthropic message request | Exact prepared input token count |
 | `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
+| `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 
 ## Model discovery
@@ -102,9 +103,10 @@ and Messages reject `prompt_logprobs`.
 
 ## Transport and admission
 
-Generation uses HTTP JSON or `stream: true` SSE. WebSockets, background
-execution, and hosted tools are unsupported (`GET /v1/responses` returns HTTP
-400 `invalid_request_error`). Anthropic requires `anthropic-version: 2023-06-01`.
+Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
+`GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
+`invalid_request_error`; background execution, `conversation`, and hosted tools
+are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
 api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
 Bearer and/or `x-api-key: KEY` (if both are present, both must match).
@@ -356,18 +358,53 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).
 
-## Stateless Responses
+## Stateless Responses and WebSocket mode
 
-`store` defaults to `false`; `store: true`, `previous_response_id`,
-`conversation`, background requests, and automatic truncation are rejected.
-Output items keep stable IDs across SSE (`response.completed`,
-`response.incomplete`/`max_output_tokens`, `response.failed`; no `[DONE]`).
-Responses echo `tools` and `text.format` (default `{"type":"text"}`);
-`function_call_output` / `custom_tool_call_output` honor optional boolean
-`is_error`. Readable reasoning emits as `reasoning_text` with empty summary;
-opaque encrypted-only histories are rejected. Plaintext `agent_message` input
-items decode as user turns; `agent_message` items carrying `encrypted_content`
-are rejected.
+`store` defaults to `false`; `store: true`, `conversation`, background
+requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
+`previous_response_id` is also rejected (`unsupported_feature`).
+
+`GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
+`max_body_bytes` per frame/message). Clients send `{"type": "response.create",
+...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
+JSON event stream (`response.created` through `response.completed`,
+`response.incomplete`, `response.failed`, or `response.cancelled`). Setting
+`stream: false` in a WebSocket `response.create` frame is rejected (`status: 400`).
+Each `response.create` turn acquires an HTTP generation admission slot only while
+running (idle sockets hold no generation slots). Sending a second
+`response.create` while a response is already running emits a `status: 400`
+WebSocket error event while leaving the active turn and socket open. Each
+WebSocket connection retains at most one connection-local response entry (capped
+at `64 MiB`, dropped on disconnect, never shared across sockets or HTTP) holding
+canonical conversation items (excluding per-request top-level `instructions`) and
+a verified rendered-prompt prefix handle. The connection-local entry updates only
+after the terminal `response.completed` or `response.incomplete` event is sent;
+if the completed entry exceeds `64 MiB`, the connection-local entry is cleared so
+a subsequent chained turn returns `previous_response_not_found`. Chaining
+`previous_response_id` over the same socket splices only the delta `input` items
+and reuses verified rendered token prefixes without re-tokenizing unchanged prior
+turns; unresolved IDs return a WebSocket error event with `status: 400`,
+`code: "previous_response_not_found"`, and `param: "previous_response_id"`.
+Setting `generate: false` validates and tokenizes the request (updating the
+connection-local entry) without submitting GPU decode, completing with
+`output: []`. Sending `{"type": "response.cancel"}` while a turn is active
+cancels the active generation immediately, drains native work without modifying
+connection-local state, and emits `{"type": "response.cancelled",
+"sequence_number": N, "response": {"id": "...", "object": "response",
+"status": "cancelled"}}`; sending `response.cancel` when no response is active
+emits a `status: 400` WebSocket error event. Closing the socket cancels active
+generation immediately and drops connection-local state. Pre-generation WebSocket
+rejections emit `{"type": "error", "status": <HTTP status>, "error": {...}}`.
+
+Output items keep stable IDs across SSE and WebSocket events
+(`response.completed`, `response.incomplete`/`max_output_tokens`,
+`response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
+echo `store: false`, `previous_response_id`, `tools`, and `text.format` (default
+`{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
+optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
+empty summary; opaque encrypted-only histories are rejected. Plaintext
+`agent_message` input items decode as user turns; `agent_message` items carrying
+`encrypted_content` are rejected.
 
 ## Reasoning, sampling, and usage
 

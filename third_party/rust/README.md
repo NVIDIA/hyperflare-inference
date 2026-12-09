@@ -238,6 +238,7 @@ Embedded native code may have additional terms in the linked license files.
 | tokio 1.53.1 | Runtime | [source](https://crates.io/api/v1/crates/tokio/1.53.1/download) | [LICENSE](tokio-1.53.1/LICENSE) |
 | tokio-macros 2.7.2 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/tokio-macros/2.7.2/download) | [LICENSE](tokio-macros-2.7.2/LICENSE) |
 | tokio-stream 0.1.19 | Runtime | [source](https://crates.io/api/v1/crates/tokio-stream/0.1.19/download) | [LICENSE](tokio-stream-0.1.19/LICENSE) |
+| tokio-tungstenite 0.29.0 | Runtime | [source](https://crates.io/api/v1/crates/tokio-tungstenite/0.29.0/download) | [LICENSE](tokio-tungstenite-0.29.0/LICENSE) |
 | tokio-util 0.7.20 | Runtime | [source](https://crates.io/api/v1/crates/tokio-util/0.7.20/download) | [LICENSE](tokio-util-0.7.20/LICENSE) |
 | toktrie 1.9.1 | Runtime | [source](https://crates.io/api/v1/crates/toktrie/1.9.1/download) | [LICENSE](toktrie-1.9.1/LICENSE) |
 | tonic 0.14.6 | Runtime | [source](https://crates.io/api/v1/crates/tonic/0.14.6/download) | [LICENSE](tonic-0.14.6/LICENSE) |
@@ -404,6 +405,7 @@ Embedded native code may have additional terms in the linked license files.
 | serde_json 1.0.151 | Runtime | [source](https://crates.io/api/v1/crates/serde_json/1.0.151/download) | [LICENSE-APACHE](serde_json-1.0.151/LICENSE-APACHE), [LICENSE-MIT](serde_json-1.0.151/LICENSE-MIT) |
 | serde_path_to_error 0.1.20 | Runtime | [source](https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download) | [LICENSE-APACHE](serde_path_to_error-0.1.20/LICENSE-APACHE), [LICENSE-MIT](serde_path_to_error-0.1.20/LICENSE-MIT) |
 | serde_spanned 0.6.9 | Runtime | [source](https://crates.io/api/v1/crates/serde_spanned/0.6.9/download) | [LICENSE-APACHE](serde_spanned-0.6.9/LICENSE-APACHE), [LICENSE-MIT](serde_spanned-0.6.9/LICENSE-MIT) |
+| sha1 0.10.7 | Runtime | [source](https://crates.io/api/v1/crates/sha1/0.10.7/download) | [LICENSE-APACHE](sha1-0.10.7/LICENSE-APACHE), [LICENSE-MIT](sha1-0.10.7/LICENSE-MIT) |
 | sha2 0.10.9 | Runtime | [source](https://crates.io/api/v1/crates/sha2/0.10.9/download) | [LICENSE-APACHE](sha2-0.10.9/LICENSE-APACHE), [LICENSE-MIT](sha2-0.10.9/LICENSE-MIT) |
 | shlex 2.0.1 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/shlex/2.0.1/download) | [LICENSE-APACHE](shlex-2.0.1/LICENSE-APACHE), [LICENSE-MIT](shlex-2.0.1/LICENSE-MIT) |
 | signal-hook-mio 0.2.5 | Runtime | [source](https://crates.io/api/v1/crates/signal-hook-mio/0.2.5/download) | [LICENSE-APACHE](signal-hook-mio-0.2.5/LICENSE-APACHE), [LICENSE-MIT](signal-hook-mio-0.2.5/LICENSE-MIT) |
@@ -428,6 +430,7 @@ Embedded native code may have additional terms in the linked license files.
 | toml_datetime 0.6.11 | Runtime | [source](https://crates.io/api/v1/crates/toml_datetime/0.6.11/download) | [LICENSE-APACHE](toml_datetime-0.6.11/LICENSE-APACHE), [LICENSE-MIT](toml_datetime-0.6.11/LICENSE-MIT) |
 | toml_edit 0.22.27 | Runtime | [source](https://crates.io/api/v1/crates/toml_edit/0.22.27/download) | [LICENSE-APACHE](toml_edit-0.22.27/LICENSE-APACHE), [LICENSE-MIT](toml_edit-0.22.27/LICENSE-MIT) |
 | toml_write 0.1.2 | Runtime | [source](https://crates.io/api/v1/crates/toml_write/0.1.2/download) | [LICENSE-APACHE](toml_write-0.1.2/LICENSE-APACHE), [LICENSE-MIT](toml_write-0.1.2/LICENSE-MIT) |
+| tungstenite 0.29.0 | Runtime | [source](https://crates.io/api/v1/crates/tungstenite/0.29.0/download) | [LICENSE-APACHE](tungstenite-0.29.0/LICENSE-APACHE), [LICENSE-MIT](tungstenite-0.29.0/LICENSE-MIT) |
 | typenum 1.20.1 | Runtime | [source](https://crates.io/api/v1/crates/typenum/1.20.1/download) | [LICENSE](typenum-1.20.1/LICENSE), [LICENSE-APACHE](typenum-1.20.1/LICENSE-APACHE), [LICENSE-MIT](typenum-1.20.1/LICENSE-MIT) |
 | unicase 2.10.0 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/unicase/2.10.0/download) | [LICENSE-APACHE](unicase-2.10.0/LICENSE-APACHE), [LICENSE-MIT](unicase-2.10.0/LICENSE-MIT) |
 | unicode-segmentation 1.13.3 | Runtime | [source](https://crates.io/api/v1/crates/unicode-segmentation/1.13.3/download) | [COPYRIGHT](unicode-segmentation-1.13.3/COPYRIGHT), [LICENSE-APACHE](unicode-segmentation-1.13.3/LICENSE-APACHE), [LICENSE-MIT](unicode-segmentation-1.13.3/LICENSE-MIT) |
