@@ -184,10 +184,25 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let async_transfer_channels = self.async_transfer_handles();
+        let async_transfers = (!async_transfer_channels.is_empty()).then(|| {
+            crate::execution::AsyncTransferHealth(std::sync::Arc::new(move || {
+                for channel in &async_transfer_channels {
+                    crate::async_transfer::validate_channel_health(
+                        channel.name(),
+                        channel.rank(),
+                        channel.state(),
+                        channel.fatal_error(),
+                    )?;
+                }
+                Ok(())
+            }))
+        });
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
             collectives: None,
+            async_transfers,
             engram: None,
             cache: self.cache.clone(),
             offload: None,

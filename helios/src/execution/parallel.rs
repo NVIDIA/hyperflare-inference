@@ -374,6 +374,10 @@ impl TensorParallelExecutor {
         self.0.poll()
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.poison.is_some()
+    }
+
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -849,11 +853,18 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
-                    let guard = leases.enter(graph)?;
-                    if executor.submit(graph, &uploads, grammar)? != Some(fence) {
-                        return Err(invalid("rank lost its prepared submission"));
-                    }
-                    leases.track(Some(fence), guard);
+                    let submitted = leases.with_submit_lease(
+                        graph,
+                        executor,
+                        |executor| {
+                            if executor.submit(graph, &uploads, grammar)? != Some(fence) {
+                                return Err(invalid("rank lost its prepared submission"));
+                            }
+                            Ok(Some(fence))
+                        },
+                        |_| true,
+                    )?;
+                    debug_assert_eq!(submitted, Some(fence));
                     started.push_back(Instant::now());
                     watchdog_state.record_progress();
                 }
@@ -1007,7 +1018,7 @@ fn serve_rank_with<E: ParallelRankEngine>(
         Ok(()) => executor.close(),
         Err(error) => executor.abandon(error),
     };
-    leases.clear();
+    leases.finish_shutdown(&shutdown);
     drop(watchdog.take());
     shutdown
 }

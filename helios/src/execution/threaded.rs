@@ -1080,6 +1080,10 @@ impl ThreadedExecutor {
         self.0.poll()
     }
     #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+    #[inline]
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -1089,6 +1093,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     #[cfg(feature = "server")]
     fn manifest(&self) -> &ExecutionManifest {
         self.local.manifest()
+    }
+    fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
     }
     fn outstanding(&self) -> usize {
         self.pending.len()

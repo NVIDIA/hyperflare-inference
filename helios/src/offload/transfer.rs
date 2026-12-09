@@ -110,11 +110,23 @@ pub(crate) struct Descriptor {
 /// `part` resolves a slab identity to this rank's GPU address, with the planes
 /// at their offsets relative to the rank's first plane. Without a part, the
 /// addresses describe an already GPU-addressable cross-rank record.
+#[cfg(test)]
 pub(crate) fn expand(
     geometry: &CacheGeometry,
     rank: &RankLayout,
     part: Option<&RankPart>,
     job: &Job,
+    descriptors: &mut Vec<Descriptor>,
+) -> Result<()> {
+    expand_with_limit(geometry, rank, part, job, BATCH_BYTES, descriptors)
+}
+
+pub(crate) fn expand_with_limit(
+    geometry: &CacheGeometry,
+    rank: &RankLayout,
+    part: Option<&RankPart>,
+    job: &Job,
+    max_batch_bytes: usize,
     descriptors: &mut Vec<Descriptor>,
 ) -> Result<()> {
     descriptors.clear();
@@ -160,6 +172,7 @@ pub(crate) fn expand(
                 plane.unit_address(id),
                 record + offset,
                 plane.unit_bytes,
+                max_batch_bytes,
                 descriptors,
             );
         }
@@ -195,6 +208,7 @@ pub(crate) fn expand(
                     geometry.row.unit_address(index) + offset,
                     row,
                     (geometry.row.unit_bytes - offset).min(share),
+                    max_batch_bytes,
                     descriptors,
                 );
             }
@@ -207,6 +221,7 @@ pub(crate) fn expand(
                 geometry.row.unit_address(index),
                 slab_address(slots[0])? + rank.row_offset,
                 geometry.row.unit_bytes,
+                max_batch_bytes,
                 descriptors,
             );
         }
@@ -256,11 +271,13 @@ fn push_unit(
     device: u64,
     host: u64,
     bytes: u64,
+    max_batch_bytes: usize,
     descriptors: &mut Vec<Descriptor>,
 ) {
+    let limit = max_batch_bytes.max(1) as u64;
     let mut offset = 0;
     while offset < bytes {
-        let chunk = (bytes - offset).min(BATCH_BYTES as u64);
+        let chunk = (bytes - offset).min(limit);
         let (destination, source) = match direction {
             Direction::Out => (host + offset, device + offset),
             Direction::In => (device + offset, host + offset),
@@ -275,17 +292,41 @@ fn push_unit(
 }
 
 /// End of the longest run of descriptors from `start` that one batched copy may carry.
+#[cfg(test)]
 pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
+    batch_end_with_limit(descriptors, start, BATCH_BYTES)
+}
+
+pub(crate) fn batch_end_with_limit(
+    descriptors: &[Descriptor],
+    start: usize,
+    max_batch_bytes: usize,
+) -> usize {
     let mut end = start;
     let mut bytes = 0;
     while end < descriptors.len()
         && end - start < BATCH_ENTRIES
-        && bytes + descriptors[end].bytes <= BATCH_BYTES
+        && bytes + descriptors[end].bytes <= max_batch_bytes
     {
         bytes += descriptors[end].bytes;
         end += 1;
     }
     end
+}
+
+pub(super) fn offload_priority(direction: Direction) -> super::OffloadPriority {
+    match direction {
+        Direction::In => super::OffloadPriority::Urgent,
+        Direction::Out => super::OffloadPriority::Background,
+    }
+}
+
+pub(super) fn copy_batch_limit(direction: Direction, gated: bool) -> usize {
+    if gated && direction == Direction::Out {
+        super::copy_gate::GATED_BACKGROUND_BATCH_BYTES.min(BATCH_BYTES)
+    } else {
+        BATCH_BYTES
+    }
 }
 
 /// Lower scheduling priority where the host permits it.
@@ -317,18 +358,33 @@ impl<'a> TimedGate<'a> {
         }
     }
 
-    pub(super) fn enter_offload_batch(&self) -> super::copy_gate::OffloadBatchGuard<'a> {
+    pub(super) fn enter_offload_batch(
+        &self,
+        priority: super::OffloadPriority,
+    ) -> Result<super::copy_gate::OffloadBatchGuard<'a>> {
         let wait_started = Instant::now();
-        let guard = self.gate.enter_offload_batch();
+        let guard = self
+            .gate
+            .enter_offload_batch(priority)
+            .map_err(|e| invalid(e.to_string()))?;
         self.wait
             .set(self.wait.get().saturating_add(wait_started.elapsed()));
-        guard
+        Ok(guard)
     }
 
     pub(super) fn try_enter_offload_batch(
         &self,
-    ) -> Option<super::copy_gate::OffloadBatchGuard<'a>> {
-        self.gate.try_enter_offload_batch()
+        priority: super::OffloadPriority,
+    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'a>>> {
+        self.gate
+            .try_enter_offload_batch(priority)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub(super) fn would_wait_offload(&self, priority: super::OffloadPriority) -> Result<bool> {
+        self.gate
+            .would_wait_offload(priority)
+            .map_err(|e| invalid(e.to_string()))
     }
 
     pub(super) fn wait(&self) -> Duration {
@@ -347,6 +403,7 @@ pub(super) struct GatedCopies<'a> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'a>>,
+    priority: super::OffloadPriority,
     needs_drain: bool,
 }
 
@@ -355,11 +412,13 @@ impl<'a> GatedCopies<'a> {
         stream: &'a Stream,
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'a>>,
+        direction: Direction,
     ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
+            priority: offload_priority(direction),
             needs_drain: false,
         }
     }
@@ -374,7 +433,7 @@ impl<'a> GatedCopies<'a> {
         sizes: &[usize],
     ) -> Result<()> {
         if let Some(gate) = self.copy_gate {
-            let _ce = gate.enter_offload_batch();
+            let _ce = gate.enter_offload_batch(self.priority)?;
             let result = (|| -> Result<()> {
                 unsafe {
                     self.stream.copy_batch(destinations, sources, sizes)?;
@@ -462,7 +521,8 @@ impl RankWorker {
                 )
             })
             .transpose()?;
-        let chunks = |bytes: u64| bytes.div_ceil(BATCH_BYTES as u64) as usize;
+        let min_batch_limit = copy_batch_limit(Direction::Out, copy_gate.is_some()) as u64;
+        let chunks = |bytes: u64| bytes.div_ceil(min_batch_limit) as usize;
         let window = geometry
             .planes
             .iter()
@@ -504,18 +564,20 @@ impl RankWorker {
                     window,
                 );
         }
-        expand(
+        let batch_limit = copy_batch_limit(job.direction, copy_gate.is_some());
+        expand_with_limit(
             &self.geometry,
             &self.layout,
             self.part.as_ref(),
             job,
+            batch_limit,
             &mut self.descriptors,
         )?;
-        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate);
+        let mut copies = GatedCopies::new(&self.stream, &self.event, copy_gate, job.direction);
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
-            let end = batch_end(&self.descriptors, start);
+            let end = batch_end_with_limit(&self.descriptors, start, batch_limit);
             if end == start {
                 return Err(invalid("copy descriptor exceeds the batch byte limit"));
             }
@@ -1769,6 +1831,53 @@ mod tests {
     }
 
     #[test]
+    fn gated_outbound_quanta_cap_background_d2h_at_4_mib_while_inbound_keeps_16_mib() {
+        let g = geometry(8, &[("kv", 10 << 20)], 10 << 20);
+        let layout = Layout::new(std::slice::from_ref(&g)).unwrap();
+        let mut out_job = job(Direction::Out);
+        out_job.pages = vec![(PageId(0), 0x1000)];
+        out_job.row = None;
+
+        let limit_out_gated = copy_batch_limit(Direction::Out, true);
+        assert_eq!(
+            limit_out_gated,
+            crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
+        );
+        assert_eq!(copy_batch_limit(Direction::Out, false), BATCH_BYTES);
+        assert_eq!(copy_batch_limit(Direction::In, true), BATCH_BYTES);
+
+        let mut descs = Vec::new();
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            limit_out_gated,
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 3);
+        assert_eq!(descs[0].bytes, 4 << 20);
+        assert_eq!(descs[1].bytes, 4 << 20);
+        assert_eq!(descs[2].bytes, 2 << 20);
+        assert_eq!(batch_end_with_limit(&descs, 0, limit_out_gated), 1);
+
+        let mut in_job = out_job.clone();
+        in_job.direction = Direction::In;
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &in_job,
+            copy_batch_limit(Direction::In, true),
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 1);
+        assert_eq!(descs[0].bytes, 10 << 20);
+    }
+
+    #[test]
     fn copy_engine_gate_wait_excluded_from_active_elapsed_but_kept_in_wall_elapsed() {
         let gate = Arc::new(crate::offload::CopyEngineGate::new());
         let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
@@ -1776,7 +1885,10 @@ mod tests {
         let work_sleep = Duration::from_millis(5);
         let transfers =
             spawn_test_transfers(&geom, Some(Arc::clone(&gate)), move |_rank, job, gate, pb, rb| {
-                let _lease = gate.unwrap().enter_offload_batch();
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
                 std::thread::sleep(work_sleep);
                 (Ok(()), job_bytes(job, pb, rb))
             });
@@ -1853,7 +1965,10 @@ mod tests {
 
         let make_transfers = |gate: Arc<crate::offload::CopyEngineGate>| {
             spawn_test_transfers(&geom, Some(gate), |_rank, job, gate, pb, rb| {
-                let _lease = gate.unwrap().enter_offload_batch();
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
                 std::thread::sleep(Duration::from_millis(1));
                 (Ok(()), job_bytes(job, pb, rb))
             })
@@ -2014,7 +2129,10 @@ mod tests {
 
         let disk_transfers =
             spawn_test_transfers(&geom, Some(Arc::clone(&gate)), |_rank, job, gate, pb, rb| {
-                let _lease = gate.unwrap().enter_offload_batch();
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
                 std::thread::sleep(Duration::from_millis(1));
                 (Ok(()), job_bytes(job, pb, rb))
             });

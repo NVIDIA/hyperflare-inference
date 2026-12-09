@@ -118,6 +118,14 @@ impl RankExecutorInner {
         }
     }
 
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.is_poisoned(),
+            Self::Parallel(executor) => executor.is_poisoned(),
+            Self::Threaded(executor) => executor.is_poisoned(),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -183,12 +191,13 @@ impl RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        let guard = self.leases.enter(graph)?;
-        let submitted =
-            self.inner
-                .submit_step(graph, uploads, requires_empty_queue, blocks_following)?;
-        self.leases.track(submitted, guard);
-        Ok(submitted)
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| inner.is_poisoned(),
+        )
     }
 
     #[allow(dead_code)]
@@ -198,18 +207,30 @@ impl RankExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        let guard = self.leases.enter(graph)?;
-        let submitted = self.inner.submit(graph, uploads, grammar)?;
-        self.leases.track(submitted, guard);
-        Ok(submitted)
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit(graph, uploads, grammar),
+            |inner| inner.is_poisoned(),
+        )
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        let completion = self.inner.poll()?;
-        if let Some(ref frame) = completion {
-            self.leases.release_through(frame.fence);
+        match self.inner.poll() {
+            Ok(completion) => {
+                if let Some(ref frame) = completion {
+                    self.leases.release_through(frame.fence);
+                }
+                Ok(completion)
+            }
+            Err(error) => {
+                if self.inner.is_poisoned() && !self.leases.is_empty() {
+                    self.leases.poison(error.to_string());
+                }
+                Err(error)
+            }
         }
-        Ok(completion)
     }
 
     /// Wait briefly for this rank's running frame; false when the caller should keep polling.
@@ -244,10 +265,26 @@ impl RankExecutor {
         self.inner.next_fence()
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn has_copy_gate(&self) -> bool {
+        self.leases.has_gate()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_offload_background_urgent(&self, urgent: bool) {
+        self.leases.set_background_urgent(urgent);
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
-        self.leases.clear();
+        self.leases.finish_shutdown(&shutdown);
         shutdown
+    }
+}
+
+impl Drop for RankExecutor {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 

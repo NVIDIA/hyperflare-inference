@@ -738,6 +738,10 @@ pub struct RequestScheduler {
     /// until the checkpoint leaves the cache so unready or deferred heirs carry
     /// compaction lineage to host stores on later publication.
     compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
+    /// Latched when cache eviction cannot reclaim requested pages or snapshots
+    /// while at least one checkpoint is pinned, signaling outbound offload
+    /// writeback to promote to the urgent gate cadence until checkpoints unpin.
+    pinned_eviction_pressure: bool,
     admissions: u64,
 }
 
@@ -839,6 +843,7 @@ impl RequestScheduler {
             evictions: Vec::new(),
             evictions_lost: false,
             compacted_ancestors: HashMap::new(),
+            pinned_eviction_pressure: false,
             admissions: 0,
         })
     }
@@ -1532,6 +1537,9 @@ impl RequestScheduler {
             }
             self.apply_completion(update);
             if evicted.retired.is_empty() {
+                if self.cache.has_pins() {
+                    self.pinned_eviction_pressure = true;
+                }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "live request resources are exhausted or awaiting GPU retirement",
@@ -1627,6 +1635,9 @@ impl RequestScheduler {
                 }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
+                    if self.cache.has_pins() {
+                        self.pinned_eviction_pressure = true;
+                    }
                     break;
                 }
             }
@@ -2323,7 +2334,17 @@ impl RequestScheduler {
     }
 
     pub fn unpin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
-        self.cache.unpin(id)
+        self.cache.unpin(id)?;
+        self.pinned_eviction_pressure = false;
+        Ok(())
+    }
+
+    pub(crate) fn has_pinned_checkpoints(&self) -> bool {
+        self.cache.has_pins()
+    }
+
+    pub(crate) fn has_pinned_eviction_pressure(&self) -> bool {
+        self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }
 
     pub fn record_host_lookup(&mut self) {

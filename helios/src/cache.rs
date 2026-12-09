@@ -224,6 +224,7 @@ pub struct PrefixCheckpointCache {
     unready_checkpoints: usize,
     tail_pages: usize,
     ready_tail_pages: usize,
+    direct_pinned_checkpoints: usize,
     /// Cumulative ready pages and ready checkpoints (leaves and compacted ancestors)
     /// retired from the cache, used to age reuse protection across workload shifts
     /// without configuration knobs.
@@ -258,6 +259,7 @@ impl PrefixCheckpointCache {
             unready_checkpoints: 0,
             tail_pages: 0,
             ready_tail_pages: 0,
+            direct_pinned_checkpoints: 0,
             evicted_pages: 0,
             evicted_checkpoints: 0,
         })
@@ -276,6 +278,7 @@ impl PrefixCheckpointCache {
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
     fn uncount(&mut self, node: &Checkpoint) {
+        debug_assert_eq!(node.direct_pins, 0);
         if node.ready {
             self.ready_checkpoints -= 1;
             self.ready_tail_pages -= node.tail_pages.len();
@@ -299,7 +302,7 @@ impl PrefixCheckpointCache {
     }
 
     pub(crate) fn has_pins(&self) -> bool {
-        self.nodes.values().any(|node| node.direct_pins != 0)
+        self.direct_pinned_checkpoints != 0
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
@@ -609,7 +612,11 @@ impl PrefixCheckpointCache {
         {
             return Err("checkpoint reference count exhausted".into());
         }
-        self.nodes.get_mut(&id).unwrap().direct_pins += 1;
+        let node = self.nodes.get_mut(&id).unwrap();
+        if node.direct_pins == 0 {
+            self.direct_pinned_checkpoints += 1;
+        }
+        node.direct_pins += 1;
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins += 1;
         }
@@ -621,7 +628,11 @@ impl PrefixCheckpointCache {
             return Err("checkpoint has no direct pin to release".into());
         }
         let chain = self.chain(id)?;
-        self.nodes.get_mut(&id).unwrap().direct_pins -= 1;
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.direct_pins -= 1;
+        if node.direct_pins == 0 {
+            self.direct_pinned_checkpoints -= 1;
+        }
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
         }
@@ -1018,6 +1029,7 @@ impl PrefixCheckpointCache {
                 self.unready_checkpoints,
                 self.tail_pages,
                 self.ready_tail_pages,
+                self.direct_pinned_checkpoints,
             ),
             (
                 self.nodes.values().filter(|node| node.ready).count(),
@@ -1028,6 +1040,7 @@ impl PrefixCheckpointCache {
                     .filter(|node| node.ready)
                     .map(|node| node.tail_pages.len())
                     .sum::<usize>(),
+                self.nodes.values().filter(|node| node.direct_pins != 0).count(),
             ),
             "cache counts drifted from the checkpoints they count"
         );

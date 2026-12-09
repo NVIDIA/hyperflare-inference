@@ -17,6 +17,9 @@
 //!     --tokenizer-config /path/to/tokenizer_config.json \
 //!     [--chat-template /path/to/chat_template.jinja] \
 //!     [--control '<|im_end|>']
+//!
+//! Measure multi-turn incremental prefix reuse (`render_chat_with_prefix` vs `render_chat`):
+//!   cargo bench --manifest-path helios/Cargo.toml --features frontend --bench push_segment -- --prefix-reuse
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -358,12 +361,134 @@ fn validate_control_token(frontend: &Frontend, control: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn build_multi_turn_history(prior_bytes: usize, control: &str, with_controls: bool) -> Vec<Value> {
+    let chunk_bytes = 8 * 1024;
+    let turns = (prior_bytes / chunk_bytes).max(2);
+    let mut messages = Vec::with_capacity(turns + 1);
+    messages.push(json!({
+        "role": "system",
+        "content": "You are a precise coding assistant working on a large repository."
+    }));
+    let mode = if with_controls {
+        "one_control"
+    } else {
+        "clean"
+    };
+    for idx in 0..turns {
+        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+        let body = build_prompt(chunk_bytes, control, mode);
+        messages.push(json!({"role": role, "content": format!("turn-{idx}\n{body}")}));
+    }
+    messages
+}
+
+fn measure_prefix_reuse_case(
+    frontend: &Frontend,
+    label: &str,
+    prior: &[Value],
+    next: &[Value],
+    iterations: usize,
+) -> Result<(), String> {
+    let mut options = Map::new();
+    options.insert("add_generation_prompt".into(), Value::Bool(true));
+
+    let (_, prefix, _) = frontend
+        .render_chat_with_prefix(prior, &options, None)
+        .map_err(|e| e.to_string())?;
+    let prefix = prefix.ok_or_else(|| format!("{label}: missing captured prefix"))?;
+
+    // Verify exact parity before timing.
+    let cold_ref = frontend
+        .render_chat(next, &options)
+        .map_err(|e| e.to_string())?;
+    let (inc_ref, _, reused_tokens) = frontend
+        .render_chat_with_prefix(next, &options, Some(&prefix))
+        .map_err(|e| e.to_string())?;
+    if inc_ref.token_ids != cold_ref.token_ids
+        || inc_ref.message_boundaries != cold_ref.message_boundaries
+    {
+        return Err(format!("{label}: incremental output diverged from cold render"));
+    }
+    let total_tokens = cold_ref.token_ids.len();
+    let prefix_kib = prefix.estimated_bytes() as f64 / 1024.0;
+    drop(cold_ref);
+    drop(inc_ref);
+
+    let mut cold_us = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = Instant::now();
+        let out = frontend
+            .render_chat(next, &options)
+            .map_err(|e| e.to_string())?;
+        black_box(&out.token_ids);
+        cold_us.push(t0.elapsed().as_micros());
+    }
+    cold_us.sort_unstable();
+
+    let mut inc_us = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = Instant::now();
+        let (out, next_prefix, _) = frontend
+            .render_chat_with_prefix(next, &options, Some(&prefix))
+            .map_err(|e| e.to_string())?;
+        black_box((&out.token_ids, &next_prefix));
+        inc_us.push(t0.elapsed().as_micros());
+    }
+    inc_us.sort_unstable();
+
+    let measure_alloc = |incremental: bool| -> Result<(u64, u64), String> {
+        ALLOCATIONS.store(0, Relaxed);
+        BYTES.store(0, Relaxed);
+        LIVE.store(0, Relaxed);
+        PEAK.store(0, Relaxed);
+        COUNTING.store(true, Relaxed);
+        if incremental {
+            let (out, next_prefix, _) = frontend
+                .render_chat_with_prefix(next, &options, Some(&prefix))
+                .map_err(|e| e.to_string())?;
+            black_box((&out.token_ids, &next_prefix));
+        } else {
+            let out = frontend
+                .render_chat(next, &options)
+                .map_err(|e| e.to_string())?;
+            black_box(&out.token_ids);
+        }
+        let peak = PEAK.load(Relaxed).max(0) as u64;
+        let total = BYTES.load(Relaxed) as u64;
+        COUNTING.store(false, Relaxed);
+        Ok((peak, total))
+    };
+    let (cold_peak, cold_total) = measure_alloc(false)?;
+    let (inc_peak, inc_total) = measure_alloc(true)?;
+
+    let cold_med = cold_us[cold_us.len() / 2] as f64 / 1000.0;
+    let inc_med = inc_us[inc_us.len() / 2] as f64 / 1000.0;
+    let p95_idx = (iterations.saturating_mul(95) / 100).min(iterations - 1);
+    let cold_p95 = cold_us[p95_idx] as f64 / 1000.0;
+    let inc_p95 = inc_us[p95_idx] as f64 / 1000.0;
+    let speedup = if inc_med > 0.0 {
+        cold_med / inc_med
+    } else {
+        0.0
+    };
+
+    println!(
+        "{label:<26} tokens={total_tokens:>8} reused={reused_tokens:>8} cold_med_ms={cold_med:>7.2} inc_med_ms={inc_med:>7.2} speedup={speedup:>6.2}x cold_p95_ms={cold_p95:>7.2} inc_p95_ms={inc_p95:>7.2} cold_alloc_mib={:>6.2} inc_alloc_mib={:>6.2} cold_peak_mib={:>6.2} inc_peak_mib={:>6.2} prefix_kib={prefix_kib:>7.1}",
+        cold_total as f64 / (1024.0 * 1024.0),
+        inc_total as f64 / (1024.0 * 1024.0),
+        cold_peak as f64 / (1024.0 * 1024.0),
+        inc_peak as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut tok_path: Option<PathBuf> = None;
     let mut cfg_path: Option<PathBuf> = None;
     let mut tmpl_path: Option<PathBuf> = None;
     let mut control = "<|im_end|>".to_string();
+    let mut prefix_reuse = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -388,6 +513,9 @@ fn main() -> Result<(), String> {
             "--control" => {
                 i += 1;
                 control = args.get(i).ok_or("missing --control value")?.clone();
+            }
+            "--prefix-reuse" => {
+                prefix_reuse = true;
             }
             "--bench" => {}
             other => return Err(format!("unknown argument: {other}")),
@@ -445,27 +573,63 @@ fn main() -> Result<(), String> {
         headroom as f64 / (1u64 << 30) as f64,
     );
 
-    let cases = [
-        (16 * 1024, "16KiB", 11),
-        (256 * 1024, "256KiB", 7),
-        (1024 * 1024, "1MiB", 5),
-        (4 * 1024 * 1024, "4MiB", 3),
-    ];
-    for (bytes, size_label, iters) in cases {
-        let modes: &[&str] = if bytes >= 256 * 1024 {
-            &["clean", "one_control", "sparse_controls", "dense_controls"]
-        } else {
-            &["clean", "one_control", "dense_controls"]
-        };
-        for mode in modes {
-            let prompt = build_prompt(bytes, &control, mode);
-            measure_case(
-                &frontend,
-                &format!("{size_label}_{mode}"),
-                &prompt,
-                iters,
-                headroom,
-            )?;
+    if prefix_reuse {
+        let delta_user = build_prompt(2 * 1024, &control, "clean");
+        for (bytes, size_label, iters) in [
+            (32 * 1024, "32KiB", 15),
+            (128 * 1024, "128KiB", 11),
+            (512 * 1024, "512KiB", 7),
+            (1024 * 1024, "1MiB", 5),
+        ] {
+            for (with_controls, variant) in [(false, "clean"), (true, "controls")] {
+                let prior = build_multi_turn_history(bytes, &control, with_controls);
+                let mut next = prior.clone();
+                next.push(json!({"role": "assistant", "content": "Running targeted test suite."}));
+                next.push(json!({"role": "user", "content": delta_user}));
+                measure_prefix_reuse_case(
+                    &frontend,
+                    &format!("{size_label}_{variant}_append"),
+                    &prior,
+                    &next,
+                    iters,
+                )?;
+            }
+        }
+        // Head rewrite divergence case: system prompt changes on a 512 KiB history.
+        let prior = build_multi_turn_history(512 * 1024, &control, false);
+        let mut diverged = prior.clone();
+        diverged[0] = json!({"role": "system", "content": "Updated system instructions."});
+        diverged.push(json!({"role": "user", "content": delta_user}));
+        measure_prefix_reuse_case(
+            &frontend,
+            "512KiB_head_rewrite",
+            &prior,
+            &diverged,
+            7,
+        )?;
+    } else {
+        let cases = [
+            (16 * 1024, "16KiB", 11),
+            (256 * 1024, "256KiB", 7),
+            (1024 * 1024, "1MiB", 5),
+            (4 * 1024 * 1024, "4MiB", 3),
+        ];
+        for (bytes, size_label, iters) in cases {
+            let modes: &[&str] = if bytes >= 256 * 1024 {
+                &["clean", "one_control", "sparse_controls", "dense_controls"]
+            } else {
+                &["clean", "one_control", "dense_controls"]
+            };
+            for mode in modes {
+                let prompt = build_prompt(bytes, &control, mode);
+                measure_case(
+                    &frontend,
+                    &format!("{size_label}_{mode}"),
+                    &prompt,
+                    iters,
+                    headroom,
+                )?;
+            }
         }
     }
 
