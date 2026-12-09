@@ -32,7 +32,8 @@ use crate::{
 };
 
 use super::{
-    ImagePreparation, Incoming, ModelRuntime, RuntimeIngress, Worker, collect_engram_stats,
+    ImagePreparation, Incoming, ModelRuntime, RuntimeIngress, Worker,
+    check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
     configure_scheduler, observe_submission, validate_sampling_admissions,
 };
 
@@ -313,6 +314,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
 ) -> std::result::Result<ModelRuntime, crate::server::StartFailure> {
     let world_size = config.parallelism.world_size();
     let engram_stats = collect_engram_stats(&rank0_manifest, peers.as_ref());
+    let async_transfer_health = collect_async_transfer_health(&rank0_manifest, peers.as_ref());
     let peer_manifests = match peers {
         Some(RankPeers::Threads(manifests)) if 1 + manifests.len() == world_size => manifests,
         Some(RankPeers::Processes(_)) => {
@@ -356,6 +358,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
     )
     .with_device_pages(fleet_device_pages);
     metrics.engram = engram_stats;
+    metrics.async_transfer_health = async_transfer_health;
     let metrics = Arc::new(metrics);
     metrics.scheduler_trace.configure(&manifests[0].graphs);
     let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), world_size));
@@ -753,6 +756,7 @@ fn run_dp_ep_rank_thread(
             if worker.config.contract.vision.enabled() {
                 worker.image_preparation = Some(ImagePreparation::new(None));
             }
+            worker.check_async_transfers()?;
             fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
             Ok(worker)
         },
@@ -815,6 +819,9 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
     let mut prefill_wait_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     loop {
+        if !worker.stop.load(Ordering::Acquire) {
+            worker.check_async_transfers()?;
+        }
         let mut progress = false;
         match worker.admit()? {
             std::ops::ControlFlow::Continue(admitted) => progress |= admitted,
@@ -1388,7 +1395,7 @@ fn execute_active_single_phase<B: RankBackend>(
         plan,
         blocks_following,
     );
-    let completion = poll_until_fence(backend, fence, coordinator)?;
+    let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
     let kind = backend.manifest().graphs[completion.graph_index].kind;
     worker.complete(kind, completion)
 }
@@ -1418,7 +1425,8 @@ fn execute_zero_live<B: RankBackend>(
         true,
         false,
     )?;
-    let completion = poll_until_fence(backend, fence, coordinator)?;
+    let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+    worker.check_async_transfers()?;
     for record in completion.records.iter() {
         if record.status == 3 {
             return Err(ExecutionError::Device {
@@ -1508,6 +1516,7 @@ fn submit_staged_backend<B: RankBackend>(
     if let Some(aborted) = coordinator.is_aborted() {
         return Err(aborted);
     }
+    worker.check_async_transfers()?;
     if backend.submit_step(graph_index, &uploads, requires_empty_queue, blocks_following)?
         != Some(fence)
     {
@@ -1520,6 +1529,7 @@ fn poll_until_fence<B: RankBackend>(
     backend: &mut B,
     expected: Fence,
     coordinator: &DpEpCoordinator,
+    metrics: &super::super::metrics::Metrics,
 ) -> Result<FrameCompletion> {
     loop {
         if let Some(completion) = backend.poll()? {
@@ -1531,6 +1541,7 @@ fn poll_until_fence<B: RankBackend>(
         if let Some(aborted) = coordinator.is_aborted() {
             return Err(aborted);
         }
+        check_async_transfers_health(metrics)?;
         if !backend.park() {
             std::hint::spin_loop();
         }
@@ -4675,5 +4686,50 @@ mod tests {
         assert_eq!(snap3.active, 0);
         assert_eq!(snap3.pending, 0);
         assert_eq!(snap3.free_pages, 0);
+    }
+
+    #[test]
+    fn dp4_ep4_rank_fails_closed_when_async_transfer_faults() {
+        let (config, mut rank0_manifest, frontend) = dp_ep_test_config_and_manifest();
+        let mut peer_manifest = rank0_manifest.clone();
+        let faulted = Arc::new(AtomicBool::new(true));
+        let peer_faulted = faulted.clone();
+        rank0_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(
+            || Ok(()),
+        )));
+        peer_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(
+            move || {
+                if peer_faulted.load(Ordering::Acquire) {
+                    Err(Error::execution(
+                        ExecutionError::Worker,
+                        "async transfer channel 'experts' on rank 1 faulted: IoFailure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )));
+        let peers = RankPeers::Threads(vec![peer_manifest]);
+        let health = collect_async_transfer_health(&rank0_manifest, Some(&peers));
+        assert_eq!(health.len(), 2);
+
+        let mut metrics = super::super::super::metrics::Metrics::new(256, 64, 0, 8);
+        metrics.async_transfer_health = health;
+        let metrics = Arc::new(metrics);
+        let fleet = DpEpFleetMetrics::new(metrics.clone(), 4);
+        let catalog = DpEpCatalog::from_manifest(&rank0_manifest, config.parallelism).unwrap();
+        let coordinator = DpEpCoordinator::new(catalog);
+        let scheduler =
+            configure_scheduler(&config, &rank0_manifest, PolicyConfig::default()).unwrap();
+        let stop = AtomicBool::new(false);
+        let (_tx, rx) = mpsc::channel();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 4);
+        let fabric = Arc::new(MockEpFabric::new(4, 0));
+        let mut backend = MockRankBackend::new(0, rank0_manifest, &config, fabric, Vec::new());
+
+        let err = run_dp_ep_rank(0, &mut worker, &mut backend, &coordinator, &fleet)
+            .expect_err("DP-EP rank loop must fail closed when a peer AsyncTransfer channel faults");
+        assert!(err.to_string().contains("IoFailure"), "{err}");
+        assert_eq!(backend.next_fence, 1, "no graph submission may occur after a channel fault");
     }
 }
