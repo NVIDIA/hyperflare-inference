@@ -55,6 +55,7 @@ pub enum Termination {
     Eos,
     OutputLimit,
     UserStop,
+    ProtocolStop,
     Cancelled,
     ExecutionError,
 }

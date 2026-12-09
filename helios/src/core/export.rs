@@ -441,7 +441,22 @@ pub fn publish(
     key: &ring::signature::Ed25519KeyPair,
     destination: Destination<'_>,
 ) -> Result<Published, crate::Error> {
-    publish_inner(request, key, destination, None)
+    publish_with(
+        request,
+        key,
+        destination,
+        &crate::startup::StartupProgress::stderr_rows(),
+    )
+}
+
+/// Publish one prepared core in the directory canonical form, reporting phases to `progress`.
+pub fn publish_with(
+    request: &PublishRequest,
+    key: &ring::signature::Ed25519KeyPair,
+    destination: Destination<'_>,
+    progress: &crate::startup::StartupProgress,
+) -> Result<Published, crate::Error> {
+    publish_inner(request, key, destination, None, progress)
 }
 
 /// Publish using immutable cached weight objects selected from a previous core.
@@ -460,7 +475,8 @@ pub fn publish_reusing_cached_weights(
             "weight reuse requires publication into the core cache",
         ));
     }
-    publish_inner(request, key, destination, Some(weights))
+    let progress = crate::startup::StartupProgress::stderr_rows();
+    publish_inner(request, key, destination, Some(weights), &progress)
 }
 
 fn publish_inner(
@@ -468,13 +484,13 @@ fn publish_inner(
     key: &ring::signature::Ed25519KeyPair,
     mut destination: Destination<'_>,
     weights: Option<&[crate::core::cache::PayloadObject]>,
+    progress: &crate::startup::StartupProgress,
 ) -> Result<Published, crate::Error> {
     if request.deployments.is_empty() {
         return Err(invalid(
             "published cores require at least one deployment",
         ));
     }
-    let progress = crate::startup::StartupProgress::stderr_rows();
     let preflight_phase = progress.phase("Validate core publication", None);
     preflight(request, &destination)?;
     preflight_phase.finish(format!("{} deployments", request.deployments.len()));

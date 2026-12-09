@@ -109,6 +109,77 @@ use format::{
     Relocation, RelocationKind, invalid,
 };
 
+/// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
+const PERSISTING_L2_CACHE_LIMIT: usize = 6;
+/// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
+const MAX_PERSISTING_L2_CACHE_ATTRIBUTE: i32 = 108;
+
+/// The persisting L2 cache size to request on the serving device.
+///
+/// A core records the limit of the context it was exported from. The device
+/// maximum differs between GPUs of one compute capability, and the driver
+/// rejects a size above it, so a recorded size is bounded by the serving
+/// device's maximum.
+fn persisting_l2_limit(recorded: usize, device_maximum: i32) -> usize {
+    recorded.min(usize::try_from(device_maximum).unwrap_or(0))
+}
+
+/// Applies a core's recorded context limits to the current context.
+///
+/// Every context Helios configures takes its limits through this function:
+/// the context it creates, a retained primary context, and the worker,
+/// compute, and codec Green Contexts of a partition. `skip_limit` omits one
+/// limit id (used on created contexts to defer `CU_LIMIT_STACK_SIZE` until
+/// `prepare_kernels` analyzes the module cubins). `device_maximum` reads the
+/// serving device's maximum persisting L2 cache size and is called only when
+/// the core records that limit; `set` requests one limit.
+fn apply_context_limits(
+    limits: &[[usize; 2]],
+    skip_limit: Option<usize>,
+    mut device_maximum: impl FnMut() -> Result<i32>,
+    mut set: impl FnMut(i32, usize) -> Result<()>,
+) -> Result<()> {
+    for [limit, value] in limits {
+        if skip_limit == Some(*limit) {
+            continue;
+        }
+        let value = if *limit == PERSISTING_L2_CACHE_LIMIT {
+            persisting_l2_limit(*value, device_maximum()?)
+        } else {
+            *value
+        };
+        set(*limit as i32, value)?;
+    }
+    Ok(())
+}
+
+/// Applies a core's recorded context limits through the CUDA driver.
+///
+/// # Safety
+///
+/// The context being configured is current on the calling thread.
+unsafe fn apply_driver_context_limits(
+    driver: &Driver,
+    device: i32,
+    limits: &[[usize; 2]],
+    skip_limit: Option<usize>,
+) -> Result<()> {
+    apply_context_limits(
+        limits,
+        skip_limit,
+        || {
+            let mut maximum = 0;
+            // SAFETY: `maximum` outlives the call and the attribute is an integer.
+            driver.check("cuDeviceGetAttribute", unsafe {
+                (driver.device_attribute)(&mut maximum, MAX_PERSISTING_L2_CACHE_ATTRIBUTE, device)
+            })?;
+            Ok(maximum)
+        },
+        // SAFETY: The caller made the configured context current.
+        |limit, value| driver.check("cuCtxSetLimit", unsafe { (driver.context_limit)(limit, value) }),
+    )
+}
+
 struct Storage {
     base: u64,
     address: u64,
@@ -772,17 +843,14 @@ impl NativeResources {
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
-                    for [limit, value] in &core.context.limits {
-                        // Defer CU_LIMIT_STACK_SIZE until prepare_kernels analyzes the cubins
-                        // once in memory so we never pre-size the context at the inflated default.
-                        if *limit == stack_limit::STACK_LIMIT_ID {
-                            continue;
-                        }
-                        owner.driver.check(
-                            "cuCtxSetLimit",
-                            (owner.driver.context_limit)(*limit as i32, *value),
-                        )?;
-                    }
+                    // Defer CU_LIMIT_STACK_SIZE until prepare_kernels analyzes the cubins
+                    // once in memory so we never pre-size the context at the inflated default.
+                    apply_driver_context_limits(
+                        &owner.driver,
+                        device,
+                        &core.context.limits,
+                        Some(stack_limit::STACK_LIMIT_ID),
+                    )?;
                     owner.driver.check(
                         "cuCtxSetCacheConfig",
                         (owner.driver.context_cache)(core.context.cache),
@@ -1401,7 +1469,7 @@ impl NativeResources {
                 },
             };
             if self.primary_context && self.names.is_empty() {
-                apply_context_settings(&driver, self.context, &effective_context)?;
+                apply_context_settings(&driver, self.device, self.context, &effective_context)?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
                     let (min_compute_sms, max_cluster_size) = core
@@ -1428,11 +1496,26 @@ impl NativeResources {
                     );
                     self.green_partition = Some(partition);
                     if !worker_context.is_null() {
-                        apply_context_settings(&driver, worker_context, &effective_context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            worker_context,
+                            &effective_context,
+                        )?;
                     }
-                    apply_context_settings(&driver, compute_context, &effective_context)?;
+                    apply_context_settings(
+                        &driver,
+                        self.device,
+                        compute_context,
+                        &effective_context,
+                    )?;
                     if !codec_context.is_null() {
-                        apply_context_settings(&driver, codec_context, &effective_context)?;
+                        apply_context_settings(
+                            &driver,
+                            self.device,
+                            codec_context,
+                            &effective_context,
+                        )?;
                     }
                 }
             }
@@ -2760,6 +2843,7 @@ impl Drop for NativeResources {
 
 unsafe fn apply_context_settings(
     driver: &Driver,
+    device: i32,
     context: Handle,
     settings: &format::Context,
 ) -> Result<()> {
@@ -2768,12 +2852,7 @@ unsafe fn apply_context_settings(
         let had_previous = (driver.context_get)(&mut previous) == 0;
         driver.check("cuCtxSetCurrent", (driver.context_set)(context))?;
         let configured = (|| -> Result<()> {
-            for [limit, value] in &settings.limits {
-                driver.check(
-                    "cuCtxSetLimit",
-                    (driver.context_limit)(*limit as i32, *value),
-                )?;
-            }
+            apply_driver_context_limits(driver, device, &settings.limits, None)?;
             driver.check(
                 "cuCtxSetCacheConfig",
                 (driver.context_cache)(settings.cache),
@@ -3726,5 +3805,82 @@ mod startup_overlap_tests {
         assert!(!pending.chunks.is_empty());
         // Release the retry mapping via the same owning guard.
         drop(MappedHostGuard { outcome: mapped });
+    }
+}
+
+#[cfg(test)]
+mod persisting_l2_limit_tests {
+    use super::{
+        PERSISTING_L2_CACHE_LIMIT, apply_context_limits, persisting_l2_limit, stack_limit,
+    };
+
+    #[test]
+    fn recorded_size_is_bounded_by_the_serving_device() {
+        // RTX PRO 6000 Blackwell default, replayed on an RTX 5060 Ti maximum.
+        assert_eq!(persisting_l2_limit(25_165_824, 20_971_520), 20_971_520);
+        assert_eq!(persisting_l2_limit(6_291_456, 20_971_520), 6_291_456);
+        assert_eq!(persisting_l2_limit(25_165_824, 83_886_080), 25_165_824);
+        assert_eq!(persisting_l2_limit(25_165_824, 0), 0);
+    }
+
+    #[test]
+    fn applied_limits_bound_only_the_persisting_l2_size() {
+        // CU_LIMIT_STACK_SIZE is 0; its recorded value passes through unchanged.
+        let recorded = [[0, 4096], [PERSISTING_L2_CACHE_LIMIT, 25_165_824]];
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &recorded,
+            None,
+            || Ok(20_971_520),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested,
+            [(0, 4096), (PERSISTING_L2_CACHE_LIMIT as i32, 20_971_520)]
+        );
+    }
+
+    #[test]
+    fn the_device_maximum_is_read_only_for_a_recorded_persisting_l2_size() {
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &[[0, 4096]],
+            None,
+            || panic!("no persisting L2 size is recorded"),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(requested, [(0, 4096)]);
+    }
+
+    #[test]
+    fn skipped_limit_is_omitted_while_persisting_l2_size_is_still_bounded() {
+        let recorded = [
+            [stack_limit::STACK_LIMIT_ID, 4096],
+            [1, 1_048_576],
+            [PERSISTING_L2_CACHE_LIMIT, 25_165_824],
+        ];
+        let mut requested = Vec::new();
+        apply_context_limits(
+            &recorded,
+            Some(stack_limit::STACK_LIMIT_ID),
+            || Ok(20_971_520),
+            |limit, value| {
+                requested.push((limit, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested,
+            [(1, 1_048_576), (PERSISTING_L2_CACHE_LIMIT as i32, 20_971_520)]
+        );
     }
 }

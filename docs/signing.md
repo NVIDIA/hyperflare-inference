@@ -97,7 +97,9 @@ No checkpoint reload, compilation, graph capture, or GPU access is needed.
 Signing hashes every source payload once across up to eight concurrent workers
 (hard-linking deterministic wrappers on the same filesystem, copying otherwise),
 stages temporary decoded executables in a private sibling directory removed on
-exit (a forced kill may leave it), and leaves the source core intact.
+exit (a forced kill may leave it), reports stderr progress rows across source
+verification, per-rank executable decoding, publication, and final staging, and
+leaves the source core intact.
 Multi-deployment signed cores are produced directly by
 `ignition export --tp N[,N...]` (or recipe-declared multi-variant export) with
 canonical LCM weight sharing ([Ignition CLI flags](cli-design.md#31-ignition-command-line-flags));

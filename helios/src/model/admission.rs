@@ -164,7 +164,7 @@ impl Admission {
         ignore_eos: bool,
         grammar_constrained: bool,
     ) -> Result<Self> {
-        Self::from_continuation(
+        Self::from_continuation_with_mask(
             config,
             handle,
             prompt,
@@ -172,12 +172,13 @@ impl Admission {
             ignore_eos,
             grammar_constrained,
             grammar_constrained,
+            None,
         )
     }
 
     #[cfg(feature = "server")]
     #[allow(clippy::too_many_arguments)]
-    pub fn from_continuation(
+    pub(crate) fn from_continuation_with_mask(
         config: &ModelConfig,
         handle: RequestHandle,
         prompt: &crate::server::Prompt,
@@ -185,11 +186,18 @@ impl Admission {
         ignore_eos: bool,
         grammar_mask_active: bool,
         grammar_enabled: bool,
+        mask_override: Option<Vec<i32>>,
     ) -> Result<Self> {
-        let grammar = match prompt.grammar.as_ref() {
-            Some(grammar) if grammar_mask_active => AdmissionGrammar::Masked(grammar.mask().to_vec()),
-            Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
-            _ => AdmissionGrammar::Disabled,
+        let grammar = if let Some(mask) = mask_override {
+            AdmissionGrammar::Masked(mask)
+        } else {
+            match prompt.grammar.as_ref() {
+                Some(grammar) if grammar_mask_active => {
+                    AdmissionGrammar::Masked(grammar.mask().to_vec())
+                }
+                Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
+                _ => AdmissionGrammar::Disabled,
+            }
         };
         let admission = Self {
             handle,
@@ -213,6 +221,9 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
     config
         .contract
         .validate_core_parameters(&prompt.core_parameters)?;
+    if prompt.grammar.is_some() && prompt.tml_guard.is_some() {
+        return Err("request grammar cannot be combined with TMLv0 frame guarding".into());
+    }
     if !prompt.logprob_token_ids.is_empty() {
         if config.logprob_token_id_capacity == 0 {
             return Err("logprob_token_ids are not available in this model core; re-export to enable them".into());

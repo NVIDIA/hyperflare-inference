@@ -46,6 +46,13 @@ pub(crate) fn effort_text(effort: f64) -> String {
     }
 }
 
+/// Returns whether TMLv0 thinking frames are enabled for `options` merged over `frontend.defaults`.
+pub(crate) fn thinking_enabled(frontend: &Frontend, options: &Map<String, Json>) -> bool {
+    merged_options(frontend, options)
+        .and_then(|merged| effort(&merged))
+        .map_or(true, |value| effort_text(value) != "0")
+}
+
 fn effort(options: &Map<String, Json>) -> Result<f64> {
     match options.get("enable_thinking").filter(|v| !v.is_null()) {
         Some(Json::Bool(false)) => return Ok(0.0),

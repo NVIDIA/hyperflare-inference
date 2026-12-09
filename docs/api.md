@@ -335,6 +335,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   restore with rollback fallback); outside open reasoning (including `"auto"`
   prose), device grammar enforcement runs at MTP width 1 with 1 step in flight
   for any batch containing the request ([execution manifest](../helios/manifest.md)).
+  Unconstrained TMLv0 chat requests (without a request grammar or raw prompt)
+  attach an always-on O(1) lazy frame guard (`TmlFrameGuard`) with zero
+  common-path device masking; on a frame violation, Helios rolls back and either
+  injects the unique legal control token (without logprobs) or parks for a
+  single width-1 masked step (`one_shot_mask`), terminating cleanly via
+  `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
 - **Multi-window vision & Anthropic specifics.** Accepts base64 PNG, JPEG,
   static WebP, and non-animated GIF (no remote fetch/animation). Images encode
   sequentially into bounded feature windows reused across chunked prefill via

@@ -337,8 +337,9 @@ on any mismatch.
 ## 4. Rebuild and serving
 
 `NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
-rank in order: create the CUDA context with recorded flags, non-stack limits,
-and cache config; reserve address ranges and verify exact addresses; back device
+rank in order: create the CUDA context with recorded flags, non-stack limits
+(bounding the recorded persisting L2 cache size by the serving device's
+maximum), and cache config; reserve address ranges and verify exact addresses; back device
 allocations and map host regions; upload payloads or zero-fill; apply typed
 relocations; read and decompress module cubins once in `prepare_kernels`,
 automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph

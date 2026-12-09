@@ -457,6 +457,32 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
+    let tml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
+            })
+            .and_then(|out| {
+                let allow_tools =
+                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
+                let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
+                crate::output::tml::TmlFrameGuard::new(
+                    out.content.start,
+                    &out.control_tokens,
+                    eos_ids,
+                    config.contract.vocabulary,
+                    allow_tools,
+                    allow_thinking,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -475,6 +501,7 @@ pub(super) fn prepare_validated_inference(
             stop_strings,
             grammar,
             grammar_reasoning,
+            tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
