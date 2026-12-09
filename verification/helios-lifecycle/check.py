@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20),
+           "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 7)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
@@ -454,10 +454,16 @@ def main():
                  "BoundedHardwareDepth"),
                 ("AsyncTransfer",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @ + before.bQDma])",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "          /\\ (~isBg \\/ takeBounce = 0 \\/ (before.bgBInIo + before.bgBQDma + before.bgBInDma) < MaxBgBounce)",
+                 "          /\\ TRUE",
+                 "BgBounceBounded"),
                 ("AsyncTransfer",
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
@@ -944,6 +950,10 @@ def main():
                  "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
                  "background DMA depth exceeded cap"),
+                ("ignored queued background bounce residency",
+                 "let bg_bounce_used = self.bg_bounce_held();",
+                 "let bg_bounce_used = self.bg_bounce_in_io();",
+                 "background bounce residency exceeded cap"),
                 ("leaked bounce slot on drain",
                  "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
                  "let _ = op.bounce_slot();",

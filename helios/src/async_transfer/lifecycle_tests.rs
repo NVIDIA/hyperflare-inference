@@ -20,12 +20,13 @@ use super::{
     scheduler::TransferScheduler,
 };
 
-/// Compact 20-integer projection shared with `AsyncTransfer.tla`.
+/// Compact 23-integer projection shared with `AsyncTransfer.tla`.
 ///
 /// `[phase, active_epoch, q_io, q_dma, in_dem_io, in_bg_io, in_dem_dma, in_bg_dma,
 ///   b_in_io, b_q_dma, b_in_dma, free_bounce, can_release, faulted_dma, unflushed_io,
-///   hw_signaled_faulted, q_d2h, in_d2h, faulted_d2h, hw_signaled_faulted_d2h]`
-type Projection = [i64; 20];
+///   hw_signaled_faulted, q_d2h, in_d2h, faulted_d2h, hw_signaled_faulted_d2h,
+///   bg_b_in_io, bg_b_q_dma, bg_b_in_dma]`
+type Projection = [i64; 23];
 
 fn project(sched: &TransferScheduler) -> Projection {
     let in_bg_io = sched.bg_io_inflight();
@@ -53,6 +54,9 @@ fn project(sched: &TransferScheduler) -> Projection {
         sched.inflight_d2h_count() as i64,
         sched.faulted_d2h_count() as i64,
         sched.hw_signaled_faulted_d2h_count() as i64,
+        sched.bg_bounce_in_io() as i64,
+        sched.bg_bounce_in_qdma() as i64,
+        sched.bg_bounce_in_dma() as i64,
     ]
 }
 
@@ -80,7 +84,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
     let max_total_dma = 2usize;
     let max_bg_dma = 1usize;
     let max_d2h = 1usize;
-    let bounce_slots = 1usize;
+    let bounce_slots = 2usize;
 
     let initial = TransferScheduler::new(
         max_total_io,
@@ -147,6 +151,10 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                 + sched.bounce_in_dma(),
             bounce_slots,
             "bounce slot conservation violated"
+        );
+        assert!(
+            sched.bg_bounce_held() <= sched.max_bg_bounce_slots(),
+            "background bounce residency exceeded cap"
         );
         if sched.inflight_io_count() > 0
             || sched.inflight_dma_count() > 0

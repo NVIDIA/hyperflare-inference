@@ -418,6 +418,7 @@ pub struct AsyncTransferRuntime {
     driver: Arc<Driver>,
     context: Handle,
     atomic_state: Arc<AtomicU32>,
+    fatal_error: Arc<AtomicU32>,
     control: ControlRegionGuard,
     inner: Mutex<WorkerStateInner>,
 }
@@ -560,6 +561,7 @@ impl AsyncTransferRuntime {
             driver,
             context,
             atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+            fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
             control,
             inner: Mutex::new(WorkerStateInner {
                 state: ChannelState::Idle,
@@ -582,8 +584,19 @@ impl AsyncTransferRuntime {
         &self.config.name
     }
 
+    pub fn rank(&self) -> usize {
+        self.config.rank
+    }
+
     pub fn state(&self) -> ChannelState {
         ChannelState::from_u32(self.atomic_state.load(Ordering::Acquire))
+    }
+
+    /// First fatal runtime transfer fault (`IoFailure`, `CudaFailure`, or `RingOverrun`) latched
+    /// by this channel, or `None` while the channel has suffered no fatal fault.
+    pub fn fatal_error(&self) -> Option<ErrorCode> {
+        let raw = self.fatal_error.load(Ordering::Acquire);
+        ErrorCode::from_u32(raw).filter(|code| code.is_fatal_transfer_fault())
     }
 
     pub fn host_pool_bytes(&self) -> u64 {
@@ -663,6 +676,7 @@ impl AsyncTransferRuntime {
             use_write_value64: inner.use_write_value64,
             stop_requested: inner.stop_requested.clone(),
             atomic_state: self.atomic_state.clone(),
+            fatal_error: self.fatal_error.clone(),
             io_backend,
             ready_tx,
         };
@@ -738,8 +752,12 @@ impl AsyncTransferRuntime {
         }
 
         inner.state = ChannelState::Draining;
-        self.atomic_state
-            .store(ChannelState::Draining as u32, Ordering::Release);
+        let _ = self.atomic_state.compare_exchange(
+            ChannelState::Running as u32,
+            ChannelState::Draining as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         inner.stop_requested.store(true, Ordering::Release);
 
         let drained = match inner.join_handle.take() {
@@ -846,6 +864,7 @@ struct WorkerThreadArgs {
     use_write_value64: bool,
     stop_requested: Arc<AtomicBool>,
     atomic_state: Arc<AtomicU32>,
+    fatal_error: Arc<AtomicU32>,
     io_backend: Box<dyn IoBackend>,
     ready_tx: mpsc::SyncSender<Result<()>>,
 }
@@ -1018,6 +1037,17 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
+    let record_fatal_error = |code: ErrorCode| {
+        let _ = args.fatal_error.compare_exchange(
+            ErrorCode::Ok as u32,
+            code as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        header.last_error.store(code as u32, Ordering::Release);
+    };
+    let has_fatal_error = || args.fatal_error.load(Ordering::Acquire) != ErrorCode::Ok as u32;
+
     let signal_completion_slot = |slot: u32, value: u64, d2h_q: &VecDeque<PendingEventDma>| {
         // Serialize host-initiated completions (`DiskToHost`, `CancelEpoch`, errors) on
         // `copy_stream`, waiting on any in-flight `d2h_stream` op using `slot`.
@@ -1038,9 +1068,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             if status == 0 {
                 record_stream_comp(slot, value);
             } else {
-                header
-                    .last_error
-                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                record_fatal_error(ErrorCode::CudaFailure);
                 update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
             }
         } else if host_comp_gpu_base != 0 {
@@ -1058,9 +1086,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             if status == 0 {
                 record_stream_comp(slot, value);
             } else {
-                header
-                    .last_error
-                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                record_fatal_error(ErrorCode::CudaFailure);
                 update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
             }
         } else {
@@ -1072,9 +1098,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                           write_slot: bool,
                           d2h_q: &VecDeque<PendingEventDma>| {
         if notice.error != ErrorCode::Ok {
-            header
-                .last_error
-                .store(notice.error as u32, Ordering::Release);
+            if notice.error.is_fatal_transfer_fault() {
+                record_fatal_error(notice.error);
+            } else {
+                header
+                    .last_error
+                    .store(notice.error as u32, Ordering::Release);
+            }
         }
         if notice.bytes_disk_to_host != 0 {
             header
@@ -1127,7 +1157,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         );
     };
 
-    while !args.stop_requested.load(Ordering::Acquire) {
+    while !args.stop_requested.load(Ordering::Acquire) && !has_fatal_error() {
         let mut did_work = false;
 
         // 1. Observe out-of-band GPU epoch advancement before dispatching queued work.
@@ -1142,13 +1172,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         let pending = tail.wrapping_sub(head);
         if pending > u64::from(args.config.ring_capacity) {
             // Producer overran the command ring before the worker consumed older slots;
-            // skip the overwritten span explicitly instead of executing corrupted entries.
+            // fail-stop the channel rather than silently dropping in-flight commands.
             for _ in 0..pending.min(u64::from(args.config.ring_capacity)) {
                 scheduler.record_rejected();
             }
-            header
-                .last_error
-                .store(ErrorCode::RingOverrun as u32, Ordering::Release);
+            record_fatal_error(ErrorCode::RingOverrun);
             head = tail;
             did_work = true;
         } else {
@@ -1187,17 +1215,30 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         if did_work {
             header.cmd_head.store(head, Ordering::Release);
         }
+        if has_fatal_error() {
+            break;
+        }
 
         // 3. Harvest completed storage reads and advance fused DiskToDev ops to DMA queue.
         io_completions.clear();
-        if args.io_backend.poll_completions(&mut io_completions).is_ok() && !io_completions.is_empty()
-        {
-            did_work = true;
-            for c in io_completions.drain(..) {
-                if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
-                    publish_notice(notice, true, &pending_d2h_events);
+        match args.io_backend.poll_completions(&mut io_completions) {
+            Ok(()) => {
+                if !io_completions.is_empty() {
+                    did_work = true;
+                    for c in io_completions.drain(..) {
+                        if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
+                    }
                 }
             }
+            Err(_) => {
+                record_fatal_error(ErrorCode::IoFailure);
+                did_work = true;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 4. Harvest completed Copy Engine DMA events separately for H2D (`copy_stream`) and
@@ -1327,9 +1368,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }
                 } else {
                     if stream_status != CUDA_ERROR_NOT_READY {
-                        header
-                            .last_error
-                            .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                        record_fatal_error(ErrorCode::CudaFailure);
                         if let Some(notice) = item.pending_notice.take() {
                             did_work = true;
                             publish_notice(notice, !item.hardware_signaled, &pending_d2h_events);
@@ -1340,12 +1379,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             untracked_faulted_dmas = still_pending;
         }
+        if has_fatal_error() {
+            break;
+        }
 
         // 5. Submit highest-priority eligible H2D DMAs onto `copy_stream`.
         let has_faulted_h2d = untracked_faulted_dmas
             .iter()
             .any(|f| f.kind == FaultedStreamKind::H2d);
-        while !has_faulted_h2d && !free_events.is_empty() {
+        while !has_faulted_h2d && !free_events.is_empty() && !has_fatal_error() {
             let Some(dma) = scheduler.pop_next_dma() else {
                 break;
             };
@@ -1422,6 +1464,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
 
+            if signal_status != 0 {
+                record_fatal_error(ErrorCode::CudaFailure);
+                if let Some(slot) = dma.completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                }
+            }
             let rec_status = unsafe { (driver.event_record)(ev, copy_stream) };
             if rec_status == 0 {
                 pending_dma_events.push_back(PendingEventDma {
@@ -1438,6 +1486,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
             } else {
                 free_events.push(ev);
+                record_fatal_error(ErrorCode::CudaFailure);
                 let host_mirror_on_drain =
                     completion_action.host_mirror_on_drain(hardware_signaled);
                 let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
@@ -1450,13 +1499,19 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
                 break;
             }
+            if has_fatal_error() {
+                break;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 5b. Submit full-duplex D2H transfers onto dedicated `d2h_stream`.
         let has_faulted_d2h = untracked_faulted_dmas
             .iter()
             .any(|f| f.kind == FaultedStreamKind::D2h);
-        while !has_faulted_d2h && !free_events.is_empty() {
+        while !has_faulted_d2h && !free_events.is_empty() && !has_fatal_error() {
             let Some(d2h) = scheduler.pop_next_d2h() else {
                 break;
             };
@@ -1520,6 +1575,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
 
+            if signal_status != 0 {
+                record_fatal_error(ErrorCode::CudaFailure);
+                if let Some(slot) = d2h.completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                }
+            }
             let rec_status = unsafe { (driver.event_record)(ev, d2h_stream) };
             if rec_status == 0 {
                 pending_d2h_events.push_back(PendingEventDma {
@@ -1536,6 +1597,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
             } else {
                 free_events.push(ev);
+                record_fatal_error(ErrorCode::CudaFailure);
                 let host_mirror_on_drain =
                     completion_action.host_mirror_on_drain(hardware_signaled);
                 let pending_notice = scheduler.mark_d2h_faulted(d2h.op_id, hardware_signaled);
@@ -1548,11 +1610,20 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
                 break;
             }
+            if has_fatal_error() {
+                break;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 6. Submit highest-priority eligible storage reads (DEMAND jumps ahead of background).
         let mut submitted_io = false;
-        while let Some(io_op) = scheduler.pop_next_io() {
+        while !has_fatal_error() {
+            let Some(io_op) = scheduler.pop_next_io() else {
+                break;
+            };
             did_work = true;
             let dst_ptr = match (io_op.host_offset, io_op.bounce_slot) {
                 (Some(off), _) => (args.host_pool_ptr + off as usize) as *mut u8,
@@ -1585,6 +1656,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             } else if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
                 publish_notice(notice, true, &pending_d2h_events);
+                break;
             }
         }
         // Flush unconditionally whenever new reads were staged or earlier SQEs remain queued
@@ -1599,10 +1671,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 did_work = true;
             }
             if flush_result.is_err() {
-                header
-                    .last_error
-                    .store(ErrorCode::IoFailure as u32, Ordering::Release);
+                record_fatal_error(ErrorCode::IoFailure);
+                break;
             }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         if did_work {
@@ -1681,7 +1755,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let _ = scheduler.complete_d2h(done.op_id, !done.failed);
             free_events.push(done.event);
         }
-        for item in untracked_faulted_dmas.drain(..) {
+        for mut item in untracked_faulted_dmas.drain(..) {
+            if !item.hardware_signaled {
+                if let Some(notice) = item.pending_notice.take() {
+                    if let Some(slot) = notice.completion_slot {
+                        update_host_comp(slot, completion_error_sentinel(notice.error));
+                    }
+                }
+            } else if let Some((slot, val)) = item.host_mirror_on_drain {
+                update_host_comp(slot, val);
+            }
             match item.kind {
                 FaultedStreamKind::H2d => {
                     let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
@@ -1696,6 +1779,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 let _ = (driver.event_destroy)(ev);
             }
         }
+    } else {
+        for mut item in untracked_faulted_dmas.drain(..) {
+            if !item.hardware_signaled {
+                if let Some(notice) = item.pending_notice.take() {
+                    if let Some(slot) = notice.completion_slot {
+                        update_host_comp(slot, completion_error_sentinel(notice.error));
+                    }
+                }
+            }
+        }
     }
     if !io_drained {
         // Retain the storage backend handle until process exit so dropping `IoUring` cannot block
@@ -1704,6 +1797,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     }
 
     let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
+    let final_state = if ok {
+        ChannelState::Stopped
+    } else {
+        ChannelState::FailedDrain
+    };
+    header
+        .worker_state
+        .store(final_state as u32, Ordering::Release);
+    args.atomic_state
+        .store(final_state as u32, Ordering::Release);
     sync_telemetry(&scheduler);
     WorkerExit::Drained(ok)
 }
@@ -2325,6 +2428,41 @@ mod cuda_tests {
                 },
             );
             let io_err_sentinel = completion_error_sentinel(ErrorCode::IoFailure);
+            wait_host_comp(ctrl_ptr as usize, 5, io_err_sentinel);
+            wait_dev_comp(5, io_err_sentinel);
+
+            // Runtime IoFailure must fail-stop the channel out of Running and latch fatal_error
+            // so neither slot reuse nor further commands proceed on a faulted channel.
+            let stop_wait_start = Instant::now();
+            while header.worker_state.load(Ordering::Acquire) == ChannelState::Running as u32
+                && stop_wait_start.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rt.fatal_error(), Some(ErrorCode::IoFailure));
+            assert_ne!(
+                header.worker_state.load(Ordering::Acquire),
+                ChannelState::Running as u32
+            );
+            assert_ne!(rt.state(), ChannelState::Running);
+
+            // A follow-up valid command targeting the same slot must not execute after fail-stop.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 5,
+                    host_offset: BOUNCE_HOST_OFFSET,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 8888,
+                    _reserved: 0,
+                },
+            );
+            thread::sleep(Duration::from_millis(5));
             wait_host_comp(ctrl_ptr as usize, 5, io_err_sentinel);
             wait_dev_comp(5, io_err_sentinel);
 

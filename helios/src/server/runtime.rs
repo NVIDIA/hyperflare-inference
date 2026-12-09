@@ -1311,7 +1311,30 @@ impl ModelRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
+        self.healthy.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Acquire)
+            && self.async_transfers_healthy()
+    }
+
+    #[cfg(feature = "runtime-core")]
+    fn async_transfers_healthy(&self) -> bool {
+        let Some(channels) = self.metrics.async_transfers.get() else {
+            return true;
+        };
+        channels.iter().all(|channel| {
+            validate_async_transfer_health(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )
+            .is_ok()
+        })
+    }
+
+    #[cfg(not(feature = "runtime-core"))]
+    fn async_transfers_healthy(&self) -> bool {
+        true
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -1687,10 +1710,32 @@ impl<'a> Worker<'a> {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
+    fn check_async_transfers(&self) -> Result<()> {
+        let Some(channels) = self.metrics.async_transfers.get() else {
+            return Ok(());
+        };
+        for channel in channels {
+            validate_async_transfer_health(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "runtime-core"))]
+    fn check_async_transfers(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
+            self.check_async_transfers()?;
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
                 return Ok(());
             };
@@ -2267,6 +2312,9 @@ impl<'a> Worker<'a> {
         kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
     ) -> Result<()> {
+        // Reject completions if an async weight-transfer channel faulted during or before replay
+        // so outputs computed over stale or invalidated VRAM weights are never published.
+        self.check_async_transfers()?;
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -3590,6 +3638,7 @@ impl<'a> Worker<'a> {
     }
 
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
+        self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let graph = crate::model::catalog::select_shape_with_drafts(
@@ -6239,6 +6288,57 @@ mod tests {
         assert_eq!(proc_stats.len(), 1);
         assert!(Arc::ptr_eq(&proc_stats[0], &partitioned[0].stats()));
     }
+
+    #[test]
+    fn async_transfer_health_rejects_fatal_fault_or_non_running_channel() {
+        use crate::async_transfer::{ChannelState, ErrorCode};
+
+        assert!(validate_async_transfer_health("experts", 0, ChannelState::Running, None).is_ok());
+
+        let io_err = validate_async_transfer_health(
+            "experts",
+            1,
+            ChannelState::Running,
+            Some(ErrorCode::IoFailure),
+        )
+        .expect_err("fatal IoFailure must fail step health check");
+        assert!(io_err.to_string().contains("IoFailure"));
+
+        let cuda_err = validate_async_transfer_health(
+            "experts",
+            0,
+            ChannelState::Draining,
+            Some(ErrorCode::CudaFailure),
+        )
+        .expect_err("fatal CudaFailure must fail step health check");
+        assert!(cuda_err.to_string().contains("CudaFailure"));
+
+        let stopped_err =
+            validate_async_transfer_health("experts", 2, ChannelState::Stopped, None)
+                .expect_err("unexpectedly stopped channel must fail step health check");
+        assert!(stopped_err.to_string().contains("Stopped"));
+    }
+}
+
+fn validate_async_transfer_health(
+    name: &str,
+    rank: usize,
+    state: crate::async_transfer::ChannelState,
+    fatal_error: Option<crate::async_transfer::ErrorCode>,
+) -> Result<()> {
+    if let Some(code) = fatal_error {
+        return Err(Error::execution(
+            ExecutionError::Worker,
+            format!("async transfer channel {name:?} (rank {rank}) faulted with {code:?}"),
+        ));
+    }
+    if state != crate::async_transfer::ChannelState::Running {
+        return Err(Error::execution(
+            ExecutionError::Worker,
+            format!("async transfer channel {name:?} (rank {rank}) stopped unexpectedly (state={state:?})"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -367,7 +367,7 @@ violates `MutualExclusion`, `OffloadWaveDrainable`, and `ProgressAvailable`.
 `AsyncTransfer.tla` checks bounded asynchronous extent-transfer scheduling and
 drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
 `FAILED_DRAIN`) with `MaxTotalIo = 2`, `MaxBgIo = 1`, `MaxTotalDma = 2`,
-`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 1`, `MaxEpoch = 2`, and
+`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 2`, `MaxEpoch = 2`, and
 `MaxQueue = 2`.
 Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
 is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
@@ -375,11 +375,13 @@ is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
 (`StoppedHasZeroInflight`), bounded total, background, and D2H hardware
 concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
 slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
-(`BounceSlotConservation`), drained queues once shutdown begins
-(`DrainingHasEmptyQueues`), retained in-flight and bounce ownership after
-partial CUDA H2D or D2H submission faults until confirmed hardware drain
-(`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE counts
-(`UnflushedIoBounded`), and suppression of host error-sentinel writes for
+(`BounceSlotConservation`), bounded aggregate background bounce-slot residency
+across in-flight I/O, queued background DMA, and in-flight background DMA so
+demand reads retain reserved bounce capacity (`BgBounceBounded`), drained queues
+once shutdown begins (`DrainingHasEmptyQueues`), retained in-flight and bounce
+ownership after partial CUDA H2D or D2H submission faults until confirmed
+hardware drain (`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE
+counts (`UnflushedIoBounded`), and suppression of host error-sentinel writes for
 faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 (`HwSignaledFaultedSafe`).
 
@@ -391,11 +393,12 @@ drives production `TransferScheduler` transitions (`start`, `enqueue`,
 across priority preemption, epoch cancellation, partial and full SQE flushes,
 unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
 D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
-and confirmed vs. failed drain. Its 20-integer projection carries the phase,
+and confirmed vs. failed drain. Its 23-integer projection carries the phase,
 active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
 DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
-count, unflushed I/O count, hardware-signaled faulted DMA count, and queued,
-in-flight, faulted, and hardware-signaled faulted D2H counts. Linux `io_uring`
+count, unflushed I/O count, hardware-signaled faulted DMA count, queued,
+in-flight, faulted, and hardware-signaled faulted D2H counts, and background
+bounce-slot residency across in-flight I/O, queued DMA, and in-flight DMA. Linux `io_uring`
 submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
 signaling, and pinned host memory registration require their separate CUDA
 integration tests.

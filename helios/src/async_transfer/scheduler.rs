@@ -405,6 +405,59 @@ impl TransferScheduler {
             .count()
     }
 
+    #[inline]
+    pub fn bg_bounce_in_io(&self) -> usize {
+        self.inflight_io
+            .iter()
+            .filter(|op| op.priority.is_background() && op.bounce_slot.is_some())
+            .count()
+    }
+
+    #[inline]
+    pub fn bg_bounce_in_qdma(&self) -> usize {
+        [Priority::Prefetch.index(), Priority::Warm.index()]
+            .into_iter()
+            .flat_map(|idx| self.dma_queues[idx].iter())
+            .filter(|op| op.bounce_slot().is_some())
+            .count()
+    }
+
+    #[inline]
+    pub fn bg_bounce_in_dma(&self) -> usize {
+        self.inflight_dma
+            .iter()
+            .filter(|op| op.priority.is_background() && op.bounce_slot.is_some())
+            .count()
+    }
+
+    /// Total internal bounce slots currently held by background (`Prefetch` / `Warm`) transfers
+    /// across in-flight storage reads, queued stage-2 DMAs, and in-flight DMAs.
+    #[inline]
+    pub fn bg_bounce_held(&self) -> usize {
+        self.bg_bounce_in_io() + self.bg_bounce_in_qdma() + self.bg_bounce_in_dma()
+    }
+
+    /// Maximum internal bounce slots that background (`Prefetch` / `Warm`) transfers may hold
+    /// simultaneously across `inflight_io`, `dma_queues`, and `inflight_dma`.
+    ///
+    /// Reserves at least one bounce slot for `Demand` transfers (and half of the pool once four or
+    /// more slots exist) so background operations retained in `dma_queues` while `Demand` DMAs
+    /// suppress background H2D cannot starve `Demand` disk reads.
+    #[inline]
+    pub const fn max_bg_bounce_slots(&self) -> usize {
+        let min_demand_bounce = if self.total_bounce_slots >= 4 {
+            self.total_bounce_slots / 2
+        } else {
+            1
+        };
+        let reserved_cap = self.total_bounce_slots.saturating_sub(min_demand_bounce);
+        if reserved_cap < self.max_bg_io {
+            reserved_cap
+        } else {
+            self.max_bg_io
+        }
+    }
+
     /// True only when no storage I/O or Copy Engine DMA is in flight and the channel is idle or stopped.
     #[inline]
     pub fn can_release_memory(&self) -> bool {
@@ -625,35 +678,46 @@ impl TransferScheduler {
         }
     }
 
-    /// Pop the highest-priority eligible storage read allowed by total and background IO caps.
+    /// Pop the highest-priority eligible storage read allowed by total, background IO, and
+    /// background bounce-slot residency caps.
+    ///
+    /// Non-bounce operations (`DiskToHost` and caller-staged `DiskToDev`) bypass bounce-blocked
+    /// `DiskToDev` entries in the same priority queue rather than stalling behind them.
     pub fn pop_next_io(&mut self) -> Option<InflightIo> {
         if self.state != ChannelState::Running || self.inflight_io.len() >= self.max_total_io {
             return None;
         }
         let bg_used = self.bg_io_inflight();
         let dem_active = self.dem_io_inflight() > 0;
+        let bg_bounce_used = self.bg_bounce_held();
+        let max_bg_bounce = self.max_bg_bounce_slots();
         for prio in [Priority::Demand, Priority::Prefetch, Priority::Warm] {
             if prio.is_background() && (dem_active || bg_used >= self.max_bg_io) {
                 continue;
             }
+            let bounce_allowed = !self.free_bounce_slots.is_empty()
+                && (!prio.is_background() || bg_bounce_used < max_bg_bounce);
             let queue = &mut self.io_queues[prio.index()];
-            while let Some(front) = queue.front().copied() {
-                if prio.is_background() && front.epoch() < self.active_epoch {
-                    queue.pop_front();
+            let mut idx = 0usize;
+            while idx < queue.len() {
+                let cand = queue[idx];
+                if prio.is_background() && cand.epoch() < self.active_epoch {
+                    queue.remove(idx);
                     self.canceled_cmds = self.canceled_cmds.saturating_add(1);
                     continue;
                 }
                 let needs_bounce = matches!(
-                    front,
+                    cand,
                     QueuedOp::DiskToDevIo {
                         host_offset: None,
                         ..
                     }
                 );
-                if needs_bounce && self.free_bounce_slots.is_empty() {
-                    break;
+                if needs_bounce && !bounce_allowed {
+                    idx += 1;
+                    continue;
                 }
-                let op = queue.pop_front().unwrap();
+                let op = queue.remove(idx).unwrap();
                 let bounce_slot = if needs_bounce {
                     self.free_bounce_slots.pop()
                 } else {
@@ -1432,5 +1496,171 @@ mod tests {
         assert_eq!(notice_c.signal_value, 303);
         assert_eq!(sched.inflight_io_count(), 0);
         assert_eq!(sched.unflushed_io_count(), 0);
+    }
+
+    #[test]
+    fn background_queued_dma_bounce_residency_never_starves_demand_io() {
+        // Low-RAM bounce geometry (2 slots, max_bg_io = 4): background ops may hold at most 1
+        // bounce slot across inflight_io + dma_queues[bg] + inflight_dma, reserving 1 for Demand.
+        let mut sched = TransferScheduler::new(4, 4, 4, 2, 2);
+        sched.start().unwrap();
+        assert_eq!(sched.max_bg_bounce_slots(), 1);
+
+        // Keep one Demand H2D DMA in flight so background DMAs are suppressed in dma_queues[bg].
+        sched.enqueue(ValidatedCommand::HostToDev {
+            priority: Priority::Demand,
+            host_offset: 0,
+            device_offset: 0,
+            nbytes: 4096,
+            epoch: 1,
+            completion_slot: Some(0),
+            signal_value: 10,
+        });
+        let dem_dma = sched.pop_next_dma().unwrap();
+        assert_eq!(sched.dem_dma_inflight(), 1);
+
+        // Enqueue two background fused DiskToDev bounce reads.
+        for i in 0..2u64 {
+            sched.enqueue(ValidatedCommand::DiskToDev {
+                priority: Priority::Prefetch,
+                extent: ext(4096),
+                host_offset: None,
+                device_offset: (i + 1) * 4096,
+                epoch: 1,
+                completion_slot: Some((i + 1) as u32),
+                signal_value: 20 + i,
+            });
+        }
+        // First background bounce read dispatches, completes IO, and parks in dma_queues[Prefetch]
+        // retaining its bounce slot while Demand DMA suppresses background DMA.
+        let bg_io1 = sched.pop_next_io().unwrap();
+        assert_eq!(bg_io1.priority, Priority::Prefetch);
+        assert!(bg_io1.bounce_slot.is_some());
+        assert_eq!(sched.mark_io_flushed(1), 1);
+        assert!(sched.complete_io(bg_io1.op_id, true).is_none());
+        assert_eq!(sched.bg_io_inflight(), 0);
+        assert_eq!(sched.bg_bounce_in_io(), 0);
+        assert_eq!(sched.bg_bounce_in_qdma(), 1);
+        assert_eq!(sched.bg_bounce_held(), 1);
+        assert_eq!(sched.free_bounce_count(), 1);
+
+        // Second background bounce read must NOT take the reserved Demand bounce slot.
+        assert!(sched.pop_next_io().is_none());
+        assert_eq!(sched.free_bounce_count(), 1);
+
+        // Arriving Demand fused DiskToDev dispatches immediately using the reserved slot.
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 16384,
+            epoch: 1,
+            completion_slot: Some(3),
+            signal_value: 30,
+        });
+        let dem_io = sched.pop_next_io().unwrap();
+        assert_eq!(dem_io.priority, Priority::Demand);
+        assert!(dem_io.bounce_slot.is_some());
+        assert_eq!(sched.free_bounce_count(), 0);
+
+        // Clean up active Demand DMA so background bounce DMA can drain.
+        let _ = sched.complete_dma(dem_dma.op_id, true);
+        let bg_dma = sched.pop_next_dma().unwrap();
+        assert_eq!(bg_dma.priority, Priority::Prefetch);
+        assert_eq!(sched.bg_bounce_in_qdma(), 0);
+        assert_eq!(sched.bg_bounce_in_dma(), 1);
+        let _ = sched.complete_dma(bg_dma.op_id, true);
+        assert_eq!(sched.bg_bounce_held(), 0);
+
+        // Single-slot bounce pool reserves the sole slot exclusively for Demand.
+        let mut single = TransferScheduler::new(4, 2, 4, 1, 1);
+        single.start().unwrap();
+        assert_eq!(single.max_bg_bounce_slots(), 0);
+        single.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Warm,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 0,
+            epoch: 1,
+            completion_slot: Some(0),
+            signal_value: 1,
+        });
+        assert!(single.pop_next_io().is_none());
+        single.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 4096,
+            epoch: 1,
+            completion_slot: Some(1),
+            signal_value: 2,
+        });
+        let dem_single = single.pop_next_io().unwrap();
+        assert_eq!(dem_single.priority, Priority::Demand);
+        assert_eq!(dem_single.signal_value, 2);
+    }
+
+    #[test]
+    fn bounce_blocked_io_does_not_head_of_line_stall_non_bounce_ops() {
+        let mut sched = TransferScheduler::new(4, 2, 4, 1, 1);
+        sched.start().unwrap();
+
+        // Occupy the sole bounce slot with an in-flight Demand fused DiskToDev.
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 0,
+            epoch: 1,
+            completion_slot: Some(0),
+            signal_value: 1,
+        });
+        let first = sched.pop_next_io().unwrap();
+        assert_eq!(sched.free_bounce_count(), 0);
+
+        // Queue a bounce-needing Demand DiskToDev ahead of non-bounce Demand reads.
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: None,
+            device_offset: 4096,
+            epoch: 1,
+            completion_slot: Some(1),
+            signal_value: 2,
+        });
+        sched.enqueue(ValidatedCommand::DiskToHost {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: 0,
+            epoch: 1,
+            completion_slot: Some(2),
+            signal_value: 3,
+        });
+        sched.enqueue(ValidatedCommand::DiskToDev {
+            priority: Priority::Demand,
+            extent: ext(4096),
+            host_offset: Some(4096),
+            device_offset: 8192,
+            epoch: 1,
+            completion_slot: Some(3),
+            signal_value: 4,
+        });
+
+        // Both non-bounce Demand reads bypass the bounce-blocked head op immediately.
+        let d2h = sched.pop_next_io().unwrap();
+        assert_eq!(d2h.signal_value, 3);
+        assert!(d2h.bounce_slot.is_none());
+        let staged = sched.pop_next_io().unwrap();
+        assert_eq!(staged.signal_value, 4);
+        assert!(staged.bounce_slot.is_none());
+        assert!(sched.pop_next_io().is_none());
+        assert_eq!(sched.queued_io_count(), 1);
+
+        // Once the bounce slot is freed, the queued bounce Demand op dispatches.
+        assert_eq!(sched.mark_io_flushed(3), 3);
+        let _ = sched.complete_io(first.op_id, false);
+        let unblocked = sched.pop_next_io().unwrap();
+        assert_eq!(unblocked.signal_value, 2);
+        assert!(unblocked.bounce_slot.is_some());
     }
 }

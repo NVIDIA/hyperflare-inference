@@ -156,6 +156,35 @@ pub enum ErrorCode {
     InvalidSignalValue = 12,
 }
 
+impl ErrorCode {
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Ok),
+            1 => Some(Self::InvalidOpcode),
+            2 => Some(Self::InvalidPriority),
+            3 => Some(Self::ExtentOutOfRange),
+            4 => Some(Self::CompletionSlotOutOfRange),
+            5 => Some(Self::UnalignedOffsetOrLength),
+            6 => Some(Self::HostRangeOutOfBounds),
+            7 => Some(Self::DeviceRangeOutOfBounds),
+            8 => Some(Self::LengthMismatch),
+            9 => Some(Self::IoFailure),
+            10 => Some(Self::CudaFailure),
+            11 => Some(Self::RingOverrun),
+            12 => Some(Self::InvalidSignalValue),
+            _ => None,
+        }
+    }
+
+    /// True for runtime storage, CUDA, or command-ring integrity faults that invalidate channel
+    /// progress and require fail-stopping the channel rather than continuing to serve.
+    #[inline]
+    pub const fn is_fatal_transfer_fault(self) -> bool {
+        matches!(self, Self::IoFailure | Self::CudaFailure | Self::RingOverrun)
+    }
+}
+
 /// One validated, read-only byte extent backed by an opened core file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtentEntry {
@@ -669,6 +698,14 @@ mod tests {
             completion_error_sentinel(ErrorCode::CudaFailure),
             COMPLETION_ERROR_BIT | (ErrorCode::CudaFailure as u64)
         );
+        assert_eq!(ErrorCode::from_u32(ErrorCode::IoFailure as u32), Some(ErrorCode::IoFailure));
+        assert_eq!(ErrorCode::from_u32(999), None);
+        assert!(ErrorCode::IoFailure.is_fatal_transfer_fault());
+        assert!(ErrorCode::CudaFailure.is_fatal_transfer_fault());
+        assert!(ErrorCode::RingOverrun.is_fatal_transfer_fault());
+        assert!(!ErrorCode::Ok.is_fatal_transfer_fault());
+        assert!(!ErrorCode::ExtentOutOfRange.is_fatal_transfer_fault());
+        assert!(!ErrorCode::InvalidOpcode.is_fatal_transfer_fault());
         // DevToHost enforces nonzero length, host bounds, device bounds, and signal_value bit 63.
         let mut d2h = TransferCommand {
             opcode: Opcode::DevToHost as u32,
