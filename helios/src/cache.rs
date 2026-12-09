@@ -225,10 +225,6 @@ pub struct PrefixCheckpointCache {
     tail_pages: usize,
     ready_tail_pages: usize,
     direct_pinned_checkpoints: usize,
-    /// Monotonic counter incremented whenever `nodes`, readiness, or pins change,
-    /// invalidating `cached_reclaimable_counts`.
-    topology_epoch: u64,
-    cached_reclaimable_counts: std::cell::Cell<Option<(u64, usize, usize)>>,
     /// Cumulative ready pages and ready checkpoints (leaves and compacted ancestors)
     /// retired from the cache, used to age reuse protection across workload shifts
     /// without configuration knobs.
@@ -264,8 +260,6 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             ready_tail_pages: 0,
             direct_pinned_checkpoints: 0,
-            topology_epoch: 0,
-            cached_reclaimable_counts: std::cell::Cell::new(None),
             evicted_pages: 0,
             evicted_checkpoints: 0,
         })
@@ -280,7 +274,6 @@ impl PrefixCheckpointCache {
             self.unready_checkpoints += 1;
         }
         self.tail_pages += node.tail_pages.len();
-        self.topology_epoch = self.topology_epoch.wrapping_add(1);
     }
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
@@ -293,7 +286,6 @@ impl PrefixCheckpointCache {
             self.unready_checkpoints -= 1;
         }
         self.tail_pages -= node.tail_pages.len();
-        self.topology_epoch = self.topology_epoch.wrapping_add(1);
     }
 
     pub fn completed(&self) -> Fence {
@@ -311,10 +303,6 @@ impl PrefixCheckpointCache {
 
     pub(crate) fn has_pins(&self) -> bool {
         self.direct_pinned_checkpoints != 0
-    }
-
-    pub(crate) fn topology_epoch(&self) -> u64 {
-        self.topology_epoch
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
@@ -632,7 +620,6 @@ impl PrefixCheckpointCache {
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins += 1;
         }
-        self.topology_epoch = self.topology_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -649,7 +636,6 @@ impl PrefixCheckpointCache {
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
         }
-        self.topology_epoch = self.topology_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -938,91 +924,6 @@ impl PrefixCheckpointCache {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
-    /// Count pages and snapshots currently reclaimable by eviction/compaction without adding pins.
-    /// Cached per `topology_epoch` so repeated queries between topology mutations are O(1).
-    pub(crate) fn reclaimable_counts(&self) -> (usize, usize) {
-        let counts = if let Some((epoch, pages, snapshots)) = self.cached_reclaimable_counts.get()
-            && epoch == self.topology_epoch
-        {
-            (pages, snapshots)
-        } else {
-            let counts = if self.ready_checkpoints == 0 {
-                (0, 0)
-            } else if self.direct_pinned_checkpoints == 0 && self.unready_checkpoints == 0 {
-                (self.ready_tail_pages, self.ready_checkpoints)
-            } else {
-                self.compute_reclaimable_counts()
-            };
-            self.cached_reclaimable_counts
-                .set(Some((self.topology_epoch, counts.0, counts.1)));
-            counts
-        };
-        #[cfg(test)]
-        {
-            let expected = self.reclaimable(&[]);
-            assert_eq!(
-                counts,
-                (expected.pages.len(), expected.snapshots.len()),
-                "cached reclaimable_counts drifted from reclaimable(&[])"
-            );
-        }
-        counts
-    }
-
-    fn compute_reclaimable_counts(&self) -> (usize, usize) {
-        let mut live: HashMap<CheckpointId, usize> = HashMap::with_capacity(self.nodes.len());
-        let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut parent: HashMap<CheckpointId, Option<CheckpointId>> =
-            HashMap::with_capacity(self.nodes.len());
-        for node in self.nodes.values() {
-            live.insert(node.id, node.child_count);
-            parent.insert(node.id, node.parent);
-            if let Some(up) = node.parent {
-                kids.entry(up).or_default().push(node.id);
-            }
-        }
-        let mut absorbed_pages: HashMap<CheckpointId, usize> = HashMap::new();
-        let mut removed = HashSet::new();
-        let mut pages = 0usize;
-        let mut snapshots = 0usize;
-        let mut work: Vec<_> = self.nodes.keys().copied().collect();
-        while let Some(next) = work.pop() {
-            if removed.contains(&next) {
-                continue;
-            }
-            let node = &self.nodes[&next];
-            if !node.ready {
-                continue;
-            }
-            let children = live[&next];
-            if node.pins == 0 && children == 0 {
-                removed.insert(next);
-                snapshots += 1;
-                pages += node.tail_pages.len() + absorbed_pages.remove(&next).unwrap_or(0);
-                if let Some(up) = parent[&next] {
-                    *live.get_mut(&up).unwrap() -= 1;
-                    work.push(up);
-                }
-            } else if node.direct_pins == 0 && children == 1 {
-                let heir = kids[&next]
-                    .iter()
-                    .copied()
-                    .find(|child| !removed.contains(child) && parent[child] == Some(next))
-                    .unwrap();
-                removed.insert(next);
-                snapshots += 1;
-                let moved = node.tail_pages.len() + absorbed_pages.remove(&next).unwrap_or(0);
-                *absorbed_pages.entry(heir).or_default() += moved;
-                let up = parent[&next];
-                parent.insert(heir, up);
-                if let Some(up) = up {
-                    kids.entry(up).or_default().push(heir);
-                }
-            }
-        }
-        (pages, snapshots)
-    }
-
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
         let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
         let direct =
@@ -1104,9 +1005,6 @@ impl PrefixCheckpointCache {
         }
         self.unready_checkpoints -= update.published.len();
         self.ready_checkpoints += update.published.len();
-        if !update.published.is_empty() {
-            self.topology_epoch = self.topology_epoch.wrapping_add(1);
-        }
         self.retirement.retain(|record| {
             if record.retire_after > completed {
                 return true;

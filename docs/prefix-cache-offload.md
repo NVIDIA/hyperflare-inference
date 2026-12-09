@@ -79,10 +79,12 @@ Locking and routing in `gpu` mode:
   bytes and header tables into pinned host buffers under `codec.try_lock()`
   without holding `CopyEngineGate`, and acquire
   `CopyEngineGate::try_enter_offload_batch(OffloadPriority::Urgent)` strictly
-  around CUDA H2D upload, decode kernels, and stream synchronization. When a
-  background capture or peer-copy graph holds the resource, restores fall back
-  immediately to the CPU worker pool without blocking, repeating CRC32 work, or
-  consuming a gate wave token. Smaller (`< 256 KiB`) non-matrix `GKV1` and all
+  around CUDA H2D upload, decode kernels, and stream synchronization. When the
+  per-rank GPU codec mutex or `CopyEngineGate` is contended at probe time,
+  restores fall back immediately to the CPU worker pool without blocking,
+  repeating CRC32 work, or consuming a gate wave token (a race that loses
+  `codec.try_lock()` or `try_enter_offload_batch` after `prepare` still falls
+  back safely to CPU decoding). Smaller (`< 256 KiB`) non-matrix `GKV1` and all
   `ZKV1` restores decode on the CPU pool over async H2D DMA.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` across single-process local
@@ -498,12 +500,19 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   gated peer-access graphs (120 s drain bound); models without gated graphs stay
   ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
   (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
-  peer-copy admissions excluding concurrent background D2H while urgent batches
-  are active) from opportunistic outbound D2H checkpoint captures
-  (`OffloadPriority::Background`, 4 MiB gated quanta across raw transfers,
-  CPU-codec staging, and GPU-codec page batches, running immediately during idle
-  gaps and otherwise yielding every 64 peer-copy admissions unless GPU cache
-  unpin pressure promotes background captures to the 4-step urgent cadence).
+  peer-copy admissions blocking new background D2H admissions while urgent
+  batches are active or waiting) from opportunistic outbound D2H checkpoint
+  captures (`OffloadPriority::Background`, 4 MiB gated quanta across raw
+  transfers, CPU-codec staging, and GPU-codec page batches—or one unit for
+  GPU-codec pages or rows exceeding 4 MiB—running immediately during idle gaps
+  and tracking an independent 64-admission peer streak so urgent restores never
+  reset a waiting background countdown). Once a waiting background capture
+  reaches its streak budget (or in a peer-free gap), at most 2 urgent waves or
+  unqueued urgent admissions may preempt it before it earns a bounded wave;
+  when GPU cache unpin pressure is active (`set_background_urgent(true)` on
+  eviction shortfall, admission blocking, starved decode reservations, or
+  deferred copy-outs), background captures promote to the 4-step streak and
+  strict 1:1 wave alternation with urgent restores.
   When a gated submission fails after cross-rank commit or an executor closes
   (including on `RankExecutor` drop) without confirming GPU drain,
   `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
@@ -545,7 +554,8 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   than on deferred retries, and `enqueue_rejected` counts both direct
   `store.fetch` refusals and requests whose inbound-slot wait expired; disk
   gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
-  reservations (`disk_reserved_*`).
+  reservations (`disk_reserved_*`). Terminal `CopyEngineGate::poison` surfaces
+  as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
 
 ### 2.12 Invariants
 
@@ -569,9 +579,9 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
 - The model stream never waits on offload; the worker waits only for a bounded
   in-flight offload batch (at most 16 MiB for inbound H2D restores or 4 MiB for
-  gated outbound D2H captures and GPU-codec capture batches) to drain before
-  launching a gated peer-access graph. If a gated submission fails post-commit
-  or executor teardown does not confirm GPU drain, `CopyEngineGate` is
+  gated outbound D2H captures, or one unit for GPU-codec pages or rows exceeding
+  4 MiB) to drain before launching a gated peer-access graph. If a gated
+  submission fails post-commit or executor teardown does not confirm GPU drain, `CopyEngineGate` is
   terminally poisoned so dropping Rust leases cannot admit new Copy Engine
   batches while peer-copy graphs remain live. Stalled peer sockets fail their
   job instead of delaying the worker.

@@ -1,7 +1,7 @@
 ------------------------- MODULE CopyEngineGate -------------------------
 EXTENDS Naturals, Sequences
 
-CONSTANTS MaxPeers, MaxOffload, MaxUrgentStreak, MaxBackgroundStreak
+CONSTANTS MaxPeers, MaxOffload, MaxUrgentStreak, MaxBackgroundStreak, MaxBgDeferrals
 VARIABLE state
 
 PeerTurn == 0
@@ -25,7 +25,9 @@ Initial == [
     urgentWaiting |-> 0,
     bgWaiting |-> 0,
     bgUrgent |-> FALSE,
-    peerStreak |-> 0,
+    urgentPeerStreak |-> 0,
+    bgPeerStreak |-> 0,
+    bgDeferrals |-> 0,
     turn |-> PeerTurn,
     waveRemaining |-> 0,
     poisoned |-> FALSE,
@@ -36,35 +38,46 @@ Init == state = Initial
 BackgroundStreakLimit(st) ==
     IF st.bgUrgent THEN MaxUrgentStreak ELSE MaxBackgroundStreak
 
-CanArmUrgentWave(st) ==
-    /\ ~st.poisoned
-    /\ st.peerActive = 0
-    /\ st.turn = PeerTurn
-    /\ st.urgentWaiting > 0
-    /\ st.peerStreak >= MaxUrgentStreak
+BgDeferralLimit(st) ==
+    IF st.bgUrgent THEN 1 ELSE MaxBgDeferrals
 
-CanArmBackgroundWave(st) ==
-    /\ ~st.poisoned
-    /\ st.peerActive = 0
-    /\ st.turn = PeerTurn
-    /\ st.urgentWaiting = 0
-    /\ st.bgWaiting > 0
-    /\ st.peerStreak >= BackgroundStreakLimit(st)
+UrgentReadyForWave(st) ==
+    st.urgentWaiting > 0 /\ st.urgentPeerStreak >= MaxUrgentStreak
 
-ArmUrgentWave(st) ==
+BackgroundReadyForWave(st) ==
+    st.bgWaiting > 0 /\ st.bgPeerStreak >= BackgroundStreakLimit(st)
+
+BackgroundAgedOut(st) ==
+    st.bgWaiting > 0 /\ st.bgDeferrals >= BgDeferralLimit(st)
+
+ArmUrgentWave(st, bgReady) ==
     [st EXCEPT !.turn = UrgentTurn,
                !.waveRemaining = st.urgentWaiting,
-               !.peerStreak = 0]
+               !.urgentPeerStreak = 0,
+               !.bgDeferrals = IF bgReady
+                               THEN Min(st.bgDeferrals + 1, MaxBgDeferrals)
+                               ELSE st.bgDeferrals]
 
 ArmBackgroundWave(st) ==
     [st EXCEPT !.turn = BackgroundTurn,
                !.waveRemaining = st.bgWaiting,
-               !.peerStreak = 0]
+               !.urgentPeerStreak = 0,
+               !.bgPeerStreak = 0,
+               !.bgDeferrals = 0]
 
 MaybeArmOffloadWave(st) ==
-    IF CanArmUrgentWave(st) THEN ArmUrgentWave(st)
-    ELSE IF CanArmBackgroundWave(st) THEN ArmBackgroundWave(st)
-    ELSE st
+    IF st.poisoned \/ st.peerActive > 0 \/ OffloadActive(st) > 0 \/ st.turn # PeerTurn
+    THEN st
+    ELSE LET urgentReady == UrgentReadyForWave(st)
+             bgReady == BackgroundReadyForWave(st)
+             bgAgedOut == BackgroundAgedOut(st)
+         IN IF urgentReady THEN
+                IF bgReady /\ bgAgedOut
+                THEN ArmBackgroundWave(st)
+                ELSE ArmUrgentWave(st, bgReady)
+            ELSE IF (bgReady /\ st.urgentWaiting = 0) \/ (bgAgedOut /\ st.peerWaiting = 0)
+                 THEN ArmBackgroundWave(st)
+                 ELSE st
 
 PeerNeedsWait(st) ==
     \/ OffloadActive(st) > 0
@@ -82,6 +95,28 @@ OffloadMustWait(st, prio) ==
         ELSE IF st.turn = BackgroundTurn /\ st.waveRemaining > 0 THEN FALSE
         ELSE st.turn = UrgentTurn \/ st.peerWaiting > 0 \/ st.urgentWaiting > 0
 
+DecWaiting(st, prio) ==
+    IF prio = UrgentPrio THEN
+        LET nextW == st.urgentWaiting - 1
+        IN [st EXCEPT !.urgentWaiting = nextW,
+                      !.urgentPeerStreak = IF nextW = 0 THEN 0 ELSE st.urgentPeerStreak]
+    ELSE
+        LET nextW == st.bgWaiting - 1
+        IN [st EXCEPT !.bgWaiting = nextW,
+                      !.bgPeerStreak = IF nextW = 0 THEN 0 ELSE st.bgPeerStreak,
+                      !.bgDeferrals = IF nextW = 0 THEN 0 ELSE st.bgDeferrals]
+
+EnterPeerState(st) ==
+    [st EXCEPT !.turn = PeerTurn,
+               !.urgentPeerStreak = IF st.urgentWaiting > 0
+                                    THEN Min(st.urgentPeerStreak + 1, MaxUrgentStreak)
+                                    ELSE 0,
+               !.bgPeerStreak = IF st.bgWaiting > 0
+                                THEN Min(st.bgPeerStreak + 1, MaxBackgroundStreak)
+                                ELSE 0,
+               !.bgDeferrals = IF st.bgWaiting > 0 THEN st.bgDeferrals ELSE 0,
+               !.peerActive = @ + 1]
+
 TakeOffloadLease(st, prio) ==
     LET consumesWave ==
             (prio = UrgentPrio /\ st.turn = UrgentTurn /\ st.waveRemaining > 0)
@@ -90,10 +125,14 @@ TakeOffloadLease(st, prio) ==
             IF consumesWave THEN
                 [st EXCEPT !.waveRemaining = @ - 1,
                            !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE st.turn]
-            ELSE IF st.turn = PeerTurn /\ st.urgentWaiting = 0 THEN
-                [st EXCEPT !.peerStreak = 0]
+            ELSE IF prio = UrgentPrio THEN
+                [st EXCEPT !.urgentPeerStreak = 0,
+                           !.bgDeferrals = IF st.bgWaiting > 0
+                                           THEN Min(st.bgDeferrals + 1, MaxBgDeferrals)
+                                           ELSE st.bgDeferrals]
             ELSE
-                st
+                [st EXCEPT !.bgPeerStreak = 0,
+                           !.bgDeferrals = 0]
     IN IF prio = UrgentPrio
        THEN [base EXCEPT !.urgentActive = @ + 1]
        ELSE [base EXCEPT !.bgActive = @ + 1]
@@ -103,11 +142,7 @@ PeerEnterImmediate(before, after) ==
     /\ LET armed == MaybeArmOffloadWave(before)
        IN /\ armed.peerActive + armed.peerWaiting < MaxPeers
           /\ ~PeerNeedsWait(armed)
-          /\ after = [armed EXCEPT !.turn = PeerTurn,
-                                   !.peerStreak = IF armed.urgentWaiting > 0 \/ armed.bgWaiting > 0
-                                                  THEN Min(armed.peerStreak + 1, MaxBackgroundStreak)
-                                                  ELSE 0,
-                                   !.peerActive = @ + 1]
+          /\ after = EnterPeerState(armed)
 
 PeerWaitStart(before, after) ==
     /\ ~before.poisoned
@@ -120,12 +155,7 @@ PeerWakeAndEnter(before, after) ==
     /\ ~before.poisoned
     /\ before.peerWaiting > 0
     /\ ~PeerNeedsWait(before)
-    /\ after = [before EXCEPT !.peerWaiting = @ - 1,
-                              !.turn = PeerTurn,
-                              !.peerStreak = IF before.urgentWaiting > 0 \/ before.bgWaiting > 0
-                                             THEN Min(before.peerStreak + 1, MaxBackgroundStreak)
-                                             ELSE 0,
-                              !.peerActive = @ + 1]
+    /\ after = EnterPeerState([before EXCEPT !.peerWaiting = @ - 1])
 
 PeerWaitTimeout(before, after) ==
     /\ ~before.poisoned
@@ -138,16 +168,12 @@ PeerExit(before, after) ==
     /\ LET dec == [before EXCEPT !.peerActive = @ - 1]
        IN IF dec.peerActive > 0 \/ dec.poisoned
           THEN after = dec
-          ELSE IF CanArmUrgentWave(dec)
-               THEN after = ArmUrgentWave(dec)
-               ELSE IF CanArmBackgroundWave(dec)
-                    THEN after = ArmBackgroundWave(dec)
-                    ELSE IF dec.urgentWaiting = 0 /\ dec.bgWaiting = 0
-                         THEN after = [dec EXCEPT !.peerStreak = 0,
-                                                  !.turn = IF dec.waveRemaining = 0
-                                                           THEN PeerTurn
-                                                           ELSE dec.turn]
-                         ELSE after = dec
+          ELSE LET armed == MaybeArmOffloadWave(dec)
+               IN IF armed # dec
+                  THEN after = armed
+                  ELSE IF dec.urgentWaiting = 0 /\ dec.bgWaiting = 0 /\ dec.waveRemaining = 0
+                       THEN after = [dec EXCEPT !.turn = PeerTurn]
+                       ELSE after = dec
 
 OffloadEnterImmediate(before, after, prio) ==
     /\ ~before.poisoned
@@ -170,10 +196,7 @@ OffloadWakeAndEnter(before, after, prio) ==
     /\ prio \in {UrgentPrio, BackgroundPrio}
     /\ (IF prio = UrgentPrio THEN before.urgentWaiting > 0 ELSE before.bgWaiting > 0)
     /\ ~OffloadMustWait(before, prio)
-    /\ LET dec == IF prio = UrgentPrio
-                  THEN [before EXCEPT !.urgentWaiting = @ - 1]
-                  ELSE [before EXCEPT !.bgWaiting = @ - 1]
-       IN after = TakeOffloadLease(dec, prio)
+    /\ after = TakeOffloadLease(DecWaiting(before, prio), prio)
 
 OffloadTryReject(before, after, prio) ==
     /\ ~before.poisoned
@@ -184,8 +207,18 @@ OffloadTryReject(before, after, prio) ==
 OffloadExit(before, after, prio) ==
     /\ prio \in {UrgentPrio, BackgroundPrio}
     /\ IF prio = UrgentPrio
-       THEN before.urgentActive > 0 /\ after = [before EXCEPT !.urgentActive = @ - 1]
-       ELSE before.bgActive > 0 /\ after = [before EXCEPT !.bgActive = @ - 1]
+       THEN /\ before.urgentActive > 0
+            /\ LET dec == [before EXCEPT !.urgentActive = @ - 1]
+               IN after = IF dec.urgentActive = 0
+                             /\ ~dec.poisoned
+                             /\ dec.peerActive = 0
+                             /\ dec.peerWaiting = 0
+                             /\ dec.turn = PeerTurn
+                             /\ BackgroundAgedOut(dec)
+                          THEN ArmBackgroundWave(dec)
+                          ELSE dec
+       ELSE /\ before.bgActive > 0
+            /\ after = [before EXCEPT !.bgActive = @ - 1]
 
 ToggleBgUrgent(before, after, urgent) ==
     /\ ~before.poisoned
@@ -212,9 +245,7 @@ OffloadAbortPoisoned(before, after, prio) ==
     /\ before.poisoned
     /\ prio \in {UrgentPrio, BackgroundPrio}
     /\ (IF prio = UrgentPrio THEN before.urgentWaiting > 0 ELSE before.bgWaiting > 0)
-    /\ after = IF prio = UrgentPrio
-               THEN [before EXCEPT !.urgentWaiting = @ - 1]
-               ELSE [before EXCEPT !.bgWaiting = @ - 1]
+    /\ after = DecWaiting(before, prio)
 
 PoisonedReject(before, after) ==
     /\ before.poisoned
@@ -246,7 +277,11 @@ WellTyped(st) ==
     /\ st.bgWaiting \in 0..MaxOffload
     /\ OffloadActive(st) + st.urgentWaiting + st.bgWaiting <= MaxOffload
     /\ st.bgUrgent \in BOOLEAN
-    /\ st.peerStreak \in 0..MaxBackgroundStreak
+    /\ st.urgentPeerStreak \in 0..MaxUrgentStreak
+    /\ st.bgPeerStreak \in 0..MaxBackgroundStreak
+    /\ st.bgDeferrals \in 0..MaxBgDeferrals
+    /\ st.urgentWaiting = 0 => st.urgentPeerStreak = 0
+    /\ st.bgWaiting = 0 => (st.bgPeerStreak = 0 /\ st.bgDeferrals = 0)
     /\ st.turn \in {PeerTurn, UrgentTurn, BackgroundTurn}
     /\ st.waveRemaining \in 0..MaxOffload
     /\ st.poisoned \in BOOLEAN
@@ -307,7 +342,9 @@ Projection(st) == <<
     st.urgentWaiting,
     st.bgWaiting,
     BoolInt(st.bgUrgent),
-    st.peerStreak,
+    st.urgentPeerStreak,
+    st.bgPeerStreak,
+    st.bgDeferrals,
     st.turn,
     st.waveRemaining,
     BoolInt(st.poisoned),
@@ -322,11 +359,13 @@ Decode(v) == [
     urgentWaiting |-> v[5],
     bgWaiting |-> v[6],
     bgUrgent |-> IntBool(v[7]),
-    peerStreak |-> v[8],
-    turn |-> v[9],
-    waveRemaining |-> v[10],
-    poisoned |-> IntBool(v[11]),
-    unconfirmedPeerLive |-> IntBool(v[12])
+    urgentPeerStreak |-> v[8],
+    bgPeerStreak |-> v[9],
+    bgDeferrals |-> v[10],
+    turn |-> v[11],
+    waveRemaining |-> v[12],
+    poisoned |-> IntBool(v[13]),
+    unconfirmedPeerLive |-> IntBool(v[14])
 ]
 
 ObservedState(v) == Decode(v)

@@ -35,7 +35,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
            "ASYNC_TRANSFER_EDGE ", 20),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
-           "COPY_ENGINE_GATE_EDGE ", 12)]
+           "COPY_ENGINE_GATE_EDGE ", 14)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -914,6 +914,33 @@ def main():
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sparse_urgent_restores_do_not_reset_background_peer_streak",
+                [
+                    ("urgent wave resets background peer streak",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        self.background_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "arming UrgentOffload must not reset background_peer_streak"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sustained_urgent_restores_do_not_starve_background_or_emergency_unpin",
+                [
+                    ("background wave blocked by urgent waiters despite aging",
+                     "            if bg_ready && bg_aged_out {\n"
+                     "                self.arm_background_wave();",
+                     "            if false {\n"
+                     "                self.arm_background_wave();",
+                     "background must earn a bounded wave under sustained urgent waiters"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",

@@ -16,11 +16,14 @@
 //! peer-copy graph is in flight, pauses new offload batches between bounded transfer
 //! windows while peer-copy graphs execute, and separates latency-critical inbound H2D
 //! restores ([`OffloadPriority::Urgent`]) from opportunistic outbound D2H checkpoint
-//! captures ([`OffloadPriority::Background`]). Urgent restores earn a bounded wave
-//! after [`MAX_PEER_STREAK_URGENT`] peer-copy admissions, while background captures
-//! run immediately in idle gaps and otherwise yield for up to
-//! [`MAX_PEER_STREAK_BACKGROUND`] peer-copy admissions unless GPU cache unpin pressure
-//! promotes them to the urgent cadence.
+//! captures ([`OffloadPriority::Background`]). Urgent and background waiters track
+//! independent peer-copy admission streaks (`MAX_PEER_STREAK_URGENT` vs
+//! `MAX_PEER_STREAK_BACKGROUND`), so urgent restores never reset a waiting background
+//! batch's countdown. Once a background batch reaches its streak budget (or in a
+//! peer-free gap), at most [`MAX_URGENT_WAVES_BEFORE_BACKGROUND`] urgent waves or
+//! unqueued urgent admissions may preempt it before it earns a bounded wave (tightened
+//! to strict 1:1 alternation under GPU cache unpin pressure via
+//! [`CopyEngineGate::set_background_urgent`]).
 //!
 //! When an executor fails after committing peer-copy graphs or closes without
 //! confirming GPU drain, [`CopyEngineGate::poison`] transitions the gate to a terminal
@@ -47,6 +50,13 @@ pub const MAX_PEER_STREAK_URGENT: usize = 4;
 /// background offload batches (outbound D2H checkpoint capture without GPU cache
 /// unpin pressure) are waiting before yielding one bounded background wave.
 pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
+
+/// Maximum urgent offload waves or unqueued urgent admissions that may preempt a
+/// waiting background D2H capture once its streak budget is ready (or in a
+/// peer-free gap) before background earns a bounded wave. Under GPU cache unpin
+/// pressure (`set_background_urgent(true)`), this limit tightens to `1` so urgent
+/// and background waves alternate strictly.
+pub const MAX_URGENT_WAVES_BEFORE_BACKGROUND: usize = 2;
 
 /// Maximum bytes transferred per gated background D2H Copy Engine batch quantum
 /// when [`CopyEngineGate`] is active, bounding per-wave PCIe drain stalls.
@@ -79,10 +89,15 @@ struct State {
     urgent_waiting: usize,
     background_waiting: usize,
     background_urgent: bool,
-    peer_streak: usize,
+    urgent_peer_streak: usize,
+    background_peer_streak: usize,
+    bg_deferrals: usize,
     turn: Turn,
     offload_wave_remaining: usize,
     poisoned: bool,
+    /// Ghost variable mirroring `CopyEngineGate.tla`'s `unconfirmedPeerLive` for
+    /// observed-edge conformance checking; production paths gate on `poisoned`.
+    #[cfg(test)]
     unconfirmed_peer_live: bool,
 }
 
@@ -99,33 +114,73 @@ impl State {
         }
     }
 
-    fn can_arm_urgent_wave(&self, urgent_limit: usize) -> bool {
-        !self.poisoned
-            && self.peer_graphs_active == 0
-            && self.turn == Turn::Peer
-            && self.urgent_waiting > 0
-            && self.peer_streak >= urgent_limit
+    fn bg_deferral_limit(&self, max_bg_deferrals: usize) -> usize {
+        if self.background_urgent {
+            1
+        } else {
+            max_bg_deferrals
+        }
     }
 
-    fn can_arm_background_wave(&self, urgent_limit: usize, background_limit: usize) -> bool {
-        !self.poisoned
-            && self.peer_graphs_active == 0
-            && self.turn == Turn::Peer
-            && self.urgent_waiting == 0
-            && self.background_waiting > 0
-            && self.peer_streak >= self.background_streak_limit(urgent_limit, background_limit)
+    fn urgent_ready_for_wave(&self, urgent_limit: usize) -> bool {
+        self.urgent_waiting > 0 && self.urgent_peer_streak >= urgent_limit
     }
 
-    fn maybe_arm_offload_wave(&mut self, urgent_limit: usize, background_limit: usize) -> bool {
-        if self.can_arm_urgent_wave(urgent_limit) {
-            self.turn = Turn::UrgentOffload;
-            self.offload_wave_remaining = self.urgent_waiting;
-            self.peer_streak = 0;
+    fn background_ready_for_wave(&self, urgent_limit: usize, background_limit: usize) -> bool {
+        self.background_waiting > 0
+            && self.background_peer_streak
+                >= self.background_streak_limit(urgent_limit, background_limit)
+    }
+
+    fn background_aged_out(&self, max_bg_deferrals: usize) -> bool {
+        self.background_waiting > 0
+            && self.bg_deferrals >= self.bg_deferral_limit(max_bg_deferrals)
+    }
+
+    fn arm_urgent_wave(&mut self, bg_ready: bool, max_bg_deferrals: usize) {
+        self.turn = Turn::UrgentOffload;
+        self.offload_wave_remaining = self.urgent_waiting;
+        self.urgent_peer_streak = 0;
+        if bg_ready {
+            self.bg_deferrals = (self.bg_deferrals + 1).min(max_bg_deferrals);
+        }
+    }
+
+    fn arm_background_wave(&mut self) {
+        self.turn = Turn::BackgroundOffload;
+        self.offload_wave_remaining = self.background_waiting;
+        self.urgent_peer_streak = 0;
+        self.background_peer_streak = 0;
+        self.bg_deferrals = 0;
+    }
+
+    fn maybe_arm_offload_wave(
+        &mut self,
+        urgent_limit: usize,
+        background_limit: usize,
+        max_bg_deferrals: usize,
+    ) -> bool {
+        if self.poisoned
+            || self.peer_graphs_active > 0
+            || self.offload_active() > 0
+            || self.turn != Turn::Peer
+        {
+            return false;
+        }
+        let urgent_ready = self.urgent_ready_for_wave(urgent_limit);
+        let bg_ready = self.background_ready_for_wave(urgent_limit, background_limit);
+        let bg_aged_out = self.background_aged_out(max_bg_deferrals);
+        if urgent_ready {
+            if bg_ready && bg_aged_out {
+                self.arm_background_wave();
+            } else {
+                self.arm_urgent_wave(bg_ready, max_bg_deferrals);
+            }
             true
-        } else if self.can_arm_background_wave(urgent_limit, background_limit) {
-            self.turn = Turn::BackgroundOffload;
-            self.offload_wave_remaining = self.background_waiting;
-            self.peer_streak = 0;
+        } else if (bg_ready && self.urgent_waiting == 0)
+            || (bg_aged_out && self.peer_graphs_waiting == 0)
+        {
+            self.arm_background_wave();
             true
         } else {
             false
@@ -135,10 +190,9 @@ impl State {
     fn should_yield_to_offload(&self, urgent_limit: usize, background_limit: usize) -> bool {
         !self.poisoned
             && (self.turn != Turn::Peer
-                || (self.urgent_waiting > 0 && self.peer_streak >= urgent_limit)
-                || (self.background_waiting > 0
-                    && self.peer_streak
-                        >= self.background_streak_limit(urgent_limit, background_limit)))
+                || self.urgent_ready_for_wave(urgent_limit)
+                || (self.urgent_waiting == 0
+                    && self.background_ready_for_wave(urgent_limit, background_limit)))
     }
 
     fn peer_needs_wait(&self) -> bool {
@@ -148,28 +202,37 @@ impl State {
                 && self.offload_wave_remaining > 0)
     }
 
-    fn enter_peer(&mut self, background_limit: usize) {
+    fn enter_peer(&mut self, urgent_limit: usize, background_limit: usize) {
         self.turn = Turn::Peer;
-        if self.urgent_waiting > 0 || self.background_waiting > 0 {
-            self.peer_streak = (self.peer_streak + 1).min(background_limit);
+        if self.urgent_waiting > 0 {
+            self.urgent_peer_streak = (self.urgent_peer_streak + 1).min(urgent_limit);
         } else {
-            self.peer_streak = 0;
+            self.urgent_peer_streak = 0;
+        }
+        if self.background_waiting > 0 {
+            self.background_peer_streak = (self.background_peer_streak + 1).min(background_limit);
+        } else {
+            self.background_peer_streak = 0;
+            self.bg_deferrals = 0;
         }
         self.peer_graphs_active += 1;
     }
 
-    fn exit_peer(&mut self, urgent_limit: usize, background_limit: usize) -> bool {
+    fn exit_peer(
+        &mut self,
+        urgent_limit: usize,
+        background_limit: usize,
+        max_bg_deferrals: usize,
+    ) -> bool {
         self.peer_graphs_active = self.peer_graphs_active.saturating_sub(1);
         if self.peer_graphs_active == 0 {
             if !self.poisoned
-                && !self.maybe_arm_offload_wave(urgent_limit, background_limit)
+                && !self.maybe_arm_offload_wave(urgent_limit, background_limit, max_bg_deferrals)
                 && self.urgent_waiting == 0
                 && self.background_waiting == 0
+                && self.offload_wave_remaining == 0
             {
-                self.peer_streak = 0;
-                if self.offload_wave_remaining == 0 {
-                    self.turn = Turn::Peer;
-                }
+                self.turn = Turn::Peer;
             }
             true
         } else {
@@ -213,14 +276,21 @@ impl State {
         match priority {
             OffloadPriority::Urgent => {
                 self.urgent_waiting = self.urgent_waiting.saturating_sub(1);
+                if self.urgent_waiting == 0 {
+                    self.urgent_peer_streak = 0;
+                }
             }
             OffloadPriority::Background => {
                 self.background_waiting = self.background_waiting.saturating_sub(1);
+                if self.background_waiting == 0 {
+                    self.background_peer_streak = 0;
+                    self.bg_deferrals = 0;
+                }
             }
         }
     }
 
-    fn take_offload_lease(&mut self, priority: OffloadPriority) {
+    fn take_offload_lease(&mut self, priority: OffloadPriority, max_bg_deferrals: usize) {
         let consumes_wave = match priority {
             OffloadPriority::Urgent => {
                 self.turn == Turn::UrgentOffload && self.offload_wave_remaining > 0
@@ -234,8 +304,19 @@ impl State {
             if self.offload_wave_remaining == 0 {
                 self.turn = Turn::Peer;
             }
-        } else if self.turn == Turn::Peer && self.urgent_waiting == 0 {
-            self.peer_streak = 0;
+        } else {
+            match priority {
+                OffloadPriority::Urgent => {
+                    self.urgent_peer_streak = 0;
+                    if self.background_waiting > 0 {
+                        self.bg_deferrals = (self.bg_deferrals + 1).min(max_bg_deferrals);
+                    }
+                }
+                OffloadPriority::Background => {
+                    self.background_peer_streak = 0;
+                    self.bg_deferrals = 0;
+                }
+            }
         }
         match priority {
             OffloadPriority::Urgent => self.urgent_active += 1,
@@ -243,11 +324,23 @@ impl State {
         }
     }
 
-    fn exit_offload(&mut self, priority: OffloadPriority) -> bool {
+    fn exit_offload(&mut self, priority: OffloadPriority, max_bg_deferrals: usize) -> bool {
         match priority {
             OffloadPriority::Urgent => {
                 self.urgent_active = self.urgent_active.saturating_sub(1);
-                self.urgent_active == 0
+                if self.urgent_active == 0 {
+                    if !self.poisoned
+                        && self.peer_graphs_active == 0
+                        && self.peer_graphs_waiting == 0
+                        && self.turn == Turn::Peer
+                        && self.background_aged_out(max_bg_deferrals)
+                    {
+                        self.arm_background_wave();
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             OffloadPriority::Background => {
                 self.background_active = self.background_active.saturating_sub(1);
@@ -261,17 +354,19 @@ impl State {
         urgent: bool,
         urgent_limit: usize,
         background_limit: usize,
+        max_bg_deferrals: usize,
     ) -> bool {
         if self.poisoned || self.background_urgent == urgent {
             return false;
         }
         self.background_urgent = urgent;
-        urgent && self.maybe_arm_offload_wave(urgent_limit, background_limit)
+        urgent && self.maybe_arm_offload_wave(urgent_limit, background_limit, max_bg_deferrals)
     }
 
     fn poison(&mut self) -> bool {
         let newly_poisoned = !self.poisoned;
         self.poisoned = true;
+        #[cfg(test)]
         if self.peer_graphs_active > 0 || self.offload_active() == 0 {
             self.unconfirmed_peer_live = true;
         }
@@ -305,6 +400,7 @@ pub struct CopyEngineGate {
     changed: Condvar,
     urgent_streak_limit: usize,
     background_streak_limit: usize,
+    max_bg_deferrals: usize,
 }
 
 impl Default for CopyEngineGate {
@@ -315,17 +411,27 @@ impl Default for CopyEngineGate {
 
 impl CopyEngineGate {
     pub fn new() -> Self {
-        Self::with_streak_limits(MAX_PEER_STREAK_URGENT, MAX_PEER_STREAK_BACKGROUND)
+        Self::with_limits(
+            MAX_PEER_STREAK_URGENT,
+            MAX_PEER_STREAK_BACKGROUND,
+            MAX_URGENT_WAVES_BEFORE_BACKGROUND,
+        )
     }
 
-    fn with_streak_limits(urgent_streak_limit: usize, background_streak_limit: usize) -> Self {
+    fn with_limits(
+        urgent_streak_limit: usize,
+        background_streak_limit: usize,
+        max_bg_deferrals: usize,
+    ) -> Self {
         debug_assert!(urgent_streak_limit > 0);
         debug_assert!(background_streak_limit >= urgent_streak_limit);
+        debug_assert!(max_bg_deferrals > 0);
         Self {
             inner: Mutex::new(GateInner::default()),
             changed: Condvar::new(),
             urgent_streak_limit,
             background_streak_limit,
+            max_bg_deferrals,
         }
     }
 
@@ -368,10 +474,12 @@ impl CopyEngineGate {
     /// streak budget and the urgent streak budget (for GPU cache unpin pressure).
     pub fn set_background_urgent(&self, urgent: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner
-            .state
-            .set_background_urgent(urgent, self.urgent_streak_limit, self.background_streak_limit)
-        {
+        if inner.state.set_background_urgent(
+            urgent,
+            self.urgent_streak_limit,
+            self.background_streak_limit,
+            self.max_bg_deferrals,
+        ) {
             self.changed.notify_all();
         }
     }
@@ -402,10 +510,11 @@ impl CopyEngineGate {
         if inner.state.poisoned {
             return Err(Self::poisoned_error(&inner));
         }
-        if inner
-            .state
-            .maybe_arm_offload_wave(self.urgent_streak_limit, self.background_streak_limit)
-        {
+        if inner.state.maybe_arm_offload_wave(
+            self.urgent_streak_limit,
+            self.background_streak_limit,
+            self.max_bg_deferrals,
+        ) {
             self.changed.notify_all();
         }
         // Only wait for an offload turn when no peer graph is currently active so
@@ -448,14 +557,16 @@ impl CopyEngineGate {
                 return Err(Self::poisoned_error(&inner));
             }
         }
-        inner.state.enter_peer(self.background_streak_limit);
+        inner
+            .state
+            .enter_peer(self.urgent_streak_limit, self.background_streak_limit);
         Ok(PeerGraphGuard {
             gate: Arc::clone(self),
         })
     }
 
     fn take_offload_lease(&self, state: &mut State, priority: OffloadPriority) -> OffloadBatchGuard<'_> {
-        state.take_offload_lease(priority);
+        state.take_offload_lease(priority, self.max_bg_deferrals);
         OffloadBatchGuard {
             gate: self,
             priority,
@@ -556,6 +667,7 @@ impl Drop for PeerGraphGuard {
         if inner.state.exit_peer(
             self.gate.urgent_streak_limit,
             self.gate.background_streak_limit,
+            self.gate.max_bg_deferrals,
         ) {
             self.gate.changed.notify_all();
         }
@@ -573,7 +685,10 @@ pub struct OffloadBatchGuard<'a> {
 impl Drop for OffloadBatchGuard<'_> {
     fn drop(&mut self) {
         let mut inner = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.state.exit_offload(self.priority) {
+        if inner
+            .state
+            .exit_offload(self.priority, self.gate.max_bg_deferrals)
+        {
             self.gate.changed.notify_all();
         }
     }
@@ -1295,6 +1410,180 @@ mod tests {
     }
 
     #[test]
+    fn sparse_urgent_restores_do_not_reset_background_peer_streak() {
+        let gate = CopyEngineGate::with_limits(2, 6, 2);
+        let mut state = State::default();
+        state.background_waiting = 1;
+        state.peer_graphs_waiting = 1;
+
+        // Interleave sparse urgent restores (1 every 2 peer admissions, well below the
+        // background streak limit of 6) and verify urgent waves and unqueued urgent
+        // leases never zero background_peer_streak.
+        for cycle in 0..3 {
+            state.urgent_waiting = 1;
+            for _ in 0..2 {
+                state.enter_peer(gate.urgent_streak_limit, gate.background_streak_limit);
+                assert!(state.exit_peer(
+                    gate.urgent_streak_limit,
+                    gate.background_streak_limit,
+                    gate.max_bg_deferrals,
+                ));
+            }
+            assert_eq!(
+                state.turn,
+                Turn::UrgentOffload,
+                "cycle {cycle}: urgent wave should arm after urgent_streak_limit peer steps"
+            );
+            assert_eq!(
+                state.background_peer_streak,
+                (cycle + 1) * 2,
+                "cycle {cycle}: arming UrgentOffload must not reset background_peer_streak"
+            );
+            state.dec_waiting(OffloadPriority::Urgent);
+            state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+            assert!(state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals));
+            assert_eq!(state.turn, Turn::Peer);
+
+            // An unqueued Urgent lease in a peer-free gap must also preserve background_peer_streak.
+            if cycle == 0 {
+                state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                assert!(state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals));
+                assert_eq!(
+                    state.background_peer_streak, 2,
+                    "unqueued Urgent lease must not reset background_peer_streak"
+                );
+            }
+        }
+
+        // After 6 total peer admissions with no urgent waiter present, Background arms
+        // immediately on the next wave check instead of restarting from 0.
+        assert_eq!(state.background_peer_streak, 6);
+        assert!(state.maybe_arm_offload_wave(
+            gate.urgent_streak_limit,
+            gate.background_streak_limit,
+            gate.max_bg_deferrals,
+        ));
+        assert_eq!(state.turn, Turn::BackgroundOffload);
+        assert_eq!(state.background_peer_streak, 0);
+        assert_eq!(state.bg_deferrals, 0);
+    }
+
+    #[test]
+    fn sustained_urgent_restores_do_not_starve_background_or_emergency_unpin() {
+        let gate = CopyEngineGate::with_limits(2, 4, 2);
+
+        // Part A: normal background under continuous urgent_waiting > 0 and active peers
+        // wins after at most max_bg_deferrals (2) urgent waves once background_peer_streak
+        // reaches 4, without spacing regressions between waves.
+        let mut state = State::default();
+        state.urgent_waiting = 1;
+        state.background_waiting = 1;
+        state.peer_graphs_waiting = 1;
+        let mut waves = Vec::new();
+        for _ in 0..8 {
+            state.enter_peer(gate.urgent_streak_limit, gate.background_streak_limit);
+            state.exit_peer(
+                gate.urgent_streak_limit,
+                gate.background_streak_limit,
+                gate.max_bg_deferrals,
+            );
+            match state.turn {
+                Turn::UrgentOffload => {
+                    waves.push(Turn::UrgentOffload);
+                    state.dec_waiting(OffloadPriority::Urgent);
+                    state.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    state.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    state.inc_waiting(OffloadPriority::Urgent);
+                }
+                Turn::BackgroundOffload => {
+                    waves.push(Turn::BackgroundOffload);
+                    state.dec_waiting(OffloadPriority::Background);
+                    state.take_offload_lease(OffloadPriority::Background, gate.max_bg_deferrals);
+                    state.exit_offload(OffloadPriority::Background, gate.max_bg_deferrals);
+                    state.inc_waiting(OffloadPriority::Background);
+                    break;
+                }
+                Turn::Peer => {}
+            }
+        }
+        assert_eq!(
+            waves,
+            vec![
+                Turn::UrgentOffload,
+                Turn::UrgentOffload,
+                Turn::UrgentOffload,
+                Turn::BackgroundOffload,
+            ],
+            "background must earn a bounded wave under sustained urgent waiters"
+        );
+
+        // Part B: emergency unpin promotion (background_urgent = true) strictly alternates
+        // UrgentOffload and BackgroundOffload waves every urgent_streak_limit peer steps.
+        let mut promoted = State::default();
+        promoted.urgent_waiting = 1;
+        promoted.background_waiting = 1;
+        promoted.peer_graphs_waiting = 1;
+        promoted.set_background_urgent(
+            true,
+            gate.urgent_streak_limit,
+            gate.background_streak_limit,
+            gate.max_bg_deferrals,
+        );
+        let mut promoted_waves = Vec::new();
+        for _ in 0..8 {
+            promoted.enter_peer(gate.urgent_streak_limit, gate.background_streak_limit);
+            promoted.exit_peer(
+                gate.urgent_streak_limit,
+                gate.background_streak_limit,
+                gate.max_bg_deferrals,
+            );
+            match promoted.turn {
+                Turn::UrgentOffload => {
+                    promoted_waves.push(Turn::UrgentOffload);
+                    promoted.dec_waiting(OffloadPriority::Urgent);
+                    promoted.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    promoted.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
+                    promoted.inc_waiting(OffloadPriority::Urgent);
+                }
+                Turn::BackgroundOffload => {
+                    promoted_waves.push(Turn::BackgroundOffload);
+                    promoted.dec_waiting(OffloadPriority::Background);
+                    promoted.take_offload_lease(OffloadPriority::Background, gate.max_bg_deferrals);
+                    promoted.exit_offload(OffloadPriority::Background, gate.max_bg_deferrals);
+                    promoted.inc_waiting(OffloadPriority::Background);
+                }
+                Turn::Peer => {}
+            }
+        }
+        assert_eq!(
+            promoted_waves,
+            vec![
+                Turn::UrgentOffload,
+                Turn::BackgroundOffload,
+                Turn::UrgentOffload,
+                Turn::BackgroundOffload,
+            ],
+            "emergency unpin promotion must strictly alternate waves with sustained urgent restores"
+        );
+
+        // Part C: peer-free idle gap with continuous unqueued urgent leases arms a
+        // BackgroundOffload wave once bg_deferrals reaches bg_deferral_limit.
+        let mut idle = State::default();
+        idle.background_waiting = 1;
+        idle.urgent_waiting = 1;
+        idle.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        idle.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        assert_eq!(idle.turn, Turn::Peer);
+        idle.take_offload_lease(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        idle.exit_offload(OffloadPriority::Urgent, gate.max_bg_deferrals);
+        assert_eq!(
+            idle.turn,
+            Turn::BackgroundOffload,
+            "peer-free urgent storm must yield to waiting background after max_bg_deferrals"
+        );
+    }
+
+    #[test]
     fn copy_engine_gate_matches_model() {
         use std::collections::{BTreeSet, HashSet};
 
@@ -1302,8 +1591,9 @@ mod tests {
         const MAX_OFFLOAD: usize = 2;
         const MODEL_URGENT_STREAK: usize = 2;
         const MODEL_BG_STREAK: usize = 4;
+        const MODEL_MAX_BG_DEFERRALS: usize = 2;
 
-        type GateProjection = [u64; 12];
+        type GateProjection = [u64; 14];
         type GateAction = [u64; 3];
 
         fn project(s: &State) -> GateProjection {
@@ -1315,7 +1605,9 @@ mod tests {
                 s.urgent_waiting as u64,
                 s.background_waiting as u64,
                 u64::from(s.background_urgent),
-                s.peer_streak.min(MODEL_BG_STREAK) as u64,
+                s.urgent_peer_streak.min(MODEL_URGENT_STREAK) as u64,
+                s.background_peer_streak.min(MODEL_BG_STREAK) as u64,
+                s.bg_deferrals.min(MODEL_MAX_BG_DEFERRALS) as u64,
                 match s.turn {
                     Turn::Peer => 0,
                     Turn::UrgentOffload => 1,
@@ -1328,11 +1620,17 @@ mod tests {
         }
 
         fn canonical(mut s: State) -> State {
-            s.peer_streak = s.peer_streak.min(MODEL_BG_STREAK);
+            s.urgent_peer_streak = s.urgent_peer_streak.min(MODEL_URGENT_STREAK);
+            s.background_peer_streak = s.background_peer_streak.min(MODEL_BG_STREAK);
+            s.bg_deferrals = s.bg_deferrals.min(MODEL_MAX_BG_DEFERRALS);
             s
         }
 
-        let gate = CopyEngineGate::with_streak_limits(MODEL_URGENT_STREAK, MODEL_BG_STREAK);
+        let gate = CopyEngineGate::with_limits(
+            MODEL_URGENT_STREAK,
+            MODEL_BG_STREAK,
+            MODEL_MAX_BG_DEFERRALS,
+        );
         let initial = State::default();
         let mut visited: HashSet<GateProjection> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::from([initial]);
@@ -1370,9 +1668,13 @@ mod tests {
                 // Action 1 / 2: peer immediate enter vs wait.
                 if current.peer_graphs_active + current.peer_graphs_waiting < MAX_PEERS {
                     let mut s = current.clone();
-                    s.maybe_arm_offload_wave(MODEL_URGENT_STREAK, MODEL_BG_STREAK);
+                    s.maybe_arm_offload_wave(
+                        MODEL_URGENT_STREAK,
+                        MODEL_BG_STREAK,
+                        MODEL_MAX_BG_DEFERRALS,
+                    );
                     if !s.peer_needs_wait() {
-                        s.enter_peer(MODEL_BG_STREAK);
+                        s.enter_peer(MODEL_URGENT_STREAK, MODEL_BG_STREAK);
                         record(1, 0, s);
                     } else {
                         s.peer_graphs_waiting += 1;
@@ -1384,7 +1686,7 @@ mod tests {
                 if current.peer_graphs_waiting > 0 && !current.peer_needs_wait() {
                     let mut s = current.clone();
                     s.peer_graphs_waiting -= 1;
-                    s.enter_peer(MODEL_BG_STREAK);
+                    s.enter_peer(MODEL_URGENT_STREAK, MODEL_BG_STREAK);
                     record(3, 0, s);
                 }
 
@@ -1498,19 +1800,23 @@ mod tests {
             // Action 5: active peer guard drops (valid both before and after poison).
             if current.peer_graphs_active > 0 {
                 let mut s = current.clone();
-                s.exit_peer(MODEL_URGENT_STREAK, MODEL_BG_STREAK);
+                s.exit_peer(
+                    MODEL_URGENT_STREAK,
+                    MODEL_BG_STREAK,
+                    MODEL_MAX_BG_DEFERRALS,
+                );
                 record(5, 0, s);
             }
 
             // Action 10: active offload batch guard drops (by priority).
             if current.urgent_active > 0 {
                 let mut s = current.clone();
-                s.exit_offload(OffloadPriority::Urgent);
+                s.exit_offload(OffloadPriority::Urgent, MODEL_MAX_BG_DEFERRALS);
                 record(10, 0, s);
             }
             if current.background_active > 0 {
                 let mut s = current.clone();
-                s.exit_offload(OffloadPriority::Background);
+                s.exit_offload(OffloadPriority::Background, MODEL_MAX_BG_DEFERRALS);
                 record(10, 1, s);
             }
         }

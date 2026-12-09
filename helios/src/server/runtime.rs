@@ -1615,7 +1615,6 @@ struct Worker<'a> {
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
-    offload_urgency_key: Option<(usize, usize, usize, bool, usize, usize, usize, u64)>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1678,7 +1677,6 @@ impl<'a> Worker<'a> {
                 || sampling_graphs_bind_grammar_enabled(config),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
-            offload_urgency_key: None,
         }
     }
 
@@ -1687,45 +1685,12 @@ impl<'a> Worker<'a> {
             return;
         }
         let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
-        if !outbound_active || !self.scheduler.has_pinned_checkpoints() {
-            self.offload_urgency_key = None;
-            if self.offload_background_urgent {
-                self.offload_background_urgent = false;
-                executor.set_offload_background_urgent(false);
-            }
-            return;
-        }
-        let admission_blocked = self.pending.iter().any(|r| r.blocked.is_some())
-            || self.parked.iter().any(|(r, _)| r.blocked.is_some());
-        let stats = self.scheduler.stats();
-        let key = (
-            self.store_outbound_in_flight,
-            self.exports.len(),
-            self.deferred_copyouts.len(),
-            admission_blocked,
-            stats.free_pages,
-            stats.free_snapshots,
-            stats.active_requests,
-            self.scheduler.cache_topology_epoch(),
-        );
-        if self.offload_urgency_key == Some(key) {
-            return;
-        }
-        self.offload_urgency_key = Some(key);
-        let urgent = if admission_blocked || !self.deferred_copyouts.is_empty() {
-            true
-        } else {
-            let page_floor = stats.active_requests.saturating_mul(4).max(16);
-            let snapshots_low = stats.snapshot_capacity > 0 && stats.free_snapshots == 0;
-            if stats.free_pages > page_floor && !snapshots_low {
-                false
-            } else {
-                let (reclaimable_pages, reclaimable_snapshots) = self.scheduler.reclaimable_counts();
-                stats.free_pages.saturating_add(reclaimable_pages) <= page_floor
-                    || (stats.snapshot_capacity > 0
-                        && stats.free_snapshots.saturating_add(reclaimable_snapshots) == 0)
-            }
-        };
+        let urgent = outbound_active
+            && self.scheduler.has_pinned_checkpoints()
+            && (!self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pinned_eviction_pressure()
+                || self.pending.iter().any(|r| r.blocked.is_some())
+                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
         if urgent != self.offload_background_urgent {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
@@ -1746,17 +1711,14 @@ impl<'a> Worker<'a> {
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
+            let (step, planned) = self.plan()?;
+            progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
             }
-            let (step, planned) = self.plan()?;
-            progress |= planned;
             if let Some(step) = step {
                 let submitted = self.submit(executor, &step)?;
                 progress |= submitted;
-                if submitted {
-                    self.update_offload_gate_urgency(executor);
-                }
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());

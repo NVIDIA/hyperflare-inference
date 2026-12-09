@@ -783,31 +783,33 @@ impl RankCodec {
                 PageRunKind::GpuBatch => {
                     let slice = &pages[run.start..run.end];
                     let run_stored: u64 = slice.iter().map(|(u, _, _, _)| u.stored_length).sum();
-                    let packets: Vec<(&[&[u8]], u32, u32)> = slice
-                        .iter()
-                        .map(|(u, _, ch, _)| (ch.as_slice(), u.stored_crc, u.original_crc))
-                        .collect();
                     let gpu_elapsed = try_with_gpu_codec_staged(
                         copy_gate,
                         OffloadPriority::Urgent,
                         &self.gpu.as_ref().unwrap().codec,
                         || {
-                            PreparedGpuDecodeBatch::prepare(&self.cpu.gpu_page, &packets)
-                                .map_err(decode_error)
+                            let packets: Vec<(&[&[u8]], u32, u32)> = slice
+                                .iter()
+                                .map(|(u, _, ch, _)| (ch.as_slice(), u.stored_crc, u.original_crc))
+                                .collect();
+                            let prepared =
+                                PreparedGpuDecodeBatch::prepare(&self.cpu.gpu_page, &packets)
+                                    .map_err(decode_error)?;
+                            Ok((packets, prepared))
                         },
-                        |guard, prepared| {
+                        |guard, (packets, prepared)| {
                             guard
-                                .stage_decode_pages_batch(&self.cpu.gpu_page, prepared, &packets)
+                                .stage_decode_pages_batch(&self.cpu.gpu_page, prepared, packets)
                                 .map_err(decode_error)
                         },
-                        |guard, prepared| {
+                        |guard, (packets, prepared)| {
                             let start = Instant::now();
                             let run_spans: Vec<Vec<DeviceSpan>> =
                                 slice.iter().map(|(_, _, _, sp)| sp.clone()).collect();
                             let res = guard.execute_staged_decode_pages_batch(
                                 &self.cpu.gpu_page,
                                 prepared,
-                                &packets,
+                                packets,
                                 &run_spans,
                                 stream,
                                 event,
@@ -1020,10 +1022,15 @@ fn try_with_gpu_codec_staged<T, P, R>(
         return Ok(None);
     }
     let prepared = prepare()?;
+    // A concurrent capture thread can claim `codec.lock()` in `with_gpu_codec_releasing_gate`
+    // while `prepare` ran unlocked; bail to CPU fallback rather than blocking.
     let Ok(mut guard) = codec.try_lock() else {
         return Ok(None);
     };
     stage(&mut guard, &prepared)?;
+    // Lock-order invariant: `with_gpu_codec_releasing_gate` acquires `CopyEngineGate` before
+    // `codec.lock()`, so this acquisition while holding `guard` MUST remain non-blocking
+    // (`try_enter_offload_batch`) to prevent an ABBA deadlock.
     let _ce = match copy_gate {
         Some(gate) => match gate.try_enter_offload_batch(priority)? {
             Some(ce) => Some(ce),
