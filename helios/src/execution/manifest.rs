@@ -439,6 +439,8 @@ pub struct ExecutionManifest {
     pub device: i32,
     pub max_active: usize,
     pub input_frame_bytes: usize,
+    /// Number of asynchronous transfer channels declared by this rank's execution contract.
+    pub async_transfer_channels: usize,
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
     /// True for each graph index whose reconstructed CUDA graph contains at least

@@ -408,6 +408,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         input_frame_bytes: host,
         buffers,
         graphs,
+        async_transfer_channels: 0,
         peer_copy_graphs: vec![],
         cache: None,
         collectives: None,

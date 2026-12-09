@@ -868,6 +868,7 @@ impl std::fmt::Debug for Binding {
 struct Transfer {
     stream: Stream,
     flags: [usize; STAGING_FRAMES],
+    mapped_data: [usize; STAGING_FRAMES],
     weights: usize,
     scales: Option<usize>,
     event: usize,
@@ -879,7 +880,7 @@ pub(crate) struct Transfers {
     layers: Vec<Transfer>,
 }
 impl Transfers {
-    pub fn new(binding: Binding, manifest: &ExecutionManifest) -> Result<Self> {
+    pub fn new(binding: Binding, manifest: &ExecutionManifest, map_data: bool) -> Result<Self> {
         if let Some(buffer) = manifest
             .buffers
             .iter()
@@ -895,11 +896,12 @@ impl Transfers {
         for (i, table) in binding.shared.index.tables.iter().enumerate() {
             let stream = Stream::open(manifest.context, manifest.device)?;
             let mut flags = [0; STAGING_FRAMES];
-            for (flag, staging) in flags
-                .iter_mut()
-                .zip(binding.shared.layers[i].staging.iter())
-            {
-                *flag = stream.mapped_address(&staging.ready)?;
+            let mut mapped_data = [0; STAGING_FRAMES];
+            for (frame, staging) in binding.shared.layers[i].staging.iter().enumerate() {
+                flags[frame] = stream.mapped_address(&staging.ready)?;
+                if map_data {
+                    mapped_data[frame] = stream.mapped_address(&staging.data)?;
+                }
             }
             let resolve_mailbox = |name: &str| -> Result<(usize, usize)> {
                 let buffer = manifest.buffer(name)?;
@@ -949,6 +951,7 @@ impl Transfers {
             layers.push(Transfer {
                 stream,
                 flags,
+                mapped_data,
                 weights: manifest.buffer(&table.weights)?.address,
                 scales: table
                     .scales
@@ -996,6 +999,7 @@ impl Transfers {
         tokens: usize,
         uploads: &[Upload<'_>],
         inputs_ready: &Event,
+        compute: Option<&crate::queued_copy::QueuedCopy>,
     ) -> Result<()> {
         self.validate(sequence, tokens, uploads)?;
         for (i, (transfer, table)) in self
@@ -1035,26 +1039,31 @@ impl Transfers {
                     .start(i, self.binding.rank, sequence, requests)?;
             let frame = sequence as usize % STAGING_FRAMES;
             let staging = &self.binding.shared.layers[i].staging[frame];
-            // The model stream records inputs_ready after the preceding graph, so DMA
+            // The model stream records inputs_ready after the preceding graph, so the upload
             // cannot overwrite tables still consumed by that graph. Each graph waits for
             // its host gather before the following graph can overwrite the mailbox.
             transfer.stream.wait(inputs_ready)?;
             unsafe {
-                transfer
-                    .stream
-                    .wait_value(transfer.flags[frame], generation)?;
-                transfer.stream.upload(
-                    transfer.weights,
-                    &staging.data,
-                    0,
-                    rows * table.planes.weights.row_bytes,
-                )?;
+                // The reader publishes each staging generation on both success and failure.
+                // A queued stream memory wait can block the expert uploads the previous graph needs.
+                match compute {
+                    Some(kernel) => {
+                        kernel.wait_for_rows(&transfer.stream, transfer.flags[frame], generation)?
+                    }
+                    None => transfer.stream.wait_value(transfer.flags[frame], generation)?,
+                }
+                let upload = |dst, offset, bytes| match compute {
+                    Some(kernel) => kernel.copy(
+                        &transfer.stream, dst, transfer.mapped_data[frame] + offset, bytes,
+                    ),
+                    None => transfer.stream.upload(dst, &staging.data, offset, bytes),
+                };
+                upload(transfer.weights, 0, rows * table.planes.weights.row_bytes)?;
                 if let (Some(scales_dst), Some(scales_plane)) =
                     (transfer.scales, &table.planes.scales)
                 {
-                    transfer.stream.upload(
+                    upload(
                         scales_dst,
-                        &staging.data,
                         rows * table.planes.weights.row_bytes,
                         rows * scales_plane.row_bytes,
                     )?;

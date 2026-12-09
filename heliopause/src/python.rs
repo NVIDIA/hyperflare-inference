@@ -340,6 +340,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         input_frame_bytes: field!(value, "input_frame_bytes", usize),
         buffers,
         graphs,
+        async_transfer_channels: 0,
         peer_copy_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,

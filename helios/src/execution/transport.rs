@@ -447,7 +447,8 @@ struct Pending {
 
 struct Frame {
     input: PinnedHost,
-    output: PinnedHost,
+    mapped_input: usize,
+    output: Readback,
     confidence: Option<Readback>,
     survival: Option<Readback>,
     readiness: Option<Readback>,
@@ -497,7 +498,7 @@ impl Readback {
     }
 
     /// The caller has observed the frame's transfer event and retains the source
-    /// allocation; proposal feedback prevents another graph from overwriting it.
+    /// allocation. The caller must prevent writes to this range while the slice is live.
     unsafe fn bytes(&self) -> &[u8] {
         match self {
             Self::MappedHost { address, nbytes } => {
@@ -652,6 +653,7 @@ struct Resources {
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
+    queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
 }
 
@@ -701,13 +703,35 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        #[cfg(windows)]
+        let queued_sm_uploads = manifest.async_transfer_channels != 0
+            && model.is_single_engine_wddm_sm89(manifest.device)?;
+        #[cfg(not(windows))]
+        let queued_sm_uploads = false;
+        let queued_copy = queued_sm_uploads
+            .then(|| crate::queued_copy::QueuedCopy::new(&model))
+            .transpose()?;
+        let records = manifest.buffer("completion_records")?;
+        let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
             frame_index += 1;
+            let (input, mapped_input) = if queued_sm_uploads {
+                let input = model.mapped_host_buffer(manifest.input_frame_bytes)?;
+                let address = model.mapped_address(&input)?;
+                (input, address)
+            } else {
+                (model.host_buffer(manifest.input_frame_bytes)?, 0)
+            };
             Ok(Frame {
-                input: model.host_buffer(manifest.input_frame_bytes)?,
-                output: model.host_buffer(manifest.completion_bytes())?,
+                input,
+                mapped_input,
+                output: if queued_sm_uploads {
+                    Readback::new(&model, records.address + index * record_bytes, record_bytes)?
+                } else {
+                    Readback::DeviceCopy(model.host_buffer(record_bytes)?)
+                },
                 logprobs: if manifest.max_top_logprobs()? != 0 {
                     let b = manifest.buffer("completion_logprobs")?;
                     Some(Readback::new(
@@ -789,7 +813,7 @@ impl GraphExecutor {
         let engram = manifest
             .engram
             .clone()
-            .map(|binding| crate::engram::Transfers::new(binding, &manifest))
+            .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
         Ok(Self {
             manifest,
@@ -800,6 +824,7 @@ impl GraphExecutor {
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
+                queued_copy,
                 park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
@@ -1241,19 +1266,31 @@ impl GraphExecutor {
         });
         self.next_sequence += 1;
         let mut operation = || -> Result<()> {
-            // Validated destinations are disjoint, so copies within a batch do
-            // not depend on each other. Omitted input ranges remain untouched.
-            resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                // SAFETY: The manifest and pinned frame retain every validated
-                // range. Pending frames remain immutable until completion, and
-                // enqueue failures retain their owners until both streams drain.
-                // Descriptor slices are consumed synchronously by the driver.
-                unsafe { resources.model.copy_batch(dst, src, sizes) }
-            })?;
+            // SAFETY: Upload validation bounds each range. The pinned frame stays
+            // immutable until completion, including when enqueue fails partway.
+            let compute = resources.queued_copy.as_ref().filter(|_| queued);
+            if let Some(copy_kernel) = compute {
+                // Leave the copy engine available for expert fetches by the preceding graph.
+                for copy in resolved.copies() {
+                    unsafe {
+                        copy_kernel.copy(
+                            &resources.model,
+                            copy.device_address,
+                            frame.mapped_input + copy.host_offset,
+                            copy.nbytes,
+                        )?;
+                    }
+                }
+            } else {
+                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
+                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                })?;
+            }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
             resources.model.launch(graph.handle)?;
@@ -1272,9 +1309,9 @@ impl GraphExecutor {
                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
                     resources.copy.copy_batch(dst, src, sizes)
                 };
-                downloads.push_and_flush(
-                    frame.output.address() as u64,
-                    address as u64,
+                downloads.push_readback(
+                    &frame.output,
+                    address,
                     self.manifest.completion_bytes(),
                     &mut submit_downloads,
                 )?;
@@ -1386,8 +1423,10 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        // SAFETY: The transfer event covers this frame's records. Its slot cannot
+        // be submitted again until poll returns the decoded completion.
         let records = match decode_records(
-            frame.output.bytes(),
+            unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),

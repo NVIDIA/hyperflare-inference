@@ -804,6 +804,26 @@ impl Stream {
         Ok(integrated != 0)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_single_engine_wddm_sm89(&self, device: i32) -> Result<bool> {
+        const CU_DEVICE_ATTRIBUTE_TCC_DRIVER: i32 = 35;
+        const CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT: i32 = 40;
+        const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+        const COMPUTE_CAPABILITY_MINOR: i32 = 76;
+        let attribute = |id, name| -> Result<i32> {
+            let mut value = 0;
+            // SAFETY: The ordinal belongs to the bound context and the output is live.
+            self.driver.check(name, unsafe {
+                (self.driver.device_attribute)(&mut value, id, device)
+            })?;
+            Ok(value)
+        };
+        Ok(attribute(CU_DEVICE_ATTRIBUTE_TCC_DRIVER, "cuDeviceGetAttribute(TCC_DRIVER)")? == 0
+            && attribute(CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, "cuDeviceGetAttribute(ASYNC_ENGINE_COUNT)")? == 1
+            && attribute(COMPUTE_CAPABILITY_MAJOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)")? == 8
+            && attribute(COMPUTE_CAPABILITY_MINOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)")? == 9)
+    }
+
     /// A stream at the lowest priority the context supports, for copies that
     /// must yield to model work.
     pub(crate) fn open_lowest_priority(context: usize, expected_device: i32) -> Result<Self> {

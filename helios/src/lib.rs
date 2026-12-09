@@ -9,6 +9,7 @@ pub mod cache;
 #[path = "../tests/support/templates.rs"]
 mod template_fixtures;
 mod cuda;
+mod queued_copy;
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub mod engram;
 pub mod error;

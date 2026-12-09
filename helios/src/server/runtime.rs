@@ -5714,6 +5714,7 @@ mod tests {
             input_frame_bytes: 0,
             buffers: Vec::new(),
             graphs: Vec::new(),
+            async_transfer_channels: 0,
             peer_copy_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),

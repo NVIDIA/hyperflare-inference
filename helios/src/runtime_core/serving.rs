@@ -199,6 +199,7 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
+            async_transfer_channels: execution.async_transfers.len(),
             peer_copy_graphs,
         };
         manifest.validate()?;

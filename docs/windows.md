@@ -136,6 +136,16 @@ the pool size to the core. A zero-byte host pool serves from disk.
 An explicit `--pool-ram` uses the configured limit and surfaces a registration
 failure at the attempted size.
 
+### Queued uploads on discrete Ada GPUs
+
+When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
+expert offload enabled, a queued frame uploads request inputs and embedding rows
+from mapped host staging with CUDA kernels. One GPU thread waits for the host
+reader to publish the exact staging generation before the row copy runs. This
+keeps the copy engine available for the preceding frame's expert transfers
+while both model graphs are queued. On these ranks Flare reads completion
+records in mapped host memory after the frame's return event completes.
+
 ### Unified memory, WDDM commit limit, and virtual addresses
 
 On RTX Spark, CUDA totals include dedicated GPU carveout plus shared system
