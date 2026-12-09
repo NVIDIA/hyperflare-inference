@@ -238,7 +238,8 @@ fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
 that many total tokens across the shared physical KV pool, including private
 draft storage. It rounds down to complete logical pages and uses fewer pages
 when memory or a prepared extent limits capacity. A value too small for the
-selected requests and their draft pages fails startup.
+selected requests and their draft pages fails startup. A numeric limit below the
+prepared prefill chunk size is rejected before GPU allocation.
 
 When sizing device pools automatically, Flare first budgets for 131,072 shared
 KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
@@ -247,8 +248,12 @@ VRAM grows the device pools, and any remainder can grow KV up to its limit.
 An explicit token count replaces the 128K preference. With a numeric target,
 an explicit `--pool-vram` remains an upper bound on the device pool. With a
 named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
-Automatic concurrency keeps the highest request count that fits the shared KV
-target. If the target is out of reach, Flare serves one request with the
+When the full expert pool and 128K KV fit together, both retain their
+usual allocation and remaining space can grow KV. For a resident-only
+deployment, automatic concurrency uses the selected KV mode's normal minimum.
+A numeric KV target applies to both resident and pooled deployments.
+With automatic expert pools, Flare keeps the highest request count that
+fits the preferred KV target. If even one request falls short, it uses the
 available cache. CLI and configuration values for `max_concurrency` fix the
 count. With automatic device pools on a single discrete GPU, Flare can estimate
 the starting count from the core's graph records and compiled kernels, then

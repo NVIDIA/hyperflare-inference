@@ -392,7 +392,7 @@ JIT-compiling PTX.
 multiple deployments for one TP size, callers may pin one directly with
 `--deployment ID` (bypassing automatic selection and multi-host cluster
 re-negotiation) or let `deployment_select::select_deployment` rank candidates
-structurally by `(has_external_extents, has_async_transfers, has_device_pool,
+within the same concurrency and KV fit by `(has_external_extents, has_async_transfers, has_device_pool,
 has_mapped_host_weights, deployment_id)` ascending using pre-context
 `NativeResources::visible_device_capabilities` probes, host RAM, and configured
 options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
@@ -410,8 +410,13 @@ negotiates across every participating rank's GPU capability and host RAM via
 `deployment_select::select_cluster_deployment` before core transfer or rank
 plans (unless `--deployment ID` pins the deployment), reopening rank zero's
 authorized deployment when cluster-wide feasibility differs from rank zero's
-local-only selection. Pure-VRAM fixed
-residency ranks first, followed by mapped-host-weight fixed residency (checked
+local-only selection. The selector first compares the prepared or explicitly
+requested concurrency. When a candidate offers automatic expert offload, it
+checks whether each deployment can also back 131,072 shared KV tokens within
+the selected KV mode. A numeric KV limit supplies the comparison target
+directly. A deployment that needs the automatic one-request feasibility retry
+ranks behind one that fits at the requested width. At the same fit, pure-VRAM
+fixed residency ranks first, followed by mapped-host-weight fixed residency (checked
 against host RAM on discrete GPUs), non-disk pooled, and disk-capable
 pooled/async deployments whose `Sizing.minimum` fits. Under automatic host-pool
 sizing (`--pool-ram` omitted), Linux `host_memory_bytes` clamps available host
@@ -430,8 +435,13 @@ total tokens across all requests. Whole logical pages, the prepared extents,
 and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
 specify how explicit pool limits interact with the target.
 
-Automatic concurrency keeps the highest request count that fits the shared
-KV target. On a single discrete GPU with automatic device pools, a fixed
+Automatic concurrency uses the ordinary KV minimum on resident-only deployments
+and with explicit device-pool limits in named KV modes. For automatic device
+pools or an explicit numeric KV limit, it aims for the shared KV target. A
+single-host prefix-pool launch checks local cache capacity before registration.
+If the manager offers regions that exceed the remaining budget, automatic
+concurrency retries with fewer slots before registering those regions.
+On a single discrete GPU with automatic device pools, a fixed
 auxiliary staging footprint, and no prefix offload or persistent worker, Helios
 loads the graphs required for a single request and measures their CUDA charge.
 The relative serialized sizes of each larger set's cubins and graph records

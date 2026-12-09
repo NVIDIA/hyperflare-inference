@@ -1568,9 +1568,8 @@ impl NativeModel {
                     let mut commit = true;
                     if options.max_concurrency.is_none()
                         && slots > 1
-                        && let Some(cluster) = model.cluster()
+                        && (model.cluster().is_some() || options.prefix_cache.pool.is_some())
                     {
-                        let world = cluster.world;
                         let CacheSizing::CandidateFits(local) = model.size_caches(
                             cores,
                             stage_progress,
@@ -1586,7 +1585,10 @@ impl NativeModel {
                         else {
                             unreachable!()
                         };
-                        commit = agree.all_ranks_accept(local, world)?;
+                        commit = match model.cluster() {
+                            Some(cluster) => agree.all_ranks_accept(local, cluster.world)?,
+                            None => local,
+                        };
                     }
                     if commit
                         && let CacheSizing::Allocated(planned) = model.size_caches(

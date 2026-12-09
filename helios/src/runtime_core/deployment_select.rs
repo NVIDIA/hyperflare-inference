@@ -13,8 +13,8 @@
 //! devices and [`LoadOptions`]. No deployment variant names or policy labels exist in metadata
 //! or selection logic.
 //!
-//! When the caller specifies no pool overrides, selection prefers deployments in strict residency
-//! order: pure-VRAM fixed residency first whenever it fits, then fixed residency backed by
+//! At the same concurrency and shared-cache fit, selection prefers resident deployments:
+//! pure-VRAM fixed residency first, then fixed residency backed by
 //! mapped-host weights, then pooled deployments without external disk extents (if present), and
 //! finally pooled asynchronous-transfer deployments (which then fill pinned host RAM before
 //! spilling cold extents to disk as a last resort).
@@ -919,6 +919,7 @@ impl DeploymentCapabilities {
                 local_ranks,
                 total_fixed_mapped_host_bytes,
                 async_host_ram,
+                None,
             )?
             .total())
     }
@@ -931,6 +932,7 @@ impl DeploymentCapabilities {
         local_ranks: usize,
         total_fixed_mapped_host_bytes: u64,
         async_host_ram: MemorySnapshot,
+        preferred_tokens: Option<u64>,
     ) -> Result<RankMinimums> {
         let context_overhead = pre_context_overhead_bytes(self.architecture, rank.uses_tma);
         let fixed = if integrated {
@@ -943,7 +945,7 @@ impl DeploymentCapabilities {
                 .saturating_add(total_fixed_mapped_host_bytes.div_ceil(512))
         };
         let min_pools = Self::min_device_pool_bytes(rank)?;
-        let cache = self.min_cache_requirement(rank, options)?;
+        let cache = self.min_cache_requirement(rank, options, preferred_tokens)?;
         let min_cache = cache.total_bytes()?;
         let async_budget = if integrated {
             async_transfer_device_reserve_from_specs(
@@ -984,7 +986,7 @@ impl DeploymentCapabilities {
         options: &LoadOptions,
     ) -> Result<Feasibility> {
         let result =
-            check_deployment_feasibility(self, devices, host_ram, requested_rank, options)?;
+            check_deployment_feasibility(self, devices, host_ram, requested_rank, options, None)?;
         if options.max_concurrency.is_none()
             && self.max_active > 1
             && matches!(result, Feasibility::Infeasible { .. })
@@ -995,7 +997,7 @@ impl DeploymentCapabilities {
                 max_concurrency: Some(1),
                 ..options.clone()
             };
-            return check_deployment_feasibility(self, devices, host_ram, requested_rank, &single);
+            return check_deployment_feasibility(self, devices, host_ram, requested_rank, &single, None);
         }
         Ok(result)
     }
@@ -1014,6 +1016,7 @@ impl DeploymentCapabilities {
         &self,
         rank: &RankMemoryProfile,
         options: &LoadOptions,
+        preferred_tokens: Option<u64>,
     ) -> Result<MinCacheRequirement> {
         let active = self.effective_active(options);
         let speculating = options.mtp_draft_tokens != Some(0) && self.max_draft_tokens > 0;
@@ -1040,6 +1043,7 @@ impl DeploymentCapabilities {
             rank.state_row_alignment,
             rank.state_row_maximum,
             &rank.kv_planes,
+            preferred_tokens,
         )
     }
 }
@@ -1407,6 +1411,7 @@ fn check_deployment_feasibility(
     host_ram: MemorySnapshot,
     requested_rank: Option<u32>,
     options: &LoadOptions,
+    preferred_tokens: Option<u64>,
 ) -> Result<Feasibility> {
     options
         .prefix_cache
@@ -1493,7 +1498,7 @@ fn check_deployment_feasibility(
                     total: prev.total.min(dev.memory.total),
                 },
             });
-            let mins = match cap.rank_minimums(rank, options, true, 1, 0, MemorySnapshot::default())
+            let mins = match cap.rank_minimums(rank, options, true, 1, 0, MemorySnapshot::default(), preferred_tokens)
             {
                 Ok(mins) => mins,
                 Err(err) => {
@@ -1663,7 +1668,7 @@ fn check_deployment_feasibility(
         if dev.integrated {
             continue;
         }
-        let cache = match cap.min_cache_requirement(rank, options) {
+        let cache = match cap.min_cache_requirement(rank, options, preferred_tokens) {
             Ok(cache) => cache,
             Err(err) => {
                 return Ok(Feasibility::Infeasible {
@@ -1746,6 +1751,7 @@ fn check_deployment_feasibility(
             discrete_ranks.max(1),
             pinned_host_for_pt,
             async_host_ram,
+            preferred_tokens,
         ) {
             Ok(mins) => mins,
             Err(err) => {
@@ -1840,7 +1846,7 @@ fn select_from_matching<'a>(
     target_arch: Option<[i32; 2]>,
     options: &LoadOptions,
     target_label: &str,
-    mut check: impl FnMut(&DeploymentCapabilities) -> Result<Option<String>>,
+    mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
 ) -> Result<SelectedDeployment> {
     if let Some(arch) = target_arch {
         let arch_matching: Vec<&DeploymentCapabilities> = matching
@@ -1899,13 +1905,34 @@ fn select_from_matching<'a>(
         )));
     }
 
-    // Stage 3: Pre-context memory feasibility check.
-    let mut feasible: Vec<&DeploymentCapabilities> = Vec::new();
-    let mut mem_rejections: Vec<String> = Vec::new();
-    for &cand in &capable {
-        match check(cand)? {
-            None => feasible.push(cand),
-            Some(reason) => mem_rejections.push(format!("{}: {reason}", cand.deployment_id)),
+    // Compare full residency and expert offload against the same cache preference.
+    // If the preference cannot be met, retain candidates at their ordinary cache minimum.
+    let preference = super::memory::preferred_kv_tokens(
+        options,
+        capable.iter().any(|cap| cap.has_device_pool),
+    );
+    let mut feasible = Vec::new();
+    let mut mem_rejections = Vec::new();
+    let single = LoadOptions { max_concurrency: Some(1), ..options.clone() };
+    for cand in capable {
+        let mut rejection = None;
+        for (reduced, trial) in [(false, options), (true, &single)] {
+            if reduced && (options.max_concurrency.is_some() || cand.max_active <= 1) {
+                break;
+            }
+            let misses_target = preference.is_some() && check(cand, trial, preference)?.is_some();
+            if misses_target || preference.is_none() {
+                if let Some(reason) = check(cand, trial, None)? {
+                    rejection = Some(reason);
+                    continue;
+                }
+            }
+            feasible.push((reduced, misses_target, cand));
+            rejection = None;
+            break;
+        }
+        if let Some(reason) = rejection {
+            mem_rejections.push(format!("{}: {reason}", cand.deployment_id));
         }
     }
     if feasible.is_empty() {
@@ -1917,9 +1944,9 @@ fn select_from_matching<'a>(
         )));
     }
 
-    // Stage 4: Pure structural ranking (resident -> non-disk pooled -> pooled async offload).
-    feasible.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
-    let chosen = feasible[0];
+    // Within the same cache and concurrency fit, prefer the most resident deployment.
+    feasible.sort_by_key(|&(reduced, misses_target, cap)| (reduced, misses_target, cap.structural_rank()));
+    let chosen = feasible[0].2;
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
     if !mem_rejections.is_empty() {
         summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
@@ -1985,12 +2012,14 @@ pub fn select_deployment(
         selection.devices.first().map(|d| d.architecture),
         &selection.options,
         "target GPU memory",
-        |cand| {
-            match cand.check_feasibility(
+        |cand, trial, preferred_tokens| {
+            match check_deployment_feasibility(
+                cand,
                 &selection.devices,
                 host_ram,
                 requested_rank,
-                &selection.options,
+                trial,
+                preferred_tokens,
             )? {
                 Feasibility::Feasible => Ok(None),
                 Feasibility::Infeasible { reason, .. } => Ok(Some(reason)),
@@ -2037,17 +2066,19 @@ pub fn select_cluster_deployment(
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
         options,
         "cluster GPU memory",
-        |cand| {
+        |cand, trial, preferred_tokens| {
             for (rank_idx, rank_cap) in ranks.iter().enumerate() {
                 let Some(dev) = rank_cap.device else {
                     continue;
                 };
                 let host_ram = rank_cap.host_ram.unwrap_or_default();
-                if let Feasibility::Infeasible { reason, .. } = cand.check_feasibility(
+                if let Feasibility::Infeasible { reason, .. } = check_deployment_feasibility(
+                    cand,
                     std::slice::from_ref(&dev),
                     host_ram,
                     Some(rank_idx as u32),
-                    options,
+                    trial,
+                    preferred_tokens,
                 )? {
                     return Ok(Some(reason));
                 }
@@ -2215,6 +2246,45 @@ mod tests {
                 .unwrap(),
             Feasibility::Infeasible { .. }
         ));
+    }
+
+    #[test]
+    fn full_residency_wins_when_it_leaves_enough_cache_for_the_selected_mode() {
+        let mut resident = qwen38_resident(0);
+        let mut pooled = qwen38_pooled(1);
+        for cap in [&mut resident, &mut pooled] {
+            cap.max_active = 8;
+            cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB;
+        }
+        let candidates = [resident, pooled];
+        let select = |free, options| {
+            select_deployment(&candidates, Some(1), None, &CapabilitySelection {
+                devices: vec![discrete_gpu(free, 96)],
+                host_ram: Some(ram(96 * GIB, 128 * GIB)),
+                options,
+            }).unwrap().index
+        };
+        // At 78 GiB free, resident weights and the ordinary 64K cache minimum fit,
+        // while 128K requires another 4 GiB. At 90 GiB the resident target fits.
+        assert_eq!(select(90, LoadOptions::default()), 0);
+        assert_eq!(select(78, LoadOptions::default()), 1);
+        assert_eq!(select(78, LoadOptions {
+            kv_cache_limit: "65536".parse().unwrap(),
+            ..Default::default()
+        }), 0);
+    }
+
+    #[test]
+    fn a_one_slot_feasibility_retry_does_not_displace_a_full_width_deployment() {
+        let mut resident = qwen38_resident(0);
+        resident.ranks[0].state_row_maximum = 2;
+        let selection = CapabilitySelection {
+            devices: vec![discrete_gpu(94, 96)],
+            host_ram: Some(ram(96 * GIB, 128 * GIB)),
+            options: LoadOptions::default(),
+        };
+        let candidates = [resident, qwen38_pooled(1)];
+        assert_eq!(select_deployment(&candidates, Some(1), None, &selection).unwrap().index, 1);
     }
 
     #[test]
@@ -3209,7 +3279,7 @@ mod tests {
             kv_cache_limit: (48 * PAGE_TOKENS).to_string().parse().unwrap(),
             ..Default::default()
         };
-        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], &token_limit).is_err());
+        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], &token_limit, None).is_err());
         let cap = DeploymentCapabilities::from_bodies(0, "gb202", &deployment, &[rank_body])
             .unwrap();
         assert_eq!(cap.spec_draft_page_offset, 2);
@@ -3328,7 +3398,7 @@ mod tests {
                 mtp_draft_tokens,
                 ..Default::default()
             };
-            let req = cap.min_cache_requirement(&cap.ranks[0], &options).unwrap();
+            let req = cap.min_cache_requirement(&cap.ranks[0], &options, None).unwrap();
             assert_eq!(req.minimum_pages, expected_min_pages, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             assert_eq!(req.kv_bytes, expected_kv_bytes, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             let exact_cache = req.total_bytes().unwrap();

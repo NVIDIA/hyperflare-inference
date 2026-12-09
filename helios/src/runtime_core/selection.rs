@@ -109,6 +109,14 @@ impl LoadOptions {
                 "exact and maximum verification token budgets are mutually exclusive",
             ));
         }
+        if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
+            && let Some(chunk) = config["prefill_chunk_size"].as_u64()
+            && tokens.get() < chunk
+        {
+            return Err(invalid(format!(
+                "KV limit of {tokens} tokens cannot hold one prepared prefill chunk of {chunk} tokens"
+            )));
+        }
         if let Some(limit) = self.memory_limit {
             limit.validate()?;
         }
@@ -981,6 +989,15 @@ mod tests {
 
     fn config() -> Value {
         serde_json::json!({"speculative_token_capacity": 24, "speculative_widths": [1,2,3,4,5,6], "speculative_fixed_width": null})
+    }
+
+    #[test]
+    fn numeric_kv_limit_must_hold_one_prepared_prefill_chunk() {
+        let opts = LoadOptions { kv_cache_limit: "4096".parse().unwrap(), ..Default::default() };
+        let mut cfg = config();
+        cfg["prefill_chunk_size"] = 8192.into();
+        let message = opts.select(&mut [core()], &mut cfg).unwrap_err().to_string();
+        assert!(message.contains("4096 tokens cannot hold one prepared prefill chunk of 8192"));
     }
 
     #[test]
