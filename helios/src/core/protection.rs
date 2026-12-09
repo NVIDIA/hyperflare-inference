@@ -1560,7 +1560,7 @@ pub struct CompressedResource {
     pub chunk_sha256: Vec<Vec<u8>>,
 }
 
-fn validate_decoded(decoded_nbytes: u64) -> Result<()> {
+pub(super) fn validate_decoded(decoded_nbytes: u64) -> Result<()> {
     if decoded_nbytes == 0 || decoded_nbytes > MAX_RESOURCE_BYTES {
         return Err(invalid("invalid executable decoded length"));
     }

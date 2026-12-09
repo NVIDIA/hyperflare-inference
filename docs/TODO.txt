@@ -127,8 +127,7 @@
     "package requires speculation at runtime".
 
 [ ] Reduce export memory with deferred graph executables and packed sparse
-    initializers. Preflight aggregate metadata bounds before payload publication.
-    Preserve core compatibility. See runtime-core-design.md.
+    initializers. Preserve core compatibility. See runtime-core-design.md.
 
 [ ] Measure the serving cost of the 258-field completion_logprobs output and of
     width-masked mixed-graph merges on an exported core against a core whose
