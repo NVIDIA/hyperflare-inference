@@ -30,9 +30,30 @@ const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
-const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
+const PARALLEL_GATHER_MIN_ROWS: usize = 512;
 const MAX_GATHER_THREADS: usize = 16;
 const PREFETCH_DISTANCE: usize = 8;
+#[cfg(target_os = "linux")]
+const HPAGE_2MB: usize = 2 << 20;
+
+fn engram_gather_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, MAX_GATHER_THREADS);
+        if threads <= 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("flare-engram-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 /// Returns `(active_lanes, reads_per_lane)` when a read batch exceeds one lane's queue depth.
 /// Each worker owns `DEPTH / lanes` slots, so fanning out once `reads > lane_depth` preserves
@@ -235,7 +256,61 @@ impl ResidentMapping {
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
-    fn map_fd(fd: std::os::fd::RawFd, nbytes: usize, protection: i32) -> std::io::Result<usize> {
+    fn map_fd(
+        fd: std::os::fd::RawFd,
+        nbytes: usize,
+        protection: i32,
+        align_2mb: bool,
+    ) -> std::io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if align_2mb && nbytes >= HPAGE_2MB {
+            if let Some(reserve_len) = nbytes.checked_add(HPAGE_2MB) {
+                let pad = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        reserve_len,
+                        libc::PROT_NONE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if pad != libc::MAP_FAILED {
+                    let pad_addr = pad as usize;
+                    let aligned = (pad_addr + HPAGE_2MB - 1) & !(HPAGE_2MB - 1);
+                    let mapped = unsafe {
+                        libc::mmap(
+                            aligned as *mut libc::c_void,
+                            nbytes,
+                            protection,
+                            libc::MAP_SHARED | libc::MAP_FIXED,
+                            fd,
+                            0,
+                        )
+                    };
+                    if mapped != libc::MAP_FAILED {
+                        if aligned > pad_addr {
+                            unsafe {
+                                libc::munmap(pad_addr as *mut libc::c_void, aligned - pad_addr);
+                            }
+                        }
+                        let map_end = aligned + nbytes;
+                        let pad_end = pad_addr + reserve_len;
+                        if pad_end > map_end {
+                            unsafe {
+                                libc::munmap(map_end as *mut libc::c_void, pad_end - map_end);
+                            }
+                        }
+                        return Ok(aligned);
+                    }
+                    unsafe {
+                        libc::munmap(pad, reserve_len);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = align_2mb;
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -276,7 +351,8 @@ impl ResidentMapping {
         #[cfg(not(target_os = "linux"))]
         let map_fd = file.as_raw_fd();
 
-        let address = Self::map_fd(map_fd, nbytes, protection).map_err(|error| {
+        let align_2mb = !matches!(thp, ThpAdvice::NoHuge);
+        let address = Self::map_fd(map_fd, nbytes, protection, align_2mb).map_err(|error| {
             #[cfg(target_os = "linux")]
             if !writable && error.raw_os_error() == Some(libc::EPERM) {
                 return match &reopen_error {
@@ -628,6 +704,7 @@ impl Resident {
                 .into());
             }
             seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
+            let _ = engram_gather_pool();
             Ok(Self {
                 storage,
                 file: backing,
@@ -667,6 +744,7 @@ impl Resident {
         {
             return Err("shared resident embedding table extent differs from its plane".into());
         }
+        let _ = engram_gather_pool();
         Ok(Self {
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
             file,
@@ -1239,6 +1317,19 @@ fn copy_cached_hits(
         return;
     }
     let chunk = hits.len().div_ceil(threads);
+    if let Some(pool) = engram_gather_pool() {
+        pool.scope(|scope| {
+            let mut parts = hits.chunks(chunk);
+            let first = parts.next().unwrap_or(&[]);
+            for part in parts {
+                scope.spawn(move |_| {
+                    copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
+                });
+            }
+            copy_cached_hits_slice(first, requests, output_base, scale_base, weights, scales);
+        });
+        return;
+    }
     std::thread::scope(|scope| {
         let mut parts = hits.chunks(chunk);
         let first = parts.next().unwrap_or(&[]);
@@ -1541,6 +1632,19 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
         return;
     }
     let chunk_rows = ids.len().div_ceil(threads);
+    if let Some(pool) = engram_gather_pool() {
+        pool.scope(|scope| {
+            let mut id_chunks = ids.chunks(chunk_rows);
+            let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
+            let first_ids = id_chunks.next().unwrap_or(&[]);
+            let first_out = out_chunks.next().unwrap_or(&mut []);
+            for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
+                scope.spawn(move |_| gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
+            }
+            gather_resident_slice(data, row_bytes, first_ids, first_out);
+        });
+        return;
+    }
     std::thread::scope(|scope| {
         let mut id_chunks = ids.chunks(chunk_rows);
         let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
@@ -2966,5 +3070,21 @@ mod tests {
         assert_eq!(single_plane.locate_row(8), None);
         assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_mapping_aligns_to_2mb_for_thp() {
+        let descriptor = unsafe {
+            libc::memfd_create(
+                c"flare-engram-align-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(descriptor >= 0);
+        let file = unsafe { File::from_raw_fd(descriptor) };
+        file.set_len(HPAGE_2MB as u64).unwrap();
+        let mapping = ResidentMapping::new(&file, HPAGE_2MB, true, ThpAdvice::Huge).unwrap();
+        assert_eq!(mapping.address % HPAGE_2MB, 0);
     }
 }
