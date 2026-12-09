@@ -14,6 +14,10 @@ use crate::{
 
 use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
+/// Completion deadline for startup tuning graphs (e.g. large multi-GPU startup
+/// initialization or pre-warm graphs that legitimately exceed the 120 s frame budget).
+pub(super) const STARTUP_TUNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
 /// aarch64 SoCs with FEAT_WFxT (HWCAP2_WFXT, e.g. GB10), the copy stream writes each frame's
@@ -835,7 +839,7 @@ impl GraphExecutor {
             unsafe { resources.model.download(&readback, status.address, 4)?; }
             resources.model.record(&completed)?;
             while !completed.completed()? {
-                if started.elapsed() > std::time::Duration::from_secs(120) {
+                if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                     return Err("startup tuning graph completion deadline expired".into());
                 }
                 if let Some(health) = &self.manifest.collectives { (health.0)()?; }
@@ -848,7 +852,7 @@ impl GraphExecutor {
             let drained = resources.model.record(&completed).and_then(|()| {
                 loop {
                     if completed.completed()? { return Ok(()); }
-                    if started.elapsed() > std::time::Duration::from_secs(120) {
+                    if started.elapsed() > STARTUP_TUNING_TIMEOUT {
                         return Err("startup CUDA drain deadline expired".into());
                     }
                     std::thread::sleep(std::time::Duration::from_micros(50));

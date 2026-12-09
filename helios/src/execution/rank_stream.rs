@@ -88,6 +88,15 @@ impl RankStream {
         }
     }
 
+    #[cfg(test)]
+    pub fn read_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read_timeout(),
+            Self::Tcp(stream) => stream.read_timeout(),
+        }
+    }
+
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             #[cfg(unix)]

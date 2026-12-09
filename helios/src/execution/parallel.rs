@@ -19,6 +19,7 @@ use std::{
 use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload, RankStream, Upload,
     threaded::protocol,
+    transport::STARTUP_TUNING_TIMEOUT,
     watchdog::{
         RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard, WatchdogState,
     },
@@ -234,7 +235,7 @@ impl TensorParallelExecutor {
                 }
                 let mut failure = local.run_tuning_graph(index).err();
                 for peer in &mut peers {
-                    match peer.channel.receive(TUNED) {
+                    match peer.channel.receive_with_timeout(TUNED, STARTUP_TUNING_TIMEOUT) {
                         Ok(reply) if reply.starts_with(&bytes) => {
                             if reply.len() != bytes.len() {
                                 failure.get_or_insert_with(|| invalid(String::from_utf8_lossy(&reply[bytes.len()..]).into_owned()));
@@ -725,8 +726,13 @@ pub(super) fn agree_speculative(root: &FrameCompletion, peer: &FrameCompletion) 
     Ok(())
 }
 
-fn startup_message(channel: &mut Channel, executor: &mut GraphExecutor, expected: u8) -> Result<Option<Vec<u8>>> {
-    let (tag, bytes) = channel.wait(false)?;
+fn startup_message(
+    channel: &mut Channel,
+    executor: &mut GraphExecutor,
+    expected: u8,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let (tag, bytes) = channel.wait_with_timeout(Some(timeout))?;
     if tag == DRAIN && bytes.is_empty() {
         let shutdown = executor.close();
         if !shutdown.drained {
@@ -912,18 +918,20 @@ pub unsafe fn serve_rank(
             number(&mut hello, world);
             hello.extend(layout(executor.manifest()));
             channel.send(HELLO, &hello)?;
-            for index in executor.manifest().referenced_tuning_graphs() {
-                let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE)? else { return Ok(()); };
+            let tuning_graphs = executor.manifest().referenced_tuning_graphs();
+            for index in &tuning_graphs {
+                let Some(bytes) = startup_message(&mut channel, &mut executor, TUNE, STARTUP_TUNING_TIMEOUT)? else { return Ok(()); };
                 let mut reader = Reader(&bytes);
-                if reader.number()? != index { return Err(invalid("rank startup tuning order differs")); }
+                if reader.number()? != *index { return Err(invalid("rank startup tuning order differs")); }
                 reader.end()?;
                 let mut reply = bytes;
-                if let Err(error) = executor.run_tuning_graph(index) {
+                if let Err(error) = executor.run_tuning_graph(*index) {
                     reply.extend(error.to_string().as_bytes());
                 }
                 channel.send(TUNED, &reply)?;
             }
-            let Some(ready) = startup_message(&mut channel, &mut executor, READY)? else { return Ok(()); };
+            let ready_timeout = if tuning_graphs.is_empty() { TIMEOUT } else { STARTUP_TUNING_TIMEOUT };
+            let Some(ready) = startup_message(&mut channel, &mut executor, READY, ready_timeout)? else { return Ok(()); };
             if !ready.is_empty() {
                 return Err(invalid("unexpected coordinator readiness payload"));
             }

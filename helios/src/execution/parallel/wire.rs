@@ -60,12 +60,6 @@ impl Channel {
         self.stream.set_nonblocking(enabled).map_err(io)
     }
 
-    pub fn idle(&self, enabled: bool) -> Result<()> {
-        self.stream
-            .set_read_timeout(if enabled { None } else { Some(TIMEOUT) })
-            .map_err(io)
-    }
-
     pub fn send(&mut self, tag: u8, data: &[u8]) -> Result<()> {
         if data.len() > MAX_PACKET {
             return Err(invalid(
@@ -106,28 +100,39 @@ impl Channel {
                 Ok(0) => return Err(invalid("tensor-parallel peer disconnected")),
                 Ok(count) => self.received.extend_from_slice(&bytes[..count]),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
                 Err(error) => return Err(io(error)),
             }
         }
     }
 
-    /// Wait for the next message, without a deadline when `idle`.
-    pub fn wait(&mut self, idle: bool) -> Result<(u8, Vec<u8>)> {
-        self.idle(idle)?;
+    /// Wait for the next message with an explicit read timeout, restoring `TIMEOUT` afterward.
+    pub fn wait_with_timeout(&mut self, timeout: Option<Duration>) -> Result<(u8, Vec<u8>)> {
+        self.stream.set_read_timeout(timeout).map_err(io)?;
         let message = self.poll();
-        self.idle(false)?;
-        message?.ok_or_else(|| invalid("tensor-parallel control deadline expired"))
+        let restore = self.stream.set_read_timeout(Some(TIMEOUT)).map_err(io);
+        let value = message?;
+        restore?;
+        value.ok_or_else(|| invalid("tensor-parallel control deadline expired"))
     }
 
-    pub fn receive(&mut self, expected: u8) -> Result<Vec<u8>> {
-        let (tag, data) = self.wait(false)?;
+    /// Wait for the next message, without a deadline when `idle`.
+    pub fn wait(&mut self, idle: bool) -> Result<(u8, Vec<u8>)> {
+        self.wait_with_timeout(if idle { None } else { Some(TIMEOUT) })
+    }
+
+    pub fn receive_with_timeout(&mut self, expected: u8, timeout: Duration) -> Result<Vec<u8>> {
+        let (tag, data) = self.wait_with_timeout(Some(timeout))?;
         if tag != expected {
             return Err(invalid(format!(
                 "expected rank message {expected}, received {tag}"
             )));
         }
         Ok(data)
+    }
+
+    pub fn receive(&mut self, expected: u8) -> Result<Vec<u8>> {
+        self.receive_with_timeout(expected, TIMEOUT)
     }
 }
 
