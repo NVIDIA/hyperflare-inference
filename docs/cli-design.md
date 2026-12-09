@@ -571,11 +571,15 @@ double-counts hardlinks and blob cleanup defers to explicit `gc --downloads`.
 ### `ignition rebuild`
 
 `ignition rebuild CORE [--validate-only] [--output PATH] [--deployment SELECTOR] [--tensor-parallel N] [--architecture MAJOR.MINOR] [--checkpoint PATH] [flags]`
-authenticates a signed payload core carrying `PreparationManifest` (or legacy
-`RebuildManifest`) metadata and per-rank `PreparedWeightCatalog`, validates
-SHA-256 digests and recipe weight-scope compatibility via
-`helios_core::runtime_core::compatible_for_weight_reuse`, and either exits on
-CPU (`--validate-only`, `--json`) or dispatches to an opted-in recipe's
+authenticates a format-2 payload core carrying `PreparationManifest` (or legacy
+`RebuildManifest`) metadata and a per-rank `PreparedWeightCatalog`. It verifies
+the required payload digests and, when the source recipe is registered, checks
+weight-scope compatibility via `helios_core::runtime_core::compatible_for_weight_reuse`.
+`--checkpoint` requires the source recipe. The command either exits on CPU
+(`--validate-only`, `--json`) or dispatches to an opted-in recipe's
 `Recipe.rebuild(prepared_core, plan, ...)` hook (external model recipes do not
 yet declare `Recipe.rebuild`, so without `--validate-only` `ignition rebuild`
 fails closed until a recipe opts in).
+An explicit `--output PATH` publishes only to that path and leaves the shared
+core cache and its default unchanged. Without `--output`, the rebuilt core is
+published to the configured core cache.

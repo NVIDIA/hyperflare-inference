@@ -6,19 +6,22 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
 import tempfile
 import traceback
-from typing import Any
+from types import UnionType
+from typing import Any, Union, get_args, get_origin
 
 from ignition import planning
 from ignition.errors import CapacityError, FlareError, PreparationError, UsageError
 from ignition.parameters import (
     ParameterContext,
     ParameterGroup,
+    ParameterScope,
     _dest_name,
     _is_arg_explicit,
     _is_enabled,
@@ -84,7 +87,17 @@ def _verify_checkpoint_assets_match(
     `"chat_template"` may carry `{%- mark -%}` annotations or `ignition edit` replacements
     that intentionally differ from raw checkpoint files.
     """
+    from ignition.preparation.csf_checkpoint import inspect_mxfp4_csf
+    from ignition.registry import _csf_container
+
     asset_dir = resolved.assets(hub_cache)
+    if resolved.checkpoint.overlay is None:
+        try:
+            container = _csf_container(asset_dir)
+            if container is not None:
+                asset_dir = inspect_mxfp4_csf(asset_dir, container).metadata_path
+        except (OSError, ValueError) as exc:
+            raise CatalogValidationError(f"invalid --checkpoint {asset_dir}: {exc}") from exc
     for asset in prepared_core.catalog.assets:
         if asset.name == "chat_template":
             continue
@@ -228,6 +241,32 @@ def _coerce_manifest_value(vtype: Any, current: Any, candidate: Any) -> tuple[bo
     return (False, None)
 
 
+def _allows_omitted_none(dc_field) -> bool:
+    if dc_field.default is None:
+        return True
+    annotation = dc_field.type
+    if not isinstance(annotation, str):
+        return get_origin(annotation) in (UnionType, Union) and type(None) in get_args(annotation)
+
+    # Postponed recipe annotations are data, not expressions to evaluate. Only
+    # an outer nullable type permits omission (list[int | None] does not).
+    def nullable(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return nullable(node.left) or nullable(node.right)
+        if isinstance(node, ast.Subscript):
+            name = ast.unparse(node.value)
+            if name in ("Optional", "typing.Optional"):
+                return True
+            if name in ("Union", "typing.Union") and isinstance(node.slice, ast.Tuple):
+                return any(nullable(member) for member in node.slice.elts)
+        return isinstance(node, ast.Constant) and node.value is None
+
+    try:
+        return nullable(ast.parse(annotation, mode="eval").body)
+    except SyntaxError:
+        return False
+
+
 def _seed_parameter_group(
     group: ParameterGroup,
     defaults_group: ParameterGroup | None,
@@ -267,7 +306,12 @@ def _seed_parameter_group(
             if _is_arg_explicit(args, dest, is_store_true=is_store_true):
                 continue
         current = getattr(group, dc_field.name)
-        matched, value = _coerce_manifest_value(vtype, current, signed_weight_params[key])
+        candidate = signed_weight_params[key]
+        if candidate is None:
+            if current is not None and spec.omit_none and _allows_omitted_none(dc_field):
+                updates[dc_field.name] = None
+            continue
+        matched, value = _coerce_manifest_value(vtype, current, candidate)
         if matched and value != current:
             updates[dc_field.name] = value
 
@@ -363,8 +407,7 @@ def _seed_weight_parameters_from_manifest(
     signed_weight_params: dict[str, Any] = {}
     signed_weight_params.update(catalog.preparation.parameters_by_scope("target_weight"))
     signed_weight_params.update(catalog.preparation.parameters_by_scope("draft_weight"))
-    if not signed_weight_params:
-        return parameters
+    recorded_keys = {item.key for item in catalog.preparation.parameters}
 
     ctx = context or ParameterContext(
         root=parameters,
@@ -374,8 +417,15 @@ def _seed_weight_parameters_from_manifest(
     )
     defaults_root = ctx.defaults if isinstance(ctx.defaults, ParameterGroup) else parameters
     seeded = parameters
-    for _ in range(len(signed_weight_params) + 1):
+    passes = 0
+    while passes <= len(signed_weight_params):
+        passes += 1
         pass_ctx = replace(ctx, root=seeded)
+        # Use the serializer's effective scope: a subgroup can emit weight entries
+        # with scopes different from its inherited CLI field declarations.
+        for key, scope, _ in seeded.manifest_parameters(pass_ctx):
+            if scope in (ParameterScope.TARGET_WEIGHT, ParameterScope.DRAFT_WEIGHT) and key not in recorded_keys:
+                signed_weight_params[key] = None
         next_seeded = _seed_parameter_group(
             seeded,
             defaults_root,
@@ -584,6 +634,9 @@ def rebuild(args) -> int:
                     f"no recipe named {catalog.preparation.recipe!r} is registered in this CLI; "
                     "pass --validate-only to validate the prepared-weight catalog without a recipe"
                 )
+            if checkpoint_dir is not None:
+                raise UsageError(f"--checkpoint requires the source recipe {catalog.preparation.recipe!r} "
+                                 "to be registered; recipe-free validation checks only the signed core")
 
         if validate_only:
             _print_validation_report(
@@ -611,25 +664,11 @@ def rebuild(args) -> int:
         output_publisher = _enforce_publisher_policy(output_publisher, catalog)
 
         with phase(progress, "Select GPUs") as stage:
-            host = Host.discover()
-            plan = derive(
-                configuration,
-                model,
-                host,
-                gpus=getattr(args, "gpus", None),
-                parameters=parameters,
-                tuning_gpus=getattr(args, "tuning_gpus", None),
-                explicit_flags=explicit_flags_from_args(args),
-            )
-            if plan.world_size != catalog.tensor_parallel:
-                raise CatalogValidationError(
-                    f"selected {plan.world_size} GPU(s), but source core deployment has "
-                    f"tensor_parallel={catalog.tensor_parallel}"
-                )
+            plan = _rebuild_plan(configuration, model, Host.discover(), parameters, args, catalog.tensor_parallel)
             stage.update(f"TP={plan.world_size} · rebuild from {source_path.name}")
 
         environment.apply(configuration, plan.gpus, plan.recipe.b12x_environment)
-        cache = configuration.directory("core_cache")
+        cache = configuration.directory("core_cache") if destination is None else None
 
         extracted_dir: Path | None = None
         signals = None
@@ -639,6 +678,15 @@ def rebuild(args) -> int:
             if snapshot_dir is None and catalog.assets:
                 extracted_dir = Path(tempfile.mkdtemp(prefix=".ignition-rebuild-assets-"))
                 prepared_core.extract_assets(extracted_dir)
+                # Native extraction verifies every payload and creates only safe relative files.
+                # Only frontend roles have different names in a checkpoint snapshot.
+                filenames = {"tokenizer": "tokenizer.json", "chat_template": "chat_template.jinja"}
+                for asset in catalog.assets:
+                    if asset.name in filenames:
+                        target = extracted_dir / filenames[asset.name]
+                        if target.exists():
+                            raise CatalogValidationError(f"conflicting snapshot assets for {target.name!r}")
+                        (extracted_dir / asset.name).rename(target)
                 snapshot_dir = extracted_dir
 
             import flare_heliopause
@@ -741,3 +789,23 @@ def rebuild(args) -> int:
                 signals.__exit__(None, None, None)
             if extracted_dir is not None:
                 shutil.rmtree(extracted_dir, ignore_errors=True)
+
+
+def _rebuild_plan(configuration, model, host, parameters, args, tp):
+    # A prepared checkpoint has exactly one sharding, even when the raw checkpoint
+    # supports several. Leave device order and memory fit to the automatic planner.
+    gpus = getattr(args, "gpus", None)
+    if gpus is None:
+        checkpoint = model.checkpoint
+        ranks = checkpoint.ranks or model.recipe.ranks
+        if tp not in ranks:
+            raise CatalogValidationError(f"{checkpoint.alias} does not support source tensor_parallel={tp}")
+        if len(ranks) > 1:
+            plain = checkpoint.plain_ranks or model.recipe.plain_ranks or ranks
+            checkpoint = replace(checkpoint, ranks={tp: ranks[tp]}, plain_ranks={tp: plain[tp]})
+            model = replace(model, checkpoint=checkpoint)
+    plan = derive(configuration, model, host, gpus=gpus, parameters=parameters,
+                  tuning_gpus=getattr(args, "tuning_gpus", None), explicit_flags=explicit_flags_from_args(args))
+    if plan.world_size != tp:
+        raise CatalogValidationError(f"selected {plan.world_size} GPU(s), but source core deployment has tensor_parallel={tp}")
+    return plan

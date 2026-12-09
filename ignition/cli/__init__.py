@@ -276,13 +276,32 @@ def _parser_option_arities(subparser: argparse.ArgumentParser) -> dict[str, Opti
     return arities
 
 
-def _all_recipe_option_arities(recipes: Sequence, *, include_multi_host: bool) -> dict[str, OptionArity]:
-    arities: dict[str, OptionArity] = {}
+def _all_recipe_option_arities(recipes: Sequence, *, command: str, include_multi_host: bool,
+                              tokens: Sequence[str] = (), base_arities: Mapping[str, OptionArity] | None = None) -> dict[str, OptionArity]:
+    arities: dict[str, OptionArity] = dict(base_arities or {})
+    ambiguous: set[str] = set()
     for recipe in recipes:
         checkpoints = recipe.checkpoints or (None,)
         for checkpoint in checkpoints:
-            ctx = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=recipe.parameters, defaults=recipe.parameters)
-            arities.update(recipe.parameters.option_arities(ctx, include_multi_host=include_multi_host))
+            ctx = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=recipe.parameters,
+                                   defaults=recipe.parameters, command=command)
+            if command == "rebuild":
+                options = argparse.ArgumentParser(add_help=False)
+                recipe.parameters.add_arguments(options, ctx, include_multi_host=False)
+                for flag, arity in _parser_option_arities(options).items():
+                    previous = arities.get(flag)
+                    if previous is not None and (previous.min_args, previous.max_args) != (arity.min_args, arity.max_args):
+                        ambiguous.add(flag)
+                    arities[flag] = arity
+            else:
+                arities.update(recipe.parameters.option_arities(ctx, include_multi_host=include_multi_host))
+    if ambiguous:
+        for token in tokens:
+            if token == "--":
+                break
+            flag = token.partition("=")[0]
+            if flag in ambiguous:
+                raise UsageError(f"ambiguous rebuild option {flag}: registered declarations take different numbers of values")
     return arities
 
 
@@ -372,7 +391,7 @@ def _parse_with_recipe_parser(
     recipe,
     checkpoint,
     include_multi_host: bool,
-    recipe_arities: dict[str, int] | None = None,
+    recipe_arities: dict[str, OptionArity] | None = None,
     raise_on_unknown: bool = False,
 ):
     """Parse `tokens` with `recipe`-scoped dynamic parameters and attach CLI metadata."""
@@ -384,7 +403,7 @@ def _parse_with_recipe_parser(
     args, unknown = dynamic_root.parse_known_args(list(tokens))
     if unknown:
         if recipe_arities is None:
-            recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=include_multi_host)
+            recipe_arities = _all_recipe_option_arities(recipes, command=command, include_multi_host=include_multi_host)
         known_other_flags = (set(recipe_arities) | set(known_core_abi_flags())) - set(dynamic_arities)
         for token in unknown:
             flag = token.partition("=")[0]
@@ -422,7 +441,10 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
     bare_root = _parser(recipes=recipes, prog=prog)
     bare_sub = _subcommand_parser(bare_root, command)
     base_arities = _parser_option_arities(bare_sub)
-    recipe_arities = _all_recipe_option_arities(recipes, include_multi_host=include_multi_host)
+    recipe_arities = _all_recipe_option_arities(
+        recipes, command=command, include_multi_host=include_multi_host,
+        tokens=rest, base_arities=base_arities if command == "rebuild" else None,
+    )
     combined_arities = {**recipe_arities, **base_arities}
 
     wants_help, config_path, raw_target = _prescan(rest, combined_arities)
@@ -442,16 +464,23 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
         bare_sub.exit(0)
 
     if command == "rebuild":
-        if raw_target is None:
-            bare_sub.error("the following arguments are required: core")
+        # The signed core selects the recipe. Consume registered recipe options with
+        # their declared arity now; the selected recipe parses their values later.
+        deferred = recipe_arities.keys() - base_arities.keys()
+        for flag in deferred:
+            arity = recipe_arities[flag]
+            if arity.max_args == 0:
+                bare_sub.add_argument(flag, dest=flag, action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+            else:
+                nargs = None if arity.min_args else "?"
+                bare_sub.add_argument(flag, dest=flag, nargs=nargs, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         args, unknown = bare_root.parse_known_args(tokens)
-        args.core = Path(raw_target)
         if unknown:
-            if not recipes:
-                bare_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
-            args._extra_tokens = tuple(unknown)
-        else:
-            args._extra_tokens = ()
+            message = f"unrecognized arguments: {' '.join(unknown)}"
+            if recipes:
+                raise UsageError(message)
+            bare_sub.error(message)
+        args._extra_tokens = tuple(flag for flag in vars(args) if flag in deferred)
         args._raw_argv = tuple(tokens)
         args._option_arities = dict(base_arities)
         return args

@@ -295,9 +295,11 @@ def rebuild(
 ) -> PreparedModel: ...
 ```
 
-- `prepared_core` is an authenticated `PreparedCoreSource` opened through
+- `prepared_core` is a format-2 payload core opened through
   `heliopause/src/export/weight_import.rs` after Ed25519 signature verification
-  and SHA-256 verification of every required payload.
+  and SHA-256 verification of every required payload. Prepared-weight import
+  rejects other signed payload formats rather than treating unknown initializer
+  encodings as zero-filled storage. This restriction does not apply to serving.
 - The recipe constructs a `PreparedWeightImporter` declaring expected views,
   allowlisted opaque `layout_type` identifiers (never dynamically imported),
   and a `supply_unavailable` callback for any entries recorded in
@@ -309,11 +311,16 @@ def rebuild(
   transferred before applying `as_strided` so padded and broadcast strides are
   preserved, exact aliased views in `load_rank_tensors` share one backing
   storage, and `max_total_bytes` counts unique materialized backing bytes.
+- When no checkpoint directory is supplied, the hook's temporary snapshot uses
+  `tokenizer.json` and `chat_template.jinja` for the signed `tokenizer` and
+  `chat_template` assets. Other signed assets keep their relative names;
+  overlapping destination names prevent hook execution.
 - `ignition rebuild` enforces trust-class non-escalation (refusing to rebuild a
   development-signed core directly with a production key), preserves
   authenticated source license and checkpoint provenance metadata, and seeds
   unpassed `TARGET_WEIGHT` and `DRAFT_WEIGHT` options from the signed
   `PreparationManifest` while still rejecting explicit conflicting overrides.
 - Without a `Recipe.rebuild` handler, `ignition rebuild CORE --validate-only`
-  verifies signatures, payload digests, catalog structure, and weight-scope
-  compatibility on CPU and reports any unresolved `unavailable` entries.
+  verifies signatures, required payload digests and catalog structure on CPU,
+  and reports unresolved `unavailable` entries. Checking recipe weight-scope
+  compatibility or verifying a supplied `--checkpoint` requires the source recipe.

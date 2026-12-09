@@ -225,12 +225,12 @@ bounds before single-catalog decompression); meta tensors, discarded storage,
 and disposable scratch are marked unavailable. `ignition/preparation/weight_import.py` (`PreparedCoreSource`,
 `PreparedWeightImporter`, `WeightExpectation`) backed by
 `heliopause/src/export/weight_import.rs` (`export_open_prepared_weights`)
-authenticates a signed payload core, verifies SHA-256 digests of every required
-payload, validates each rank's `PreparedWeightCatalog` and `PreparationManifest`
-weight-scope compatibility, requires recipe importers to supply or explicitly
-ignore `unavailable` inputs, and materializes strided tensor views and Engram
-planes. `ignition rebuild CORE --validate-only` validates catalogs on CPU;
-`ignition rebuild CORE` dispatches to optional `Recipe.rebuild` (see
+authenticates a format-2 payload core, verifies SHA-256 digests of every required
+payload, validates each rank's `PreparedWeightCatalog`, checks weight-scope
+compatibility when a source recipe is registered, requires recipe importers to
+supply or explicitly ignore `unavailable` inputs, and materializes strided
+tensor views and Engram planes. `ignition rebuild CORE --validate-only`
+validates catalogs on CPU; `ignition rebuild CORE` dispatches to optional `Recipe.rebuild` (see
 [CLI design](cli-design.md#ignition-rebuild) and
 [preparation development](preparation-development.md#prepared-weight-catalog-import-and-core-rebuild);
 external model recipes do not yet declare `Recipe.rebuild`). `flare

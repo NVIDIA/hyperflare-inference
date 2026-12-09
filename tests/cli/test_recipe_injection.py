@@ -3,13 +3,15 @@
 
 """Verify recipe-free core CLI behavior and explicit recipe/source-root injection."""
 
+from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
-from ignition.cli import main
+from ignition.cli import main, parse_args
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults
-from ignition.parameters import RecipeParameters
+from ignition.parameters import RecipeParameters, param
 from ignition.preparation import provenance
 from ignition.preparation.source_identity import source_identity
 
@@ -73,6 +75,44 @@ def test_explicit_recipe_and_prog_appear_in_help_without_global_registry(capsys)
     assert "example/Custom-Toy-1B" in out
     assert "1..8; default: 4" in normalized
     assert "64..8192; multiple of 64; default: 1024" in normalized
+
+
+def test_rebuild_distinguishes_recipe_option_values_from_core(capsys):
+    @dataclass(frozen=True)
+    class Parameters(RecipeParameters):
+        layout: str = param("plain", enabled_fn=lambda _, ctx: ctx.command == "rebuild")
+
+    recipe = replace(_sample_recipe(), parameters=Parameters())
+    for option in (["--layout", "packed"], ["--layout=packed"]):
+        args = parse_args(["rebuild", *option, "--config", "settings", "core"], recipes=(recipe,))
+        assert args.core == Path("core") and args.config == Path("settings")
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["rebuild", "--layout", "packed"], recipes=(recipe,))
+    assert exc.value.code == 2
+    assert "required: core" in capsys.readouterr().err
+    assert main(["rebuild", "--unknown", "value", "core"], recipes=(recipe,)) == 2
+    assert "unrecognized arguments: --unknown" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rebuild_rejects_only_supplied_ambiguous_recipe_flags(reverse, capsys):
+    @dataclass(frozen=True)
+    class Switch(RecipeParameters):
+        layout: bool = param(False)
+
+    @dataclass(frozen=True)
+    class Value(RecipeParameters):
+        layout: str = param("plain")
+
+    recipes = (replace(_sample_recipe(), name="switch", parameters=Switch()),
+               replace(_sample_recipe(), name="value", parameters=Value()))
+    if reverse:
+        recipes = recipes[::-1]
+    for tokens in (["--layout", "core"], ["--layout=packed", "core"]):
+        assert main(["rebuild", *tokens], recipes=recipes) == 2
+        assert "ambiguous rebuild option --layout" in capsys.readouterr().err
+    assert parse_args(["rebuild", "core"], recipes=recipes).core == Path("core")
+    assert parse_args(["rebuild", "--", "--layout"], recipes=recipes).core == Path("--layout")
 
 
 def test_main_binds_source_roots_for_source_identity(tmp_path, monkeypatch):

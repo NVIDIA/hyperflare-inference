@@ -415,6 +415,16 @@ fn select_deployments_by_selector(
         .unwrap_or_default()
 }
 
+fn validate_import_format(version: u32) -> Result<()> {
+    // Uncovered bytes are zero only if the index accounts for every initializer encoding.
+    if version != 2 {
+        return Err(invalid(format!(
+            "prepared-weight import does not support payload core format {version}; expected format 2"
+        )));
+    }
+    Ok(())
+}
+
 fn open_prepared_core(
     source: &Path,
     profiles: &str,
@@ -431,6 +441,7 @@ fn open_prepared_core(
     let publishers = super::conversion::payload_publishers(profiles)?;
     let catalog =
         protection::verify_metadata(&metadata, &publishers, protection::Selection::Catalog)?;
+    validate_import_format(catalog.core().format_version)?;
 
     let mut all_deployments = Vec::new();
     for index in 0..catalog.deployment_count() {
@@ -1345,6 +1356,15 @@ fn extract_frontend_assets(state: &PreparedCoreState, destination: &Path) -> Res
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn prepared_weight_import_accepts_only_payload_format_two() {
+        validate_import_format(2).unwrap();
+        for version in [0, 1, 3, u32::MAX] {
+            let error = validate_import_format(version).unwrap_err().to_string();
+            assert!(error.contains(&format!("payload core format {version}")));
+        }
+    }
 
     fn make_payload_use(id: u8, offset: u64, nbytes: u64) -> pwire::PayloadUse {
         pwire::PayloadUse {

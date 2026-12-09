@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import struct
@@ -145,7 +145,7 @@ def _publish_prepared_core(
     signer,
     *,
     recipe_name: str = "demo-recipe",
-    online_mxfp8: bool = False,
+    online_mxfp8: bool | None = False,
     with_draft: bool = False,
     include_catalog: bool = True,
     use_legacy_rebuild_manifest: bool = False,
@@ -201,10 +201,11 @@ def _publish_prepared_core(
             p_conc.key = "max_concurrency"
             p_conc.scope = proto.PREPARATION_PARAMETER_SCOPE_DEPLOYMENT
             p_conc.value.uint_value = 8
-            p_mxfp8 = prep.parameters.add()
-            p_mxfp8.key = "online_mxfp8"
-            p_mxfp8.scope = proto.PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT
-            p_mxfp8.value.bool_value = online_mxfp8
+            if online_mxfp8 is not None:
+                p_mxfp8 = prep.parameters.add()
+                p_mxfp8.key = "online_mxfp8"
+                p_mxfp8.scope = proto.PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT
+                p_mxfp8.value.bool_value = online_mxfp8
             if with_draft:
                 p_has = prep.parameters.add()
                 p_has.key = "speculation.has_draft"
@@ -611,6 +612,13 @@ def test_rebuild_cli_validate_only_and_error_guards(tmp_path, capsys):
     assert report["recipe_registered"] is False
     assert report["ranks"] == [{"rank": 0, "version": 1, "views": 3, "unavailable": 1}]
 
+    rc = cli_main(["rebuild", str(core_dir), "--config", str(cfg.path), "--checkpoint", str(tmp_path),
+                   "--validate-only", "--json"])
+    assert rc == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "--checkpoint requires the source recipe 'demo-recipe'" in output.err
+
     # --validate-only with matching recipe validates weight scopes and rejects TARGET_WEIGHT drift.
     recipe = _make_recipe()
     rc = cli_main(
@@ -699,9 +707,126 @@ def test_rebuild_cli_validate_only_and_error_guards(tmp_path, capsys):
     assert "unrecognized arguments" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("use_output", [True, False])
+def test_rebuild_validate_omitted_weight_parameters(tmp_path, capsys):
+    @dataclass(frozen=True)
+    class OptionalWeights(RecipeParameters):
+        target_mode: str | None = param("packed", scope=ParameterScope.TARGET_WEIGHT)
+        draft_bits: int | None = param(8, scope=ParameterScope.DRAFT_WEIGHT)
+
+    @dataclass(frozen=True)
+    class RequiredWeights(OptionalWeights):
+        target_mode: str = param("packed", scope=ParameterScope.TARGET_WEIGHT)
+
+    (tmp_path / "config.toml").touch()
+    cfg = Configuration.load(tmp_path / "config.toml")
+    signer = dev_publisher(cfg)
+    dev_profile(cfg, signer)
+    core, _, _ = _publish_prepared_core(tmp_path / "src", signer, online_mxfp8=None)
+    recipe = replace(_make_recipe(), parameters=OptionalWeights())
+    args = ["--config", str(cfg.path), "--validate-only", "--json", str(core)]
+    assert cli_main(["rebuild", *args], recipes=(recipe,)) == 0
+    assert json.loads(capsys.readouterr().out)["recipe_registered"]
+    for flag, value, scope in (("--target-mode", "packed", "target"), ("--draft-bits", "8", "draft")):
+        assert cli_main(["rebuild", flag, value, *args], recipes=(recipe,)) == 2
+        assert f"{scope} weight" in capsys.readouterr().err
+    required = replace(recipe, parameters=RequiredWeights())
+    assert cli_main(["rebuild", *args], recipes=(required,)) == 2
+    assert "target weight" in capsys.readouterr().err
+
+
+def test_rebuild_validate_csf_checkpoint_compares_authenticated_metadata(tmp_path, capsys):
+    checkpoint = tmp_path / "csf"
+    metadata = checkpoint / "metadata"
+    metadata.mkdir(parents=True)
+    tensors = checkpoint / "tensors"
+    tensors.mkdir()
+    shard = "model.safetensors"
+    header = json.dumps({
+        "proj.weight": {"dtype": "U8", "shape": [32, 16], "data_offsets": [0, 512]},
+        "proj.scale.mxfp4_csf_fixed": {"dtype": "U8", "shape": [64], "data_offsets": [512, 576]},
+        "proj.scale.mxfp4_csf_exceptions": {"dtype": "U32", "shape": [0], "data_offsets": [576, 576]},
+    }).encode()
+    header += b" " * (-len(header) % 8)
+    shard_size = (tensors / shard).write_bytes(struct.pack("<Q", len(header)) + header + bytes(576))
+    tokenizer = b'{"version":"1.0"}'
+    files = {
+        "config.json": json.dumps({"architectures": ["DemoForCausalLM"], "quantization_config": {
+            "quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"proj": {"quant_algo": "MXFP4", "group_size": 32}},
+        }}).encode(),
+        "model.safetensors.index.json": json.dumps({"weight_map": {"proj.weight": shard, "proj.scale": shard}}).encode(),
+        "tokenizer_config.json": b"{}",
+        "tokenizer.json": tokenizer,
+    }
+    for name, data in files.items():
+        (metadata / name).write_bytes(data)
+    manifest = {
+        "schema": "lil-mxfp4-csf-checkpoint/1", "codec": "row-base-offset1-u24-exceptions/1",
+        "compressed_weight_file_bytes": shard_size, "compressed_scale_count": 1,
+        "shards": [{"file": shard, "target_file_bytes": shard_size}],
+        "metadata_sha256": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    }
+    (checkpoint / "manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "config.toml").touch()
+    cfg = Configuration.load(tmp_path / "config.toml")
+    signer = dev_publisher(cfg)
+    dev_profile(cfg, signer)
+    core, _, _ = _publish_prepared_core(tmp_path / "src", signer, frontend_assets={"tokenizer": tokenizer})
+    args = ["rebuild", "--checkpoint", str(checkpoint), str(core), "--config", str(cfg.path), "--validate-only", "--json"]
+    assert cli_main(args, recipes=(_make_recipe(),)) == 0
+    assert json.loads(capsys.readouterr().out)["recipe_registered"]
+    # Both checkpoints are internally consistent, but only one has the core's tokenizer.
+    other = b'{"version":"2.0"}'
+    (metadata / "tokenizer.json").write_bytes(other)
+    manifest["metadata_sha256"]["tokenizer.json"] = hashlib.sha256(other).hexdigest()
+    (checkpoint / "manifest.json").write_text(json.dumps(manifest))
+    assert cli_main(args, recipes=(_make_recipe(),)) == 2
+    assert "differs from authenticated source core asset" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("gpu_flag", "free_gib", "expected", "error"), [
+    ([], [0, 30, 30], (1, 2), None),
+    (["--gpus", "2,1"], [30, 30, 30], (2, 1), None),
+    ([], [30], None, "this host has 1"),
+    (["--gpus", "0"], [30, 30], None, "no deployment matching"),
+])
+def test_rebuild_plans_signed_tp_before_device_setup(tmp_path, monkeypatch, capsys, gpu_flag, free_gib, expected, error):
+    cfg = tmp_path / "config.toml"
+    cache = tmp_path / "cache"
+    cfg.write_text(f'[paths]\ncore_cache = "{cache}"\n')
+    configuration = Configuration.load(cfg)
+    signer = dev_publisher(configuration)
+    dev_profile(configuration, signer)
+    source, _, _ = _publish_prepared_core(tmp_path / "source", signer, world_size=2)
+    recipe = _make_recipe(rebuild_fn=pytest.fail)
+    recipe = replace(recipe, ranks={1: recipe.ranks[1], 2: recipe.ranks[1]})
+    gpus = tuple(Gpu(index=i, name="SM120", uuid=f"GPU-{i}", capability=(12, 0),
+                     total_bytes=32 << 30, free_bytes=free << 30) for i, free in enumerate(free_gib))
+    monkeypatch.setattr(Host, "discover", classmethod(lambda cls: Host(gpus, restriction=None)))
+
+    class DeviceSetupReached(Exception):
+        pass
+
+    def device_setup(configuration, selected, b12x):
+        raise DeviceSetupReached(tuple(gpu.index for gpu in selected))
+
+    monkeypatch.setattr("ignition.cli.environment.apply", device_setup)
+    output = tmp_path / "out"
+    argv = ["rebuild", str(source), "--config", str(cfg), "--output", str(output), *gpu_flag]
+    if expected is None:
+        assert cli_main(argv, recipes=(recipe,)) != 0
+        assert error in capsys.readouterr().err
+    else:
+        with pytest.raises(DeviceSetupReached) as reached:
+            cli_main(argv, recipes=(recipe,))
+        assert reached.value.args == (expected,)
+    assert not output.exists()
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize("publication", ["standalone", "standalone-with-default", "cache", "asset-conflict"])
 def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
-    tmp_path, capsys, monkeypatch, use_output
+    tmp_path, capsys, monkeypatch, publication
 ):
     """Exercise `ignition rebuild` end-to-end through the real `model_core.export_core` pipeline."""
     from types import SimpleNamespace
@@ -718,20 +843,28 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
     signer = dev_publisher(cfg)
     dev_profile(cfg, signer)
 
+    assets = {"tokenizer": b'{"model":{}}', "chat_template": b"{{ messages[0].content }}",
+              "config.json": b'{"model_type":"demo"}'}
+    if publication == "asset-conflict":
+        assets["tokenizer.json"] = b'{"other":true}'
     source_core, expected_w0, expected_w1 = _publish_prepared_core(
         tmp_path / "src",
         signer,
         online_mxfp8=False,
-        frontend_assets={"config.json": b'{"model_type":"demo"}'},
+        frontend_assets=assets,
     )
+    if publication == "standalone-with-default":
+        from ignition.preparation.core_snapshot import payload_convert_cache
+
+        prior = Path(payload_convert_cache(source_core, cache_dir, profiles=_public_profile(signer)).entry_path)
 
     observed: dict[str, object] = {}
     closed: list[str] = []
 
     class _FakePrepared:
-        def __init__(self, tensors, config_asset):
+        def __init__(self, tensors, assets):
             self.tensors = tensors
-            self.config_asset = config_asset
+            self.assets = assets
 
         def __enter__(self):
             return self
@@ -789,10 +922,11 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
             == tensors["lm_head.weight"].untyped_storage().data_ptr()
         )
         observed["supplied"] = list(validated.supplied_unavailable[0].keys())
-        config_asset = (snapshot / "config.json").read_bytes() if snapshot else None
-        observed["config_asset"] = config_asset
+        snapshot_assets = {"tokenizer": (snapshot / "tokenizer.json").read_bytes(),
+                           "chat_template": (snapshot / "chat_template.jinja").read_bytes(),
+                           "config.json": (snapshot / "config.json").read_bytes()}
         observed["max_concurrency"] = plan.parameters.max_concurrency
-        return _FakePrepared(tensors, config_asset)
+        return _FakePrepared(tensors, snapshot_assets)
 
     recipe = _make_recipe(rebuild_fn=_recipe_rebuild)
 
@@ -920,15 +1054,16 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
             bundle.resources[name].CopyFrom(proto.Span(offset=slot * 4096, nbytes=len(content)))
             payload.append((slot * 4096, blob, 0, len(content)))
             slot += 1
-        if model.config_asset is not None:
-            asset_file = stage_dir / "config.json"
-            asset_file.write_bytes(model.config_asset)
+        for name, content in model.assets.items():
+            asset_file = stage_dir / name
+            asset_file.write_bytes(content)
             index.assets.add(
-                name="config.json",
-                payload=proto.Span(offset=slot * 4096, nbytes=len(model.config_asset)),
-                sha256=hashlib.sha256(model.config_asset).hexdigest(),
+                name=name,
+                payload=proto.Span(offset=slot * 4096, nbytes=len(content)),
+                sha256=hashlib.sha256(content).hexdigest(),
             )
-            payload.append((slot * 4096, asset_file, 0, len(model.config_asset)))
+            payload.append((slot * 4096, asset_file, 0, len(content)))
+            slot += 1
 
         write_sources(path, index, payload, hardware="gb202")
         return SimpleNamespace(memory_inventory={"rank": 0})
@@ -946,9 +1081,14 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
         "32",
         "--json",
     ]
-    if use_output:
+    if publication != "cache":
         argv.extend(["--output", str(out_dir)])
     rc = cli_main(argv, recipes=(recipe,))
+    if publication == "asset-conflict":
+        assert rc != 0
+        assert "conflicting snapshot assets for 'tokenizer.json'" in capsys.readouterr().err
+        assert not observed and not out_dir.exists() and not cache_dir.exists()
+        return
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["rebuilt"] is True
@@ -957,15 +1097,20 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
     assert observed["w1"] == pytest.approx(expected_w1)
     assert observed["aliased"] is True
     assert observed["supplied"] == ["model.rotary.inv_freq"]
-    assert observed["config_asset"] == b'{"model_type":"demo"}'
     assert observed["max_concurrency"] == 32
     assert closed == ["model", "host"]
 
     rebuilt_path = Path(summary["destination"])
-    if use_output:
-        assert rebuilt_path == out_dir
+    if publication == "cache":
+        assert rebuilt_path.parent.parent == cache_dir / "models"
+        assert (cache_dir / "refs" / rebuilt_path.parent.name).read_text().strip() == rebuilt_path.name
     else:
-        assert rebuilt_path.is_relative_to(cache_dir)
+        assert rebuilt_path == out_dir
+        if publication == "standalone":
+            assert not cache_dir.exists()
+        else:
+            assert list((cache_dir / "models").glob("*/*")) == [prior]
+            assert (cache_dir / "refs" / prior.parent.name).read_text().strip() == prior.name
     verify_signatures(rebuilt_path, Ed25519PublicKey.from_public_bytes(signer.public_key))
 
     with PreparedCoreSource.open(rebuilt_path, profiles=_public_profile(signer)) as reopened:
@@ -974,7 +1119,7 @@ def test_rebuild_cli_end_to_end_invokes_recipe_importer_and_exports_signed_core(
         assert reopened.catalog.preparation.checkpoint_revision == "rev123"
         assert reopened.catalog.preparation.local_checkpoint is False
         assert reopened.catalog.preparation.parameter("max_concurrency") == 32
-        assert reopened.read_asset("config.json") == b'{"model_type":"demo"}'
+        assert {a.name: reopened.read_asset(a.name) for a in reopened.catalog.assets} == assets
         rebuilt_tensors = reopened.load_rank_tensors(0)
         assert rebuilt_tensors["model.embed_tokens.weight"].flatten().tolist() == pytest.approx(expected_w0)
         assert rebuilt_tensors["model.layers[0].proj.weight"].flatten().tolist() == pytest.approx(expected_w1)
@@ -1525,6 +1670,8 @@ def test_publisher_policy_allows_local_spdx_license_and_overlay_rebuild_skips_hu
     tmp_path, monkeypatch
 ):
     """Verify local SPDX license compatibility and that no-checkpoint rebuild avoids hub-cache asset lookup."""
+    from contextlib import nullcontext
+
     from ignition.cli.rebuild import _enforce_publisher_policy
     from ignition.preparation.protection import License
 
@@ -1602,6 +1749,7 @@ def test_publisher_policy_allows_local_spdx_license_and_overlay_rebuild_skips_hu
         def __exit__(self, *exc):
             return False
     monkeypatch.setattr("ignition.preparation.core_storage.CoreStorage", _DummyStorage)
+    monkeypatch.setattr("ignition.preparation.module_images.ModuleImages", nullcontext)
 
     rc = cli_main(
         ["rebuild", str(dev_core), "--config", str(cfg_path), "--output", str(tmp_path / "out")],
