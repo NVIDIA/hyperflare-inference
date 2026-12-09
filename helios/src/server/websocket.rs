@@ -308,7 +308,10 @@ async fn handle_text_frame(
     };
     state.model.metrics().http_requests[Protocol::Responses.request_metric(false)]
         .fetch_add(1, Ordering::Relaxed);
-    let mut first_response = state.first_response.observe(Instant::now());
+    let admitted_at = Instant::now();
+    let mut first_response = state
+        .first_response
+        .observe(admitted_at, state.model.metrics_handle());
     let ingress_ns = super::observation::monotonic_ns();
     let started = match http::start_generation(
         state.clone(),
@@ -318,6 +321,7 @@ async fn handle_text_frame(
         "identity".into(),
         ingress,
         local_cache.clone(),
+        admitted_at,
         ingress_ns,
     )
     .await
@@ -376,6 +380,10 @@ async fn handle_text_frame(
                                     *local_cache = None;
                                 }
                             }
+                            while !matches!(
+                                delivery.next().await,
+                                Some(http::Delivery::Complete(_)) | None
+                            ) {}
                             drop(delivery);
                             return true;
                         }

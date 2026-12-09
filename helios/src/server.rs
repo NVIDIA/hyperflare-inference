@@ -837,6 +837,7 @@ fn admit_generation(
             "HTTP admission is paused".into(),
         )),
         Err(IngressRejection::Full) => {
+            state.model.metrics().admission_rejected(metrics::AdmissionLimit::HttpSlots);
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity
