@@ -114,7 +114,16 @@ errors, and resolved values serialize into `PreparationManifest`.
   version's signed weight hashes and mappings (including Engram/PLE tables and
   TP partitions) without reading live weight bytes or rehashing cached blobs,
   requiring matching recipe, checkpoint revision, GPU architecture, TP size,
-  weight views, shapes, strides, packing, and relative in-allocation placement.
+  named weight views, shapes, strides, packing, and checkpoint mappings. Cached
+  allocations that disappear or hold only omitted views are skipped, and
+  retained views may move to different offsets or allocations (including
+  splitting, merging, reordering, or untying aliased views) without requiring a
+  single allocation-wide offset shift; adjacent spans contiguous in both
+  destination and source coalesce, and zero-elided ranges stay elided. Missing
+  payloads, incompatible metadata, overlap with cached non-weight or strided
+  initializers, conflicting destination aliases (including zero-versus-stored
+  overlaps), or declared weight-group spans lacking a matching retained view
+  fail export.
 - **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
   `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment

@@ -50,11 +50,6 @@
     in-flight drain, poison, and repeated checked teardown). See
     verification/helios-lifecycle/README.md#assumptions-and-limits.
 
-[ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
-    extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
-    control loop against readiness, completion identity/order, partial dispatch,
-    and drain/release invariants.
-
 [ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
     Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
     catalogs, host copy-out pressure, and tensor-parallel execution. See
@@ -134,9 +129,6 @@
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preflight aggregate metadata bounds before payload publication.
     Preserve core compatibility. See runtime-core-design.md.
-
-[ ] Extend cached-weight reuse to retained tensor ranges when allocations
-    disappear or compatible views move independently. See preparation-development.md.
 
 [ ] Measure the serving cost of the 258-field completion_logprobs output and of
     width-masked mixed-graph merges on an exported core against a core whose
@@ -263,12 +255,6 @@
     checkpoint tokenizer and prepared chat template; Muse Spark remains
     inaccessible in this test environment. Close when Muse Spark has a
     generation-prompt case and a continued-message case.
-
-[ ] Measure the latency and peak host memory of the extra encoding pass over a
-    prompt region that spells a control, on a GB10 (DGX Spark) host. Close when
-    a committed harness measures both against the headroom described at
-    Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
-    or reduced.
 
 [ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
     and read its pre-tokenizer for prefix-prepending Metaspace (see the test

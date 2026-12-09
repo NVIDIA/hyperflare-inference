@@ -329,6 +329,11 @@ const PARALLEL_ENCODE_SEARCH_WINDOW_BYTES: usize = 8 * 1024;
 const PARALLEL_ENCODE_MAX_THREADS: usize = 16;
 const PARALLEL_ENCODE_MIN_STRADDLE_BYTES: usize = 256;
 const PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES: usize = 4 * 1024;
+const DIRTY_WINDOW_MIN_REGION_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
+const DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
+const DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES: usize = PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
+const DIRTY_WINDOW_SEARCH_BYTES: usize = PARALLEL_ENCODE_SEARCH_WINDOW_BYTES;
+const DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS: usize = 4;
 
 fn default_parallel_encode_threads() -> usize {
     std::thread::available_parallelism()
@@ -606,6 +611,199 @@ fn verify_split_boundary(
                 .map(|&(start, end)| (rel_cut + start, rel_cut + end)),
         )
         .eq(full.get_offsets().iter().copied())
+}
+
+/// Verifies that `cut` (a byte offset in `text` strictly inside `gap_bytes`) is an exact
+/// split point for `ordinary_tokenizer` whose straddling verification window stays within
+/// `[min_win_start..gap_bytes.end]`, and that pass 1's tokens in `gap_tokens` agree with
+/// `ordinary_tokenizer` immediately flanking `cut`.
+///
+/// Returns `Some((tok_idx, win_end))` where `tok_idx` splits `gap_tokens` at `cut` and
+/// `win_end` is the exclusive byte end of the verified window.
+#[allow(clippy::too_many_arguments)]
+fn verify_gap_cut(
+    ordinary_tokenizer: &Tokenizer,
+    text: &str,
+    gap_bytes: std::ops::Range<usize>,
+    gap_tokens: std::ops::Range<usize>,
+    ids: &[u32],
+    offsets: &[(usize, usize)],
+    cut: usize,
+    min_win_start: usize,
+    straddle_half: usize,
+) -> Option<(usize, usize)> {
+    if cut <= min_win_start || cut >= gap_bytes.end || !text.is_char_boundary(cut) {
+        return None;
+    }
+    let mut left_ws_start = cut;
+    for ch in text[min_win_start..cut].chars().rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        left_ws_start -= ch.len_utf8();
+        if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    if left_ws_start < min_win_start.saturating_add(straddle_half) {
+        return None;
+    }
+    let mut right_ws_end = cut;
+    for ch in text[cut..gap_bytes.end].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        right_ws_end += ch.len_utf8();
+        if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    if right_ws_end.saturating_add(straddle_half) > gap_bytes.end {
+        return None;
+    }
+    let win_start = floor_char_boundary(text, left_ws_start - straddle_half).max(min_win_start);
+    let win_end = ceil_char_boundary(text, right_ws_end + straddle_half).min(gap_bytes.end);
+    if win_start >= cut || win_end <= cut {
+        return None;
+    }
+    let rel = offsets[gap_tokens.clone()].partition_point(|&(_, end)| end <= cut);
+    let tok_idx = gap_tokens.start + rel;
+    if tok_idx <= gap_tokens.start || tok_idx >= gap_tokens.end {
+        return None;
+    }
+    if offsets[tok_idx - 1].1 > cut || offsets[tok_idx].0 < cut {
+        return None;
+    }
+    let (Ok(full), Ok(left), Ok(right)) = (
+        ordinary_tokenizer.encode(&text[win_start..win_end], false),
+        ordinary_tokenizer.encode(&text[win_start..cut], false),
+        ordinary_tokenizer.encode(&text[cut..win_end], false),
+    ) else {
+        return None;
+    };
+    let (l_ids, r_ids, f_ids) = (left.get_ids(), right.get_ids(), full.get_ids());
+    if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
+        return None;
+    }
+    if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
+        return None;
+    }
+    let rel_cut = cut - win_start;
+    let (l_off, r_off) = (left.get_offsets(), right.get_offsets());
+    if !l_off
+        .iter()
+        .copied()
+        .chain(r_off.iter().map(|&(s, e)| (rel_cut + s, rel_cut + e)))
+        .eq(full.get_offsets().iter().copied())
+    {
+        return None;
+    }
+    let last_l_off = *l_off.last()?;
+    let first_r_off = *r_off.first()?;
+    if ids[tok_idx - 1] != *l_ids.last()?
+        || offsets[tok_idx - 1] != (win_start + last_l_off.0, win_start + last_l_off.1)
+        || ids[tok_idx] != r_ids[0]
+        || offsets[tok_idx] != (cut + first_r_off.0, cut + first_r_off.1)
+    {
+        return None;
+    }
+    Some((tok_idx, win_end))
+}
+
+/// Searches `search_range` inside a clean gap for a verified split boundary, preferring
+/// positions immediately after a newline run and falling back to positions before an ASCII
+/// space preceded by non-whitespace. When `reverse` is true, prefers the cut closest to the
+/// end of `search_range`; otherwise prefers the cut closest to its start.
+#[allow(clippy::too_many_arguments)]
+fn find_gap_cut(
+    ordinary_tokenizer: &Tokenizer,
+    text: &str,
+    gap_bytes: std::ops::Range<usize>,
+    gap_tokens: std::ops::Range<usize>,
+    ids: &[u32],
+    offsets: &[(usize, usize)],
+    search_range: std::ops::Range<usize>,
+    min_win_start: usize,
+    straddle_half: usize,
+    reverse: bool,
+) -> Option<(usize, usize, usize)> {
+    if search_range.start >= search_range.end
+        || !text.is_char_boundary(gap_bytes.start)
+        || !text.is_char_boundary(gap_bytes.end)
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let try_predicate = |matches: fn(&str, &[u8], usize) -> bool| -> Option<(usize, usize, usize)> {
+        let mut attempts = 0usize;
+        if reverse {
+            for pos in search_range.clone().rev() {
+                if !matches(text, bytes, pos) {
+                    continue;
+                }
+                if let Some((tok_idx, win_end)) = verify_gap_cut(
+                    ordinary_tokenizer,
+                    text,
+                    gap_bytes.clone(),
+                    gap_tokens.clone(),
+                    ids,
+                    offsets,
+                    pos,
+                    min_win_start,
+                    straddle_half,
+                ) {
+                    return Some((pos, tok_idx, win_end));
+                }
+                attempts += 1;
+                if attempts >= DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS {
+                    break;
+                }
+            }
+        } else {
+            for pos in search_range.clone() {
+                if !matches(text, bytes, pos) {
+                    continue;
+                }
+                if let Some((tok_idx, win_end)) = verify_gap_cut(
+                    ordinary_tokenizer,
+                    text,
+                    gap_bytes.clone(),
+                    gap_tokens.clone(),
+                    ids,
+                    offsets,
+                    pos,
+                    min_win_start,
+                    straddle_half,
+                ) {
+                    return Some((pos, tok_idx, win_end));
+                }
+                attempts += 1;
+                if attempts >= DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS {
+                    break;
+                }
+            }
+        }
+        None
+    };
+
+    fn is_after_newline(text: &str, bytes: &[u8], pos: usize) -> bool {
+        pos > 0
+            && bytes[pos - 1] == b'\n'
+            && bytes[pos] != b'\n'
+            && bytes[pos] != b'\r'
+            && text.is_char_boundary(pos)
+    }
+
+    fn is_before_space(text: &str, bytes: &[u8], pos: usize) -> bool {
+        bytes[pos] == b' '
+            && text.is_char_boundary(pos)
+            && !text[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+    }
+
+    try_predicate(is_after_newline).or_else(|| try_predicate(is_before_space))
 }
 
 /// Selects verified UTF-8 split ranges for up to `max_threads` concurrent workers.
@@ -1374,6 +1572,8 @@ impl Frontend {
                 token_ids.extend_from_slice(&seg_ids);
                 offsets.extend_from_slice(&seg_offsets);
             } else {
+                token_ids.reserve(seg_ids.len().saturating_add(64));
+                offsets.reserve(seg_offsets.len().saturating_add(64));
                 self.push_segment(
                     &segment.text,
                     &ordinary,
@@ -1409,12 +1609,15 @@ impl Frontend {
     /// relative to `text`, so that request text spelling a control stays ordinary. `ids` and
     /// `offsets` are the segment encoded with the added vocabulary. Added tokens other than
     /// spelled controls (template controls and lexical tokens such as `/nothink`) delimit
-    /// regions; only a region that holds a spelled control is encoded again, without the added
+    /// regions; only a region that holds a spelled control is encoded again without the added
     /// vocabulary.
     ///
-    /// That second encoding allocates host memory after the host cache is sized. The memory draws
-    /// on the headroom `host_pool_budget` (selene/src/offload.rs) leaves unallocated:
-    /// `HOST_SERVICE_HEADROOM_BYTES` (2 GiB) plus one twentieth of total memory.
+    /// For chunk-safe tokenizers, large clean spans within a dirty region are retained from pass 1
+    /// across verified split boundaries so only narrow windows around spelled controls are
+    /// re-encoded, falling back to full-region re-encoding whenever verified cuts are unavailable
+    /// or spelled controls are dense. Any second encoding allocates host memory after the host
+    /// cache is sized, drawing on the headroom `host_pool_budget` (`selene/src/offload.rs`) leaves
+    /// unallocated: `host_service_headroom_bytes(total)` plus one twentieth of total memory.
     fn push_segment(
         &self,
         text: &str,
@@ -1462,7 +1665,16 @@ impl Frontend {
             }
             if dirty {
                 let end = offsets.get(at).map_or(text.len(), |span| span.0);
-                self.push_ordinary(text, from_byte..end, ids_out, offsets_out)?;
+                self.push_dirty_region(
+                    text,
+                    ids,
+                    offsets,
+                    from..at,
+                    from_byte..end,
+                    |idx| self.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    ids_out,
+                    offsets_out,
+                )?;
             } else {
                 ids_out.extend_from_slice(&ids[from..at]);
                 offsets_out.extend_from_slice(&offsets[from..at]);
@@ -1476,6 +1688,160 @@ impl Frontend {
             dirty = false;
         }
         Ok(())
+    }
+
+    /// Re-encodes a dirty region (`region_tokens`, covering `region_bytes`) without the added
+    /// vocabulary while preserving clean spans from pass 1 across verified split boundaries.
+    ///
+    /// `is_spelled_control` identifies the spelled controls in `region_tokens` (all other added
+    /// tokens close the region in `push_segment`). Clean gaps between those controls were encoded
+    /// by pass 1 without added-token matches, so splitting a gap at a verified
+    /// `ordinary_tokenizer` boundary whose straddling window stays inside the gap yields exact
+    /// token and offset parity with re-encoding the entire region.
+    #[allow(clippy::too_many_arguments)]
+    fn push_dirty_region(
+        &self,
+        text: &str,
+        ids: &[u32],
+        offsets: &[(usize, usize)],
+        region_tokens: std::ops::Range<usize>,
+        region_bytes: std::ops::Range<usize>,
+        is_spelled_control: impl Fn(usize) -> bool,
+        ids_out: &mut Vec<u32>,
+        offsets_out: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        if region_bytes.end.saturating_sub(region_bytes.start) < DIRTY_WINDOW_MIN_REGION_BYTES
+            || !tokenizer_is_parallel_eligible(&self.ordinary_tokenizer, false)
+        {
+            return self.push_ordinary(text, region_bytes, ids_out, offsets_out);
+        }
+
+        let straddle = PARALLEL_ENCODE_MIN_STRADDLE_BYTES;
+
+        let mut dirty_byte_start: Option<usize> = None;
+        let mut gap_tok_start = region_tokens.start;
+        let mut gap_byte_start = region_bytes.start;
+
+        for idx in region_tokens.clone() {
+            if !is_spelled_control(idx) {
+                continue;
+            }
+            let gap_tok_end = idx;
+            let gap_byte_end = offsets[idx].0;
+            let gap_len = gap_byte_end.saturating_sub(gap_byte_start);
+
+            if let Some(open_dirty) = dirty_byte_start {
+                // Interior clean gap between consecutive spelled controls: keep a verified clean
+                // middle slice only if it saves at least `DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES`,
+                // so dense controls coalesce into one parallelizable `push_ordinary` call.
+                if gap_len >= DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES + 2 * straddle {
+                    let start_lo = gap_byte_start.saturating_add(straddle);
+                    let start_hi = start_lo.saturating_add(DIRTY_WINDOW_SEARCH_BYTES).min(
+                        gap_byte_end
+                            .saturating_sub(DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES + straddle),
+                    );
+                    if let Some((cut_r, tok_r, win_r_end)) = find_gap_cut(
+                        &self.ordinary_tokenizer,
+                        text,
+                        gap_byte_start..gap_byte_end,
+                        gap_tok_start..gap_tok_end,
+                        ids,
+                        offsets,
+                        start_lo..start_hi,
+                        gap_byte_start,
+                        straddle,
+                        false,
+                    ) {
+                        let end_hi = gap_byte_end.saturating_sub(straddle);
+                        let end_lo = end_hi
+                            .saturating_sub(DIRTY_WINDOW_SEARCH_BYTES)
+                            .max(cut_r.saturating_add(DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES))
+                            .max(win_r_end.saturating_add(straddle));
+                        if let Some((cut_l, tok_l, _)) = find_gap_cut(
+                            &self.ordinary_tokenizer,
+                            text,
+                            gap_byte_start..gap_byte_end,
+                            gap_tok_start..gap_tok_end,
+                            ids,
+                            offsets,
+                            end_lo..end_hi,
+                            win_r_end,
+                            straddle,
+                            true,
+                        ) && tok_l > tok_r
+                        {
+                            self.push_ordinary(text, open_dirty..cut_r, ids_out, offsets_out)?;
+                            ids_out.extend_from_slice(&ids[tok_r..tok_l]);
+                            offsets_out.extend_from_slice(&offsets[tok_r..tok_l]);
+                            dirty_byte_start = Some(cut_l);
+                        }
+                    }
+                }
+            } else {
+                // Leading clean gap before the first spelled control in the region.
+                let mut opened = region_bytes.start;
+                if gap_len >= DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES + straddle {
+                    let end_hi = gap_byte_end.saturating_sub(straddle);
+                    let end_lo = end_hi
+                        .saturating_sub(DIRTY_WINDOW_SEARCH_BYTES)
+                        .max(gap_byte_start.saturating_add(DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES))
+                        .max(gap_byte_start.saturating_add(straddle));
+                    if let Some((cut_l, tok_l, _)) = find_gap_cut(
+                        &self.ordinary_tokenizer,
+                        text,
+                        gap_byte_start..gap_byte_end,
+                        gap_tok_start..gap_tok_end,
+                        ids,
+                        offsets,
+                        end_lo..end_hi,
+                        gap_byte_start,
+                        straddle,
+                        true,
+                    ) {
+                        ids_out.extend_from_slice(&ids[region_tokens.start..tok_l]);
+                        offsets_out.extend_from_slice(&offsets[region_tokens.start..tok_l]);
+                        opened = cut_l;
+                    }
+                }
+                dirty_byte_start = Some(opened);
+            }
+
+            gap_tok_start = idx + 1;
+            gap_byte_start = offsets[idx].1;
+        }
+
+        let Some(open_dirty) = dirty_byte_start else {
+            return self.push_ordinary(text, region_bytes, ids_out, offsets_out);
+        };
+
+        // Trailing clean gap after the last spelled control in the region.
+        let tail_len = region_bytes.end.saturating_sub(gap_byte_start);
+        if tail_len >= DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES + straddle {
+            let start_lo = gap_byte_start.saturating_add(straddle);
+            let start_hi = start_lo
+                .saturating_add(DIRTY_WINDOW_SEARCH_BYTES)
+                .min(region_bytes.end.saturating_sub(DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES))
+                .min(region_bytes.end.saturating_sub(straddle));
+            if let Some((cut_r, tok_r, _)) = find_gap_cut(
+                &self.ordinary_tokenizer,
+                text,
+                gap_byte_start..region_bytes.end,
+                gap_tok_start..region_tokens.end,
+                ids,
+                offsets,
+                start_lo..start_hi,
+                gap_byte_start,
+                straddle,
+                false,
+            ) {
+                self.push_ordinary(text, open_dirty..cut_r, ids_out, offsets_out)?;
+                ids_out.extend_from_slice(&ids[tok_r..region_tokens.end]);
+                offsets_out.extend_from_slice(&offsets[tok_r..region_tokens.end]);
+                return Ok(());
+            }
+        }
+
+        self.push_ordinary(text, open_dirty..region_bytes.end, ids_out, offsets_out)
     }
 
     /// Appends the encoding of `text[range]` without the added vocabulary, with byte spans
@@ -2385,5 +2751,76 @@ mod tests {
         assert_eq!(frontend.max_encode_threads(), 4);
         let frontend = frontend.with_max_encode_threads(64);
         assert_eq!(frontend.max_encode_threads(), PARALLEL_ENCODE_MAX_THREADS);
+    }
+
+    #[test]
+    fn verify_gap_cut_checks_pass1_agreement_and_whitespace_limit() {
+        let tokenizer = byte_level_bpe_tokenizer(&[]);
+        let line = "the quick brown fox jumps over 123 lazy dogs!\n";
+        let gap = line.repeat(200);
+        let enc = tokenizer.encode(gap.as_str(), false).unwrap();
+        let mut ids = enc.get_ids().to_vec();
+        let offsets = enc.get_offsets().to_vec();
+
+        // A newline boundary well inside the gap verifies and maps to an exact token split.
+        let cut = gap[4000..].find('\n').unwrap() + 4000 + 1;
+        let (tok_idx, win_end) = verify_gap_cut(
+            &tokenizer,
+            &gap,
+            0..gap.len(),
+            0..ids.len(),
+            &ids,
+            &offsets,
+            cut,
+            0,
+            PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+        )
+        .expect("clean newline boundary should verify");
+        assert_eq!(offsets[tok_idx - 1].1, cut);
+        assert_eq!(offsets[tok_idx].0, cut);
+        assert!(win_end > cut && win_end <= gap.len());
+
+        // Perturbing a pass-1 token flanking the cut must cause rejection.
+        ids[tok_idx] ^= 1;
+        assert!(
+            verify_gap_cut(
+                &tokenizer,
+                &gap,
+                0..gap.len(),
+                0..ids.len(),
+                &ids,
+                &offsets,
+                cut,
+                0,
+                PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+            )
+            .is_none(),
+            "mismatched pass-1 token flanking cut must be rejected"
+        );
+
+        // A whitespace run exceeding PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES must be rejected.
+        let long_ws = format!(
+            "{}{}\n{}",
+            line.repeat(40),
+            " ".repeat(PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES + 128),
+            line.repeat(40)
+        );
+        let ws_enc = tokenizer.encode(long_ws.as_str(), false).unwrap();
+        let ws_cut = long_ws.find("  \n").unwrap() + 3;
+        assert!(
+            verify_gap_cut(
+                &tokenizer,
+                &long_ws,
+                0..long_ws.len(),
+                0..ws_enc.get_ids().len(),
+                ws_enc.get_ids(),
+                ws_enc.get_offsets(),
+                ws_cut,
+                0,
+                PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+            )
+            .is_none(),
+            "whitespace run beyond verification bound must be rejected"
+        );
     }
 }
