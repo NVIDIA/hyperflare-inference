@@ -1710,7 +1710,7 @@ impl NativeModel {
         };
         #[cfg(not(feature = "images"))]
         let source_window = 0;
-        let prefix_plan = plan_prefix_cache_overhead(
+        let prefix_plan = match plan_prefix_cache_overhead(
             cfg,
             &geometry,
             self.ranks.len(),
@@ -1722,7 +1722,13 @@ impl NativeModel {
             Some(max_sequence_pages),
             minimum_pages,
             &host_budget_for,
-        )?;
+        ) {
+            Ok(plan) => plan,
+            Err(crate::Error::Execution(crate::ExecutionError::Capacity(_))) if can_decline_locally => {
+                return Ok(CacheSizing::CandidateFits(false));
+            }
+            Err(error) => return Err(error),
+        };
         let codec_profile = prefix_plan.codec_profile;
         let offload_bytes = prefix_plan.device_bytes;
         let tier_host = prefix_plan.tier_host;
@@ -1885,11 +1891,10 @@ impl NativeModel {
             );
             let charges = match attachment {
                 Ok(charges) => charges,
-                Err(error) if can_decline_locally && error.cause().is_some_and(|source| {
-                    source.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
-                }) => return Ok(CacheSizing::CandidateFits(false)),
-                Err(error) => return Err(error.into()),
+                Err(crate::Error::Execution(crate::ExecutionError::Capacity(_))) if can_decline_locally => {
+                    return Ok(CacheSizing::CandidateFits(false));
+                }
+                Err(error) => return Err(error),
             };
             for ((available, charge), rank) in available.iter_mut().zip(charges).zip(&self.ranks) {
                 *available = available.saturating_sub(charge);
@@ -3116,6 +3121,23 @@ mod tests {
             })
         );
         assert!(limit("575").is_err());
+    }
+
+    #[test]
+    fn prefix_pool_capture_shortfall_is_a_capacity_error_before_registration() {
+        let cfg = crate::offload::PrefixCacheOffload {
+            pool: Some(crate::offload::PoolOptions { address: "127.0.0.1:9001".into(), ca: None }),
+            ..Default::default()
+        };
+        let geometry = [flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)];
+        let layout = flare_selene::Layout::new(&geometry).unwrap();
+        let pages = 128;
+        let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
+        let plan = |budget| plan_prefix_cache_overhead(
+            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
+        );
+        assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
+        assert!(plan(required).is_ok());
     }
 
     #[test]
