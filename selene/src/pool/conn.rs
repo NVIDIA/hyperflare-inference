@@ -675,14 +675,64 @@ async fn attach(
     }
 }
 
+/// Bytes of `path` already physically backed in tmpfs blocks (and therefore
+/// already deducted from Linux `MemAvailable`).
+///
+/// On swap-enabled hosts, tmpfs `st_blocks` also includes pages that have been
+/// swapped out and are no longer deducted from `MemAvailable`; registering the
+/// mapping with `cuMemHostRegister_v2` will fault those pages back into RAM.
+/// Typical GPU inference hosts run with swap disabled, where `st_blocks * 512`
+/// reflects RAM-resident tmpfs pages.
+///
+/// Returns 0 on error, on non-Linux hosts, for non-regular files, or for
+/// non-tmpfs filesystems so budget admission fails conservatively.
+#[cfg(target_os = "linux")]
+pub(crate) fn backed_shm_bytes(path: &str, declared_bytes: u64) -> u64 {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return 0;
+    };
+    // SAFETY: `libc::statfs` is a plain C struct of integer fields for which an
+    // all-zero bit pattern is valid before `fstatfs` populates it.
+    let mut statfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file` for the
+    // duration of this call, and `&mut statfs` points to a valid `libc::statfs`.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut statfs) } != 0 {
+        return 0;
+    }
+    if statfs.f_type as u64 != libc::TMPFS_MAGIC as u64 {
+        return 0;
+    }
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    meta.blocks().saturating_mul(512).min(declared_bytes)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn backed_shm_bytes(_path: &str, _declared_bytes: u64) -> u64 {
+    0
+}
+
 pub(crate) fn registered_region(
     name: &'static str,
     region: &super::shm::Region,
+    backed_bytes: u64,
 ) -> RegisteredRegion {
     RegisteredRegion {
         name,
         address: region.base(),
         bytes: region.len(),
+        backed_bytes,
     }
 }
 
@@ -741,15 +791,21 @@ pub(crate) fn register_memory(
 )> {
     let started = Instant::now();
     let mut plan = Vec::new();
+    let mut shared_backed = (0, 0);
     if let Some(shared) = shared {
+        let arena_backed = backed_shm_bytes(&shared.arena_path, shared.arena_bytes);
+        let staging_backed = backed_shm_bytes(&shared.staging_path, shared.staging_bytes);
+        shared_backed = (arena_backed, staging_backed);
         plan.extend([
             PlannedRegion {
                 name: ARENA_FILE,
                 bytes: shared.arena_bytes,
+                backed_bytes: arena_backed,
             },
             PlannedRegion {
                 name: STAGING_FILE,
                 bytes: shared.staging_bytes,
+                backed_bytes: staging_backed,
             },
         ]);
     }
@@ -757,6 +813,7 @@ pub(crate) fn register_memory(
         plan.push(PlannedRegion {
             name: "data-staging",
             bytes: net::Staging::planned_bytes(slots, bytes),
+            backed_bytes: 0,
         });
     }
     if let Some(approve) = approve
@@ -812,11 +869,16 @@ pub(crate) fn register_memory(
     }
     let mut registered = Vec::new();
     if let Some(regions) = &regions {
-        registered.push(registered_region(ARENA_FILE, &regions.arena));
-        registered.push(registered_region(STAGING_FILE, &regions.staging));
+        let (arena_backed, staging_backed) = shared_backed;
+        registered.push(registered_region(ARENA_FILE, &regions.arena, arena_backed));
+        registered.push(registered_region(
+            STAGING_FILE,
+            &regions.staging,
+            staging_backed,
+        ));
     }
     if let Some(staging) = &staging {
-        registered.push(registered_region("data-staging", staging.region()));
+        registered.push(registered_region("data-staging", staging.region(), 0));
     }
     let bytes: usize = registered.iter().map(|region| region.bytes).sum();
     eprintln!(
@@ -965,6 +1027,120 @@ fn drain_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backed_shm_bytes_measures_real_tmpfs_pages() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // SAFETY: sysconf only queries the process-independent page size.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page_size > 0);
+        let page_size = page_size as usize;
+        let page = vec![0x5a; page_size];
+        let path = std::path::PathBuf::from(format!(
+            "/dev/shm/flare-backed-shm-test-{}",
+            std::process::id()
+        ));
+        let link = std::path::PathBuf::from(format!(
+            "/dev/shm/flare-backed-shm-link-{}",
+            std::process::id()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        let _link_cleanup = Cleanup(link.clone());
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&page).unwrap();
+        file.set_len((2 * page_size) as u64).unwrap();
+        file.seek(SeekFrom::Start((2 * page_size) as u64))
+            .unwrap();
+        file.write_all(&page).unwrap();
+        let path_str = path.to_str().unwrap();
+        assert_eq!(
+            backed_shm_bytes(path_str, (3 * page_size) as u64),
+            (2 * page_size) as u64
+        );
+        assert_eq!(
+            backed_shm_bytes(path_str, page_size as u64),
+            page_size as u64
+        );
+        assert_eq!(backed_shm_bytes(path_str, 0), 0);
+
+        // Filling the sparse hole via fallocate immediately backs all 3 pages.
+        // SAFETY: `file` is open for writing; offset and length are non-negative page multiples.
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                0,
+                page_size as libc::off_t,
+                page_size as libc::off_t,
+            )
+        };
+        assert_eq!(rc, 0, "fallocate failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            backed_shm_bytes(path_str, (3 * page_size) as u64),
+            (3 * page_size) as u64
+        );
+
+        // Symlinks (O_NOFOLLOW), directories (!is_file), NUL paths, and missing files fail closed.
+        symlink(&path, &link).unwrap();
+        assert_eq!(
+            backed_shm_bytes(link.to_str().unwrap(), (3 * page_size) as u64),
+            0
+        );
+        assert_eq!(backed_shm_bytes("/dev/shm", 4096), 0);
+        assert_eq!(backed_shm_bytes("/dev/shm/bad\0path", 4096), 0);
+        drop(file);
+        assert_eq!(backed_shm_bytes("/dev/shm/not-present", 4096), 0);
+
+        // Non-tmpfs regular file (not a symlink) with non-zero allocated blocks must return 0
+        // (exercises the TMPFS_MAGIC guard, unlike /proc/version whose st_blocks == 0).
+        let candidates = [
+            std::env::current_exe().ok(),
+            Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")),
+            Some(std::path::PathBuf::from("/etc/passwd")),
+        ];
+        let non_tmpfs = candidates
+            .into_iter()
+            .flatten()
+            .find(|candidate| {
+                if !std::fs::symlink_metadata(candidate).is_ok_and(|m| m.is_file()) {
+                    return false;
+                }
+                let Ok(f) = std::fs::File::open(candidate) else {
+                    return false;
+                };
+                let Ok(meta) = f.metadata() else {
+                    return false;
+                };
+                if !meta.is_file() || meta.blocks() == 0 {
+                    return false;
+                }
+                // SAFETY: `libc::statfs` is a plain C struct; `f` is an open fd.
+                let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                // SAFETY: `f.as_raw_fd()` is valid for the duration of this call.
+                let ok = unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) } == 0;
+                ok && st.f_type as u64 != libc::TMPFS_MAGIC as u64
+            })
+            .expect("expected a non-tmpfs regular file with st_blocks > 0");
+        let non_tmpfs_meta = std::fs::metadata(&non_tmpfs).unwrap();
+        assert!(non_tmpfs_meta.blocks() > 0);
+        assert_eq!(
+            backed_shm_bytes(
+                non_tmpfs.to_str().unwrap(),
+                non_tmpfs_meta.len().max(4096)
+            ),
+            0
+        );
+    }
 
     #[test]
     fn missing_shared_memory_names_container_access_causes() {
