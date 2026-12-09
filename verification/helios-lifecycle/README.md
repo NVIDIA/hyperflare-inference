@@ -428,6 +428,7 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 
 - `helios/src/async_transfer/kani_proofs.rs` (6 harnesses): control layout, extent entries, `resolve_pool_bytes`, `validate_command`, and host-RAM-aware bounce-pool bounds (including the 16 GiB threshold) against `u128` oracles.
 - `helios/src/core/schema.rs` (`core::schema::kani_proofs`, 9 harnesses, requires `--features runtime-core`): `align_up_product`, `validate_strided_source`, `checked_strided_span`, 2D/3D `validate_strided_field`, and periodic cluster collapse (`collapse_periodic_cluster`) disjointness/containment/interleaving proofs against `u128` oracles.
+- `helios/src/core/packed_initializers.rs` (requires `--features runtime-core`): two-run sparse initializer geometry with implicit or explicit sources, compared with independent `u128` extent and offset calculations over full-width `u64` inputs. These proofs cover the borrowed decoder, not Protobuf parsing or CUDA transfers.
 - `helios/src/execution/transport/kani_proofs.rs`: completion-vector safety and reachability (lengths 0–16) plus 65-token / 63–64-draft signed copy-mask boundary.
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
 - `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.

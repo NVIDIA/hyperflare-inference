@@ -1039,11 +1039,11 @@ fn verify_deployment_bodies(
             ),
             &signed.signature,
         )?;
-        let decoded_rank = wire::RankBody::decode(body.as_ref())
-            .map_err(|_| invalid("invalid rank body"))?;
+        let decoded_rank = super::packed_initializers::decode_rank_body(body.as_ref())?;
         if decoded_rank.rank != rank_id || decoded_rank.deployment_id != decoded.deployment_id {
             return Err(invalid("rank body disagrees with its deployment"));
         }
+        schema::validate_rank_format_version(core.format_version, &decoded_rank)?;
         let rank_nbytes =
             super::prepared_weights::reconstructed_rank_nbytes(&decoded_rank, body.len())?;
         Ok((decoded_rank, rank_nbytes))
@@ -1993,6 +1993,7 @@ mod tests {
                 )),
             }],
             strided_initializers: vec![],
+            packed_initializers: Vec::new(),
             payloads: vec![],
             resources: vec![{
                 let (stored, compressed) = fixture_executable();

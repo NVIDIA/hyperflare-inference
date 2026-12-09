@@ -255,6 +255,7 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
                         "executable resource has no stored slice"
                     }
                     schema::RankPayloadUse::Initializer(..)
+                    | schema::RankPayloadUse::PackedInitializer(..)
                     | schema::RankPayloadUse::StridedInitializer(..)
                     | schema::RankPayloadUse::ModuleGlobal(..)
                     | schema::RankPayloadUse::ExternalExtentDirectory(..)

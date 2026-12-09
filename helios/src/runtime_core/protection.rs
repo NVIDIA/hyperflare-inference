@@ -1981,6 +1981,7 @@ impl PayloadSource {
         for rank in self.authorized.verified().ranks() {
             rank.visit_payload_uses(|use_| match use_ {
                 crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                | crate::core::schema::RankPayloadUse::PackedInitializer(_, Some(use_))
                 | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
                 | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_)
                     if use_.role == payload_wire::PayloadRole::InitialState as i32 =>
@@ -1996,6 +1997,7 @@ impl PayloadSource {
                     }
                 }
                 crate::core::schema::RankPayloadUse::Initializer(..)
+                | crate::core::schema::RankPayloadUse::PackedInitializer(..)
                 | crate::core::schema::RankPayloadUse::StridedInitializer(..)
                 | crate::core::schema::RankPayloadUse::ModuleGlobal(_, None)
                 | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
@@ -2021,6 +2023,7 @@ impl PayloadSource {
             for rank in self.authorized.verified().ranks() {
                 rank.visit_payload_uses(|use_| match use_ {
                     crate::core::schema::RankPayloadUse::Initializer(_, Some(use_))
+                    | crate::core::schema::RankPayloadUse::PackedInitializer(_, Some(use_))
                     | crate::core::schema::RankPayloadUse::StridedInitializer(_, Some(use_))
                     | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
                     | crate::core::schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
@@ -2030,6 +2033,7 @@ impl PayloadSource {
                     }
                     crate::core::schema::RankPayloadUse::ModuleGlobal(..)
                     | crate::core::schema::RankPayloadUse::Initializer(_, None)
+                    | crate::core::schema::RankPayloadUse::PackedInitializer(_, None)
                     | crate::core::schema::RankPayloadUse::StridedInitializer(_, None)
                     | crate::core::schema::RankPayloadUse::ExternalExtentDirectory(_, None)
                     | crate::core::schema::RankPayloadUse::ExecutableResource(..) => {}

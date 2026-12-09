@@ -23,6 +23,10 @@ pub mod wire {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RankPayloadUse<'a> {
     Initializer(&'a wire::Initializer, Option<&'a wire::PayloadUse>),
+    PackedInitializer(
+        &'a wire::PackedSparseInitializer,
+        Option<&'a wire::PayloadUse>,
+    ),
     StridedInitializer(&'a wire::StridedInitializer, Option<&'a wire::PayloadUse>),
     ModuleGlobal(&'a wire::ModuleGlobal, Option<&'a wire::PayloadUse>),
     ExternalExtentDirectory(&'a wire::ExternalExtentTable, Option<&'a wire::PayloadUse>),
@@ -35,6 +39,7 @@ impl<'a> RankPayloadUse<'a> {
     pub fn payload_use(self) -> Option<&'a wire::PayloadUse> {
         match self {
             Self::Initializer(_, use_)
+            | Self::PackedInitializer(_, use_)
             | Self::StridedInitializer(_, use_)
             | Self::ModuleGlobal(_, use_)
             | Self::ExternalExtentDirectory(_, use_) => use_,
@@ -47,6 +52,7 @@ impl<'a> RankPayloadUse<'a> {
     pub fn slice(self) -> Option<&'a wire::PayloadSlice> {
         match self {
             Self::Initializer(_, use_)
+            | Self::PackedInitializer(_, use_)
             | Self::StridedInitializer(_, use_)
             | Self::ModuleGlobal(_, use_)
             | Self::ExternalExtentDirectory(_, use_) => {
@@ -95,6 +101,7 @@ impl wire::RankBody {
             compressed_prepared_weights: _,
             external_extents,
             strided_initializers,
+            packed_initializers,
         } = self;
 
         for initializer in initializers {
@@ -104,6 +111,16 @@ impl wire::RankBody {
                 source,
             } = initializer;
             visit(RankPayloadUse::Initializer(initializer, source.as_ref()))?;
+        }
+        for packed in packed_initializers {
+            let wire::PackedSparseInitializer {
+                allocation: _,
+                source,
+                destination_gaps: _,
+                lengths: _,
+                source_offsets: _,
+            } = packed;
+            visit(RankPayloadUse::PackedInitializer(packed, source.as_ref()))?;
         }
         for strided in strided_initializers {
             let wire::StridedInitializer {
@@ -161,6 +178,36 @@ impl wire::RankBody {
 
 /// Envelope and body format version this build understands.
 pub const FORMAT_VERSION: u32 = 2;
+/// CoreBody format version required when any rank carries `packed_initializers`.
+/// Older v2 readers reject version 3 loudly instead of silently skipping field 20.
+pub const PACKED_INITIALIZERS_FORMAT_VERSION: u32 = 3;
+
+pub fn supports_format_version(version: u32) -> bool {
+    version == FORMAT_VERSION || version == PACKED_INITIALIZERS_FORMAT_VERSION
+}
+
+pub fn format_version_for(has_packed_initializers: bool) -> u32 {
+    if has_packed_initializers {
+        PACKED_INITIALIZERS_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    }
+}
+
+/// Enforce the cross-body invariant that `format_version == 2` cores cannot carry
+/// `packed_initializers`, across authenticated loading, keyless conversion, and inspection.
+pub fn validate_rank_format_version(format_version: u32, body: &wire::RankBody) -> Result<()> {
+    if !supports_format_version(format_version) {
+        return Err(invalid("unsupported core format version"));
+    }
+    if format_version == FORMAT_VERSION && !body.packed_initializers.is_empty() {
+        return Err(invalid(
+            "format version 2 rank cannot carry packed sparse initializers",
+        ));
+    }
+    Ok(())
+}
+
 /// Bound on one serialized signed body, matching the metadata tensor limit.
 pub const MAX_BODY: usize = 128 << 20;
 /// Bound on the complete serialized envelope.
@@ -364,7 +411,7 @@ pub fn validate_publisher_metadata(publisher: &wire::PublisherMetadata) -> Resul
 
 /// Validate the shared body and build the shared payload catalog.
 pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
-    if body.format_version != FORMAT_VERSION {
+    if !supports_format_version(body.format_version) {
         return Err(invalid("unsupported core format version"));
     }
     digest(&body.core_id, "core id")?;
@@ -1319,6 +1366,42 @@ fn validate_initializers(
             .or_default()
             .push((initializer.destination_offset, end));
     }
+    let mut total_packed_runs = 0usize;
+    for packed in &body.packed_initializers {
+        let extent = extents
+            .get(packed.allocation.as_str())
+            .ok_or_else(|| invalid("packed sparse initializer names an absent allocation"))?;
+        let source = packed
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("packed sparse initializer has no source"))?;
+        catalog.check_use(source, &roles)?;
+        total_packed_runs = total_packed_runs
+            .checked_add(packed.lengths.len())
+            .ok_or_else(|| invalid("packed sparse initializer run count overflow"))?;
+        if total_packed_runs > super::packed_initializers::MAX_PACKED_INITIALIZER_RUNS {
+            return Err(invalid(format!(
+                "rank packed sparse initializer run count ({total_packed_runs}) exceeds {} limit",
+                super::packed_initializers::MAX_PACKED_INITIALIZER_RUNS,
+            )));
+        }
+        for run in super::packed_initializers::iter_packed_runs(packed)? {
+            let run = run?;
+            let end = run
+                .destination_offset
+                .checked_add(run.nbytes)
+                .ok_or_else(|| invalid("packed sparse initializer destination overflow"))?;
+            if end > *extent || end == run.destination_offset {
+                return Err(invalid(
+                    "packed sparse initializer destination is outside its allocation",
+                ));
+            }
+            plain_ranges
+                .entry(packed.allocation.as_str())
+                .or_default()
+                .push((run.destination_offset, end));
+        }
+    }
     if !body.strided_initializers.is_empty() {
         let alloc_meta: BTreeMap<&str, &wire::Allocation> = body
             .allocations
@@ -1866,8 +1949,13 @@ mod tests {
             }],
         };
         assert!(validate_core(&body).is_ok());
+        let mut packed_version = body.clone();
+        packed_version.format_version = PACKED_INITIALIZERS_FORMAT_VERSION;
+        assert!(validate_core(&packed_version).is_ok());
         let mut wrong_version = body.clone();
-        wrong_version.format_version = FORMAT_VERSION + 1;
+        wrong_version.format_version = PACKED_INITIALIZERS_FORMAT_VERSION + 1;
+        assert!(validate_core(&wrong_version).is_err());
+        wrong_version.format_version = FORMAT_VERSION - 1;
         assert!(validate_core(&wrong_version).is_err());
         let mut partial_asset = body.clone();
         partial_asset.assets[0]
@@ -2920,6 +3008,7 @@ mod tests {
     fn visit_payload_uses_covers_all_rank_payload_categories() {
         let (mut rank, _) = module_rank();
         let init_id = vec![0x11; 32];
+        let packed_id = vec![0x15; 32];
         let strided_id = vec![0x12; 32];
         let dir_id = vec![0x22; 32];
         let seg0_id = vec![0x33; 32];
@@ -2935,6 +3024,20 @@ mod tests {
                 }),
                 role: wire::PayloadRole::Weights as i32,
             }),
+        });
+        rank.packed_initializers.push(wire::PackedSparseInitializer {
+            allocation: "weights".into(),
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: packed_id.clone(),
+                    offset: 0,
+                    nbytes: 32,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            destination_gaps: vec![16, 16],
+            lengths: vec![16, 16],
+            source_offsets: vec![],
         });
         rank.strided_initializers.push(wire::StridedInitializer {
             source: Some(wire::PayloadUse {
@@ -2992,6 +3095,7 @@ mod tests {
         rank.visit_payload_uses(|use_| {
             let tag = match use_ {
                 RankPayloadUse::Initializer(..) => "init",
+                RankPayloadUse::PackedInitializer(..) => "packed",
                 RankPayloadUse::StridedInitializer(..) => "strided",
                 RankPayloadUse::ModuleGlobal(..) => "global",
                 RankPayloadUse::ExternalExtentDirectory(..) => "ext_dir",
@@ -3031,6 +3135,7 @@ mod tests {
         let mut expected = vec![
             ("init", existing_init),
             ("init", init_id),
+            ("packed", packed_id),
             ("strided", strided_id),
         ];
         expected.extend(existing_globals);
@@ -3822,6 +3927,143 @@ mod tests {
             &[],
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
+    }
+
+    #[test]
+    fn packed_initializers_validate_and_reject_overlaps_and_bounds() {
+        let (mut rank, catalog) = module_rank();
+        let pid = vec![0x5a; 32];
+        rank.payloads.push(wire::PayloadDescriptor {
+            id: pid.clone(),
+            nbytes: 1024,
+        });
+        rank.allocations.push(wire::Allocation {
+            name: "sparse".into(),
+            nbytes: 4096,
+            alignment: 16,
+            address: Some(0x2000_0000),
+            memory: runtime::Memory::Device as i32,
+            relocations: vec![],
+            sizing: None,
+        });
+        rank.initializers.push(wire::Initializer {
+            allocation: "sparse".into(),
+            destination_offset: 0,
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: pid.clone(),
+                    offset: 0,
+                    nbytes: 16,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+        });
+        rank.packed_initializers.push(wire::PackedSparseInitializer {
+            allocation: "sparse".into(),
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: pid.clone(),
+                    offset: 16,
+                    nbytes: 64,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            destination_gaps: vec![64, 32, 32, 32],
+            lengths: vec![16, 16, 16, 16],
+            source_offsets: vec![],
+        });
+        rank.packed_initializers.push(wire::PackedSparseInitializer {
+            allocation: "sparse".into(),
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: pid.clone(),
+                    offset: 128,
+                    nbytes: 256,
+                }),
+                role: wire::PayloadRole::InitialState as i32,
+            }),
+            destination_gaps: vec![1024, 16],
+            lengths: vec![32, 32],
+            source_offsets: vec![128, 0],
+        });
+        let mut resource_ids = BTreeSet::new();
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut resource_ids).unwrap();
+
+        let mut bad_plain_overlap = rank.clone();
+        bad_plain_overlap.packed_initializers[0].destination_gaps[0] = 8;
+        let err = validate_rank(
+            &bad_plain_overlap,
+            1,
+            &mut catalog.clone(),
+            &mut BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("overlap"), "{err}");
+
+        let mut bad_strided_overlap = rank.clone();
+        bad_strided_overlap
+            .strided_initializers
+            .push(wire::StridedInitializer {
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: pid.clone(),
+                        offset: 0,
+                        nbytes: 64,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+                record_stride: 32,
+                record_count: 2,
+                fields: vec![wire::StridedField {
+                    allocation: "sparse".into(),
+                    destination_offset: 64,
+                    destination_stride: 32,
+                    source_offset: 0,
+                    nbytes: 16,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                }],
+            });
+        let err = validate_rank(
+            &bad_strided_overlap,
+            1,
+            &mut catalog.clone(),
+            &mut BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("overlap"), "{err}");
+
+        let mut bad_oob = rank.clone();
+        bad_oob.packed_initializers[0].destination_gaps[0] = 4088;
+        assert!(validate_rank(&bad_oob, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        let mut bad_alloc = rank.clone();
+        bad_alloc.packed_initializers[0].allocation = "missing".into();
+        assert!(validate_rank(&bad_alloc, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        let mut bad_src = rank.clone();
+        bad_src.packed_initializers[1]
+            .source
+            .as_mut()
+            .unwrap()
+            .slice
+            .as_mut()
+            .unwrap()
+            .nbytes = 2048;
+        assert!(validate_rank(&bad_src, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Cross-body format_version gate: v2 rejects packed_initializers, v3 accepts them.
+        assert!(validate_rank_format_version(FORMAT_VERSION, &rank).is_err());
+        assert!(validate_rank_format_version(PACKED_INITIALIZERS_FORMAT_VERSION, &rank).is_ok());
+        assert!(
+            validate_rank_format_version(PACKED_INITIALIZERS_FORMAT_VERSION + 1, &rank).is_err()
+        );
+        let mut unpacked_only = rank.clone();
+        unpacked_only.packed_initializers.clear();
+        assert!(validate_rank_format_version(FORMAT_VERSION, &unpacked_only).is_ok());
+        assert_eq!(format_version_for(false), FORMAT_VERSION);
+        assert_eq!(format_version_for(true), PACKED_INITIALIZERS_FORMAT_VERSION);
     }
 }
 

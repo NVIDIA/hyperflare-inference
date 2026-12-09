@@ -76,6 +76,7 @@ fn main() {
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
             .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
+            .field_attribute(".flare.core.RankBody.packed_initializers", "#[serde(default)]")
             .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
             .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")

@@ -530,6 +530,10 @@ pub(super) fn describe_payload(
         options,
     )?;
     document["external_repositories"] = json!(external_repositories_json(locations));
+    let groups: usize = selected_ranks.iter().map(|rank| rank.packed_initializers.len()).sum();
+    if groups != 0 {
+        document["packed_initializer_groups"] = json!(groups);
+    }
     Ok(document)
 }
 
@@ -824,29 +828,23 @@ fn payload_engram_json(engram: &pwire::Engram, selected_ranks: &[pwire::RankBody
     })
 }
 
-fn initializer_spans(body: &pwire::RankBody) -> BTreeMap<String, Vec<wire::Span>> {
+fn initializer_spans(body: &pwire::RankBody) -> Result<BTreeMap<String, Vec<wire::Span>>> {
     let mut spans: BTreeMap<String, Vec<wire::Span>> = Default::default();
-    for initializer in &body.initializers {
-        let Some(slice) = initializer
-            .source
-            .as_ref()
-            .and_then(|use_| use_.slice.as_ref())
-        else {
-            continue;
-        };
-        if slice.nbytes == 0 {
-            continue;
+    crate::core::packed_initializers::visit_rank_initializers(body, |initializer| {
+        if initializer.nbytes == 0 {
+            return Ok(());
         }
         spans
-            .entry(initializer.allocation.clone())
+            .entry(initializer.allocation.to_string())
             .or_default()
             .push(wire::Span {
                 offset: initializer.destination_offset,
-                nbytes: slice.nbytes,
+                nbytes: initializer.nbytes,
                 filename: String::new(),
             });
-    }
-    spans
+        Ok(())
+    })?;
+    Ok(spans)
 }
 
 fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) -> Vec<Value> {
@@ -864,12 +862,12 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
             )
         })
         .collect();
-    let mut detail = Vec::new();
+    let mut detail = Vec::with_capacity(body.initializers.len());
     for initializer in &body.initializers {
         let Some(slice) = initializer
             .source
             .as_ref()
-            .and_then(|use_| use_.slice.as_ref())
+            .and_then(|source| source.slice.as_ref())
         else {
             continue;
         };
@@ -892,6 +890,54 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
         }));
     }
     detail
+}
+
+fn packed_initializer_detail(
+    body: &pwire::RankBody,
+    locations: &pwire::LocationSet,
+) -> Result<Vec<Value>> {
+    if body.packed_initializers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placed: BTreeMap<&[u8], (&str, &str, u32)> = locations
+        .locations
+        .iter()
+        .map(|location| {
+            (
+                location.payload_id.as_slice(),
+                (
+                    location.file.as_str(),
+                    location.tensor.as_str(),
+                    location.external_repository_id,
+                ),
+            )
+        })
+        .collect();
+    let mut detail = Vec::with_capacity(body.packed_initializers.len());
+    for packed in &body.packed_initializers {
+        let slice = packed
+            .source
+            .as_ref()
+            .and_then(|source| source.slice.as_ref())
+            .ok_or_else(|| crate::Error::from("packed sparse initializer has no slice"))?;
+        let total_bytes = crate::core::packed_initializers::transfer_bytes(packed)?;
+        let (file, tensor, external_repository_id) = placed
+            .get(slice.payload_id.as_slice())
+            .copied()
+            .unwrap_or(("", "", 0));
+        detail.push(json!({
+            "allocation": packed.allocation,
+            "runs": packed.lengths.len(),
+            "total_bytes": total_bytes,
+            "payload_id": hex_bytes(&slice.payload_id),
+            "source_offset": slice.offset,
+            "source_nbytes": slice.nbytes,
+            "file": file,
+            "tensor": tensor,
+            "external_repository_id": external_repository_id,
+        }));
+    }
+    Ok(detail)
 }
 
 fn strided_initializer_detail(
@@ -1055,7 +1101,7 @@ fn payload_rank_json(
         value.as_object_mut().unwrap().remove("execution_graphs");
     }
     if options.memory_map || options.all {
-        let spans = initializer_spans(body);
+        let spans = initializer_spans(body)?;
         let allocations = core
             .allocations
             .iter()
@@ -1077,6 +1123,7 @@ fn payload_rank_json(
             "reservations": reservations,
             "buffers": execution.map(|e| &e.buffers),
             "initializers": initializer_detail(body, locations),
+            "packed_initializers": packed_initializer_detail(body, locations)?,
             "strided_initializers": strided_initializer_detail(body, locations),
         });
     }

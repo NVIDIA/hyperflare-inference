@@ -12,6 +12,7 @@ pub mod derivation;
 pub mod export;
 pub mod inverse;
 pub mod naming;
+pub mod packed_initializers;
 pub mod progress;
 pub mod prepared_weights;
 pub mod protection;

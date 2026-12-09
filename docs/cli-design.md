@@ -442,6 +442,8 @@ flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,
 tuning graphs, or persistent workers adds dynamic-pool output in text and JSON.
+For packed sparse initializers, `--memory-map` distinguishes bytes transferred
+from the source slice extent, which can include gaps between runs.
 
 ### 5.4 `flare doctor`
 

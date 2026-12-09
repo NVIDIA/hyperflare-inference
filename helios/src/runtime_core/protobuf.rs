@@ -1420,6 +1420,36 @@ pub(super) fn payload_rank(
                 },
             ));
     }
+    let mut total_packed_runs = 0usize;
+    for (index, packed) in rank.packed_initializers.iter().enumerate() {
+        total_packed_runs = total_packed_runs
+            .checked_add(packed.lengths.len())
+            .ok_or_else(|| invalid("packed sparse initializer run count overflow"))?;
+        if total_packed_runs > crate::core::packed_initializers::MAX_PACKED_INITIALIZER_RUNS {
+            return Err(invalid(format!(
+                "rank packed sparse initializer run count ({total_packed_runs}) exceeds {} limit",
+                crate::core::packed_initializers::MAX_PACKED_INITIALIZER_RUNS,
+            )));
+        }
+        let use_ = packed
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("packed sparse initializer has no source"))?;
+        let key = span_for(format!("packed_initializer/{index}"), use_)?;
+        let entry = by_allocation.entry(packed.allocation.as_str()).or_default();
+        for run in crate::core::packed_initializers::iter_packed_runs(packed)? {
+            let run = run?;
+            entry.push((
+                run.destination_offset,
+                run.nbytes,
+                Source {
+                    resource: key.clone(),
+                    offset: run.relative_source_offset,
+                    nbytes: run.nbytes,
+                },
+            ));
+        }
+    }
     for allocation in &rank.allocations {
         let mut spans = by_allocation
             .remove(allocation.name.as_str())
@@ -1678,6 +1708,7 @@ mod payload_tests {
                     source: Some(use_of(1, 0, 4096)),
                 },
             ],
+            packed_initializers: vec![],
             payloads: vec![],
             resources: vec![payload::ExecutableResource {
                 resource_id: 9,
@@ -1788,6 +1819,109 @@ mod payload_tests {
         assert_eq!(core.functions[0].parameter_sizes, vec![8, 8]);
         assert_eq!(core.context.limits.len(), 0);
         assert_eq!(core.events, vec!["ready".to_string()]);
+    }
+
+    #[test]
+    fn payload_rank_expands_packed_initializers_into_shared_resource_and_exact_sources() {
+        let placements = Placements::from([
+            (vec![1u8; 32], placement("weights-a", 100, 4096)),
+            (vec![2u8; 32], placement("weights-b", 200, 8192)),
+            (vec![3u8; 32], placement("graphs", 4096, 64)),
+            (vec![4u8; 32], placement("globals", 0, 32)),
+        ]);
+        let mut r = rank();
+        r.initializers = vec![payload::Initializer {
+            allocation: "weights".into(),
+            destination_offset: 6144,
+            source: Some(use_of(2, 64, 512)),
+        }];
+        r.packed_initializers = vec![
+            payload::PackedSparseInitializer {
+                allocation: "weights".into(),
+                source: Some(use_of(1, 32, 384)),
+                destination_gaps: vec![0, 64, 128, 64],
+                lengths: vec![64, 128, 64, 128],
+                source_offsets: vec![],
+            },
+            payload::PackedSparseInitializer {
+                allocation: "weights".into(),
+                source: Some(use_of(2, 1024, 512)),
+                destination_gaps: vec![4096, 64],
+                lengths: vec![64, 64],
+                source_offsets: vec![256, 0],
+            },
+        ];
+        let core = payload_rank(&r, [12, 0], &placements).unwrap();
+        core.validate().unwrap();
+        let allocation = &core.allocations[0];
+        assert_eq!(
+            allocation.data_spans,
+            vec![
+                [0, 64],
+                [128, 128],
+                [384, 64],
+                [512, 128],
+                [4096, 64],
+                [4224, 64],
+                [6144, 512],
+            ]
+        );
+        assert_eq!(
+            allocation.sources,
+            vec![
+                Source {
+                    resource: "packed_initializer/0".into(),
+                    offset: 0,
+                    nbytes: 64,
+                },
+                Source {
+                    resource: "packed_initializer/0".into(),
+                    offset: 64,
+                    nbytes: 128,
+                },
+                Source {
+                    resource: "packed_initializer/0".into(),
+                    offset: 192,
+                    nbytes: 64,
+                },
+                Source {
+                    resource: "packed_initializer/0".into(),
+                    offset: 256,
+                    nbytes: 128,
+                },
+                Source {
+                    resource: "packed_initializer/1".into(),
+                    offset: 256,
+                    nbytes: 64,
+                },
+                Source {
+                    resource: "packed_initializer/1".into(),
+                    offset: 0,
+                    nbytes: 64,
+                },
+                Source {
+                    resource: "initializer/0".into(),
+                    offset: 0,
+                    nbytes: 512,
+                },
+            ]
+        );
+        assert_eq!(
+            core.resources["packed_initializer/0"],
+            wire::Span {
+                filename: "weights-a".into(),
+                offset: 132,
+                nbytes: 384,
+            }
+        );
+        assert_eq!(
+            core.resources["packed_initializer/1"],
+            wire::Span {
+                filename: "weights-b".into(),
+                offset: 1224,
+                nbytes: 512,
+            }
+        );
     }
 
     #[test]

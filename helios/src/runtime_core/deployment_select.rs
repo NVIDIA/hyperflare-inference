@@ -466,6 +466,9 @@ impl DeploymentCapabilities {
                 && (rank.initializers.iter().any(|init| {
                     mapped_host_allocations.contains(init.allocation.as_str())
                         && is_weight_payload(init.source.as_ref())
+                }) || rank.packed_initializers.iter().any(|packed| {
+                    mapped_host_allocations.contains(packed.allocation.as_str())
+                        && is_weight_payload(packed.source.as_ref())
                 }) || rank.strided_initializers.iter().any(|strided| {
                     is_weight_payload(strided.source.as_ref())
                         && strided

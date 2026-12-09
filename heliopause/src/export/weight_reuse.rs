@@ -136,6 +136,7 @@ pub(crate) fn open_source(
             rank.try_visit_payload_uses(|use_| -> Result<()> {
                 let source = match use_ {
                     RankPayloadUse::Initializer(_, source)
+                    | RankPayloadUse::PackedInitializer(_, source)
                     | RankPayloadUse::StridedInitializer(_, source)
                     | RankPayloadUse::ExternalExtentDirectory(_, source) => source,
                     RankPayloadUse::ExternalExtentSegment(_, source) => Some(source),
@@ -551,54 +552,44 @@ fn index_cached_initializers<'a>(
 ) -> Result<CachedInitializers<'a>> {
     let mut weights = BTreeMap::<&'a str, Vec<CachedInitSlice<'a>>>::new();
     let mut non_weights = BTreeMap::<&'a str, Vec<(u64, u64)>>::new();
-    for initializer in &previous.initializers {
-        let Some(source) = initializer.source.as_ref() else {
-            continue;
-        };
-        let slice = source
-            .slice
-            .as_ref()
-            .ok_or_else(|| invalid("cached initializer has no slice"))?;
+    helios_core::core::packed_initializers::try_visit_rank_initializers(previous, |initializer| -> Result<()> {
         let start = initializer.destination_offset;
         let end = start
-            .checked_add(slice.nbytes)
+            .checked_add(initializer.nbytes)
             .ok_or_else(|| invalid("cached initializer extent overflow"))?;
-        if slice.nbytes == 0 {
-            continue;
-        }
-        if is_weight(source.role) {
-            let payload_len = payloads.length(&slice.payload_id)?;
-            let slice_end = slice
-                .offset
-                .checked_add(slice.nbytes)
+        if is_weight(initializer.role) {
+            let payload_len = payloads.length(initializer.payload_id)?;
+            let slice_end = initializer.source_offset
+                .checked_add(initializer.nbytes)
                 .ok_or_else(|| invalid("cached weight initializer source extent overflow"))?;
             if slice_end > payload_len {
                 return Err(invalid(
                     "cached weight initializer slice exceeds payload length",
                 ));
             }
-            let storage = if source.role == pwire::PayloadRole::TunedWeights as i32 {
+            let storage = if initializer.role == pwire::PayloadRole::TunedWeights as i32 {
                 weight_payload::StorageClass::Tuned
             } else {
                 weight_payload::StorageClass::Stable
             };
             weights
-                .entry(initializer.allocation.as_str())
+                .entry(initializer.allocation)
                 .or_default()
                 .push(CachedInitSlice {
                     start,
                     end,
                     storage,
-                    payload_id: slice.payload_id.as_slice(),
-                    source_offset: slice.offset,
+                    payload_id: initializer.payload_id,
+                    source_offset: initializer.source_offset,
                 });
         } else {
             non_weights
-                .entry(initializer.allocation.as_str())
+                .entry(initializer.allocation)
                 .or_default()
                 .push((start, end));
         }
-    }
+        Ok(())
+    })?;
     for (allocation, slices) in &mut weights {
         slices.sort_by_key(|slice| (slice.start, slice.end));
         for pair in slices.windows(2) {
@@ -2316,6 +2307,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(128, 0, 16), (160, 32, 16), (192, 64, 16)]
         );
+        // Encode the same destination rows with reversed, discontiguous payload slices.
+        let mut packed = previous;
+        let mut source = packed.initializers.remove(0).source.unwrap();
+        source.slice.as_mut().unwrap().nbytes = 144;
+        packed.packed_initializers.push(pwire::PackedSparseInitializer {
+            allocation: "old-strided".into(),
+            source: Some(source),
+            destination_gaps: vec![64, 16, 16],
+            lengths: vec![16; 3],
+            source_offsets: vec![128, 64, 0],
+        });
+        let groups = super::map_groups(&packed, &payloads, &output, &catalog, &views).unwrap();
+        assert_eq!(groups[0].spans.iter().map(|s| (s.destination_offset, s.source_offset, s.nbytes)).collect::<Vec<_>>(),
+            [(128, 128, 16), (160, 64, 16), (192, 0, 16)]);
     }
 
     #[test]

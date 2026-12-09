@@ -2798,6 +2798,7 @@ fn rank_plan_with_atoms(
             reservations: bundle.reservations.clone(),
             allocations,
             initializers,
+            packed_initializers: vec![],
             strided_initializers,
             payloads: vec![],
             resources: vec![],
@@ -2812,7 +2813,11 @@ fn rank_plan_with_atoms(
             compressed_prepared_weights: None,
             external_extents,
     };
-    helios_core::core::prepared_weights::compact(&mut body)?;
+    // Keep catalogs compact across staged ranks. A rank over the body limit must
+    // first shed sparse initializer framing at publication, before the final check.
+    if body.prepared_weights.is_some() && body.encoded_len() <= helios_core::core::schema::MAX_BODY {
+        helios_core::core::prepared_weights::compact(&mut body)?;
+    }
     Ok(payload_export::PublishRank {
         body,
         payloads,

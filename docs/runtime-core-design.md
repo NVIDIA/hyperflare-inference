@@ -120,10 +120,10 @@ disposable KV, scratch, workspaces, and intermediates before export; the graph
 pool and unused allocator bytes are cleared, while weights, rotary/pointer
 tables, and initialized metadata persist.
 
-**Contract and graph framing.** Payload format 2 and signed logical-resource
+**Contract and graph framing.** Payload formats 2 and 3 and signed logical-resource
 formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata
 (`ModelIndex` field 4 is reserved; arbitrary Protobuf `Struct` metadata is
-rejected). Execution ABI 6, model contract 3, and payload format 2 are
+rejected). Execution ABI 6, model contract 3, and payload formats 2 and 3 are
 independent version domains; Helios loads contract versions 1–3. See
 [the model contract](../helios/model-contract.md) for contract, sampling, and
 frontend metadata, and [prefix-cache offload](prefix-cache-offload.md) plus
@@ -258,7 +258,7 @@ decompressing external bodies or compressed weight catalogs. For multi-host
 agent core transfers and caching, see [Orbit](orbit.md) (controllers and agents
 require matching `PROTOCOL_VERSION` 7 in `flare-cli/src/orbit/mod.rs`).
 
-Payload format 2 and legacy format 6 (`flare-package-signature-v6`) encode each
+Payload formats 2 and 3 and legacy format 6 (`flare-package-signature-v6`) encode each
 cubin or graph as one zstd level-3 frame authenticated per 4 MiB compressed
 chunk with an 8 MiB decoder window
 ([authentication and conversion](core-format-design.md#authentication-and-conversion)).

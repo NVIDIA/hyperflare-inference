@@ -146,6 +146,11 @@ fn unverified_payload(
     let core =
         crate::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
             .map_err(|e| invalid(format!("invalid core body: {e}")))?;
+    if core.format_version == 0
+        || core.format_version > crate::core::schema::PACKED_INITIALIZERS_FORMAT_VERSION
+    {
+        return Err(invalid("unsupported core format version"));
+    }
     let mut deployments = Vec::with_capacity(envelope.deployments.len());
     for signed in &envelope.deployments {
         let raw = crate::core::protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
@@ -256,10 +261,15 @@ fn unverified_payload(
     for signed in candidate_ranks {
         let raw = crate::core::protection::read_rank_body(signed, Some(body_store.as_ref()))?;
         raw_rank_nbytes.push(raw.len());
-        rank_bodies.push(
-            crate::core::schema::wire::RankBody::decode(raw.as_ref())
-                .map_err(|e| invalid(format!("invalid rank body: {e}")))?,
-        );
+        let rank_body = crate::core::packed_initializers::decode_rank_body(raw.as_ref())?;
+        if core.format_version >= crate::core::schema::FORMAT_VERSION {
+            crate::core::schema::validate_rank_format_version(core.format_version, &rank_body)?;
+        } else if !rank_body.packed_initializers.is_empty() {
+            return Err(invalid(
+                "format version 1 rank cannot carry packed sparse initializers",
+            ));
+        }
+        rank_bodies.push(rank_body);
     }
 
     let selected_ranks: Vec<usize> = match rank {
@@ -353,6 +363,10 @@ fn unverified_payload(
             .iter()
             .map(|r| r.strided_initializers.len())
             .sum();
+        let packed_initializer_count: usize = dep_ranks
+            .iter()
+            .map(|r| r.packed_initializers.len())
+            .sum();
         deployment_values.push(json!({
             "id": body.deployment_id,
             "preparation": body.preparation.as_ref().map(super::preparation::preparation_json),
@@ -365,6 +379,7 @@ fn unverified_payload(
             "has_async_transfers": has_async_transfers,
             "has_external_extents": has_external_extents,
             "strided_initializers": strided_initializer_count,
+            "packed_initializers": packed_initializer_count,
             "pages": contract.map(|c| c.pages),
             "state_rows": contract.map(|c| c.state_rows),
             "max_sequence_tokens": contract.map(|c| c.max_sequence_tokens),
@@ -472,6 +487,24 @@ fn unverified_payload(
                     })),
                 })
             }).collect::<Vec<_>>());
+            entry["packed_initializers"] = json!(body.packed_initializers.iter().map(|packed| {
+                let external_repository_id = packed
+                    .source
+                    .as_ref()
+                    .and_then(|use_| use_.slice.as_ref())
+                    .and_then(|slice| location_external_repo.get(slice.payload_id.as_slice()).copied())
+                    .unwrap_or(0);
+                Ok(json!({
+                    "allocation": packed.allocation,
+                    "runs": packed.lengths.len(),
+                    "total_bytes": crate::core::packed_initializers::transfer_bytes(packed)?,
+                    "external_repository_id": external_repository_id,
+                    "payload": packed.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
+                        "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                        "offset": slice.offset, "nbytes": slice.nbytes,
+                    })),
+                }))
+            }).collect::<Result<Vec<_>>>()?);
             entry["strided_initializers"] = json!(body.strided_initializers.iter().map(|init| {
                 let external_repository_id = init
                     .source
@@ -764,6 +797,147 @@ mod tests {
         assert_eq!(strided["fields"][0]["inner_source_stride"], 32);
         assert_eq!(strided["fields"][0]["inner_destination_stride"], 64);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unverified_metadata_rejects_v2_core_with_packed_initializers() {
+        use crate::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::EnvelopeBuilder,
+            reader,
+            schema::{self, wire as pwire},
+        };
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-unverified-v2-packed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let shard_id = PayloadId::of(b"v2-packed-payload");
+
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(Default::default()),
+            allocations: vec![pwire::Allocation {
+                name: "w".into(),
+                nbytes: 64,
+                alignment: 16,
+                address: Some(0x1000),
+                memory: crate::runtime_core::protobuf::wire::Memory::Device as i32,
+                ..Default::default()
+            }],
+            packed_initializers: vec![pwire::PackedSparseInitializer {
+                allocation: "w".into(),
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: shard_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: 16,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                destination_gaps: vec![0, 4],
+                lengths: vec![4, 4],
+                source_offsets: vec![0, 4],
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: shard_id.as_bytes().to_vec(),
+                nbytes: 16,
+            }],
+            ..Default::default()
+        };
+        let rank_bytes = rank.encode_to_vec();
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "sm120-tp1".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(Default::default()),
+            ranks: vec![pwire::RankCommitment {
+                rank: 0,
+                body_digest: crate::core::protection::sha256(&rank_bytes).to_vec(),
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: shard_id.as_bytes().to_vec(),
+                nbytes: 16,
+            }],
+            ..Default::default()
+        };
+        let dep_bytes = deployment.encode_to_vec();
+        let core = pwire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x66; 32],
+            model_identity: "org/v2-packed-test".into(),
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            deployments: vec![pwire::DeploymentCommitment {
+                deployment_id: "sm120-tp1".into(),
+                body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+            }],
+            ..Default::default()
+        };
+        let mut builder =
+            EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x66; 32]).unwrap();
+        builder.deployment(0, dep_bytes).unwrap();
+        builder.rank(0, 0, rank_bytes).unwrap();
+        let envelope = builder.sign(&key).unwrap();
+        let locations = pwire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![pwire::PayloadLocation {
+                payload_id: shard_id.as_bytes().to_vec(),
+                file: "weights/shard-00/group-000.safetensors".into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                ..Default::default()
+            }],
+            available_deployments: vec!["sm120-tp1".into()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+
+        let primary = root.join("model.safetensors");
+        let mut out = fs::File::create(&primary).unwrap();
+        let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+        writer
+            .add(
+                reader::MANIFEST,
+                envelope.len() as u64,
+                Source::Bytes(envelope),
+            )
+            .unwrap();
+        writer
+            .add(
+                reader::LOCATIONS,
+                locations.len() as u64,
+                Source::Bytes(locations),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        drop(out);
+
+        let err = super::unverified_metadata(
+            &root,
+            crate::runtime_core::InspectionOptions {
+                memory_map: true,
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("format version 2 rank cannot carry packed sparse initializers"),
+            "unexpected error: {msg}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 }

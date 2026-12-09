@@ -6,8 +6,10 @@ Helios implements the format, container conversion, derivation, and cache in
 core and cache modules require no CUDA context and have no Python dependency.
 [Runtime cores](runtime-core-design.md) covers export and native loading;
 [TODO.txt](TODO.txt) tracks unfinished work, including full-model qualification
-of tensor-parallel resharding. Export, conversion, and signing write payload
-format version 2 (`FORMAT_VERSION` in `helios/src/core/schema.rs`).
+of tensor-parallel resharding. A signed payload core uses format version 3 if
+any output rank carries packed sparse initializers; otherwise exports use version 2.
+Both versions share the envelope and signature domain. Version 2 loaders reject
+version 3 instead of ignoring initializer data they cannot decode.
 
 The format separates immutable payload bytes, authenticated execution metadata,
 and physical container placement. Weight identity depends only on prepared
@@ -131,7 +133,7 @@ caller selection.
 Safetensors provides framing and offsets while Protobuf provides typed
 metadata. Header key `format = "flare-payload"` is an untrusted dispatch hint
 that selects the payload reader, which then requires authenticated
-`FORMAT_VERSION` 2. Parsers reject duplicates, invalid extents, overlapping
+format version 2 or 3. Parsers reject duplicates, invalid extents, overlapping
 spans, unsupported dtypes, integer overflow, and oversized metadata before
 allocating. Metadata tensors are capped at 128 MiB each; bulk payloads are not.
 The header is padded so tensor data begins on a 4,096-byte file boundary and
@@ -159,7 +161,7 @@ immutable cache blob can be hardlinked across model entries.
 `helios/proto/core.proto` (package `flare.core`, importing
 `helios/proto/runtime_core.proto`) defines `CoreBody`, `DeploymentBody`,
 `RankBody`, `PayloadDescriptor`, `PayloadSlice`, `PayloadUse`, `Allocation`,
-`Initializer`, `StridedInitializer`, `ExecutableResource`, `Module`, `Function`,
+`Initializer`, `PackedSparseInitializer`, `StridedInitializer`, `ExecutableResource`, `Module`, `Function`,
 `Graph`, `PreparedWeightView`, `WeightSource`, `WeightPiece`, and
 `ExternalExtentTable`. Byte counts, offsets, and extents are unsigned 64-bit
 integers with checked conversions at every host and CUDA boundary.
@@ -176,6 +178,15 @@ from `CoreBody`, rank consumers resolve from `CoreBody` or their own
 closure without reading other ranks' payloads. Roles (`PayloadUse`) attach to
 authenticated uses rather than content identity, so identical bytes shared
 across roles grant no extra authority.
+
+Version 3 permits `RankBody.packed_initializers` (field 20). Each group shares an
+allocation, payload and role. Lengths and destination gaps describe disjoint
+runs; optional source offsets select individual ranges inside a bounding slice.
+Only the runs are transferred. Before Protobuf decoding, readers bound the
+total to 1,048,576 packed runs per rank. Publication considers groups of at
+least four runs once a rank with its catalog reconstructed reaches 64 MiB
+(half its limit), and packs them only if their net wire savings on that rank
+reach 8 MiB. This writer policy does not restrict existing v3 groups.
 
 Two rank-body mechanisms support mixed residency and slab sharing:
 
@@ -217,8 +228,10 @@ Before publication reads payload sources or creates executable staging files,
 it checks cubin-before-graph order, decoded executable lengths, and lower bounds
 on signed core, deployment, and rank sizes and per-deployment rank totals.
 These bounds count at least one stored byte and one chunk digest per executable
-frame. Final rank checks use actual compressed lengths and both signed and
-reconstructed catalog sizes; passing preflight does not guarantee publication.
+frame. Inline initializer bytes that could meet the packing threshold are not a
+lower bound on the signed body. Final rank checks use actual compressed lengths
+and both signed and reconstructed catalog sizes; passing preflight does not
+guarantee publication.
 
 `PreparedWeightView` records source tensor identities, half-open logical
 ranges, concatenation order, padding/fills, packing parameters, locality tiles,
@@ -505,7 +518,7 @@ pinned staging (`16–128 MiB` total across ranks, scaled down under low
 available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
 into mapped host allocations (with per-worker aligned bounce buffers for
 unaligned edges and strided initializers). Format dispatch is explicit:
-`FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
+versions 2 and 3 for payload cores and `ProtectedIndex` versions 4 and 6 for
 legacy cores.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`

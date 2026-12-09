@@ -147,7 +147,9 @@ fn run(args: Args) -> Result<()> {
     if selected.len() != 1 {
         return Err("selected rank is missing or duplicated".into());
     }
-    let rank = wire::RankBody::decode(selected[0].body.as_slice())?;
+    let rank =
+        flare_helios::core::packed_initializers::decode_rank_body(selected[0].body.as_slice())?;
+    schema::validate_rank_format_version(core.format_version, &rank)?;
     if rank.rank != args.rank || rank.deployment_id != deployment.deployment_id {
         return Err("rank metadata disagrees with its deployment".into());
     }

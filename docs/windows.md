@@ -2,7 +2,7 @@
 
 Flare builds on Windows 11 x64 and ARM64 (`x86_64-pc-windows-msvc`,
 `aarch64-pc-windows-msvc`) to serve prepared `.safetensors` cores matching an
-SM120 or SM121 GPU. The loader accepts payload format version 2 cores and
+SM120 or SM121 GPU. The loader accepts payload format versions 2 and 3 and
 signed format-4/format-6 logical-resource containers
 ([runtime core design](runtime-core-design.md)); loading logical-resource
 containers on Windows is not qualified.

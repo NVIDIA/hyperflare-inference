@@ -521,9 +521,12 @@ fn index_donor_entry(
             else {
                 continue;
             };
-            let Ok(rank) = wire::RankBody::decode(rank_bytes.as_ref()) else {
+            let Ok(rank) = super::packed_initializers::decode_rank_body(rank_bytes.as_ref()) else {
                 continue;
             };
+            if schema::validate_rank_format_version(core.format_version, &rank).is_err() {
+                continue;
+            }
             let Ok(Some(catalog)) = prepared_weights::catalog(&rank) else {
                 continue;
             };
@@ -537,25 +540,16 @@ fn index_donor_entry(
                 }
             }
             let mut inits_by_alloc: HashMap<&str, Vec<DonorInitSpan>> = HashMap::new();
-            for init in &rank.initializers {
-                let Some(use_) = init.source.as_ref() else {
-                    continue;
-                };
-                if !is_weight_role(use_.role) {
-                    continue;
+            if super::packed_initializers::visit_rank_initializers(&rank, |init| {
+                if !is_weight_role(init.role) || init.nbytes == 0 {
+                    return Ok(());
                 }
-                let Some(slice) = use_.slice.as_ref() else {
-                    continue;
-                };
-                if slice.nbytes == 0 {
-                    continue;
-                }
-                let Ok(bytes) = <[u8; 32]>::try_from(slice.payload_id.as_slice()) else {
-                    continue;
+                let Ok(bytes) = <[u8; 32]>::try_from(init.payload_id) else {
+                    return Ok(());
                 };
                 let pid = PayloadId::from_bytes(bytes);
-                let Some(dest_end) = init.destination_offset.checked_add(slice.nbytes) else {
-                    continue;
+                let Some(dest_end) = init.destination_offset.checked_add(init.nbytes) else {
+                    return Ok(());
                 };
                 let available = if index.blobs.contains_key(&pid) {
                     true
@@ -568,15 +562,20 @@ fn index_donor_entry(
                     false
                 };
                 inits_by_alloc
-                    .entry(init.allocation.as_str())
+                    .entry(init.allocation)
                     .or_default()
                     .push(DonorInitSpan {
                         dest_start: init.destination_offset,
                         dest_end,
                         payload_id: pid,
-                        payload_offset: slice.offset,
+                        payload_offset: init.source_offset,
                         available,
                     });
+                Ok(())
+            })
+            .is_err()
+            {
+                continue;
             }
             for spans in inits_by_alloc.values_mut() {
                 spans.sort_by_key(|span| span.dest_start);
@@ -849,33 +848,32 @@ fn build_synthesis_plans(
             }
             let mut by_payload: HashMap<PayloadId, Vec<TargetInitRef<'_>>> = HashMap::new();
             let mut non_weight_payloads: BTreeSet<PayloadId> = BTreeSet::new();
-            for init in &rank.initializers {
-                let Some(use_) = init.source.as_ref() else {
-                    continue;
-                };
-                let Some(slice) = use_.slice.as_ref() else {
-                    continue;
-                };
-                let Ok(bytes) = <[u8; 32]>::try_from(slice.payload_id.as_slice()) else {
-                    continue;
+            if super::packed_initializers::visit_rank_initializers(rank, |init| {
+                let Ok(bytes) = <[u8; 32]>::try_from(init.payload_id) else {
+                    return Ok(());
                 };
                 let pid = PayloadId::from_bytes(bytes);
                 if !missing_targets.contains_key(&pid) || planned.contains_key(&pid) {
-                    continue;
+                    return Ok(());
                 }
-                if !is_weight_role(use_.role) {
+                if !is_weight_role(init.role) {
                     non_weight_payloads.insert(pid);
-                    continue;
+                    return Ok(());
                 }
-                if slice.nbytes == 0 {
-                    continue;
+                if init.nbytes == 0 {
+                    return Ok(());
                 }
                 by_payload.entry(pid).or_default().push(TargetInitRef {
-                    payload_offset: slice.offset,
-                    allocation: init.allocation.as_str(),
+                    payload_offset: init.source_offset,
+                    allocation: init.allocation,
                     dest_offset: init.destination_offset,
-                    nbytes: slice.nbytes,
+                    nbytes: init.nbytes,
                 });
+                Ok(())
+            })
+            .is_err()
+            {
+                continue;
             }
             if by_payload.is_empty() {
                 continue;

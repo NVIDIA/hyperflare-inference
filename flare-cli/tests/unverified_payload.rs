@@ -55,6 +55,14 @@ fn publish_configured(
     root: &Path,
     deployments: &[(u32, u64, u64, Option<u64>, Option<u64>)],
 ) -> Publisher {
+    publish_with_rank(root, deployments, |_| {})
+}
+
+fn publish_with_rank(
+    root: &Path,
+    deployments: &[(u32, u64, u64, Option<u64>, Option<u64>)],
+    configure: impl Fn(&mut wire::RankBody),
+) -> Publisher {
     let weights = b"payload weights".repeat(8);
     let tokenizer = b"tokenizer-json".repeat(4);
     let graph = root.join("graph.bin");
@@ -219,6 +227,7 @@ fn publish_configured(
                     nbytes: 11,
                 }],
             });
+            configure(&mut ranks.last_mut().unwrap().body);
         }
         deployment_requests.push(export::PublishDeployment {
             body: wire::DeploymentBody {
@@ -295,6 +304,86 @@ fn publish_configured(
     };
     export::publish(&request, &key, export::Destination::Directory(root)).unwrap();
     publisher
+}
+
+#[test]
+fn inspect_sparse_initializer_versions_and_source_hulls() {
+    for prepacked in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let publisher = publish_with_rank(root, &[(1, 32, 4, Some(7), Some(7))], |rank| {
+            let init = rank.initializers.pop().unwrap();
+            let mut source = init.source.unwrap();
+            let offsets = [96, 64, 32, 0];
+            if prepacked {
+                source.slice.as_mut().unwrap().nbytes = 104;
+                rank.packed_initializers.push(wire::PackedSparseInitializer {
+                    allocation: init.allocation,
+                    source: Some(source),
+                    destination_gaps: vec![0, 8, 8, 8],
+                    lengths: vec![8; 4],
+                    source_offsets: offsets.to_vec(),
+                });
+            } else {
+                for (i, offset) in offsets.into_iter().enumerate() {
+                    let slice = source.slice.as_mut().unwrap();
+                    slice.offset = offset;
+                    slice.nbytes = 8;
+                    rank.initializers.push(wire::Initializer {
+                        allocation: init.allocation.clone(),
+                        destination_offset: i as u64 * 16,
+                        source: Some(source.clone()),
+                    });
+                }
+            }
+        });
+        let path = root.to_str().unwrap();
+        let profile = root.join("publisher.json");
+        write_profile(&profile, &publisher);
+        for verified in [false, true] {
+            let mut args = vec!["inspect", path];
+            if verified {
+                args.extend(["--publisher-keys", profile.to_str().unwrap()]);
+            } else {
+                args.push("--unverified");
+            }
+            let default = flare(&args);
+            assert!(default.status.success(), "{}", String::from_utf8_lossy(&default.stderr));
+            if prepacked {
+                assert!(String::from_utf8(default.stdout).unwrap().contains("Packed groups"));
+            }
+            args.push("--plain");
+            let summary = flare(&args);
+            assert!(summary.status.success(), "{}", String::from_utf8_lossy(&summary.stderr));
+            let summary = String::from_utf8(summary.stdout).unwrap();
+            let words = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(words.contains("Packed groups 1"), prepacked, "{summary}");
+            args.push("--memory-map");
+            let plain = flare(&args);
+            assert!(plain.status.success(), "{}", String::from_utf8_lossy(&plain.stderr));
+            let plain = String::from_utf8(plain.stdout).unwrap();
+            let rows = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            args.retain(|arg| *arg != "--plain");
+            args.push("--json");
+            let output = flare(&args);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["core"]["format_version"], if prepacked { 3 } else { 2 });
+            let rank = &value["ranks"][0];
+            let memory = if verified { &rank["memory_map"] } else { rank };
+            if prepacked {
+                let group = &memory["packed_initializers"][0];
+                assert_eq!(group["total_bytes"], 32);
+                assert_eq!(if verified { &group["source_nbytes"] } else { &group["payload"]["nbytes"] }, 104);
+                for expected in ["Packed groups 1", "Packed initializer device-0", "Runs 4", "Transfer bytes 32", "Source hull bytes 104"] {
+                    assert!(rows.contains(expected), "missing {expected}: {plain}");
+                }
+            } else {
+                assert_eq!(memory["initializers"].as_array().unwrap().len(), 4);
+                assert!(!rows.contains("Packed initializer"));
+            }
+        }
+    }
 }
 
 fn section_identities(text: &str, title: &str) -> Vec<(String, usize)> {

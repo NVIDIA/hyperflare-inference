@@ -497,7 +497,6 @@ fn publish_inner(
     let preflight_phase = progress.phase("Validate core publication", None);
     preflight(request, &destination)?;
     let mut core = request.core.clone();
-    core.format_version = schema::FORMAT_VERSION;
     core.core_id = request.core_id.to_vec();
     core.payloads.clear();
     core.deployments.clear();
@@ -563,6 +562,7 @@ fn publish_inner(
     let mut resource_ids = std::collections::BTreeSet::new();
     let mut deployments = Vec::new();
     let mut ranks = Vec::new();
+    let mut has_packed_initializers = false;
     for (index, deployment) in request.deployments.iter().enumerate() {
         let mut body = deployment.body.clone();
         body.ranks.clear();
@@ -740,6 +740,10 @@ fn publish_inner(
                 u32::try_from(deployment.ranks.len()).map_err(|_| invalid("too many ranks"))?;
             schema::validate_rank(&rank_body, ranks_count, &mut catalog, &mut resource_ids)?;
             coalesce_initializers(&mut rank_body.initializers)?;
+            super::packed_initializers::pack_sparse_initializers(&mut rank_body)?;
+            if !rank_body.packed_initializers.is_empty() {
+                has_packed_initializers = true;
+            }
             if rank_body.compressed_prepared_weights.is_some()
                 && let Some(weights) = super::prepared_weights::catalog(&rank_body)?
             {
@@ -783,6 +787,14 @@ fn publish_inner(
         }
         data_phase.finish(data_result(payload_bytes, reused_bytes));
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
+        if encoded.len() > schema::MAX_BODY {
+            return Err(invalid(format!(
+                "deployment {} body ({} bytes) exceeds {} byte limit",
+                body.deployment_id,
+                encoded.len(),
+                schema::MAX_BODY,
+            )));
+        }
         schema::validate_deployment(&body, &mut catalog)?;
         core.deployments.push(wire::DeploymentCommitment {
             deployment_id: body.deployment_id.clone(),
@@ -791,6 +803,7 @@ fn publish_inner(
         deployments.push((index as u32, encoded));
     }
     let metadata_phase = progress.phase("Sign and publish core metadata", None);
+    core.format_version = schema::format_version_for(has_packed_initializers);
     schema::validate_core(&core)?;
     let mut builder = EnvelopeBuilder::new(
         wire::CoreBody::encode_to_vec(&core),
@@ -3094,6 +3107,7 @@ mod tests {
                 },
             ],
             strided_initializers: vec![],
+            packed_initializers: Vec::new(),
             payloads: vec![],
             resources: vec![],
             modules: vec![wire::Module {
@@ -3840,5 +3854,349 @@ mod tests {
         assert!(err.contains("do not match"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn publish_packs_sparse_initializers_and_loads_identically() {
+        use crate::core::protection::{self, Selection};
+        use crate::runtime_core::Publisher;
+        use ring::signature::KeyPair;
+
+        let source_root = scratch("packed-sparse-src");
+        let root = scratch("packed-sparse-out");
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [0x61; 32];
+
+        let run_count = crate::core::packed_initializers::MAX_PACKED_INITIALIZER_RUNS;
+        let allocation = "model.decoder.layers.0.mlp.experts.gate_up_proj.quantized_weight_and_scale_storage";
+        let run_len = 16usize;
+        let sparse_bytes: Vec<u8> = (0..(run_count * run_len) as u32)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        let dense_bytes = vec![0xa5u8; 64];
+        let sparse_path = source_root.join("sparse.bin");
+        let dense_path = source_root.join("dense.bin");
+        std::fs::write(&sparse_path, &sparse_bytes).unwrap();
+        std::fs::write(&dense_path, &dense_bytes).unwrap();
+        let sparse_id = PayloadId::of(&sparse_bytes);
+        let dense_id = PayloadId::of(&dense_bytes);
+
+        let cubin_plaintext = b"\x7fELFpacked-cubin".to_vec();
+        let graph_plaintext = b"packed-graph".to_vec();
+        let cubin_path = source_root.join("cubin.bin");
+        let graph_path = source_root.join("graph.bin");
+        std::fs::write(&cubin_path, &cubin_plaintext).unwrap();
+        std::fs::write(&graph_path, &graph_plaintext).unwrap();
+
+        let mut initializers = Vec::new();
+        for i in 0..run_count {
+            initializers.push(wire::Initializer {
+                allocation: allocation.into(),
+                destination_offset: (i as u64) * 144 + 32,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: sparse_id.as_bytes().to_vec(),
+                        offset: (i * run_len) as u64,
+                        nbytes: run_len as u64,
+                    }),
+                    role: wire::PayloadRole::InitialState as i32,
+                }),
+            });
+        }
+        for i in 0..2u64 {
+            initializers.push(wire::Initializer {
+                allocation: "dense-0".into(),
+                destination_offset: i * 128,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: dense_id.as_bytes().to_vec(),
+                        offset: i * 32,
+                        nbytes: 32,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            });
+        }
+
+        let rank = wire::RankBody {
+            rank: 0,
+            deployment_id: "dep-0".into(),
+            context: Some(crate::runtime_core::wire::Context::default()),
+            allocations: vec![
+                wire::Allocation {
+                    name: allocation.into(),
+                    nbytes: run_count as u64 * 144,
+                    alignment: 4096,
+                    address: Some(0x1000_0000),
+                    memory: 0,
+                    relocations: vec![],
+                    sizing: None,
+                },
+                wire::Allocation {
+                    name: "dense-0".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    address: Some(0x2000_0000),
+                    memory: 0,
+                    relocations: vec![],
+                    sizing: None,
+                },
+            ],
+            initializers,
+            modules: vec![wire::Module {
+                name: "kernel".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            functions: vec![wire::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 1,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            ..Default::default()
+        };
+        let unpacked_len = rank.encoded_len();
+        assert!(unpacked_len > schema::MAX_BODY, "the inline rank must require packing to publish");
+
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: core_id.to_vec(),
+                model_identity: "packed-sparse".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/model".into(),
+                    development: false,
+                    license_name: "Example".into(),
+                    license_link: String::new(),
+                    ranks: 1,
+                }),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "dep-0".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract::default()),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                ranks: vec![PublishRank {
+                    body: rank,
+                    payloads: vec![
+                        PublishPayload {
+                            id: sparse_id,
+                            source: PayloadSource::Slice(pin_file(&sparse_path, sparse_bytes.len() as u64).unwrap()),
+                            role: wire::PayloadRole::InitialState,
+                            relative: "deployments/dep-0/rank-0/state.safetensors".into(),
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            id: dense_id,
+                            source: PayloadSource::Slice(pin_file(&dense_path, dense_bytes.len() as u64).unwrap()),
+                            role: wire::PayloadRole::Weights,
+                            relative: "deployments/dep-0/rank-0/weights.safetensors".into(),
+                            tensor: None,
+                        },
+                    ],
+                    resources: vec![
+                        PublishResource {
+                            kind: wire::ExecutableKind::Cubin,
+                            path: cubin_path,
+                            nbytes: cubin_plaintext.len() as u64,
+                        },
+                        PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: graph_path,
+                            nbytes: graph_plaintext.len() as u64,
+                        },
+                    ],
+                }],
+            }],
+            core_id,
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+
+        let published = publish(&request, &key, Destination::Directory(&root)).unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let verified = protection::verify(
+            &published.manifest,
+            &[publisher],
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            verified.core().format_version,
+            schema::PACKED_INITIALIZERS_FORMAT_VERSION
+        );
+        assert_ne!(verified.core().format_version, schema::FORMAT_VERSION);
+        let verified_rank = &verified.ranks()[0];
+        assert_eq!(verified_rank.packed_initializers.len(), 1);
+        assert_eq!(verified_rank.packed_initializers[0].allocation, allocation);
+        assert_eq!(verified_rank.packed_initializers[0].lengths.len(), run_count);
+        assert!(verified_rank.packed_initializers[0].source_offsets.is_empty());
+        assert_eq!(verified_rank.initializers.len(), 2);
+        assert!(unpacked_len - verified_rank.encoded_len() >= schema::MAX_BODY / 16);
+
+        let mut visited = 0usize;
+        crate::core::packed_initializers::visit_rank_initializers(verified_rank, |init| {
+            if init.allocation == allocation {
+                assert_eq!(init.destination_offset, visited as u64 * 144 + 32);
+                assert_eq!(init.source_offset, (visited * run_len) as u64);
+                assert_eq!(init.nbytes, run_len as u64);
+                visited += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visited, run_count);
+        let _ = std::fs::remove_dir_all(&source_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_rejects_format_version_2_core_carrying_packed_initializers() {
+        use crate::core::protection::{self, EnvelopeBuilder, Selection};
+        use crate::runtime_core::Publisher;
+        use ring::signature::KeyPair;
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let core_id = [0x64; 32];
+        let pid = vec![0x71; 32];
+
+        let rank = wire::RankBody {
+            rank: 0,
+            deployment_id: "dep-0".into(),
+            context: Some(crate::runtime_core::wire::Context::default()),
+            allocations: vec![wire::Allocation {
+                name: "sparse-0".into(),
+                nbytes: 4096,
+                alignment: 256,
+                address: Some(0x1000),
+                memory: 0,
+                relocations: vec![],
+                sizing: None,
+            }],
+            packed_initializers: vec![wire::PackedSparseInitializer {
+                allocation: "sparse-0".into(),
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: pid.clone(),
+                        offset: 0,
+                        nbytes: 64,
+                    }),
+                    role: wire::PayloadRole::InitialState as i32,
+                }),
+                destination_gaps: vec![0, 16, 16, 16],
+                lengths: vec![16, 16, 16, 16],
+                source_offsets: vec![],
+            }],
+            payloads: vec![wire::PayloadDescriptor {
+                id: pid,
+                nbytes: 64,
+            }],
+            ..Default::default()
+        };
+        let rank_bytes = wire::RankBody::encode_to_vec(&rank);
+        let dep = wire::DeploymentBody {
+            deployment_id: "dep-0".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(crate::runtime_core::wire::ServingContract::default()),
+            ranks: vec![wire::RankCommitment {
+                rank: 0,
+                body_digest: crate::core::protection::sha256(&rank_bytes).to_vec(),
+            }],
+            ..Default::default()
+        };
+        let dep_bytes = wire::DeploymentBody::encode_to_vec(&dep);
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: core_id.to_vec(),
+            model_identity: "bad-v2".into(),
+            hardware_identity: "sm120".into(),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "example".into(),
+                official_source: "https://huggingface.co/example/model".into(),
+                development: false,
+                license_name: "Example".into(),
+                license_link: String::new(),
+                ranks: 1,
+            }),
+            frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+            sampling_defaults: Some(
+                crate::runtime_core::wire::DefaultSamplingParameters::default(),
+            ),
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "dep-0".into(),
+                body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+            }],
+            ..Default::default()
+        };
+        let mut builder = EnvelopeBuilder::new(
+            wire::CoreBody::encode_to_vec(&core),
+            public_key,
+            core_id,
+        )
+        .unwrap();
+        builder.deployment(0, dep_bytes).unwrap();
+        builder.rank(0, 0, rank_bytes).unwrap();
+        let signed = builder.sign_envelope(&key).unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let err = protection::verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            &[publisher],
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(0),
+            },
+        )
+        .err()
+        .expect("format version 2 rank with packed_initializers must fail verification");
+        assert!(
+            err.to_string()
+                .contains("format version 2 rank cannot carry packed sparse initializers"),
+            "unexpected error: {err}",
+        );
     }
 }

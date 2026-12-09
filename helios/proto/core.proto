@@ -189,6 +189,8 @@ message RankBody {
   repeated ExternalExtentTable external_extents = 18;
   // Fixed-stride records scattered from authenticated payloads into destination allocations.
   repeated StridedInitializer strided_initializers = 19;
+  // Delta-encoded sparse initializers packing multiple runs sharing (allocation, payload, role).
+  repeated PackedSparseInitializer packed_initializers = 20;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.
@@ -241,6 +243,26 @@ message StridedInitializer {
   uint64 record_stride = 2;
   uint64 record_count = 3;
   repeated StridedField fields = 4;
+}
+
+// Multiple disjoint destination ranges within one allocation filled from one payload and role,
+// delta-encoded to avoid repeating allocation names and payload IDs for sparse zero-elided
+// allocations.
+//
+// `source.slice` gives the covering payload subrange `[base, base + nbytes)`.
+// `destination_gaps` and `lengths` have identical nonzero length N:
+//   destination_start[0] = destination_gaps[0]
+//   destination_start[i] = destination_end[i - 1] + destination_gaps[i]  (i > 0)
+//   destination_end[i]   = destination_start[i] + lengths[i]             (lengths[i] > 0)
+// When `source_offsets` is empty, runs are contiguous from `source.slice.offset` and their
+// lengths sum to `source.slice.nbytes`. When `source_offsets` is non-empty, it has length N
+// and each entry is relative to `source.slice.offset` with `source_offsets[i] + lengths[i] <= source.slice.nbytes`.
+message PackedSparseInitializer {
+  string allocation = 1;
+  PayloadUse source = 2;
+  repeated uint64 destination_gaps = 3 [packed = true];
+  repeated uint64 lengths = 4 [packed = true];
+  repeated uint64 source_offsets = 5 [packed = true];
 }
 
 enum ExecutableKind {

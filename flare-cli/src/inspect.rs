@@ -346,7 +346,6 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
         canvas.row("Source", &text(&publisher["official_source"]));
     }
     canvas.row("Hardware", &text(&model["hardware"]));
-    let number = |v: &Value| v.as_u64().map_or_else(|| "—".into(), thousands);
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
         canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
@@ -366,6 +365,9 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
             && strided > 0
         {
             canvas.row("Strided loads", &thousands(strided));
+        }
+        if let Some(count) = deployment["packed_initializers"].as_u64().filter(|&n| n != 0) {
+            canvas.row("Packed groups", &thousands(count));
         }
         canvas.row("Vocabulary", &number(&deployment["vocabulary"]));
         canvas.row(
@@ -522,6 +524,10 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
                     ),
                 );
             }
+            for group in rank["packed_initializers"].as_array().into_iter().flatten() {
+                let payload = &group["payload"];
+                packed_group(&mut canvas, group, &payload["id"], &payload["offset"], &payload["nbytes"]);
+            }
         }
     }
     if let Some(assets) = value["assets"]
@@ -551,6 +557,10 @@ fn array_text(value: &Value) -> String {
                 .join(", ")
         })
         .unwrap_or_default()
+}
+
+fn number(value: &Value) -> String {
+    value.as_u64().map_or_else(|| "—".into(), thousands)
 }
 
 fn u64_of(value: &Value) -> u64 {
@@ -937,6 +947,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                 .unwrap_or(ranks.len() as u64)
         ),
     );
+    if let Some(groups) = value["packed_initializer_groups"].as_u64() {
+        canvas.row("Packed groups", &thousands(groups));
+    }
     canvas.row(
         "default output limit",
         &model["max_new_tokens"].as_u64().map_or_else(
@@ -1558,6 +1571,15 @@ fn sampling(canvas: &mut Canvas, sampling: &Value) {
     canvas.table(&["Parameter", "Default", "Request range"], &rows);
 }
 
+fn packed_group(canvas: &mut Canvas, group: &Value, payload: &Value, offset: &Value, hull: &Value) {
+    canvas.row("Packed initializer", &text(&group["allocation"]));
+    canvas.row("Runs", &number(&group["runs"]));
+    canvas.row("Transfer bytes", &number(&group["total_bytes"]));
+    canvas.row("Payload", &text(payload));
+    canvas.row("Source offset", &number(offset));
+    canvas.row("Source hull bytes", &number(hull));
+}
+
 fn memory_map(canvas: &mut Canvas, rank: &Value, memory: &Value) {
     canvas.open(&format!("Memory map · rank {}", rank["rank"]));
     canvas.note("Recorded virtual addresses and extents; runtime caches are backed at load time.");
@@ -1664,6 +1686,9 @@ fn memory_map(canvas: &mut Canvas, rank: &Value, memory: &Value) {
                 })
                 .collect::<Vec<_>>(),
         );
+    }
+    for group in memory["packed_initializers"].as_array().into_iter().flatten() {
+        packed_group(canvas, group, &group["payload_id"], &group["source_offset"], &group["source_nbytes"]);
     }
 }
 

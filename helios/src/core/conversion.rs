@@ -602,8 +602,8 @@ impl Verified {
                 .get(&signed.deployment)
                 .ok_or_else(|| invalid("rank body names an absent deployment"))?;
             let raw = protection::read_rank_body(signed, Some(body_store.as_ref()))?;
-            let body = wire::RankBody::decode(raw.as_ref())
-                .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
+            let body = super::packed_initializers::decode_rank_body(raw.as_ref())?;
+            schema::validate_rank_format_version(core.format_version, &body)?;
             if body.deployment_id != deployment.deployment_id || body.rank != signed.rank {
                 return Err(invalid(
                     "rank body identity differs from its envelope record",
@@ -971,27 +971,25 @@ fn prepared_rank_owners(bodies: &[wire::RankBody], files: reader::PayloadFiles) 
     }
     let mut ranks = Vec::with_capacity(bodies.len());
     for body in bodies {
-        let mut mappings: BTreeMap<String, Vec<(u64, u64, PayloadId, u64)>> = BTreeMap::new();
-        for initializer in &body.initializers {
-            let Some(slice) = initializer.source.as_ref().and_then(|use_| use_.slice.as_ref()) else {
-                continue;
+        let mut mappings: BTreeMap<&str, Vec<(u64, u64, PayloadId, u64)>> = BTreeMap::new();
+        super::packed_initializers::visit_rank_initializers(body, |initializer| {
+            let Ok(payload) = initializer.payload_id.try_into().map(PayloadId::from_bytes) else {
+                return Ok(());
             };
-            let Ok(payload) = slice.payload_id.as_slice().try_into().map(PayloadId::from_bytes) else {
-                continue;
-            };
-            let Some(end) = initializer.destination_offset.checked_add(slice.nbytes) else {
-                continue;
+            let Some(end) = initializer.destination_offset.checked_add(initializer.nbytes) else {
+                return Ok(());
             };
             mappings
-                .entry(initializer.allocation.clone())
+                .entry(initializer.allocation)
                 .or_default()
                 .push((
                     initializer.destination_offset,
                     end,
                     payload,
-                    slice.offset,
+                    initializer.source_offset,
                 ));
-        }
+            Ok(())
+        })?;
         for entries in mappings.values_mut() {
             entries.sort_by_key(|entry| entry.0);
         }
@@ -2235,8 +2233,8 @@ fn inject_dependency_descriptors_with_limit(
     let mut ranks_by_deployment: BTreeMap<u32, Vec<wire::RankBody>> = BTreeMap::new();
     for rank in &envelope.ranks {
         let raw = protection::read_rank_body(rank, Some(body_store.as_ref()))?;
-        let body = crate::core::schema::wire::RankBody::decode(raw.as_ref())
-            .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
+        let body = super::packed_initializers::decode_rank_body(raw.as_ref())?;
+        schema::validate_rank_format_version(core.format_version, &body)?;
         catalog.insert_all(&body.payloads)?;
         ranks_by_deployment
             .entry(rank.deployment)
@@ -4390,6 +4388,7 @@ pub fn assemble_deployments(
         Ok(())
     };
 
+    let mut has_packed_initializers = false;
     for (output_deployment_index, &(source_index, deployment_index, _, _, _, _)) in
         entries.iter().enumerate()
     {
@@ -4414,9 +4413,11 @@ pub fn assemble_deployments(
             }
             let mut rank_catalog = dep_catalog.clone();
             schema::validate_rank(&rank_body, ranks_count, &mut rank_catalog, &mut resource_ids)?;
+            has_packed_initializers |= !rank_body.packed_initializers.is_empty();
             rank_body.try_visit_payload_uses(|use_| -> Result<()> {
                 match use_ {
                     schema::RankPayloadUse::Initializer(_, Some(u))
+                    | schema::RankPayloadUse::PackedInitializer(_, Some(u))
                     | schema::RankPayloadUse::StridedInitializer(_, Some(u))
                     | schema::RankPayloadUse::ModuleGlobal(_, Some(u))
                     | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(u))
@@ -4452,6 +4453,7 @@ pub fn assemble_deployments(
                         )?;
                     }
                     schema::RankPayloadUse::Initializer(_, None)
+                    | schema::RankPayloadUse::PackedInitializer(_, None)
                     | schema::RankPayloadUse::StridedInitializer(_, None)
                     | schema::RankPayloadUse::ModuleGlobal(_, None)
                     | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
@@ -4581,7 +4583,7 @@ pub fn assemble_deployments(
     }
 
     let mut core = canonical_source.core.clone();
-    core.format_version = schema::FORMAT_VERSION;
+    core.format_version = schema::format_version_for(has_packed_initializers);
     let mut core_id = [0u8; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut core_id)
         .map_err(|_| invalid("generate core identity"))?;
@@ -5035,6 +5037,7 @@ fn publish_rank(
     let mut roles: BTreeMap<Vec<u8>, i32> = BTreeMap::new();
     body.visit_payload_uses(|use_| match use_ {
         schema::RankPayloadUse::Initializer(_, Some(use_))
+        | schema::RankPayloadUse::PackedInitializer(_, Some(use_))
         | schema::RankPayloadUse::StridedInitializer(_, Some(use_))
         | schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
         | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
@@ -5044,6 +5047,7 @@ fn publish_rank(
             }
         }
         schema::RankPayloadUse::Initializer(_, None)
+        | schema::RankPayloadUse::PackedInitializer(_, None)
         | schema::RankPayloadUse::StridedInitializer(_, None)
         | schema::RankPayloadUse::ModuleGlobal(_, None)
         | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
@@ -13512,5 +13516,218 @@ mod tests {
             "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
         );
         assert!(!conflict_out.exists());
+    }
+
+    #[test]
+    fn assemble_deployments_preserves_v3_format_version_and_packed_initializers() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, pin_file,
+        };
+        use crate::core::protection::{self, Selection};
+
+        let scratch = Scratch::new("assemble-packed-v3");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let sparse_bytes: Vec<u8> = (0..(8 * 32)).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        let sparse_id = PayloadId::of(&sparse_bytes);
+        let sparse_path = scratch.join("sparse.bin");
+        fs::write(&sparse_path, &sparse_bytes).unwrap();
+        let tokenizer = b"{\"version\":\"1.0\"}".to_vec();
+        let tokenizer_id = PayloadId::of(&tokenizer);
+        let tok_path = scratch.join("tokenizer.json");
+        fs::write(&tok_path, &tokenizer).unwrap();
+        let cubin_bytes = b"CUBIN-PACKED-ASSEMBLE".to_vec();
+        let graph_bytes = b"GRAPH-PACKED-ASSEMBLE".to_vec();
+        let cubin_path = scratch.join("r0.cubin");
+        let graph_path = scratch.join("r0.graph");
+        fs::write(&cubin_path, &cubin_bytes).unwrap();
+        fs::write(&graph_path, &graph_bytes).unwrap();
+
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(runtime::Context::default()),
+            allocations: vec![wire::Allocation {
+                name: "sparse".into(),
+                nbytes: 2048,
+                alignment: 256,
+                address: Some(0x10_0000),
+                memory: runtime::Memory::Device as i32,
+                ..Default::default()
+            }],
+            packed_initializers: vec![wire::PackedSparseInitializer {
+                allocation: "sparse".into(),
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: sparse_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: sparse_bytes.len() as u64,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+                destination_gaps: vec![0, 96, 96, 96, 96, 96, 96, 96],
+                lengths: vec![32; 8],
+                source_offsets: vec![],
+            }],
+            modules: vec![wire::Module {
+                name: "m0".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            graphs: vec![wire::Graph {
+                name: "g0".into(),
+                flags: 0,
+                resource: 1,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            ..Default::default()
+        };
+
+        let src_dir = scratch.join("src-v3");
+        fs::create_dir_all(&src_dir).unwrap();
+        crate::core::export::publish(
+            &PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "example/packed-assemble".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: Some(runtime::FrontendSettings::default()),
+                    sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://huggingface.co/example/packed-assemble".into(),
+                        ..Default::default()
+                    }),
+                    assets: vec![wire::FrontendAsset {
+                        name: "tokenizer".into(),
+                        payload: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: tokenizer_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: tokenizer.len() as u64,
+                            }),
+                            role: wire::PayloadRole::Frontend as i32,
+                        }),
+                        sha256: tokenizer_id.as_bytes().to_vec(),
+                    }],
+                    ..Default::default()
+                },
+                payloads: vec![PublishPayload {
+                    role: wire::PayloadRole::Frontend,
+                    relative: String::new(),
+                    source: pin_file(&tok_path, tokenizer.len() as u64).unwrap().into(),
+                    id: tokenizer_id,
+                    tensor: Some("frontend.tokenizer".into()),
+                }],
+                deployments: vec![PublishDeployment {
+                    body: wire::DeploymentBody {
+                        deployment_id: "sm120-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(runtime::ServingContract::default()),
+                        ..Default::default()
+                    },
+                    payloads: vec![],
+                    ranks: vec![PublishRank {
+                        body: rank_body,
+                        payloads: vec![PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/shared/sparse.safetensors".into(),
+                            source: pin_file(&sparse_path, sparse_bytes.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: sparse_id,
+                            tensor: None,
+                        }],
+                        resources: vec![
+                            PublishResource {
+                                kind: wire::ExecutableKind::Cubin,
+                                path: cubin_path,
+                                nbytes: cubin_bytes.len() as u64,
+                            },
+                            PublishResource {
+                                kind: wire::ExecutableKind::Graph,
+                                path: graph_path,
+                                nbytes: graph_bytes.len() as u64,
+                            },
+                        ],
+                    }],
+                }],
+                core_id: [0x55u8; 32],
+                public_key,
+                accepted: "example".into(),
+                no_weights: false,
+            },
+            &key,
+            Destination::Directory(&src_dir),
+        )
+        .unwrap();
+
+        let src_meta = Metadata::open(&src_dir).unwrap();
+        let src_verified = protection::verify_metadata(
+            &src_meta,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            src_verified.core().format_version,
+            schema::PACKED_INITIALIZERS_FORMAT_VERSION
+        );
+        assert_eq!(src_verified.ranks()[0].packed_initializers.len(), 1);
+
+        let out_dir = scratch.join("assembled-v3");
+        assemble_deployments(&CombineRequest {
+            sources: &[src_dir],
+            output: &out_dir,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+
+        let out_meta = Metadata::open(&out_dir).unwrap();
+        let out_verified = protection::verify_metadata(
+            &out_meta,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out_verified.core().format_version,
+            schema::PACKED_INITIALIZERS_FORMAT_VERSION
+        );
+        assert_eq!(out_verified.ranks()[0].packed_initializers.len(), 1);
+        assert_eq!(
+            out_verified.ranks()[0].packed_initializers[0].lengths.len(),
+            8
+        );
+        assert!(
+            out_meta
+                .locations
+                .locations
+                .iter()
+                .any(|loc| loc.payload_id.as_slice() == sparse_id.as_bytes())
+        );
     }
 }

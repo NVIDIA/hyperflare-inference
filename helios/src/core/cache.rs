@@ -3025,8 +3025,11 @@ impl Root {
                     if let Ok(raw_rank) =
                         protection::read_rank_body(rank, Some(body_store.as_ref()))
                         && let Ok(rank_body) =
-                            crate::core::schema::wire::RankBody::decode(raw_rank.as_ref())
+                            crate::core::packed_initializers::decode_rank_body(raw_rank.as_ref())
                     {
+                        if !rank_body.packed_initializers.is_empty() {
+                            crate::core::schema::validate_rank_format_version(core.format_version, &rank_body)?;
+                        }
                         // Rank payloads carry exported weights, graphs, and state.
                         for payload in &rank_body.payloads {
                             add(&payload.id, payload.nbytes);

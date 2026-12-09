@@ -6,7 +6,7 @@
 //! Size bounds on the bodies publication will sign, before reading payload sources.
 
 use super::{PublishRequest, initializer_merge_length};
-use crate::core::{invalid, prepared_weights, protection, schema::{self, wire}};
+use crate::core::{invalid, packed_initializers, prepared_weights, protection, schema::{self, wire}};
 use prost::encoding::message::{encoded_len, encoded_len_repeated};
 use prost::Message;
 
@@ -91,11 +91,20 @@ pub(super) fn preflight(request: &PublishRequest, core: &wire::CoreBody) -> crat
             dep_size += encoded_len(9, &commitment);
             let mut size = r.encoded_len() - encoded_len_repeated(7, &r.payloads)
                 - encoded_len_repeated(8, &r.resources);
-            // After coalescing, each run retains its first initializer, with a nondecreasing
-            // length. Ignore its followers without cloning or repacking any initializers.
-            for pair in r.initializers.windows(2) {
-                if initializer_merge_length(&pair[0], &pair[1])?.is_some() {
-                    size -= encoded_len(6, &pair[1]);
+            // Packed runs can replace the inline fields. Do not reject a publishable
+            // rank on their uncompressed size; the exact limit is checked after packing.
+            let inline = if r.initializers.len() >= packed_initializers::PACKED_INITIALIZER_MIN_RUNS {
+                encoded_len_repeated(6, &r.initializers)
+            } else {
+                0
+            };
+            if inline > packed_initializers::MIN_RANK_SAVINGS {
+                size -= inline;
+            } else {
+                for pair in r.initializers.windows(2) {
+                    if initializer_merge_length(&pair[0], &pair[1])?.is_some() {
+                        size -= encoded_len(6, &pair[1]);
+                    }
                 }
             }
             let mut seen_graph = false;

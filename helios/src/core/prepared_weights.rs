@@ -48,6 +48,15 @@ fn field_nbytes(tag: u32, payload: u64) -> Result<u64> {
 /// Bound the rank metadata with its catalog reconstructed in the inline representation.
 /// The original signed length retains unknown fields and noncanonical wire overhead.
 pub fn reconstructed_rank_nbytes(body: &wire::RankBody, signed_nbytes: usize) -> Result<u64> {
+    let nbytes = inline_rank_nbytes(body, signed_nbytes)?;
+    if nbytes > schema::MAX_BODY as u64 {
+        return Err(invalid("reconstructed rank body exceeds its limit"));
+    }
+    Ok(nbytes)
+}
+
+/// Size with an inline catalog, including ranks that still need initializer compaction.
+pub(super) fn inline_rank_nbytes(body: &wire::RankBody, signed_nbytes: usize) -> Result<u64> {
     validate_wrapper(body)?;
     let mut nbytes = signed_nbytes as u64;
     if let Some(compressed) = &body.compressed_prepared_weights {
@@ -57,9 +66,6 @@ pub fn reconstructed_rank_nbytes(body: &wire::RankBody, signed_nbytes: usize) ->
             .checked_sub(stored_field)
             .and_then(|value| value.checked_add(decoded_field))
             .ok_or_else(|| invalid("prepared weight metadata length overflow"))?;
-    }
-    if nbytes > schema::MAX_BODY as u64 {
-        return Err(invalid("reconstructed rank body exceeds its limit"));
     }
     Ok(nbytes)
 }

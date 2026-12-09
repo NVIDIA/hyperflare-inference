@@ -1497,8 +1497,34 @@ fn rewrite_rank_body(
         }
     }
 
-    let mut rewritten_plain = Vec::with_capacity(body.initializers.len());
-    for init in body.initializers {
+    let mut unpacked_plain = body.initializers;
+    for packed in std::mem::take(&mut body.packed_initializers) {
+        let source = packed
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("packed sparse initializer has no source"))?;
+        let slice = source
+            .slice
+            .as_ref()
+            .ok_or_else(|| invalid("packed sparse initializer has no source slice"))?;
+        for run in helios_core::core::packed_initializers::iter_packed_runs(&packed)? {
+            let run = run?;
+            unpacked_plain.push(pwire::Initializer {
+                allocation: packed.allocation.clone(),
+                destination_offset: run.destination_offset,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: slice.payload_id.clone(),
+                        offset: run.source_offset,
+                        nbytes: run.nbytes,
+                    }),
+                    role: source.role,
+                }),
+            });
+        }
+    }
+    let mut rewritten_plain = Vec::with_capacity(unpacked_plain.len());
+    for init in unpacked_plain {
         if let Some((_, replacement, matched)) = expected_plain
             .iter_mut()
             .find(|(expected, _, matched)| !*matched && *expected == init)
@@ -1550,6 +1576,7 @@ fn collect_rank_non_exec_payloads(
     body.try_visit_payload_uses(|use_| -> Result<()> {
         match use_ {
             RankPayloadUse::Initializer(_, Some(u))
+            | RankPayloadUse::PackedInitializer(_, Some(u))
             | RankPayloadUse::StridedInitializer(_, Some(u))
             | RankPayloadUse::ModuleGlobal(_, Some(u))
             | RankPayloadUse::ExternalExtentDirectory(_, Some(u))
@@ -1563,6 +1590,7 @@ fn collect_rank_non_exec_payloads(
                 roles.entry(id).or_insert(role);
             }
             RankPayloadUse::Initializer(_, None)
+            | RankPayloadUse::PackedInitializer(_, None)
             | RankPayloadUse::StridedInitializer(_, None)
             | RankPayloadUse::ModuleGlobal(_, None)
             | RankPayloadUse::ExternalExtentDirectory(_, None) => {
@@ -5171,5 +5199,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rewrite_rank_body_and_collect_payloads_handle_packed_initializers() {
+        let atom_id = PayloadId::of(b"sparse-atom-payload");
+        let group_id = PayloadId::of(b"canonical-group-payload");
+        let runs = 8u64;
+        let run_bytes = 64u64;
+
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp2".into(),
+            allocations: vec![pwire::Allocation {
+                name: "weights".into(),
+                nbytes: runs * 256,
+                alignment: 256,
+                address: Some(0x10_0000),
+                memory: helios_core::runtime_core::wire::Memory::Device as i32,
+                ..Default::default()
+            }],
+            packed_initializers: vec![pwire::PackedSparseInitializer {
+                allocation: "weights".into(),
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: atom_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: run_bytes,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                destination_gaps: std::iter::once(0).chain(std::iter::repeat_n(256 - run_bytes, runs as usize - 1)).collect(),
+                lengths: vec![run_bytes; runs as usize],
+                source_offsets: vec![0; runs as usize],
+            }],
+            ..Default::default()
+        };
+        let roles = collect_rank_non_exec_payloads(&rank).unwrap();
+        assert_eq!(roles.get(&atom_id), Some(&pwire::PayloadRole::Weights));
+
+        let atoms: Vec<LcmAtomRecord> = (0..runs)
+            .map(|i| LcmAtomRecord {
+                view_name: format!("w.{i}"),
+                view_group: "weights".into(),
+                storage: "device".into(),
+                bucket: LcmBucket::Shared,
+                lcm_shards: Some(2),
+                allocation: "weights".into(),
+                destination_offset: i * 256,
+                outer_rows: 1,
+                outer_stride_bytes: run_bytes,
+                inner_count: 1,
+                inner_stride_bytes: run_bytes,
+                atom_row_bytes: run_bytes,
+                payload_id_hex: atom_id.to_string(),
+                nbytes: run_bytes,
+            })
+            .collect();
+        let mut placement = BTreeMap::new();
+        placement.insert(atom_id, (group_id, 4096u64, run_bytes));
+
+        let rewritten = rewrite_rank_body(&rank, &atoms, &placement).unwrap();
+        for (i, init) in rewritten.initializers.iter().enumerate() {
+            assert_eq!(init.destination_offset, i as u64 * 256);
+            assert_eq!(init.source.as_ref().unwrap().slice.as_ref().unwrap().offset, 4096);
+        }
+        assert_eq!(rewritten.initializers.len(), runs as usize);
+        let rewritten_roles = collect_rank_non_exec_payloads(&rewritten).unwrap();
+        assert_eq!(
+            rewritten_roles.get(&group_id),
+            Some(&pwire::PayloadRole::Weights)
+        );
+        assert!(!rewritten_roles.contains_key(&atom_id));
     }
 }
