@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    DeviceCapability, LoadOptions, MemoryLimit,
+    DeviceCapability, KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit,
     format::invalid,
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
@@ -970,6 +970,7 @@ impl DeploymentCapabilities {
             fixed,
             min_pools,
             min_cache,
+            state_bytes: cache.state_bytes,
             execution_rows: cache.execution_rows,
             minimum_pages: cache.minimum_pages,
             async_reserve: async_budget.device_reserve,
@@ -1326,9 +1327,27 @@ struct RankMinimums {
     fixed: u64,
     min_pools: u64,
     min_cache: u64,
+    state_bytes: u64,
     execution_rows: u64,
     minimum_pages: u64,
     async_reserve: u64,
+}
+
+fn target_kv_bytes_for_tokens(
+    rank: &RankMemoryProfile,
+    page_tokens: u64,
+    target_tokens: NonZeroU64,
+) -> Result<u64> {
+    let target_pages = target_tokens.get().div_ceil(page_tokens.max(1));
+    rank.kv_planes.iter().try_fold(0u64, |acc, plane| {
+        let align = plane.alignment.max(1);
+        let need = target_pages
+            .checked_mul(plane.unit_bytes)
+            .and_then(|n| n.checked_next_multiple_of(align))
+            .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+        acc.checked_add(need)
+            .ok_or_else(|| invalid("KV cache target overflows address space"))
+    })
 }
 
 impl RankMinimums {
@@ -1467,7 +1486,64 @@ fn check_deployment_feasibility(
         .filter(|d| d.integrated)
         .count();
     let any_integrated = integrated_count > 0;
+    if options.kv_cache_extend == KvCacheExtend::Ram && any_integrated {
+        return Ok(Feasibility::Infeasible {
+            scope: InfeasibilityScope::Host,
+            reason: format!(
+                "{host_prefix}--kv-cache-extend ram requires discrete GPUs with host-backed CUDA VMM support"
+            ),
+        });
+    }
     let active = cap.effective_active(options);
+    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend {
+        let logical_page_tokens = cap.logical_page_tokens.max(1);
+        let target_pages = target_tokens.get().div_ceil(logical_page_tokens);
+        let virtual_pages = selected_ranks
+            .iter()
+            .flat_map(|r| &r.kv_planes)
+            .map(|p| p.maximum)
+            .min()
+            .unwrap_or(0);
+        if virtual_pages > 0 && target_pages > virtual_pages {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                reason: format!(
+                    "{host_prefix}--kv-cache-extend {target_tokens} ({target_pages} pages) exceeds prepared KV virtual extent ({virtual_pages} pages)"
+                ),
+            });
+        }
+        let speculating = options.mtp_draft_tokens != Some(0) && cap.max_draft_tokens > 0;
+        let draft_page_offset = if speculating {
+            cap.spec_draft_page_offset
+        } else {
+            cap.plain_draft_page_offset
+        };
+        let ceiling_pages = match options.kv_cache_limit {
+            KvCacheLimit::Memory => None,
+            KvCacheLimit::Tokens(tokens) => Some(tokens.get() / logical_page_tokens),
+            KvCacheLimit::Context => Some(
+                cap.max_sequence_tokens
+                    .div_ceil(logical_page_tokens)
+                    .saturating_add(draft_page_offset.saturating_mul(active)),
+            ),
+            KvCacheLimit::Concurrency => Some(
+                cap.max_sequence_tokens
+                    .div_ceil(logical_page_tokens)
+                    .saturating_mul(active)
+                    .saturating_add(draft_page_offset.saturating_mul(active)),
+            ),
+        };
+        if let Some(limit_pages) = ceiling_pages
+            && target_pages > limit_pages
+        {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                reason: format!(
+                    "{host_prefix}--kv-cache-extend {target_tokens} ({target_pages} pages) exceeds --kv-cache-limit ({limit_pages} pages)"
+                ),
+            });
+        }
+    }
     let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
         Ok(plan) => plan,
         Err(err) => {
@@ -1512,7 +1588,7 @@ fn check_deployment_feasibility(
             shared_min_total = shared_min_total.saturating_add(mins.total());
             integrated_execution_rows = integrated_execution_rows.max(mins.execution_rows);
             integrated_minimum_pages = integrated_minimum_pages.max(mins.minimum_pages);
-            integrated_ranks.push((rank, dev, mins.min_pools, mins.min_cache));
+            integrated_ranks.push((rank, dev, mins.min_pools, mins.min_cache, mins.state_bytes));
         }
 
         let memory = shared_memory.unwrap();
@@ -1586,7 +1662,7 @@ fn check_deployment_feasibility(
         // Match `memory.rs`: apply `limited_budget` and divide across local integrated ranks
         // before computing `AsyncTransfer` reserves and checking `DEVICE_POOL` minimums.
         let per_rank_avail = avail_after_fixed / (integrated_count as u64);
-        for (rank, dev, min_pools, min_cache) in integrated_ranks {
+        for (rank, dev, min_pools, min_cache, state_bytes) in integrated_ranks {
             let ram_avail = per_rank_avail.saturating_sub(min_cache.saturating_add(min_pools));
             let async_budget = async_transfer_device_reserve_from_specs(
                 &rank.async_channels,
@@ -1634,6 +1710,30 @@ fn check_deployment_feasibility(
                     scope: InfeasibilityScope::Host,
                     reason,
                 });
+            }
+            if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+                && !rank.kv_planes.is_empty()
+            {
+                let target_kv_bytes = target_kv_bytes_for_tokens(
+                    rank,
+                    cap.logical_page_tokens.max(1),
+                    target_tokens,
+                )?;
+                let max_unified_for_kv = per_rank_avail
+                    .saturating_sub(async_budget.device_reserve)
+                    .saturating_sub(min_pools)
+                    .saturating_sub(state_bytes);
+                if max_unified_for_kv < target_kv_bytes {
+                    return Ok(Feasibility::Infeasible {
+                        scope: InfeasibilityScope::Host,
+                        reason: format!(
+                            "{host_prefix}rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} available unified memory",
+                            rank.rank,
+                            format_gib(target_kv_bytes),
+                            format_gib(max_unified_for_kv),
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1836,6 +1936,35 @@ fn check_deployment_feasibility(
                 scope: InfeasibilityScope::Device,
                 reason,
             });
+        }
+        if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+            && host_ram.total > 0
+            && !rank.kv_planes.is_empty()
+        {
+            let target_kv_bytes = target_kv_bytes_for_tokens(
+                rank,
+                cap.logical_page_tokens.max(1),
+                target_tokens,
+            )?;
+            let max_vram_for_kv = avail_after_fixed
+                .saturating_sub(mins.async_reserve)
+                .saturating_sub(mins.min_pools)
+                .saturating_sub(mins.state_bytes);
+            let host_per_rank = host_ram
+                .free
+                .saturating_sub(total_host_required)
+                / (discrete_ranks.max(1) as u64);
+            if max_vram_for_kv.saturating_add(host_per_rank) < target_kv_bytes {
+                return Ok(Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    reason: format!(
+                        "rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} combined VRAM + host RAM",
+                        rank.rank,
+                        format_gib(target_kv_bytes),
+                        format_gib(max_vram_for_kv.saturating_add(host_per_rank)),
+                    ),
+                });
+            }
         }
     }
     Ok(Feasibility::Feasible)
@@ -4228,5 +4357,133 @@ mod tests {
         let mut layout_v2 = layout_v1;
         layout_v2.revision = 2;
         assert!(rank_codec_fields(&rev2_rank, &layout_v2).is_none());
+    }
+
+    #[test]
+    fn kv_cache_extend_tokens_validates_integrated_unified_memory_and_discrete_state_rows() {
+        let mut cap = qwen38_resident(0);
+        cap.deployment_id = "sm121-unified".into();
+        cap.architecture = [12, 1];
+        cap.page_tokens = 128;
+        cap.logical_page_tokens = 128;
+        cap.max_sequence_tokens = 1_048_576;
+        cap.max_active = 4;
+        cap.ranks[0].fixed_device_bytes = 20 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        cap.ranks[0].state_row_unit_bytes = 256 * MIB;
+        cap.ranks[0].state_row_alignment = 2 * MIB;
+        cap.ranks[0].state_row_maximum = 64;
+        cap.ranks[0].kv_planes = vec![KvPlaneBounds {
+            name: "kv".into(),
+            unit_bytes: 16 * MIB,
+            alignment: 2 * MIB,
+            maximum: 8192,
+        }];
+        let unified_dev = DeviceCapability {
+            architecture: [12, 1],
+            integrated: true,
+            memory: MemorySnapshot {
+                free: 40 * GIB,
+                total: 128 * GIB,
+            },
+            multi_processor_count: Some(48),
+        };
+        let host = ram(40 * GIB, 128 * GIB);
+
+        // 512k tokens = 4096 pages * 16 MiB = 64 GiB KV > ~14 GiB remaining unified RAM.
+        let over_opts = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Memory,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(524_288).unwrap()),
+            ..LoadOptions::default()
+        };
+        let res = cap
+            .check_feasibility(&[unified_dev], host, None, &over_opts)
+            .unwrap();
+        assert!(
+            matches!(
+                res,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    ref reason,
+                } if reason.contains("available unified memory")
+            ),
+            "expected integrated --kv-cache-extend infeasibility, got {res:?}"
+        );
+
+        // 64k tokens = 512 pages * 16 MiB = 8 GiB KV fits inside ~14 GiB remaining unified RAM.
+        let fit_opts = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Memory,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+            max_concurrency: Some(4),
+            ..LoadOptions::default()
+        };
+        assert_eq!(
+            cap.check_feasibility(&[unified_dev], host, None, &fit_opts)
+                .unwrap(),
+            Feasibility::Feasible
+        );
+
+        // Discrete GPU must subtract execution state_bytes from max_vram_for_kv.
+        let mut discrete_cap = cap;
+        discrete_cap.architecture = [12, 0];
+        discrete_cap.ranks[0].fixed_device_bytes = 20 * GIB;
+        // 5 execution rows * 256 MiB = 1.25 GiB state_bytes.
+        let discrete_dev = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 30 * GIB,
+                total: 32 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        let tight_host = ram(1 * GIB, 8 * GIB);
+        // Combined VRAM after fixed+headroom (~7.25 GiB) minus 1.25 GiB state_bytes + 1 GiB host
+        // is ~7.0 GiB < 8 GiB (64k tokens), whereas ignoring state_bytes would leave ~8.25 GiB.
+        let tight_res = discrete_cap
+            .check_feasibility(&[discrete_dev], tight_host, None, &fit_opts)
+            .unwrap();
+        assert!(
+            matches!(
+                tight_res,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    ref reason,
+                } if reason.contains("combined VRAM + host RAM")
+            ),
+            "expected discrete --kv-cache-extend infeasibility, got {tight_res:?}"
+        );
+        // Adding 1 GiB more host RAM crosses 8 GiB combined and becomes feasible.
+        assert_eq!(
+            discrete_cap
+                .check_feasibility(&[discrete_dev], ram(2 * GIB, 8 * GIB), None, &fit_opts)
+                .unwrap(),
+            Feasibility::Feasible
+        );
+
+        // Sequence-parallel sharding (physical=64, logical=128): 512k tokens needs 4096 logical
+        // pages (not 8192 physical pages) and matches --kv-cache-limit 524288 without contradiction.
+        let mut sp_cap = discrete_cap;
+        sp_cap.page_tokens = 64;
+        sp_cap.logical_page_tokens = 128;
+        sp_cap.ranks[0].kv_planes = vec![KvPlaneBounds {
+            name: "kv".into(),
+            unit_bytes: 2 * MIB,
+            alignment: 2 * MIB,
+            maximum: 4096,
+        }];
+        let sp_opts = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(524_288).unwrap()),
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(524_288).unwrap()),
+            max_concurrency: Some(4),
+            ..LoadOptions::default()
+        };
+        // 4096 pages * 2 MiB = 8 GiB fits inside 6 GiB VRAM + 2 GiB host RAM and <= 4096 virtual pages.
+        assert_eq!(
+            sp_cap
+                .check_feasibility(&[discrete_dev], ram(2 * GIB, 8 * GIB), None, &sp_opts)
+                .unwrap(),
+            Feasibility::Feasible
+        );
     }
 }

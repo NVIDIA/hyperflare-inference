@@ -178,6 +178,14 @@ offload, and async-transfer series. Key invariants:
   and `flare_constrained_max_inflight` (max outstanding executor frames right
   after a constrained submission: `0` before any constrained submission, must
   stay `1` afterward).
+- **Two-tier online KV metrics.** `flare_device_kv_pages` and
+  `flare_host_kv_pages` report configured capacity in the device VRAM
+  (`[0..device_pages)`) and host-backed CUDA VMM
+  (`[device_pages..total_pages)`) tiers; `flare_free_device_kv_pages` and
+  `flare_free_host_kv_pages` report free pages in each tier;
+  `flare_device_kv_pages_demoted_total` and
+  `flare_device_kv_pages_promoted_total` count checkpoint KV pages migrated
+  between tiers.
 
 ## Administration: VMM sleep, wake, and cache reset
 

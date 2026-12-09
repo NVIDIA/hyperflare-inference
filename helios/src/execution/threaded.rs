@@ -189,9 +189,17 @@ impl StepSlot {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchEvent {
     Step,
+    Drain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoopEvent {
+    Step,
+    MigrateKvPages,
     Drain,
 }
 
@@ -237,6 +245,8 @@ struct DispatchRing {
     drain: CacheAligned<AtomicBool>,
     peer_exited: CacheAligned<AtomicBool>,
     parked: CacheAligned<AtomicUsize>,
+    migration_epoch: CacheAligned<AtomicU64>,
+    migration_pairs: Mutex<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
 }
@@ -266,6 +276,8 @@ impl DispatchRing {
             drain: CacheAligned(AtomicBool::new(false)),
             peer_exited: CacheAligned(AtomicBool::new(false)),
             parked: CacheAligned(AtomicUsize::new(0)),
+            migration_epoch: CacheAligned(AtomicU64::new(0)),
+            migration_pairs: Mutex::new(Vec::new()),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -410,6 +422,71 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
+    fn publish_migration(&self, pairs: &[(crate::cache::PageId, crate::cache::PageId)]) {
+        {
+            let mut slot = self
+                .migration_pairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.clear();
+            slot.extend_from_slice(pairs);
+        }
+        self.migration_epoch.0.fetch_add(1, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn migration_pairs(&self) -> Vec<(crate::cache::PageId, crate::cache::PageId)> {
+        self.migration_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn poll_loop_event(&self, next_epoch: u64, next_migration: u64) -> Option<LoopEvent> {
+        if self.drain.0.load(Ordering::Acquire) {
+            return Some(LoopEvent::Drain);
+        }
+        if self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch {
+            return Some(LoopEvent::Step);
+        }
+        if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
+            return Some(LoopEvent::MigrateKvPages);
+        }
+        None
+    }
+
+    fn wait_loop_event(&self, next_epoch: u64, next_migration: u64) -> LoopEvent {
+        if let Some(event) =
+            spin_wait_until(HANDOFF_POLL, || self.poll_loop_event(next_epoch, next_migration))
+        {
+            return event;
+        }
+        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if self.drain.0.load(Ordering::SeqCst) {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::Drain;
+            }
+            if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::Step;
+            }
+            if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::MigrateKvPages;
+            }
+            guard = self
+                .idle_wake
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
     fn poll_next(&self, next_epoch: u64) -> Option<DispatchEvent> {
         // Safe to check `drain` first here: rank zero cannot commit `next_epoch` until
         // every peer has already observed `prepare_epoch >= next_epoch` and signalled ready.
@@ -422,6 +499,7 @@ impl DispatchRing {
         None
     }
 
+    #[cfg(test)]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
         if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
             return event;
@@ -640,6 +718,7 @@ enum Reply {
     Tuned(usize, Result<()>),
     Started(Result<()>),
     Complete(FrameCompletion),
+    MigratedKv(Result<()>),
     Drained,
 }
 struct Peer {
@@ -742,6 +821,12 @@ trait ThreadedRankEngine {
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
     fn finish_startup(&mut self) -> Result<()>;
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -821,6 +906,12 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        GraphExecutor::migrate_kv_pages(self, pairs)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -1079,6 +1170,14 @@ impl ThreadedExecutor {
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         self.0.poll()
     }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        self.0.migrate_kv_pages(pairs)
+    }
     #[inline]
     pub(crate) fn is_poisoned(&self) -> bool {
         self.0.is_poisoned()
@@ -1152,6 +1251,66 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             }
         }
         invalid("rank thread disconnected")
+    }
+    #[cfg(any(feature = "server", test))]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        }
+        if self.ring.peer_exited() {
+            let error = Self::surface_peer_error(&self.peers);
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        self.ring.publish_migration(pairs);
+        let local_result = self.local.migrate_kv_pages(pairs);
+        let mut first_error = local_result.err();
+        for (index, peer) in self.peers.iter().enumerate() {
+            match receive(&peer.receiver, Some(self.timeout)) {
+                Ok(Ok(Reply::MigratedKv(Ok(())))) => {}
+                Ok(Ok(Reply::MigratedKv(Err(error)))) => {
+                    first_error.get_or_insert(error);
+                }
+                Ok(Ok(_)) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} sent unexpected reply during KV migration",
+                            index + 1
+                        ))
+                    });
+                }
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} KV migration response deadline expired",
+                            index + 1
+                        ))
+                    });
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
     fn submit(
         &mut self,
@@ -1684,14 +1843,15 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
+    let mut next_migration = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_next(next_epoch))
+            Some(ring.wait_loop_event(next_epoch, next_migration))
         } else {
-            ring.poll_next(next_epoch)
+            ring.poll_loop_event(next_epoch, next_migration)
         };
         match event {
-            Some(DispatchEvent::Step) => {
+            Some(LoopEvent::Step) => {
                 // SAFETY: `ring` published `prepare_epoch >= next_epoch`; this borrow ends
                 // before signalling readiness or advancing past `next_epoch`.
                 let (fence, graph, requires_empty_queue, blocks_following, validated) = {
@@ -1764,7 +1924,25 @@ fn rank_loop<E: ThreadedRankEngine>(
                     }
                 }
             }
-            Some(DispatchEvent::Drain) => {
+            Some(LoopEvent::MigrateKvPages) => {
+                if executor.outstanding() != 0 {
+                    let error = invalid("rank KV migration arrived with outstanding frames");
+                    let _ = replies.send(Err(error.clone()));
+                    ring.mark_peer_exited();
+                    return Err(error);
+                }
+                let pairs = ring.migration_pairs();
+                next_migration += 1;
+                match executor.migrate_kv_pages(&pairs) {
+                    Ok(()) => send(Reply::MigratedKv(Ok(())))?,
+                    Err(error) => {
+                        let _ = replies.send(Ok(Reply::MigratedKv(Err(error.clone()))));
+                        ring.mark_peer_exited();
+                        return Err(error);
+                    }
+                }
+            }
+            Some(LoopEvent::Drain) => {
                 return drain_rank(executor, &mut started, timeout, &send);
             }
             None => {}
@@ -2904,6 +3082,7 @@ mod tests {
         WaitingCancel = 2,
         Draining = 3,
         LaunchingLocal = 4,
+        Migrating = 5,
     }
 
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -2915,6 +3094,7 @@ mod tests {
         Draining = 4,
         Closed = 5,
         Abandoned = 6,
+        Migrating = 7,
     }
 
     #[derive(Clone)]
@@ -2935,6 +3115,10 @@ mod tests {
         stranded_on_drain: bool,
         abandoned_in_flight: bool,
         local_launch_before_commit: bool,
+        migration_epoch: u64,
+        peer_migration: [u64; 2],
+        peer_mig_ack: [u64; 2],
+        migration_while_active: bool,
     }
 
     impl RingModelState {
@@ -2956,6 +3140,10 @@ mod tests {
                 stranded_on_drain: false,
                 abandoned_in_flight: false,
                 local_launch_before_commit: false,
+                migration_epoch: 0,
+                peer_migration: [1; 2],
+                peer_mig_ack: [0; 2],
+                migration_while_active: false,
             }
         }
 
@@ -2965,6 +3153,9 @@ mod tests {
             ring.decision.0.store(self.decision_word, Ordering::SeqCst);
             ring.drain.0.store(self.drain, Ordering::SeqCst);
             ring.peer_exited.0.store(self.peer_exited, Ordering::SeqCst);
+            ring.migration_epoch
+                .0
+                .store(self.migration_epoch, Ordering::SeqCst);
             for p in 0..2 {
                 ring.peer_ack[p].0.store(self.peer_ack[p], Ordering::SeqCst);
             }
@@ -2976,16 +3167,18 @@ mod tests {
             self.decision_word = ring.decision.0.load(Ordering::SeqCst);
             self.drain = ring.drain.0.load(Ordering::SeqCst);
             self.peer_exited = ring.peer_exited.0.load(Ordering::SeqCst);
+            self.migration_epoch = ring.migration_epoch.0.load(Ordering::SeqCst);
             for p in 0..2 {
                 self.peer_ack[p] = ring.peer_ack[p].0.load(Ordering::SeqCst);
             }
         }
 
-        fn projection(&self) -> [usize; 18] {
+        fn projection(&self) -> [usize; 23] {
             let flags = usize::from(self.slot_write_conflict)
                 | (usize::from(self.stranded_on_drain) << 1)
                 | (usize::from(self.abandoned_in_flight) << 2)
-                | (usize::from(self.local_launch_before_commit) << 3);
+                | (usize::from(self.local_launch_before_commit) << 3)
+                | (usize::from(self.migration_while_active) << 4);
             [
                 self.prepare_epoch as usize,
                 (self.decision_word >> 1) as usize,
@@ -3005,6 +3198,11 @@ mod tests {
                 self.peer_ack[1] as usize,
                 self.peer_in_flight[1] as usize,
                 flags,
+                self.migration_epoch as usize,
+                self.peer_migration[0] as usize,
+                self.peer_mig_ack[0] as usize,
+                self.peer_migration[1] as usize,
+                self.peer_mig_ack[1] as usize,
             ]
         }
 
@@ -3018,7 +3216,7 @@ mod tests {
 
     struct LiveRingTrace {
         state: RingModelState,
-        edges: Vec<([usize; 18], [usize; 3], [usize; 18])>,
+        edges: Vec<([usize; 23], [usize; 3], [usize; 23])>,
         actions: HashSet<usize>,
     }
 
@@ -3098,7 +3296,7 @@ mod tests {
     }
 
     fn record_production_coordinate_step_edges(
-        edges: &mut BTreeSet<([usize; 18], [usize; 3], [usize; 18])>,
+        edges: &mut BTreeSet<([usize; 23], [usize; 3], [usize; 23])>,
     ) {
         let mut observed_actions = HashSet::new();
         let data = 1u64.to_le_bytes();
@@ -3785,12 +3983,14 @@ mod tests {
     #[test]
     fn dispatch_ring_matches_model_edges() {
         const MAX_EPOCHS: u64 = 3;
+        const MAX_MIGRATIONS: u64 = 1;
         let mut work = vec![RingModelState::initial()];
         let mut states = HashSet::new();
         let mut edges = BTreeSet::new();
         let mut observed_commit_after_drain = false;
         let mut observed_drain_with_in_flight = false;
         let mut observed_cancel_slot_reuse = false;
+        let mut observed_migration = false;
 
         while let Some(state) = work.pop() {
             let before = state.projection();
@@ -3812,6 +4012,10 @@ mod tests {
             assert!(
                 !state.local_launch_before_commit,
                 "peer commit must be published before local CUDA submission"
+            );
+            assert!(
+                !state.migration_while_active,
+                "KV migration must not run while frames are in flight"
             );
             for e in 1..=MAX_EPOCHS {
                 if (state.committed & (1 << (e - 1))) != 0 {
@@ -3944,6 +4148,40 @@ mod tests {
                         after.coord_phase = ModelCoordPhase::Draining;
                         emit(after, [8, 0, 0]);
                     }
+                    if !state.drain
+                        && !state.peer_exited
+                        && state.pending == 0
+                        && state.migration_epoch < MAX_MIGRATIONS
+                    {
+                        // 19. CoordPublishMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.publish_migration(&[]);
+                        after.sync_from_ring(&ring);
+                        after.coord_phase = ModelCoordPhase::Migrating;
+                        observed_migration = true;
+                        let mig_epoch = after.migration_epoch as usize;
+                        emit(after, [19, mig_epoch, 0]);
+                    }
+                }
+                ModelCoordPhase::Migrating => {
+                    if !state.peer_exited
+                        && (0..2).all(|p| state.peer_mig_ack[p] == state.migration_epoch)
+                    {
+                        // 23. CoordCompleteMigration
+                        let mut after = state.clone();
+                        after.coord_phase = ModelCoordPhase::Idle;
+                        emit(after, [23, state.migration_epoch as usize, 0]);
+                    }
+                    if state.peer_exited {
+                        // 24. CoordFailMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.request_drain();
+                        after.sync_from_ring(&ring);
+                        after.coord_phase = ModelCoordPhase::Draining;
+                        emit(after, [24, state.migration_epoch as usize, 0]);
+                    }
                 }
                 ModelCoordPhase::Draining => {}
             }
@@ -3961,19 +4199,29 @@ mod tests {
                 }
             }
 
-            // Peer transitions driven by production poll_next / mark_peer_ready / poll_decision / mark_peer_cancelled / drain_outstanding_frames.
+            // Peer transitions driven by production poll_loop_event / mark_peer_ready / poll_decision / mark_peer_cancelled / drain_outstanding_frames.
             for p in 0..2 {
                 let epoch = state.peer_epoch[p];
+                let migration = state.peer_migration[p];
                 match state.peer_phase[p] {
                     ModelPeerPhase::WaitingStep => {
-                        match ring_ro.poll_next(epoch) {
-                            Some(DispatchEvent::Step) => {
+                        match ring_ro.poll_loop_event(epoch, migration) {
+                            Some(LoopEvent::Step) => {
                                 // 2. PeerObserveStep
                                 let mut after = state.clone();
                                 after.peer_phase[p] = ModelPeerPhase::ReadingPrepare;
                                 emit(after, [2, p, epoch as usize]);
                             }
-                            Some(DispatchEvent::Drain) => {
+                            Some(LoopEvent::MigrateKvPages) => {
+                                // 20. PeerObserveMigration
+                                let mut after = state.clone();
+                                if state.peer_in_flight[p] != 0 {
+                                    after.migration_while_active = true;
+                                }
+                                after.peer_phase[p] = ModelPeerPhase::Migrating;
+                                emit(after, [20, p, migration as usize]);
+                            }
+                            Some(LoopEvent::Drain) => {
                                 // 13. PeerObserveStepDrain
                                 let mut after = state.clone();
                                 if epoch <= MAX_EPOCHS && (state.committed & (1 << (epoch - 1))) != 0 {
@@ -3984,6 +4232,26 @@ mod tests {
                             }
                             None => {}
                         }
+                    }
+                    ModelPeerPhase::Migrating => {
+                        // 21. PeerFinishMigration
+                        let mut after = state.clone();
+                        after.peer_phase[p] = ModelPeerPhase::WaitingStep;
+                        after.peer_migration[p] += 1;
+                        after.peer_mig_ack[p] = state.migration_epoch;
+                        emit(after, [21, p, state.migration_epoch as usize]);
+
+                        // 22. PeerFailMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.mark_peer_exited();
+                        after.sync_from_ring(&ring);
+                        after.peer_phase[p] = if state.peer_in_flight[p] == 0 {
+                            ModelPeerPhase::Abandoned
+                        } else {
+                            ModelPeerPhase::Draining
+                        };
+                        emit(after, [22, p, state.migration_epoch as usize]);
                     }
                     ModelPeerPhase::ReadingPrepare => {
                         // 3. PeerValidateOk
@@ -4096,6 +4364,10 @@ mod tests {
         assert!(
             observed_cancel_slot_reuse,
             "exploration must exercise parity slot reuse after cancel while prior frame is in flight"
+        );
+        assert!(
+            observed_migration,
+            "exploration must exercise idle LoopEvent::MigrateKvPages migration"
         );
         record_production_coordinate_step_edges(&mut edges);
         println!(

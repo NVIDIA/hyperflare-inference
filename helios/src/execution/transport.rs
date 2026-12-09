@@ -926,6 +926,103 @@ impl GraphExecutor {
         &self.manifest
     }
 
+    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
+    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    ///
+    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
+    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot migrate KV pages while graph execution is in flight",
+            ));
+        }
+        let cache = self.manifest.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "KV page migration requires cache geometry",
+            )
+        })?;
+        for &(src, dst) in pairs {
+            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "KV page migration index out of range",
+                ));
+            }
+        }
+        let resources = self.resources.as_ref().ok_or_else(|| {
+            Error::execution(ExecutionError::Closed, "executor is closed")
+        })?;
+        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
+        let mut srcs = Vec::with_capacity(dsts.capacity());
+        let mut sizes = Vec::with_capacity(dsts.capacity());
+        let mut batch_bytes = 0usize;
+        let flush = |dsts: &mut Vec<u64>,
+                     srcs: &mut Vec<u64>,
+                     sizes: &mut Vec<usize>,
+                     batch_bytes: &mut usize|
+         -> Result<()> {
+            if sizes.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
+            // extents, no graph is in flight, and we synchronize before returning.
+            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
+            dsts.clear();
+            srcs.clear();
+            sizes.clear();
+            *batch_bytes = 0;
+            res
+        };
+        let copy_result = (|| -> Result<()> {
+            for plane in &cache.planes {
+                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
+                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
+                })?;
+                if unit == 0 {
+                    continue;
+                }
+                for &(src, dst) in pairs {
+                    let mut offset = 0usize;
+                    while offset < unit {
+                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
+                        if !sizes.is_empty()
+                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
+                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
+                        {
+                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+                        }
+                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
+                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
+                        sizes.push(len);
+                        batch_bytes += len;
+                        offset += len;
+                    }
+                }
+            }
+            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+            resources.copy.synchronize()
+        })();
+        if let Err(error) = copy_result {
+            let _ = resources.copy.synchronize();
+            self.poison.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
     pub fn persistent_worker_snapshot(&self) -> Option<super::PersistentWorkerSnapshot> {
         self.manifest

@@ -28,6 +28,8 @@ pub(super) const SLEEP: u8 = 14;
 pub(super) const SLEPT: u8 = 15;
 pub(super) const WAKE: u8 = 16;
 pub(super) const WOKEN: u8 = 17;
+pub(super) const MIGRATE_KV: u8 = 18;
+pub(super) const MIGRATED_KV: u8 = 19;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -157,6 +159,37 @@ pub(super) fn number(bytes: &mut Vec<u8>, value: usize) {
     bytes.extend_from_slice(&(value as u64).to_le_bytes());
 }
 
+pub(super) fn encode_page_pairs(
+    pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + pairs.len() * 8);
+    number(&mut bytes, pairs.len());
+    for &(src, dst) in pairs {
+        bytes.extend_from_slice(&src.0.to_le_bytes());
+        bytes.extend_from_slice(&dst.0.to_le_bytes());
+    }
+    bytes
+}
+
+pub(super) fn decode_page_pairs(
+    bytes: &[u8],
+) -> Result<Vec<(crate::cache::PageId, crate::cache::PageId)>> {
+    let mut reader = Reader(bytes);
+    let count = reader.number()?;
+    let payload_len = count
+        .checked_mul(8)
+        .ok_or_else(|| invalid("KV page migration count overflow"))?;
+    let payload = reader.bytes(payload_len)?;
+    reader.end()?;
+    let mut pairs = Vec::with_capacity(count);
+    for chunk in payload.chunks_exact(8) {
+        let src = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let dst = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        pairs.push((crate::cache::PageId(src), crate::cache::PageId(dst)));
+    }
+    Ok(pairs)
+}
+
 fn string(bytes: &mut Vec<u8>, value: &str) {
     number(bytes, value.len());
     bytes.extend_from_slice(value.as_bytes());
@@ -205,7 +238,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        7,
+        8,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

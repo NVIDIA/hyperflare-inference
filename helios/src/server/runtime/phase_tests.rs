@@ -146,6 +146,7 @@ impl Fixture {
                 speculative_fixed_width: None,
                 speculative_token_capacity: 512,
                 decode_weight_bytes: 0,
+                device_pages: None,
             },
             frontend,
             stop: AtomicBool::new(false),
@@ -14914,4 +14915,338 @@ fn server_resume_admission_while_sleeping_defers_until_wake() {
     assert!(paused_snap.healthy);
     assert!(!paused_snap.accepting);
     assert!(!paused_snap.ready);
+}
+
+#[test]
+fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+
+    // Publish an idle checkpoint A (64 tokens = 1 page) occupying device page 0.
+    let spec_a = RequestSpec {
+        prompt: vec![1; 64],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let h_a = worker.scheduler.admit(spec_a).unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+        .unwrap();
+    let cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    // Demote A into host VMM so A is resident in host pages [4..16).
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_a);
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+    // 1. Failed admission (prompt + max_new_tokens > max_sequence_tokens) must NOT migrate anything.
+    let migrated = std::cell::RefCell::new(Vec::new());
+    let invalid_spec = RequestSpec {
+        prompt: vec![1; 128],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        migrated.borrow_mut().extend_from_slice(pairs);
+        Ok(())
+    };
+    assert!(
+        admit_with_checkpoint_accounting(
+            &mut worker.scheduler,
+            invalid_spec,
+            &Default::default(),
+            None,
+            Some(&mut migrate),
+        )
+        .is_err()
+    );
+    assert!(
+        migrated.borrow().is_empty(),
+        "failed admission must not mutate VRAM"
+    );
+
+    // 2. Short reply (max_new_tokens == 1 < MIN_PROMOTE_DECODE_TOKENS) skips host->device promotion.
+    let short_hit_spec = RequestSpec {
+        prompt: vec![1; 65],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let h_short = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        short_hit_spec,
+        &Default::default(),
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert!(
+        migrated.borrow().is_empty(),
+        "short 1-token reply must not promote host pages"
+    );
+    assert_eq!(worker.scheduler.request(h_short).unwrap().reused_prompt_tokens(), 64);
+
+    // 3. While `h_short` is active (even with zero submitted GPU frames!), admitting another
+    // decode-bound prefix hit skips migration so active requests never stall.
+    let concurrent_spec = RequestSpec {
+        prompt: vec![1; 65],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let h_concurrent = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        concurrent_spec.clone(),
+        &Default::default(),
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert!(
+        migrated.borrow().is_empty(),
+        "concurrent active request must prevent blocking migration"
+    );
+    worker.scheduler.cancel(h_concurrent).unwrap();
+    worker.scheduler.cancel(h_short).unwrap();
+
+    // 4. Once idle, a decode-bound prefix hit promotes cp_a into VRAM AND refreshes the plan so
+    // the admitted request directly references the promoted device pages.
+    let h_promoted = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        concurrent_spec,
+        &Default::default(),
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert_eq!(
+        migrated.borrow().len(),
+        1,
+        "idle decode hit must promote host page"
+    );
+    let req = worker.scheduler.request(h_promoted).unwrap();
+    assert_eq!(req.reused_prompt_tokens(), 64);
+    assert!(
+        req.pages().all(|p| p.0 < 4),
+        "refreshed plan must bind newly promoted device VRAM pages"
+    );
+    worker.scheduler.cancel(h_promoted).unwrap();
+}
+
+#[test]
+fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+
+    // Publish session A (64 tokens = 1 page) and demote it to host VMM.
+    let h_a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![1; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+        .unwrap();
+    let _cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+
+    // Publish unrelated session B (128 tokens = 2 pages) into device VRAM [0..2), leaving 2 free.
+    let h_b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![2; 128],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let init_b = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init_b, Fence(4)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(4), &completion(&worker, &init_b, 4, None).records, Default::default())
+        .unwrap();
+    let prefill_b = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill_b, Fence(5)).unwrap();
+    let mut fence = 5u64;
+    let mut emitted = worker
+        .scheduler
+        .complete(
+            Fence(fence),
+            &completion(&worker, &prefill_b, fence, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    for out in emitted.drain(..) {
+        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
+    }
+    let prefill_b2 = worker.scheduler.plan().unwrap();
+    fence += 1;
+    worker.scheduler.commit(&prefill_b2, Fence(fence)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(fence),
+            &completion(&worker, &prefill_b2, fence, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
+    }
+    let snap_b = worker.scheduler.plan().unwrap();
+    fence += 1;
+    worker.scheduler.commit(&snap_b, Fence(fence)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(fence), &completion(&worker, &snap_b, fence, None).records, Default::default())
+        .unwrap();
+    let _cp_b = worker.scheduler.finish(h_b).unwrap().unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+    // Incoming request matches A at 64 tokens in host VMM AND hits Selene at 128 tokens
+    // (+1 inbound page + 1 tail page + 1 promoted host page = 3 device pages needed).
+    // Because only 2 device pages are free, tiering must demote 1 page from B and promote A's page.
+    let tokens = vec![1; 128];
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&tokens, &[]).unwrap();
+    let mut hit = host_hit(&history, 128);
+    hit.pages = 1;
+    let mut store = FakeStore::new(Some(hit));
+    let mut migrated = Vec::new();
+    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        migrated.extend_from_slice(pairs);
+        Ok(())
+    };
+    let spec = RequestSpec {
+        prompt: tokens,
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let mut restore_wait = RestoreWait::default();
+    let mut row_latency = RowRestoreLatency::default();
+    let result = admit_with_host_store(
+        &mut worker.scheduler,
+        &mut store,
+        HostAdmissionProbe {
+            spec,
+            prefill_spans: &[],
+            conditioned_images: &[],
+            core_parameters: &Default::default(),
+            pool_lookup: None,
+            queued_plan: None,
+            plan_refreshed: false,
+            accounting: None,
+        },
+        1.0,
+        &mut row_latency,
+        &fixture.metrics,
+        &mut restore_wait,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
+    else {
+        panic!("expected Selene inbound admission");
+    };
+    // 1 setup demotion (session A) + 1 admission-time demotion (session B) = 2 total.
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
+    assert_eq!(worker.scheduler.stats().device_pages_promoted, 1);
+    // Inbound restore ticket pages must land in device VRAM [0..4).
+    assert_eq!(store.fetched.len(), 1);
+    assert!(
+        store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
+        "Selene inbound pages should allocate in device VRAM after demotion"
+    );
+    worker.scheduler.cancel(handle).unwrap();
 }

@@ -179,6 +179,14 @@ impl flare_helios::runtime_core::CacheAgreement for Membership {
         }
     }
 
+    fn device_pages(&mut self, local_device: u64) -> flare_helios::Result<u64> {
+        use flare_helios::execution::rendezvous;
+        match self {
+            Membership::Zero(peers) => rendezvous::agree_device_pages(peers, local_device),
+            Membership::Peer(stream) => rendezvous::propose_device_pages(stream, local_device),
+        }
+    }
+
     fn pool(
         &mut self,
         offer: flare_helios::offload::shard::PoolOffer,

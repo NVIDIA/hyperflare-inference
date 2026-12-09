@@ -168,6 +168,12 @@ trait ParallelRankEngine {
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -215,6 +221,12 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn synchronize_idle(&self) -> Result<()> {
         GraphExecutor::synchronize_idle(self)
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        GraphExecutor::migrate_kv_pages(self, pairs)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -447,6 +459,14 @@ impl TensorParallelExecutor {
         self.0.wake_peers(current_level, timeout)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        self.0.migrate_kv_pages(pairs)
+    }
+
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -576,6 +596,67 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.watchdog_state.record_progress();
         wd_guard.keep_busy = true;
         Ok(Some(fence))
+    }
+
+    #[cfg(any(feature = "server", test))]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("tensor-parallel executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        let payload = encode_page_pairs(pairs);
+        let mut first_error: Option<Error> = None;
+        let mut sent = vec![false; self.peers.len()];
+        for (peer, did_send) in self.peers.iter_mut().zip(&mut sent) {
+            match peer.channel.send(MIGRATE_KV, &payload) {
+                Ok(()) => *did_send = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let local_result = if first_error.is_none() {
+            self.local.migrate_kv_pages(pairs)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = local_result {
+            first_error.get_or_insert(error);
+        }
+        for (peer, did_send) in self.peers.iter_mut().zip(sent) {
+            if !did_send {
+                continue;
+            }
+            match peer.channel.receive(MIGRATED_KV) {
+                Ok(reply) if reply.is_empty() => {}
+                Ok(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid("unexpected rank KV migration reply payload")
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -1274,6 +1355,15 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                MIGRATE_KV => {
+                    if active {
+                        return Err(invalid("rank KV migration arrived with outstanding frames"));
+                    }
+                    let pairs = decode_page_pairs(&bytes)?;
+                    executor.migrate_kv_pages(&pairs)?;
+                    channel.send(MIGRATED_KV, &[])?;
                     watchdog_state.record_progress();
                 }
                 _ => return Err(invalid("unexpected rank command")),

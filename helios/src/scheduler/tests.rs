@@ -116,6 +116,472 @@ fn verification_catalog_covers_all_prepared_concurrencies_through_64() {
     assert!(fixed.iter().all(|(_, widths)| widths == &[4]));
 }
 
+#[test]
+fn tiered_online_kv_allocates_device_pages_before_spilling_into_host() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(6);
+    assert_eq!(s.device_page_capacity(), 6);
+    let initial = s.stats();
+    assert_eq!(initial.free_pages, 16);
+    assert_eq!(initial.free_device_pages, 6);
+    assert_eq!(initial.free_host_pages, 10);
+
+    // First request reserves 4 pages (193 + 1 tokens at 64 tok/page): all come from VRAM [0..6).
+    let h1 = s.admit(spec(193, 1)).unwrap();
+    let after_h1 = s.stats();
+    assert_eq!(after_h1.free_device_pages, 2);
+    assert_eq!(after_h1.free_host_pages, 10);
+    assert!(
+        s.request(h1)
+            .unwrap()
+            .pages()
+            .chain(s.request(h1).unwrap().reserved_pages.iter().copied())
+            .all(|p| p.0 < 6)
+    );
+
+    // Second request reserves 5 pages (257 + 1 tokens): takes remaining 2 device + 3 host VMM.
+    let mut spec2 = spec(257, 1);
+    spec2.prompt[0] = 999;
+    let h2 = s.admit(spec2).unwrap();
+    let after_h2 = s.stats();
+    assert_eq!(after_h2.free_device_pages, 0);
+    assert_eq!(after_h2.free_host_pages, 7);
+
+    // Cancelling the first request returns its 4 device pages; the next request takes device first.
+    s.cancel(h1).unwrap();
+    let after_cancel = s.stats();
+    assert_eq!(after_cancel.free_device_pages, 4);
+    assert_eq!(after_cancel.free_host_pages, 7);
+
+    let mut spec3 = spec(193, 1);
+    spec3.prompt[0] = 888;
+    let h3 = s.admit(spec3).unwrap();
+    let after_h3 = s.stats();
+    assert_eq!(after_h3.free_device_pages, 0);
+    assert_eq!(after_h3.free_host_pages, 7);
+    assert!(
+        s.request(h3)
+            .unwrap()
+            .pages()
+            .chain(s.request(h3).unwrap().reserved_pages.iter().copied())
+            .all(|p| p.0 < 6)
+    );
+    s.cancel(h2).unwrap();
+    s.cancel(h3).unwrap();
+    let drained = s.stats();
+    assert_eq!(drained.free_device_pages, 6);
+    assert_eq!(drained.free_host_pages, 10);
+}
+
+#[test]
+fn idle_checkpoint_device_demotion_frees_device_vram_and_preserves_prefix_lookup() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(6);
+    // Alias snapshot slot 0 onto highest host VMM pages 14..16 so demotion must skip them.
+    s.share_snapshot_pages(&[14..16, 12..14, 10..12, 8..10]).unwrap();
+
+    // Admit a 192-token request (3 full pages at 64 tok/page), run init + prefill + snapshot
+    // to publish a ready checkpoint occupying device VRAM pages [0, 1, 2].
+    let h1 = s.admit(spec(192, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(2)).unwrap();
+    let generated = s
+        .complete(
+            Fence(2),
+            &records(h1, 2, 192, 1, 42, 1),
+            Default::default(),
+        )
+        .unwrap();
+    for token in generated {
+        s.published_output(token.request, Fence(2)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(
+        Fence(3),
+        &state_records(&s, &snap, 3),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(s.finish(h1).unwrap().is_some());
+
+    // Checkpoint is ready, unpinned, and holds device VRAM pages [0, 1, 2].
+    assert_eq!(s.stats().free_device_pages, 3);
+    assert!(s.cache().demotable_device_checkpoint_excluding(6, None).is_some());
+
+    // Abort path with drained=true restores destination pages and unpins cleanly.
+    let aborted = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(aborted.pairs.len(), 2);
+    assert!(aborted.pairs.iter().all(|&(src, dst)| src.0 < 6 && dst.0 >= 6 && dst.0 < 14));
+    s.abort_kv_migration(aborted, true).unwrap();
+    assert_eq!(s.stats().free_device_pages, 3);
+    assert_eq!(s.stats().device_pages_demoted, 0);
+
+    // Demote all 3 device VRAM pages in 2-page + 1-page batches.
+    let mut total_moved = 0usize;
+    while let Some(plan) = s.begin_device_demotion(2).unwrap() {
+        assert!(plan.pairs.iter().all(|&(src, dst)| src.0 < 6 && dst.0 >= 6));
+        total_moved += s.commit_device_demotion(plan).unwrap();
+    }
+    assert_eq!(total_moved, 3);
+    assert!(s.cache().demotable_device_checkpoint_excluding(6, None).is_none());
+    assert_eq!(s.stats().free_device_pages, 6);
+    assert_eq!(s.stats().device_pages_demoted, 3);
+
+    // A new unrelated request now gets 100% device VRAM pages [0..3), while the original prefix
+    // still hits the demoted checkpoint in host VMM.
+    let mut other = spec(192, 1);
+    other.prompt[0] = 777;
+    let h2 = s.admit(other).unwrap();
+    assert!(
+        s.request(h2)
+            .unwrap()
+            .pages()
+            .chain(s.request(h2).unwrap().reserved_pages.iter().copied())
+            .all(|p| p.0 < 6)
+    );
+    s.cancel(h2).unwrap();
+
+    // Prefix lookup on the original prompt still hits all 192 tokens on the remapped host pages.
+    let h3 = s.admit(spec(193, 1)).unwrap();
+    let req3 = s.request(h3).unwrap();
+    assert_eq!(req3.prefix_tokens, 192);
+    let prefix_pages: Vec<PageId> = req3.pages().take(3).collect();
+    assert!(prefix_pages.iter().all(|p| p.0 >= 6));
+    s.cancel(h3).unwrap();
+}
+
+#[test]
+fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demotion() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(6);
+
+    // Publish session A (256 tokens = 4 pages, all in device VRAM [0..4)).
+    let a = s.admit(spec(256, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    for token in s
+        .complete(Fence(2), &records(a, 2, 256, 1, 42, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(token.request, Fence(2)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap, 3), Default::default())
+        .unwrap();
+    let cp_a = s.finish(a).unwrap().unwrap();
+    assert_eq!(s.stats().free_device_pages, 2);
+
+    // Returning turn of session A sees itself as the hit checkpoint and is excluded from demotion.
+    let turn2_a = spec(260, 16);
+    let plan_hot = s.plan_admission(&turn2_a).unwrap();
+    let demand_hot = s
+        .device_admission_demand_for_plan(&turn2_a, &plan_hot, None)
+        .unwrap();
+    assert_eq!(demand_hot.hit_checkpoint, Some(cp_a));
+    assert_eq!(demand_hot.promotable_host_pages, 0);
+    assert!(
+        s.begin_device_demotion_excluding(4, demand_hot.hit_checkpoint)
+            .unwrap()
+            .is_none()
+    );
+
+    // Demote session A out of device VRAM, then publish session B (256 tokens = 4 pages) into VRAM.
+    while let Some(plan) = s.begin_device_demotion(4).unwrap() {
+        s.commit_device_demotion(plan).unwrap();
+    }
+    assert_eq!(s.stats().free_device_pages, 6);
+    assert_eq!(s.stats().device_pages_demoted, 4);
+
+    let mut prompt_b = spec(256, 1);
+    prompt_b.prompt[0] = 999;
+    let b = s.admit(prompt_b).unwrap();
+    init(&mut s, 4);
+    let prefill_b = s.plan().unwrap();
+    s.commit(&prefill_b, Fence(5)).unwrap();
+    for token in s
+        .complete(Fence(5), &records(b, 5, 256, 1, 77, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(token.request, Fence(5)).unwrap();
+    }
+    let snap_b = s.plan().unwrap();
+    s.commit(&snap_b, Fence(6)).unwrap();
+    s.complete(Fence(6), &state_records(&s, &snap_b, 6), Default::default())
+        .unwrap();
+    let cp_b = s.finish(b).unwrap().unwrap();
+    assert_ne!(cp_a, cp_b);
+    assert_eq!(s.stats().free_device_pages, 2);
+
+    // A 1-token short reply on session A skips bulk host->device promotion.
+    let turn2_short = spec(260, 1);
+    let plan_short = s.plan_admission(&turn2_short).unwrap();
+    let demand_short = s
+        .device_admission_demand_for_plan(&turn2_short, &plan_short, None)
+        .unwrap();
+    assert_eq!(demand_short.hit_checkpoint, Some(cp_a));
+    assert_eq!(demand_short.promotable_host_pages, 0);
+
+    // A decode-bound returning turn (max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS) requests promotion
+    // of all 4 host pages plus 1 tail page (`260` + 16 = 276 tokens -> 5 pages total; 4 cached + 1 tail).
+    let mut plan = s.plan_admission(&turn2_a).unwrap();
+    let demand = s
+        .device_admission_demand_for_plan(&turn2_a, &plan, None)
+        .unwrap();
+    assert_eq!(demand.hit_checkpoint, Some(cp_a));
+    assert_eq!(demand.tail_pages, 1);
+    assert_eq!(demand.promotable_host_pages, 4);
+
+    // Demoting to meet demand excludes cp_a and moves cp_b out of VRAM, freeing 3 more device pages
+    // (2 free + 3 demoted = 5 needed for 4 promoted + 1 tail).
+    let target = (demand.tail_pages + demand.promotable_host_pages)
+        .min(s.device_page_capacity() as usize);
+    while s.free_device_page_count() < target {
+        let need = target - s.free_device_page_count();
+        let migration = s
+            .begin_device_demotion_excluding(need, demand.hit_checkpoint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(migration.checkpoint, cp_b);
+        s.commit_device_demotion(migration).unwrap();
+    }
+    assert_eq!(s.free_device_page_count(), 5);
+
+    // Promote cp_a back into VRAM while keeping `demand.tail_pages` (1) device page free for the tail.
+    let mut budget = s.free_device_page_count() - demand.tail_pages;
+    while budget > 0 {
+        let migration = s.begin_device_promotion(cp_a, budget.min(2)).unwrap().unwrap();
+        assert_eq!(migration.checkpoint, cp_a);
+        assert!(migration.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
+        budget -= s.commit_device_promotion(migration).unwrap();
+    }
+    assert_eq!(s.stats().device_pages_promoted, 4);
+    assert_eq!(s.free_device_page_count(), 1);
+
+    // Refreshing the admission plan picks up the newly promoted device pages before admit_planned.
+    s.refresh_admission_plan_in_place(&mut plan).unwrap();
+    let h_turn2 = s.admit_planned(turn2_a, plan, None).unwrap().handle;
+    let req = s.request(h_turn2).unwrap();
+    assert_eq!(req.prefix_tokens, 256);
+    assert!(
+        req.pages()
+            .chain(req.reserved_pages.iter().copied())
+            .all(|p| p.0 < 6)
+    );
+    s.cancel(h_turn2).unwrap();
+}
+
+#[test]
+fn coalesced_demotion_batch_moves_multiple_checkpoints_including_parent_and_child() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(8);
+
+    let publish = |s: &mut RequestScheduler, request: RequestSpec, fence_base: u64| -> CheckpointId {
+        let prompt_len = request.prompt.len() as i64;
+        let h = s.admit(request).unwrap();
+        let init = s.plan().unwrap();
+        assert!(matches!(init.kind, GraphKind::Init | GraphKind::Restore));
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let prefill = s.plan().unwrap();
+        assert_eq!(prefill.kind, GraphKind::Prefill);
+        s.commit(&prefill, Fence(fence_base + 1)).unwrap();
+        for out in s
+            .complete(
+                Fence(fence_base + 1),
+                &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(out.request, Fence(fence_base + 1)).unwrap();
+        }
+        let snap = s.plan().unwrap();
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    let cp_root = publish(&mut s, spec(64, 1), 1);
+    let cp_child = publish(&mut s, spec(128, 1), 4);
+    let mut other = spec(128, 1);
+    other.prompt[0] = 999;
+    let cp_other = publish(&mut s, other, 7);
+    assert_eq!(s.stats().free_device_pages, 4);
+
+    // Abort with drained=true restores all reserved destinations and releases pins.
+    let aborted = s
+        .begin_device_demotion_batch_excluding(4, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(aborted.plans.len(), 3);
+    assert_eq!(aborted.pairs.len(), 4);
+    s.abort_kv_migration_batch(aborted, true).unwrap();
+    assert_eq!(s.stats().free_device_pages, 4);
+    assert_eq!(s.free_page_count(), 12);
+
+    // One coalesced batch demotes un-reused cp_other first, then reuse-protected cp_child before
+    // its parent cp_root, committing all three checkpoints cleanly in one batch.
+    let batch = s
+        .begin_device_demotion_batch_excluding(4, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch.plans.len(), 3);
+    assert_eq!(batch.pairs.len(), 4);
+    let plan_cps: Vec<CheckpointId> = batch.plans.iter().map(|p| p.checkpoint).collect();
+    assert_eq!(plan_cps, vec![cp_other, cp_child, cp_root]);
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 < 8 && dst.0 >= 8));
+
+    let moved = s.commit_device_demotion_batch(batch).unwrap();
+    assert_eq!(moved, 4);
+    assert_eq!(s.stats().free_device_pages, 8);
+    assert_eq!(s.stats().device_pages_demoted, 4);
+    assert!(s.cache().demotable_device_checkpoint_excluding(8, None).is_none());
+}
+
+#[test]
+fn commit_migration_restores_destination_pages_when_remap_fails() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(6);
+
+    let h = s.admit(spec(128, 1)).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(1)).unwrap();
+    s.complete(Fence(1), &state_records(&s, &init, 1), Default::default())
+        .unwrap();
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(h, 2, 128, 1, 42, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    s.commit(&snap, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap, 3), Default::default())
+        .unwrap();
+    let cp = s.finish(h).unwrap().unwrap();
+    assert_eq!(s.free_page_count(), 14);
+
+    // Extra pin forces remap_tail_pages to reject the demotion commit; destination pages must return.
+    let demote = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.free_page_count(), 12);
+    s.cache.pin(cp).unwrap();
+    assert!(s.commit_device_demotion(demote).is_err());
+    assert_eq!(s.free_page_count(), 14);
+    assert_eq!(s.stats().device_pages_demoted, 0);
+    s.cache.unpin(cp).unwrap();
+
+    // Demote cleanly, then verify the same zero-leak guarantee on a failing promotion commit.
+    let demote_ok = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(demote_ok).unwrap(), 2);
+    assert_eq!(s.free_page_count(), 14);
+    assert_eq!(s.free_device_page_count(), 6);
+
+    let promote = s.begin_device_promotion(cp, 2).unwrap().unwrap();
+    assert_eq!(s.free_page_count(), 12);
+    assert_eq!(s.free_device_page_count(), 4);
+    s.cache.pin(cp).unwrap();
+    assert!(s.commit_device_promotion(promote).is_err());
+    assert_eq!(s.free_page_count(), 14);
+    assert_eq!(s.free_device_page_count(), 6);
+    assert_eq!(s.stats().device_pages_promoted, 0);
+    s.cache.unpin(cp).unwrap();
+}
+
+#[test]
+fn shared_system_prompt_root_demotes_after_unshared_cold_leaf() {
+    let mut s = scheduler(4, 24, 6);
+    s.set_device_pages(12);
+    let mut fence = 1u64;
+    let mut publish_req = |s: &mut RequestScheduler, req_spec: RequestSpec| -> CheckpointId {
+        let h = s.admit(req_spec).unwrap();
+        let p0 = s.plan().unwrap();
+        s.commit(&p0, Fence(fence)).unwrap();
+        s.complete(Fence(fence), &state_records(s, &p0, fence), Default::default())
+            .unwrap();
+        fence += 1;
+        let prefill = s.plan().unwrap();
+        s.commit(&prefill, Fence(fence)).unwrap();
+        let consumed = s.request(h).unwrap().prompt_tokens as i64;
+        for token in s
+            .complete(
+                Fence(fence),
+                &records(h, fence, consumed, 1, 11, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(token.request, Fence(fence)).unwrap();
+        }
+        fence += 1;
+        let snap = s.plan().unwrap();
+        s.commit(&snap, Fence(fence)).unwrap();
+        s.complete(
+            Fence(fence),
+            &state_records(s, &snap, fence),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // Epoch 1: publish shared system-prompt root R (128 tokens = 2 pages).
+    let root = publish_req(&mut s, spec(128, 1));
+
+    // Epoch 2: publish unrelated cold leaf L (128 tokens = 2 pages, newer than R).
+    let mut cold_spec = spec(128, 1);
+    cold_spec.prompt[0] = 555;
+    let cold_leaf = publish_req(&mut s, cold_spec);
+
+    // Epoch 3 & 4: two child sessions branch off R (giving R child_count == 2 and recent subtree
+    // demand, even though touch_hit on the children never directly refreshes R's own epoch).
+    let mut child1_spec = spec(192, 1);
+    child1_spec.prompt[130] = 1001;
+    let child1 = publish_req(&mut s, child1_spec);
+    let mut child2_spec = spec(192, 1);
+    child2_spec.prompt[130] = 2002;
+    let child2 = publish_req(&mut s, child2_spec);
+
+    // Demote first candidate: must pick unshared cold_leaf, NOT the older shared system prompt root.
+    let first = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(first.checkpoint, cold_leaf);
+    s.commit_device_demotion(first).unwrap();
+
+    // Next demotions must demote the child leaves before demoting their shared ancestor root.
+    let second = s.begin_device_demotion(2).unwrap().unwrap();
+    let second_cp = second.checkpoint;
+    assert!(second_cp == child1 || second_cp == child2);
+    s.commit_device_demotion(second).unwrap();
+    let third = s.begin_device_demotion(2).unwrap().unwrap();
+    assert!(third.checkpoint == child1 || third.checkpoint == child2);
+    assert_ne!(third.checkpoint, second_cp);
+    s.commit_device_demotion(third).unwrap();
+
+    // Only after all leaves are demoted does the shared system-prompt root demote.
+    let fourth = s.begin_device_demotion(2).unwrap().unwrap();
+    assert_eq!(fourth.checkpoint, root);
+    s.commit_device_demotion(fourth).unwrap();
+}
+
 pub(super) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
     scheduler_with_geometry(active, pages, snapshots, 64, 4)
 }
@@ -256,7 +722,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         preserve_message_anchor: false,
     }
 }
-fn records(
+pub(super) fn records(
     handle: RequestHandle,
     fence: u64,
     consumed: i64,
@@ -423,7 +889,7 @@ fn freeze(scheduler: &mut RequestScheduler, handle: RequestHandle, fence: u64) {
         .unwrap();
 }
 
-fn state_records(
+pub(super) fn state_records(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     fence: u64,
@@ -4421,4 +4887,70 @@ fn sampling_prefill_tail_chunk_chains_behind_non_feedback_prefill_and_blocks_fol
         .unwrap();
     let c0_g = s_gram.plan().unwrap();
     assert!(s_gram.plan_requires_empty_queue(&c0_g));
+}
+
+#[test]
+fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
+    let mut s = scheduler(2, 16, 8);
+    s.set_device_pages(4);
+
+    let publish = |s: &mut RequestScheduler, request: RequestSpec, fence_base: u64| {
+        let prompt_len = request.prompt.len() as i64;
+        let h = s.admit(request).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let pf = s.plan().unwrap();
+        s.commit(&pf, Fence(fence_base + 1)).unwrap();
+        for out in s
+            .complete(
+                Fence(fence_base + 1),
+                &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(out.request, Fence(fence_base + 1))
+                .unwrap();
+        }
+        let snap = s.plan().unwrap();
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // Publish one checkpoint on device pages, demote it to host, and publish a second on device.
+    publish(&mut s, spec(64, 1), 1);
+    let demote = s
+        .begin_device_demotion(1)
+        .unwrap()
+        .expect("checkpoint should demote to host tier");
+    assert_eq!(s.commit_device_demotion(demote).unwrap(), 1);
+
+    let mut sp2 = spec(64, 1);
+    sp2.prompt = vec![99; 64];
+    publish(&mut s, sp2, 10);
+
+    assert_eq!(s.free_device_page_count(), 3);
+    assert_eq!(s.stats().free_device_pages, 3);
+    assert_eq!(s.stats().free_host_pages, 11);
+
+    let report = s.reset_prefix_cache().unwrap();
+    assert_eq!(report.evicted_checkpoints, 2);
+    assert_eq!(report.remaining_checkpoints, 0);
+    assert!(s.prefix_cache_empty());
+    assert_eq!(s.free_device_page_count(), 4);
+    assert_eq!(s.stats().free_device_pages, 4);
+    assert_eq!(s.stats().free_host_pages, 12);
+    assert_eq!(s.stats().free_pages, 16);
 }

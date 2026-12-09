@@ -16,6 +16,8 @@ use crate::{Result, execution::REQUEST_LANES};
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
+    /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
+    pub kv_cache_extend: super::KvCacheExtend,
     pub memory_limit: Option<super::MemoryLimit>,
     /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,

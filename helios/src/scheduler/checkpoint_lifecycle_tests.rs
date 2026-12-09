@@ -778,7 +778,7 @@ fn terminal_reservations_match_lifecycle_model() {
                 s.cache.checkpoint(id).unwrap().prefix().consumed_tokens as usize / 64
             });
             let pages: Vec<_> = (0..(tokens as usize / 64 - parent_pages))
-                .map(|_| s.free_pages.pop_first().unwrap())
+                .map(|_| s.pop_free_page().unwrap())
                 .collect();
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();

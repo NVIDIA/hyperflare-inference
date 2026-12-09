@@ -3,7 +3,7 @@
 use flare_helios::{
     engram::Storage,
     offload::{parse_drain_on_shutdown, parse_max_age, parse_size},
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +18,7 @@ pub struct RuntimeSettings {
     pub pool_vram: String,
     pub pool_ram: String,
     pub kv_cache_limit: String,
+    pub kv_cache_extend: String,
     pub host: String,
     pub port: u16,
     pub max_concurrency: Option<usize>,
@@ -41,6 +42,7 @@ impl Default for RuntimeSettings {
             pool_vram: String::new(),
             pool_ram: String::new(),
             kv_cache_limit: "context".into(),
+            kv_cache_extend: "off".into(),
             host: "127.0.0.1".into(),
             port: 8000,
             max_concurrency: None,
@@ -91,6 +93,7 @@ impl RuntimeSettings {
             ("VRAM pool", &self.pool_vram),
             ("RAM pool", &self.pool_ram),
             ("KV limit", &self.kv_cache_limit),
+            ("KV extend", &self.kv_cache_extend),
             ("prefix memory", &self.prefix_cache_memory),
             ("prefix disk limit", &self.prefix_cache_disk_limit),
             ("prefix expiration", &self.prefix_cache_max_age),
@@ -118,6 +121,9 @@ impl RuntimeSettings {
             base.pool_ram_limit = Some(self.pool_ram.parse::<PoolMemoryLimit>()?);
         }
         base.kv_cache_limit = self.kv_cache_limit.trim().parse::<KvCacheLimit>()?;
+        if !self.kv_cache_extend.trim().is_empty() {
+            base.kv_cache_extend = self.kv_cache_extend.trim().parse::<KvCacheExtend>()?;
+        }
         if let Some(n) = self.max_concurrency {
             base.max_concurrency = Some(n);
         }
@@ -177,6 +183,7 @@ pub(crate) struct RuntimeIdentity {
     bind: SocketAddr,
     verify_weights: bool,
     kv_cache_limit: KvCacheLimit,
+    kv_cache_extend: KvCacheExtend,
     memory_limit: Option<MemoryLimit>,
     pool_vram_limit: Option<PoolMemoryLimit>,
     pool_ram_limit: Option<PoolMemoryLimit>,
@@ -194,6 +201,7 @@ impl RuntimeIdentity {
             bind: runtime.bind()?,
             verify_weights: runtime.verify_weights,
             kv_cache_limit: options.kv_cache_limit,
+            kv_cache_extend: options.kv_cache_extend,
             memory_limit: options.memory_limit,
             pool_vram_limit: options.pool_vram_limit,
             pool_ram_limit: options.pool_ram_limit,
@@ -244,6 +252,7 @@ mod tests {
             let runtime = RuntimeSettings {
                 memory_limit: text.into(),
                 kv_cache_limit: "context".into(),
+                kv_cache_extend: "off".into(),
                 ..Default::default()
             };
             let options = runtime

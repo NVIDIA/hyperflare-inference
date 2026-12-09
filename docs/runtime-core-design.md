@@ -513,6 +513,42 @@ rows, saving `(floor(row_bytes / alignment) - 1) * alignment` physical bytes
 per rank. Remaining budget backs KV pages within virtual limits, requiring at
 least 8,192 cached tokens per active request.
 
+**Two-tier online KV cache (`--kv-cache-extend`).** On discrete GPUs whose
+CUDA driver supports host-backed VMM (preferring
+`CU_MEM_LOCATION_TYPE_HOST_NUMA` when `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM == 1`,
+falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), a single
+`KV_PAGES` virtual reservation may be backed by device VRAM for page IDs
+`[0..device_pages)` and host VMM for page IDs `[device_pages..total_pages)`.
+When host VMM and free host RAM are available, `allocate_caches` protects a
+device VRAM L0 KV floor before sizing `Capacity::DEVICE_POOL` (clamped to half
+the surplus above `DEVICE_POOL`'s `Sizing.minimum` so pooled GPUs retain expert
+capacity; integrated or unsupported GPUs skip L0 reservation completely).
+`auto` and `ram` respect `--kv-cache-limit` ceilings and coordinate host RAM
+with unpinned `AsyncTransfer` pools; explicit token targets fail early if they
+exceed `--kv-cache-limit` or virtual capacity. Host-tier sizing accounts for
+peer-reader GPU page tables and VMM mapping metadata (`1/256` per local mapping)
+and capture-growth overhead, and `compact_cache_layouts` reserves the tier-split handle delta
+within Linux's 524,288 `RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
+the scheduler pops lowest free page IDs first, active requests fill device VRAM
+before spilling into host RAM, and parked `STATE_ROWS` snapshots alias onto the
+highest host page IDs. Across multi-host clusters,
+`CacheAgreement::device_pages` negotiates the cluster-wide minimum device page
+boundary (`cluster_device_pages`) for rank zero's scheduler while each host
+maps its own local VRAM/host split within its budget. During admission of a
+validated, feasible plan when the scheduler and executor are idle
+(`active_request_count() == 0` and `outstanding() == 0`), the runtime performs
+demand-driven checkpoint page migration across local, threaded, and
+socket-coordinated ranks without stalling concurrent decoders or mutating VRAM
+on failed admissions: unrelated idle checkpoints demote device pages to host
+RAM (propagating descendant recency and reuse protection upward so shared
+system-prompt roots demote last), and decode-bound prefix hits
+(`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
+VRAM and refresh the admission plan in place while reserving device pages for
+new prompt tail and Selene inbound pages. Single-GPU SM103/SM120 and
+single-host TP2 SM120 two-tier VMM and migration are live-qualified; cross-host
+multi-node migration and `device_pages` agreement are verified by CPU
+loopback-socket tests only.
+
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic
 handles (`RS_UNIQUE_HANDLE_RANGE` in drivers 580.105.08 and 615.71.10);

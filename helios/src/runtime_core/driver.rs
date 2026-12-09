@@ -95,6 +95,7 @@ pub struct Copy2D {
 pub struct TensorMap(pub [u8; 128]);
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location {
     pub kind: c_int,
     pub device: c_int,

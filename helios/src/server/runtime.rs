@@ -1176,7 +1176,8 @@ impl ModelRuntime {
                 config.contract.cache.page_tokens,
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
-            );
+            )
+            .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
@@ -1253,7 +1254,12 @@ impl ModelRuntime {
                 ).and_then(|capabilities| RequestScheduler::new(
                     worker_config.identity, worker_config.limits, capabilities,
                 )) {
-                    Ok(scheduler) => scheduler,
+                    Ok(mut scheduler) => {
+                        if let Some(device_pages) = worker_config.device_pages {
+                            scheduler.set_device_pages(device_pages);
+                        }
+                        scheduler
+                    }
                     Err(error) => {
                         let mut shutdown = executor.close();
                         close_store(store, &mut shutdown);
@@ -1991,7 +1997,9 @@ impl<'a> Worker<'a> {
             if self.poll_admin_command(executor)? {
                 continue;
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+            let std::ops::ControlFlow::Continue(mut progress) =
+                self.admit_with_executor(Some(executor))?
+            else {
                 return Ok(());
             };
             if let Some(completion) = executor.poll()? {
@@ -2257,7 +2265,8 @@ impl<'a> Worker<'a> {
                     "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+            // Skip tier migration while draining requests right before unmapping the KV cache.
+            let std::ops::ControlFlow::Continue(mut progress) = self.admit_with_executor(None)? else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
@@ -2574,7 +2583,15 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        self.admit_with_executor(None)
+    }
+
+    fn admit_with_executor(
+        &mut self,
+        mut executor: Option<&mut RankExecutor>,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = self.complete_image_preparation()?;
@@ -2709,6 +2726,32 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let mut moved_any = false;
+            let mut migration_error: Option<Error> = None;
+            let moved_ref = &mut moved_any;
+            let err_ref = &mut migration_error;
+            let mut migrate_cb = executor
+                .as_deref_mut()
+                .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
+                .map(|exec| {
+                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
+                        match exec.migrate_kv_pages(pairs) {
+                            Ok(()) => {
+                                *moved_ref = true;
+                                Ok(())
+                            }
+                            Err(error) => {
+                                *err_ref = Some(error.clone());
+                                Err(error)
+                            }
+                        }
+                    }
+                });
+            let migrate: Option<
+                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
+            > = migrate_cb.as_mut().map(|cb| {
+                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
+            });
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -2729,6 +2772,7 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
+                    migrate,
                 )
             } else {
                 admit_with_checkpoint_accounting(
@@ -2736,9 +2780,14 @@ impl<'a> Worker<'a> {
                     spec,
                     &incoming.prompt.core_parameters,
                     checkpoint_accounting,
+                    migrate,
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
+            progress |= moved_any;
+            if let Some(error) = migration_error {
+                return Err(error);
+            }
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
                     if outcome.is_some() {
@@ -4991,14 +5040,104 @@ fn begin_pool_lookup(
     true
 }
 
-fn admit_with_checkpoint_accounting(
+type KvMigrateFn<'a, 'm> =
+    &'a mut (dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + 'm);
+
+/// Prepares device VRAM for a validated, feasible admission plan on an idle two-tier KV pool:
+/// demotes cold unrelated idle checkpoints to host VMM as needed, promotes prefix-hit host pages
+/// back into device VRAM for decode-bound requests (while reserving VRAM for `demand.tail_pages`),
+/// and refreshes `plan` in place if any prefix pages were remapped.
+fn prepare_device_kv_for_planned_admission<'m>(
+    scheduler: &mut RequestScheduler,
+    spec: &RequestSpec,
+    plan: &mut crate::scheduler::AdmissionPlan,
+    inbound: Option<&crate::scheduler::InboundRequest>,
+    migrate: KvMigrateFn<'_, 'm>,
+) -> Result<()> {
+    const BATCH_PAGES: usize = 256;
+    let Some(demand) = scheduler.device_admission_demand_for_plan(spec, plan, inbound) else {
+        return Ok(());
+    };
+    let target_device = demand
+        .tail_pages
+        .saturating_add(demand.promotable_host_pages)
+        .min(scheduler.device_page_capacity() as usize);
+    let demote_need = target_device.saturating_sub(scheduler.free_device_page_count());
+    if demote_need > 0
+        && let Some(batch) =
+            scheduler.begin_device_demotion_batch_excluding(demote_need, demand.hit_checkpoint)?
+    {
+        match migrate(&batch.pairs) {
+            Ok(()) => {
+                scheduler.commit_device_demotion_batch(batch)?;
+            }
+            Err(error) => {
+                let _ = scheduler.abort_kv_migration_batch(batch, false);
+                return Err(error);
+            }
+        }
+    }
+    let mut promoted_any = false;
+    if demand.promotable_host_pages > 0
+        && let Some(hit_leaf) = demand.hit_checkpoint
+    {
+        let mut promote_budget = scheduler
+            .free_device_page_count()
+            .saturating_sub(demand.tail_pages)
+            .min(demand.promotable_host_pages);
+        while promote_budget > 0 {
+            let batch = promote_budget.min(BATCH_PAGES);
+            let Some(migration) = scheduler.begin_device_promotion(hit_leaf, batch)? else {
+                break;
+            };
+            match migrate(&migration.pairs) {
+                Ok(()) => {
+                    let moved = scheduler.commit_device_promotion(migration)?;
+                    promote_budget = promote_budget.saturating_sub(moved);
+                    promoted_any = true;
+                }
+                Err(error) => {
+                    let _ = scheduler.abort_kv_migration(migration, false);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if promoted_any {
+        scheduler.refresh_admission_plan_in_place(plan)?;
+    }
+    Ok(())
+}
+
+fn admit_planned_with_device_tiering<'m>(
+    scheduler: &mut RequestScheduler,
+    spec: RequestSpec,
+    mut plan: crate::scheduler::AdmissionPlan,
+    inbound: Option<crate::scheduler::InboundRequest>,
+    accounting: Option<crate::scheduler::CheckpointAccounting>,
+    migrate: Option<KvMigrateFn<'_, 'm>>,
+) -> Result<crate::scheduler::Admitted> {
+    if let Some(migrate) = migrate {
+        prepare_device_kv_for_planned_admission(
+            scheduler,
+            &spec,
+            &mut plan,
+            inbound.as_ref(),
+            migrate,
+        )?;
+    }
+    scheduler.admit_planned_with_checkpoint_accounting(spec, plan, inbound, accounting)
+}
+
+fn admit_with_checkpoint_accounting<'m>(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
+    migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
     let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
-    Ok(scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting)?.handle)
+    Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
 }
 
 /// Estimated GPU prefill nanoseconds saved by starting at `candidate_tokens` instead of
@@ -5076,7 +5215,8 @@ struct HostAdmissionProbe<'a> {
 
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
-fn admit_with_host_store(
+#[allow(clippy::too_many_arguments)]
+fn admit_with_host_store<'m>(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
@@ -5084,6 +5224,7 @@ fn admit_with_host_store(
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
+    mut migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -5111,9 +5252,15 @@ fn admit_with_host_store(
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok(HostAdmission::Admitted(
-                scheduler
-                    .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
-                    .handle,
+                admit_planned_with_device_tiering(
+                    scheduler,
+                    spec,
+                    plan,
+                    None,
+                    accounting.clone(),
+                    migrate.as_deref_mut(),
+                )?
+                .handle,
                 None,
             ));
         }
@@ -5188,7 +5335,15 @@ fn admit_with_host_store(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = scheduler.admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?.handle;
+            let handle = admit_planned_with_device_tiering(
+                scheduler,
+                spec,
+                plan,
+                None,
+                accounting.clone(),
+                migrate.as_deref_mut(),
+            )?
+            .handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
@@ -5201,9 +5356,15 @@ fn admit_with_host_store(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = scheduler
-                .admit_planned_with_checkpoint_accounting(spec, plan, None, accounting.clone())?
-                .handle;
+            let handle = admit_planned_with_device_tiering(
+                scheduler,
+                spec,
+                plan,
+                None,
+                accounting.clone(),
+                migrate.as_deref_mut(),
+            )?
+            .handle;
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
@@ -5216,7 +5377,14 @@ fn admit_with_host_store(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let admitted = match scheduler.admit_planned_with_checkpoint_accounting(spec.clone(), plan, Some(inbound), accounting.clone()) {
+        let admitted = match admit_planned_with_device_tiering(
+            scheduler,
+            spec.clone(),
+            plan,
+            Some(inbound),
+            accounting.clone(),
+            migrate.as_deref_mut(),
+        ) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
@@ -5232,6 +5400,7 @@ fn admit_with_host_store(
                     spec,
                     core_parameters,
                     accounting.clone(),
+                    migrate.as_deref_mut(),
                 )?;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
@@ -5268,6 +5437,7 @@ fn admit_with_host_store(
                 spec,
                 core_parameters,
                 Some(admitted_accounting),
+                migrate,
             )
             .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
         }

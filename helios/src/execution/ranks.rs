@@ -359,6 +359,24 @@ impl RankExecutor {
         self.inner.wake_peers(current_level, timeout)
     }
 
+    /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.
+    #[cfg(feature = "server")]
+    pub(crate) fn supports_kv_page_migration(&self) -> bool {
+        self.manifest().cache.is_some()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        match &mut self.inner {
+            RankExecutorInner::Local(executor) => executor.migrate_kv_pages(pairs),
+            RankExecutorInner::Threaded(executor) => executor.migrate_kv_pages(pairs),
+            RankExecutorInner::Parallel(executor) => executor.migrate_kv_pages(pairs),
+        }
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);

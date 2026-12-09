@@ -387,6 +387,16 @@ pub trait CacheAgreement {
         Ok(local.to_vec())
     }
 
+    /// Agree across cluster ranks on the device-VRAM KV page boundary (`0..device_pages` in
+    /// device memory), taking the cluster minimum so rank zero's scheduler migrates only into
+    /// pages backed by device memory on every rank.
+    ///
+    /// Single-host callers inherit this default because `allocate_caches` has already computed
+    /// the minimum across all local ranks.
+    fn device_pages(&mut self, local_device: u64) -> Result<u64> {
+        Ok(local_device)
+    }
+
     fn pool(
         &mut self,
         offer: crate::offload::shard::PoolOffer,

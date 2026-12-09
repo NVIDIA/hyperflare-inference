@@ -15,7 +15,7 @@ use std::{
 
 use super::{
     NativeResources,
-    cache_memory::SharedCachePlan,
+    cache_memory::{ChunkTier, SharedCachePlan},
     driver::{AllocationProperties, Driver, Handle, Location, TensorMap},
     format::{Memory, RelocationKind, invalid},
     payload::{self, DeviceLoadPlan},
@@ -482,13 +482,18 @@ impl RankVmmState {
 
                 if let Some(shared) = self.shared_cache.clone() {
                     for chunk in &shared.chunks {
+                        let chunk_properties = shared_cache_chunk_properties(
+                            chunk.tier,
+                            &properties,
+                            shared.host_location,
+                        )?;
                         let mut physical = 0;
                         self.driver.check(
                             "cuMemCreate(wake_cache)",
                             (self.driver.physical_create)(
                                 &mut physical,
                                 chunk.bytes as usize,
-                                &properties,
+                                &chunk_properties,
                                 0,
                             ),
                         )?;
@@ -594,6 +599,26 @@ impl RankVmmState {
         self.reclaimed_bytes = 0;
         self.kept_mapped_bytes = 0;
     }
+}
+
+fn shared_cache_chunk_properties(
+    tier: ChunkTier,
+    device_properties: &AllocationProperties,
+    host_location: Option<Location>,
+) -> Result<AllocationProperties> {
+    let location = match tier {
+        ChunkTier::Device => device_properties.location,
+        ChunkTier::Host => host_location.ok_or_else(|| {
+            invalid("host-tier shared cache chunk missing host VMM allocation location")
+        })?,
+    };
+    Ok(AllocationProperties {
+        kind: device_properties.kind,
+        handles: device_properties.handles,
+        location,
+        windows: null_mut(),
+        flags: device_properties.flags,
+    })
 }
 
 fn validate_sleepable_state(
@@ -1280,5 +1305,32 @@ mod tests {
         assert!(poison);
         assert!(matches!(err, Error::Execution(_)));
         assert!(err.to_string().contains("worker resume rollback failed"));
+    }
+
+    #[test]
+    fn shared_cache_chunk_properties_selects_tier_location_and_rejects_missing_host_location() {
+        let device_props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device: 2 },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let host_loc = Location { kind: 3, device: 1 };
+
+        let dev = shared_cache_chunk_properties(ChunkTier::Device, &device_props, Some(host_loc))
+            .unwrap();
+        assert_eq!(dev.location, device_props.location);
+        assert_eq!(dev.kind, 1);
+
+        let host = shared_cache_chunk_properties(ChunkTier::Host, &device_props, Some(host_loc))
+            .unwrap();
+        assert_eq!(host.location, host_loc);
+        assert_eq!(host.kind, 1);
+
+        let missing = shared_cache_chunk_properties(ChunkTier::Host, &device_props, None)
+            .err()
+            .expect("host chunk without host_location must fail");
+        assert!(matches!(missing, Error::Execution(_)));
     }
 }
