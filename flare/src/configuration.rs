@@ -35,6 +35,7 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub per_request_metrics: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]

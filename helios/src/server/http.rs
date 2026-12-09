@@ -284,6 +284,7 @@ pub(super) async fn start_generation(
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
+    admitted_at: Instant,
     ingress_ns: u64,
 ) -> StartGenerationResult {
     let count = mode.is_count();
@@ -387,6 +388,10 @@ pub(super) async fn start_generation(
                     .clone()
                     .try_acquire_many_owned((size - 1) as u32)
                     .map_err(|_| {
+                        prepare_state
+                            .model
+                            .metrics()
+                            .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                         PreparationError::Http(
                             StatusCode::TOO_MANY_REQUESTS,
                             "native generation admission is full".into(),
@@ -598,6 +603,9 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    if state.per_request_metrics {
+        encoder.enable_request_metrics(decoded.stream);
+    }
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
@@ -629,6 +637,8 @@ pub(super) async fn start_generation(
         } else {
             Vec::new()
         };
+        // The earliest model step that included any of the response's generations.
+        let mut first_scheduled_ns = None;
         if streaming && protocol == Protocol::Chat {
             // Chat has one choice and rejects streamed prompt logprobs, so no
             // output queue needs draining before the first raw token is ready.
@@ -792,9 +802,13 @@ pub(super) async fn start_generation(
                     reused_prompt_tokens,
                     termination,
                     stop_sequence,
+                    arrival_ns,
+                    times,
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
+                    first_scheduled_ns = first_scheduled_ns.into_iter().chain(times.first_scheduled_ns).min();
+                    encoder.record_times(arrival_ns, times, generated_tokens);
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
@@ -819,7 +833,7 @@ pub(super) async fn start_generation(
                                             &mut frame.data,
                                             &encoder.usage_value(),
                                             reused_prompt_tokens,
-                                            (ingress_ns, enqueue_ns),
+                                            (ingress_ns, enqueue_ns, times.first_scheduled_ns),
                                             true,
                                         );
                                     }
@@ -885,8 +899,21 @@ pub(super) async fn start_generation(
                 &mut response,
                 &encoder.usage_value(),
                 reused_total,
-                (ingress_ns, enqueue_ns),
+                (ingress_ns, enqueue_ns, first_scheduled_ns),
                 false,
+            );
+        }
+        if !streaming && let Some(metrics) = encoder.metrics_value() {
+            response["metrics"] = metrics;
+        }
+        // Choices the runtime cancelled after another choice reached the
+        // parallel-tool-call limit are counted as cancelled there, so they enter no
+        // response histogram. Warmup requests (`generate: false`) run no generation.
+        if !warmup_only {
+            state.model.metrics().response_completed(
+                admitted_at.elapsed().as_nanos() as u64,
+                decoded.request.choices,
+                &encoder.choice_generated_tokens(),
             );
         }
         yield Delivery::Complete(response);
@@ -904,7 +931,7 @@ pub(super) async fn generate(
     request: Request,
 ) -> Response {
     let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at);
+    let mut first_response = state.first_response.observe(admitted_at, state.model.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";
@@ -962,6 +989,7 @@ pub(super) async fn generate(
         encoding,
         ingress,
         None,
+        admitted_at,
         ingress_ns,
     )
     .await
