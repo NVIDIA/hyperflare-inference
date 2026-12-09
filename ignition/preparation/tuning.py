@@ -556,24 +556,33 @@ class RecordedPreparationSession(PreparationSession):
                     and (self._sharded or self._coordinator.spans_hosts)):
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
-            if self._scratch_arena is not None:
-                if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
-                    raise RuntimeError("candidate binding exceeded the planned scratch envelope")
-                self.synchronize()
-                selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
-                parallel = self._scratch_arena.parallel_nbytes(lambda plan:
-                    plan.memory_requirements().scratch_nbytes)
-                required = max(selected.scratch_nbytes, parallel)
-                self._scratch_arena.trim(required)
-                if self._coordinator is None:
+            from .persistent import active_core_storage
+
+            storage = active_core_storage()
+            finalizing_pool = (
+                nullcontext()
+                if storage is None or storage._retention_scope
+                else storage.retained_storage()
+            )
+            with finalizing_pool:
+                if self._scratch_arena is not None:
+                    if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
+                        raise RuntimeError("candidate binding exceeded the planned scratch envelope")
+                    self.synchronize()
+                    selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
+                    parallel = self._scratch_arena.parallel_nbytes(lambda plan:
+                        plan.memory_requirements().scratch_nbytes)
+                    required = max(selected.scratch_nbytes, parallel)
+                    self._scratch_arena.trim(required)
+                    if self._coordinator is None:
+                        self._scratch_arena.freeze()
+                    self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
                     self._scratch_arena.freeze()
-                self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
-                self._scratch_arena.freeze()
-                scratch_arena.update(selected_scratch_bytes=required,
-                                     parallel_selected_scratch_bytes=parallel,
-                                     reserved_bytes=self._scratch_arena.nbytes)
-            for callback in self._finalizers:
-                callback()
+                    scratch_arena.update(selected_scratch_bytes=required,
+                                         parallel_selected_scratch_bytes=parallel,
+                                         reserved_bytes=self._scratch_arena.nbytes)
+                for callback in self._finalizers:
+                    callback()
             self.synchronize()
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),

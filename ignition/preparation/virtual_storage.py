@@ -38,7 +38,7 @@ class VirtualStorage:
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Reserve `maximum` units of address space and back the first `units`."""
         import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+        from .persistent import tensor_from_pointer as _tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize

@@ -151,7 +151,6 @@ def test_host_vmm_region_requires_host_numa_vmm():
 @pytest.mark.parametrize("reserved", [False, True])
 def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
     import sys
-    import types
     from ignition.preparation.core_storage import HostVmmRegion
 
     buf = ctypes.create_string_buffer(4096)
@@ -171,12 +170,11 @@ def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
             elif name == "cuMemCreate":
                 args[0]._obj.value = 7
 
-    fake_seq = types.ModuleType("b12x.sequence")
-    fake_seq.tensor_from_pointer = lambda ptr, **kw: (ptr, kw["device"].type)
-    fake_b12x = types.ModuleType("b12x")
-    fake_b12x.sequence = fake_seq
-    monkeypatch.setitem(sys.modules, "b12x", fake_b12x)
-    monkeypatch.setitem(sys.modules, "b12x.sequence", fake_seq)
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+    monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda ptr, **kw: (ptr, kw["device"].type))
 
     region = HostVmmRegion(StubCuda(), address, 4096, (64,), torch.int64, 0, reserved=reserved)
     region.close()

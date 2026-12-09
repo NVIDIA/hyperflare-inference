@@ -47,10 +47,10 @@ class Memory:
 
 @pytest.fixture
 def packed_storage(monkeypatch):
-    from b12x.sequence._shared import disk_table
+    from ignition.preparation import persistent as persistent_mod
 
-    original_view = disk_table._tensor_from_pointer
-    monkeypatch.setattr(disk_table, "_tensor_from_pointer", lambda pointer, **kwargs:
+    original_view = persistent_mod.tensor_from_pointer
+    monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda pointer, **kwargs:
         original_view(pointer, **dict(kwargs, device=torch.device("cpu"))))
     memory = Memory()
     storage = CoreStorage.__new__(CoreStorage)
@@ -336,3 +336,47 @@ def test_tensor_accounting_includes_packed_destinations_until_close(packed_stora
         packed_storage.close()
         assert allocated_tensor_bytes("cuda:0") == 512
     assert allocated_tensor_bytes("cuda:0") == 512
+
+
+def test_tensor_from_pointer_primary_and_dlpack_fallback_without_b12x(monkeypatch):
+    import gc
+    import sys
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+
+    raw = (C.c_uint8 * 64)(*range(64))
+    address = C.addressof(raw)
+
+    primary = persistent_mod.tensor_from_pointer(
+        address, shape=(8, 4), dtype=torch.bfloat16, device=torch.device("cpu"), nbytes=64
+    )
+    assert primary.data_ptr() == address
+    assert primary.shape == (8, 4) and primary.dtype == torch.bfloat16
+    assert primary.view(torch.uint8).reshape(-1).tolist() == list(range(64))
+
+    monkeypatch.setattr(torch._C, "_construct_storage_from_data_pointer", None, raising=False)
+    fallback = persistent_mod.tensor_from_pointer(
+        address, shape=(8, 4), dtype=torch.bfloat16, device=torch.device("cpu"), nbytes=64
+    )
+    assert fallback.data_ptr() == address
+    assert fallback.shape == (8, 4) and fallback.dtype == torch.bfloat16
+    assert fallback.view(torch.uint8).reshape(-1).tolist() == list(range(64))
+    fallback.view(torch.uint8)[0, 0] = 0xAA
+    assert raw[0] == 0xAA
+
+    del fallback, primary
+    gc.collect()
+    assert raw[0] == 0xAA
+    assert persistent_mod._LIVE_DLPACK == {}
+
+
+def test_runtime_patches_workers_guard_missing_b12x(monkeypatch):
+    import sys
+    from ignition.runtime_patches import workers
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.preparation", None)
+    workers.register_hooks()
+    workers.unregister_hooks()

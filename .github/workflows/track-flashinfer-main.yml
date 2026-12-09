@@ -1,0 +1,114 @@
+name: Track FlashInfer main
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+  repository_dispatch:
+    types: [flashinfer-main-updated]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: track-flashinfer-main
+  cancel-in-progress: false
+
+jobs:
+  check-pin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Check upstream FlashInfer main revision
+        id: check
+        shell: python3 {0}
+        run: |
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          REPO = "local-inference-lab/flashinfer"
+          URL = f"https://github.com/{REPO}.git"
+
+          pyproject_path = Path("pyproject.toml")
+          pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+          source = pyproject.get("tool", {}).get("uv", {}).get("sources", {}).get("flashinfer-python", {})
+          if source.get("git") != URL or not source.get("rev"):
+              raise SystemExit(f"pyproject.toml flashinfer-python source does not pin a rev on {URL}")
+          current_rev = str(source["rev"])
+
+          ls_remote = subprocess.check_output(["git", "ls-remote", URL, "refs/heads/main"], text=True)
+          upstream_rev = None
+          for line in ls_remote.splitlines():
+              parts = line.split()
+              if len(parts) >= 2 and parts[1] == "refs/heads/main":
+                  upstream_rev = parts[0]
+                  break
+          if upstream_rev is None:
+              raise SystemExit(f"failed to resolve refs/heads/main on {REPO}")
+
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          needs_update = current_rev != upstream_rev
+          print(f"flashinfer-python: pinned={current_rev} upstream={upstream_rev} needs_update={needs_update}")
+          with out.open("a", encoding="utf-8") as fh:
+              fh.write(f"current_rev={current_rev}\n")
+              fh.write(f"upstream_rev={upstream_rev}\n")
+              fh.write(f"needs_update={'true' if needs_update else 'false'}\n")
+
+          if needs_update:
+              text = pyproject_path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  rf'(flashinfer-python\s*=\s*\{{[^}}]*\brev\s*=\s*"){re.escape(current_rev)}(")',
+                  rf'\g<1>{upstream_rev}\g<2>',
+                  text,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit("failed to update flashinfer-python rev in pyproject.toml")
+              pyproject_path.write_text(updated, encoding="utf-8")
+
+      - name: Open or update pin-bump pull request
+        if: steps.check.outputs.needs_update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_REV: ${{ steps.check.outputs.current_rev }}
+          UPSTREAM_REV: ${{ steps.check.outputs.upstream_rev }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/track-flashinfer-main"
+          SHORT_BEFORE="${CURRENT_REV:0:10}"
+          SHORT_AFTER="${UPSTREAM_REV:0:10}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+
+          git add pyproject.toml
+          git commit --no-verify -s -m "chore(build): advance flashinfer-python pin to ${SHORT_AFTER}" \
+            -m "Advances [tool.uv.sources].flashinfer-python.rev in pyproject.toml from ${CURRENT_REV} to ${UPSTREAM_REV} (local-inference-lab/flashinfer main)."
+          git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+
+          TITLE="chore(build): advance flashinfer-python pin to ${SHORT_AFTER}"
+          BODY="$(cat <<EOF
+          Advances \`[tool.uv.sources].flashinfer-python.rev\` in \`pyproject.toml\` from \`${CURRENT_REV}\` to \`${UPSTREAM_REV}\` (\`local-inference-lab/flashinfer\` \`main\`).
+
+          - Upstream diff: https://github.com/local-inference-lab/flashinfer/compare/${SHORT_BEFORE}...${SHORT_AFTER}
+          - CI validates CPU preparation tests and \`tests/preparation/test_roce_proxy_parity.py\` against the updated pin. If \`flashinfer/experimental/b12x/comm/roce/_roce_proxy.c\` changed upstream, sync \`helios/native/roce_proxy.c\` before merging.
+
+          Discord: no username provided
+          EOF
+          )"
+
+          existing="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            gh pr edit "$existing" --title "$TITLE" --body "$BODY"
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$BODY"
+          fi

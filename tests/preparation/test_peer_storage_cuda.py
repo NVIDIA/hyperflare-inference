@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 
 
 def _rank(rank, rendezvous):
-    from b12x.sequence._shared.disk_table import _tensor_from_pointer
+    from ignition.preparation.persistent import tensor_from_pointer as _tensor_from_pointer
     from ignition.preparation.module_images import ModuleImages
     from ignition.preparation.core_storage import CoreStorage
 

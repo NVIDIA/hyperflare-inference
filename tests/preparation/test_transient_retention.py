@@ -341,3 +341,44 @@ def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
     with storage.transient():
         pass
     assert cleaned == ['sync', 'empty_cache', 'seal']
+
+
+def test_retained_storage_uses_distinct_reentrant_preparation_pool(monkeypatch):
+    import torch
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from ignition.preparation.core_storage import CoreStorage
+
+    created = []
+    entered = []
+
+    class FakePool:
+        def __init__(self, allocator):
+            self.id = (0, 500 + len(created))
+            created.append(self)
+
+    @contextmanager
+    def fake_use_mem_pool(pool, *, device=None):
+        entered.append((pool.id, device))
+        yield
+
+    monkeypatch.setattr(torch.cuda, 'MemPool', FakePool)
+    monkeypatch.setattr(torch.cuda, 'use_mem_pool', fake_use_mem_pool)
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    storage._allocator = SimpleNamespace(allocator=lambda: 'alloc')
+    storage.pool = SimpleNamespace(id=(0, 1))
+    storage._preparation_pools = {storage.pool.id}
+    storage._retained_pool = None
+    storage._retained_storage_depth = 0
+
+    with storage.retained_storage():
+        with storage.retained_storage():
+            assert storage._retained_storage_depth == 1
+    assert len(created) == 1
+    assert storage._retained_pool.id != storage.pool.id
+    assert storage._retained_pool.id in storage._preparation_pools
+    assert entered == [(storage._retained_pool.id, 0)]
+    assert storage._retained_storage_depth == 0
