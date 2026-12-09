@@ -284,6 +284,7 @@ pub(super) async fn start_generation(
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
+    admitted_at: Instant,
     ingress_ns: u64,
 ) -> StartGenerationResult {
     let count = mode.is_count();
@@ -895,12 +896,14 @@ pub(super) async fn start_generation(
         }
         // Choices the runtime cancelled after another choice reached the
         // parallel-tool-call limit are counted as cancelled there, so they enter no
-        // response histogram.
-        state.model.metrics().response_completed(
-            admitted_at.elapsed().as_nanos() as u64,
-            decoded.request.choices,
-            &encoder.choice_generated_tokens(),
-        );
+        // response histogram. Warmup requests (`generate: false`) run no generation.
+        if !warmup_only {
+            state.model.metrics().response_completed(
+                admitted_at.elapsed().as_nanos() as u64,
+                decoded.request.choices,
+                &encoder.choice_generated_tokens(),
+            );
+        }
         yield Delivery::Complete(response);
     };
     StartGenerationResult::Started(StartedGeneration {
@@ -974,6 +977,7 @@ pub(super) async fn generate(
         encoding,
         ingress,
         None,
+        admitted_at,
         ingress_ns,
     )
     .await

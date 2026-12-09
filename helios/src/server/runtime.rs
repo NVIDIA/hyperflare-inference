@@ -2657,17 +2657,29 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
-            request.incoming.emit_finished(GenerationEvent::Finished {
-                prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
-                generated_tokens: request.carried.generated_tokens + emitted,
-                reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
-                reason,
-                termination,
-                stop_sequence: request
-                    .text_stops
-                    .as_ref()
-                    .and_then(|s| s.matched().map(str::to_owned)),
-            });
+            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + emitted;
+            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
+            let output_limit = reason == "length" && request.incoming.record.max_tokens > 0;
+            request.incoming.emit_finished_with(
+                GenerationEvent::Finished {
+                    prompt_tokens,
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    reason,
+                    termination,
+                    stop_sequence: request
+                        .text_stops
+                        .as_ref()
+                        .and_then(|s| s.matched().map(str::to_owned)),
+                },
+                super::metrics::CompletedRequest {
+                    prompt_tokens,
+                    reused_prompt_tokens,
+                    generated_tokens,
+                    output_limit,
+                },
+            );
         };
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
@@ -2733,6 +2745,9 @@ impl<'a> Worker<'a> {
                                 if let Some(guard) = &mut request.incoming.prompt.tml_guard {
                                     guard.advance_injected(injected);
                                 }
+                                if position == 0 {
+                                    request.incoming.record.tokens_committed(completed_at_ns);
+                                }
                                 request.incoming.observe_token(
                                     injected,
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
@@ -2765,25 +2780,35 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
-                                    request.incoming.emit_finished(GenerationEvent::Finished {
-                                        prompt_tokens: request
-                                            .carried
-                                            .prompt_tokens
-                                            .unwrap_or(prompt_tokens),
-                                        generated_tokens: request.carried.generated_tokens
-                                            + emitted
-                                            + 1,
-                                        reused_prompt_tokens: request
-                                            .carried
-                                            .reused_prompt_tokens
-                                            .unwrap_or(reused),
-                                        reason: "stop",
-                                        termination: crate::output::Termination::UserStop,
-                                        stop_sequence: request
-                                            .text_stops
-                                            .as_ref()
-                                            .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                    let prompt_tokens = request
+                                        .carried
+                                        .prompt_tokens
+                                        .unwrap_or(prompt_tokens);
+                                    let generated_tokens =
+                                        request.carried.generated_tokens + emitted + 1;
+                                    let reused_prompt_tokens = request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused);
+                                    request.incoming.emit_finished_with(
+                                        GenerationEvent::Finished {
+                                            prompt_tokens,
+                                            generated_tokens,
+                                            reused_prompt_tokens,
+                                            reason: "stop",
+                                            termination: crate::output::Termination::UserStop,
+                                            stop_sequence: request
+                                                .text_stops
+                                                .as_ref()
+                                                .and_then(|s| s.matched().map(str::to_owned)),
+                                        },
+                                        super::metrics::CompletedRequest {
+                                            prompt_tokens,
+                                            reused_prompt_tokens,
+                                            generated_tokens,
+                                            output_limit: false,
+                                        },
+                                    );
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
