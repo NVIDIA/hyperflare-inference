@@ -298,10 +298,11 @@ impl Server {
             &model.eos_token_ids,
             &delimiters,
         )?);
-        let ingress_capacity = config
-            .queue_capacity
-            .checked_add(model.limits.max_active)
-            .ok_or("HTTP request capacity overflows")?;
+        let ingress_capacity = http_ingress_capacity(
+            config.queue_capacity,
+            model.limits.max_active,
+            model.parallelism,
+        )?;
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
@@ -386,7 +387,7 @@ impl Server {
                     let max_connections = ingress_capacity
                         .max(64)
                         .saturating_mul(4)
-                        .min(4096);
+                        .min(16384);
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
@@ -1170,6 +1171,19 @@ async fn admit_http(
     next.run(request).await
 }
 
+fn http_ingress_capacity(
+    queue_capacity: usize,
+    max_active: usize,
+    parallelism: crate::model::ParallelismContract,
+) -> Result<usize> {
+    let active_slots = max_active
+        .checked_mul(parallelism.world_size())
+        .ok_or("HTTP request capacity overflows")?;
+    queue_capacity
+        .checked_add(active_slots)
+        .ok_or_else(|| "HTTP request capacity overflows".into())
+}
+
 enum IngressRejection { Paused, Full }
 #[derive(Clone, Copy)]
 struct AdmittedAt(Instant);
@@ -1420,5 +1434,50 @@ mod observation_tests {
         .unwrap();
         assert_eq!(level, SleepLevel::Level2);
         assert_eq!(timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn http_ingress_capacity_scales_with_dp_ep_world_size() {
+        use crate::model::ParallelismContract;
+        assert_eq!(http_ingress_capacity(16, 64, ParallelismContract::Tp).unwrap(), 80);
+        assert_eq!(
+            http_ingress_capacity(
+                16,
+                128,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            528
+        );
+        assert_eq!(
+            http_ingress_capacity(
+                16,
+                512,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            2064
+        );
+        assert!(http_ingress_capacity(
+            16,
+            usize::MAX,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .is_err());
     }
 }
