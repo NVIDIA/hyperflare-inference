@@ -438,6 +438,12 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
+    if getattr(prepared, "async_transfers", ()) and torch.cuda.get_device_capability(storage.device) == (8, 9):
+        from .cubin import compile_cubin
+
+        source = Path(__file__).with_name("queued_upload_sm89.ptx")
+        kernel_cache = None if cache is None else cache.kernel_cache
+        extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
     server = None if bundle_only else {**prepared.server_config, **options}
     model_contract = prepared.server_config.get("model_contract")
     has_codec_layout = (

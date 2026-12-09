@@ -409,6 +409,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         buffers,
         graphs,
         async_transfer_channels: 0,
+        queued_upload_module: None,
         peer_copy_graphs: vec![],
         cache: None,
         collectives: None,

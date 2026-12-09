@@ -228,6 +228,14 @@ struct Driver {
 }
 
 impl Driver {
+    fn module_function(&self, module: Handle, name: &CStr) -> Result<usize> {
+        let mut func: Handle = std::ptr::null_mut();
+        self.check("cuModuleGetFunction", unsafe {
+            (self.module_get_function)(&mut func, module, name.as_ptr())
+        })?;
+        Ok(func as usize)
+    }
+
     fn load() -> Result<Arc<Self>> {
         // SAFETY: The CUDA driver exports these ABI signatures. The retained
         // Library keeps every resolved function pointer valid for this Driver.
@@ -1188,6 +1196,12 @@ impl Stream {
         })
     }
 
+    /// The caller owns a live module loaded in the stream's current CUDA context.
+    #[cfg(windows)]
+    pub(crate) unsafe fn module_function(&self, module: usize, name: &CStr) -> Result<usize> {
+        self.driver.module_function(module as Handle, name)
+    }
+
     pub(crate) fn load_module(&self, image: &[u8]) -> Result<LoadedModule> {
         let mut ctx: Handle = std::ptr::null_mut();
         self.driver
@@ -1328,11 +1342,7 @@ unsafe impl Send for LoadedModule {}
 
 impl LoadedModule {
     pub(crate) fn function(&self, name: &CStr) -> Result<usize> {
-        let mut func: Handle = std::ptr::null_mut();
-        self.driver.check("cuModuleGetFunction", unsafe {
-            (self.driver.module_get_function)(&mut func, self.handle, name.as_ptr())
-        })?;
-        Ok(func as usize)
+        self.driver.module_function(self.handle, name)
     }
 
     pub(crate) fn set_max_dynamic_shared_bytes(&self, func: usize, bytes: i32) -> Result<()> {

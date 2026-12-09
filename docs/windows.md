@@ -13,10 +13,13 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
+On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
+kernels from the signed model core. Export the SM89 offload deployment with
+Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+
 ## Build from Linux
 
-Install Rust, Clang/LLVM (`lld-link`), CMake, Ninja, NASM, `protoc`, and CUDA
-`ptxas` on the build host’s `PATH`, then
+Install Rust, Clang/LLVM (`lld-link`), CMake, Ninja, NASM, and `protoc`, then
 cross-compile with `cargo-xwin` (`--release` only; the default cross-toolchain
 cache omits the debug CRT requested by `libjpeg-turbo`):
 
@@ -38,10 +41,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup_windows.ps
 & ./scripts/dev_windows.ps1 -Action Build
 & ./scripts/dev_windows.ps1 -Action Test
 ```
-
-Windows builds assemble the two queued-frame SM89 kernels from
-`helios/native/queued_upload_sm89.ptx` and embed the resulting cubin. The
-setup script installs the offline assembler on development and CI machines.
 
 The scripts keep tool caches, Cargo targets, and development caches under a
 short physical directory (`%LOCALAPPDATA%\FlareDev`, or `-DevRoot PATH` saved

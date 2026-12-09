@@ -44,7 +44,6 @@ if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }
 $env:CMAKE_GENERATOR = 'Ninja'
 $env:PROTOC = Join-Path $tools 'protoc/bin/protoc.exe'
 $bins = @(
-    (Join-Path $tools 'ptxas-13.3.73'),
     (Join-Path $env:CARGO_HOME 'bin'),
     (Join-Path $tools "cmake/cmake-4.4.4-windows-$cmakePlatform/bin"),
     (Join-Path $tools 'protoc/bin'),

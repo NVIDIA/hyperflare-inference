@@ -172,12 +172,6 @@ jobs:
           }
           if (-not $vsInstall) { throw 'Visual Studio C++ Build Tools installation not found' }
           Write-Host "VS install: $vsInstall"
-      - name: Install the SM89 offline assembler on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./scripts/install_ptxas.ps1 -Tools $env:RUNNER_TEMP
-          (Join-Path $env:RUNNER_TEMP 'ptxas-13.3.73') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Configure MSVC environment on Windows
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1

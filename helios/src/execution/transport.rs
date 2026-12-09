@@ -703,17 +703,21 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
-        #[cfg(windows)]
-        let queued_sm_uploads = manifest.async_transfer_channels != 0
-            && model.is_single_engine_wddm_sm89(manifest.device)?;
-        #[cfg(not(windows))]
-        let queued_sm_uploads = false;
         #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
-        let queued_copy = queued_sm_uploads
-            .then(|| crate::queued_copy::QueuedCopy::new(&model))
-            .transpose()?;
+        let queued_copy = match manifest.queued_upload_module {
+            Some(module) if manifest.async_transfer_channels != 0
+                && model.is_single_engine_wddm_sm89(manifest.device)? =>
+            {
+                // The signed rank owns the module until the executor drains both frames.
+                Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
+                    model.module_function(module, name)
+                })?)
+            }
+            _ => None,
+        };
+        let queued_sm_uploads = queued_copy.is_some();
         let records = manifest.buffer("completion_records")?;
         let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;

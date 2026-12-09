@@ -215,6 +215,9 @@ impl NativeResources {
             buffers,
             graphs,
             async_transfer_channels: execution.async_transfers.len(),
+            queued_upload_module: self.modules.iter()
+                .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
+                .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
         };
         manifest.validate()?;

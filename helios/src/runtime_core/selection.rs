@@ -707,6 +707,7 @@ fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     core.modules.retain(|module| {
         modules.contains(module.name.as_str())
             || !module.globals.is_empty()
+            || module.name == crate::queued_copy::MODULE_NAME
             || keep_module == Some(module.name.as_str())
     });
     Ok(())
@@ -1693,6 +1694,20 @@ mod tests {
         .unwrap();
         assert!(fixed_config["speculative_fixed_width"].is_null());
         assert_eq!(cores[0].graphs.len(), 21);
+    }
+
+    #[test]
+    fn queued_upload_module_survives_batch_selection() {
+        let mut core = core();
+        core.modules.push(Module {
+            name: crate::queued_copy::MODULE_NAME.into(),
+            file: "uploads.cubin".into(),
+            globals: vec![],
+        });
+        let mut cores = [core];
+        LoadOptions { max_concurrency: Some(1), ..Default::default() }
+            .select(&mut cores, &mut config()).unwrap();
+        assert!(cores[0].modules.iter().any(|m| m.name == crate::queued_copy::MODULE_NAME));
     }
 
     #[test]

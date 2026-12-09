@@ -21,8 +21,6 @@ New-Item -ItemType Directory -Force -Path $tools, $downloads, (Join-Path $reposi
 [IO.File]::WriteAllText($rootFile, $localDev, [Text.UTF8Encoding]::new($false))
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-& (Join-Path $PSScriptRoot 'install_ptxas.ps1') -Tools $tools
-
 function Install-WingetPackage {
     param([string]$Id, [string[]]$Options = @())
     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) { throw 'Install Microsoft App Installer (winget), then rerun setup.' }
