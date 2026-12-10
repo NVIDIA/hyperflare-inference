@@ -654,6 +654,8 @@ class CoreStorage:
 class HostRegion:
     """Registered storage with identical CPU and device addresses."""
 
+    host_vmm = False
+
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
@@ -713,6 +715,8 @@ class _Access(C.Structure):
 
 class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
+
+    host_vmm = True
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
         self.cuda, self.address, self.reserved = cuda, address, bool(reserved)

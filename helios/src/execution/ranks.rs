@@ -49,7 +49,13 @@ impl RankExecutorInner {
             // single-flag wire protocol and conservatively drain the queue before any
             // `blocks_following` step.
             Self::Parallel(executor) => {
-                executor.submit(graph, uploads, cleared_pages, requires_empty_queue || blocks_following)
+                let cold_lazy = !executor.is_graph_resident(graph);
+                executor.submit(
+                    graph,
+                    uploads,
+                    cleared_pages,
+                    requires_empty_queue || blocks_following || cold_lazy,
+                )
             }
             Self::Threaded(executor) => executor.submit_step(
                 graph,

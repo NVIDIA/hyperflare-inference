@@ -9,19 +9,12 @@ capacity on every rank. Among candidates within ``tolerance`` of the fastest
 measured latency, the one with the least scratch wins if it saves at least
 ``min_saving_bytes``; otherwise the fastest wins. The savings floor keeps
 operators with small workspaces (decode kernels) on their fastest candidate.
-
-Environment: FLARE_TUNE_SCRATCH_TOLERANCE (fraction, default 0.02; 0 disables)
-and FLARE_TUNE_SCRATCH_MIN_SAVING_MIB (default 16).
 """
 
 from __future__ import annotations
 
-import math
-import os
 from dataclasses import dataclass
 
-TOLERANCE_ENV = "FLARE_TUNE_SCRATCH_TOLERANCE"
-MIN_SAVING_ENV = "FLARE_TUNE_SCRATCH_MIN_SAVING_MIB"
 DEFAULT_TOLERANCE = 0.02
 DEFAULT_MIN_SAVING_MIB = 16
 
@@ -63,28 +56,9 @@ class ScratchPreference:
         return fastest
 
 
-def _number(name, default):
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be a number, got {raw!r}") from None
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and nonnegative, got {raw!r}")
-    return value
-
-
-def from_environment():
-    """The configured preference, or None when FLARE_TUNE_SCRATCH_TOLERANCE is 0."""
-    tolerance = _number(TOLERANCE_ENV, DEFAULT_TOLERANCE)
-    if tolerance == 0:
-        return None
-    if tolerance >= 1:
-        raise ValueError(f"{TOLERANCE_ENV} is a fraction (0.02 = 2%), got {tolerance}")
-    saving = _number(MIN_SAVING_ENV, DEFAULT_MIN_SAVING_MIB)
-    return ScratchPreference(tolerance, max(1, int(saving * 2**20)))
+def default_preference() -> ScratchPreference:
+    """Return the default scratch preference (2% latency tolerance, 16 MiB minimum saving)."""
+    return ScratchPreference(DEFAULT_TOLERANCE, DEFAULT_MIN_SAVING_MIB << 20)
 
 
 def select_shard_winner(completed, preference):

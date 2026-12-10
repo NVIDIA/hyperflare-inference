@@ -79,7 +79,7 @@ use std::path::Path;
 mod selection;
 mod sleep;
 mod stack_limit;
-pub use stack_limit::{STACK_LIMIT_ENV, parse_stack_limit};
+pub use stack_limit::parse_stack_limit;
 mod serving;
 #[cfg(test)]
 mod shared_memory_tests;
@@ -1621,7 +1621,8 @@ impl NativeResources {
                     core.context.limits.clone()
                 },
             };
-            if self.primary_context && self.names.is_empty() {
+            let initial_primary_load = self.primary_context && self.names.is_empty();
+            if initial_primary_load {
                 apply_context_settings(&driver, self.device, self.context, &effective_context)?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
@@ -1672,16 +1673,31 @@ impl NativeResources {
                     }
                 }
             }
+            let green_contexts = self.green_partition.as_ref().map_or(
+                [null_mut(); 3],
+                |partition| {
+                    [
+                        partition.worker_context,
+                        partition.compute_context,
+                        partition.codec_context,
+                    ]
+                },
+            );
+            apply_stack_limit_to_contexts(
+                self.primary_context,
+                initial_primary_load,
+                self.context,
+                green_contexts,
+                &effective_context.limits,
+                |ctx, stack_bytes| {
+                    driver.check("cuCtxSetCurrent", (driver.context_set)(ctx))?;
+                    driver.check(
+                        "cuCtxSetLimit",
+                        (driver.context_limit)(stack_limit::STACK_LIMIT_ID as i32, stack_bytes),
+                    )
+                },
+            )?;
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            if !self.primary_context
-                && let Some(stack_bytes) =
-                    stack_limit::recorded_stack_limit(&effective_context.limits)
-            {
-                driver.check(
-                    "cuCtxSetLimit",
-                    (driver.context_limit)(stack_limit::STACK_LIMIT_ID as i32, stack_bytes),
-                )?;
-            }
             self.applied_stack_limit = auto_stack;
             self.kernel_stack = kernel_stack;
             if let Some(free) = free_before_upload {
@@ -2259,6 +2275,7 @@ impl NativeResources {
                                 dst_storage.memory,
                                 dst_addr,
                                 *nbytes,
+                                self.host_vmm,
                             )?;
                             let copy_status = (driver.graph_copy)(
                                 &mut result,
@@ -3221,12 +3238,45 @@ pub(super) fn mixed_device_bytes_named(name: &str, nbytes: u64) -> Option<u64> {
     (bytes <= nbytes).then_some(bytes)
 }
 
+/// Apply `CU_LIMIT_STACK_SIZE` from `limits` to `main_context` and, on subsequent progressive
+/// passes of a primary-context rank, every non-null sibling Green Context (`worker_context`,
+/// `compute_context`, `codec_context`). Initial primary-context loads already applied full
+/// settings via `apply_context_settings`.
+fn apply_stack_limit_to_contexts<F>(
+    primary_context: bool,
+    initial_primary_load: bool,
+    main_context: Handle,
+    green_contexts: [Handle; 3],
+    limits: &[[usize; 2]],
+    mut set_context_stack_limit: F,
+) -> Result<()>
+where
+    F: FnMut(Handle, usize) -> Result<()>,
+{
+    if initial_primary_load {
+        return Ok(());
+    }
+    let Some(stack_bytes) = stack_limit::recorded_stack_limit(limits) else {
+        return Ok(());
+    };
+    set_context_stack_limit(main_context, stack_bytes)?;
+    if primary_context {
+        for ctx in green_contexts {
+            if !ctx.is_null() {
+                set_context_stack_limit(ctx, stack_bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_copy_params(
     src_memory: Memory,
     src_address: u64,
     dst_memory: Memory,
     dst_address: u64,
     nbytes: usize,
+    host_vmm: bool,
 ) -> Result<CopyParams> {
     if matches!(dst_memory, Memory::MappedHost) {
         return Err(invalid(
@@ -3238,21 +3288,18 @@ fn build_copy_params(
     }
     let source = match src_memory {
         Memory::MappedHost => {
-            #[cfg(unix)]
-            {
+            if host_vmm {
                 CopyEndpoint {
-                    memory_type: 1, // CU_MEMORYTYPE_HOST
-                    host: src_address as Handle,
+                    memory_type: 4, // CU_MEMORYTYPE_UNIFIED (VMM host-NUMA)
+                    device: src_address,
                     pitch: nbytes,
                     height: 1,
                     ..CopyEndpoint::default()
                 }
-            }
-            #[cfg(windows)]
-            {
+            } else {
                 CopyEndpoint {
-                    memory_type: 4, // CU_MEMORYTYPE_UNIFIED (VMM host-NUMA)
-                    device: src_address,
+                    memory_type: 1, // CU_MEMORYTYPE_HOST
+                    host: src_address as Handle,
                     pitch: nbytes,
                     height: 1,
                     ..CopyEndpoint::default()
@@ -3285,11 +3332,13 @@ fn build_copy_params(
 
 #[cfg(test)]
 mod copy_params_tests {
-    use super::{Memory, build_copy_params};
+    use super::{Handle, Memory, apply_stack_limit_to_contexts, build_copy_params, stack_limit};
+    use std::ptr::null_mut;
 
     #[test]
-    fn build_copy_params_encodes_d2d_and_h2d_and_rejects_invalid_directions() {
-        let d2d = build_copy_params(Memory::Device, 0x1000, Memory::Device, 0x2000, 4096).unwrap();
+    fn build_copy_params_encodes_d2d_and_h2d_by_host_vmm_and_rejects_invalid_directions() {
+        let d2d =
+            build_copy_params(Memory::Device, 0x1000, Memory::Device, 0x2000, 4096, false).unwrap();
         assert_eq!(d2d.source.memory_type, 2);
         assert_eq!(d2d.source.device, 0x1000);
         assert!(d2d.source.host.is_null());
@@ -3297,22 +3346,128 @@ mod copy_params_tests {
         assert_eq!(d2d.destination.device, 0x2000);
         assert_eq!((d2d.width, d2d.height, d2d.depth), (4096, 1, 1));
 
-        let h2d =
-            build_copy_params(Memory::MappedHost, 0x0c00_0000_0000, Memory::Device, 0x8000, 65536)
-                .unwrap();
-        #[cfg(unix)]
-        {
-            assert_eq!(h2d.source.memory_type, 1);
-            assert_eq!(h2d.source.host as usize as u64, 0x0c00_0000_0000);
-            assert_eq!(h2d.source.device, 0);
-        }
-        assert_eq!(h2d.destination.memory_type, 2);
-        assert_eq!(h2d.destination.device, 0x8000);
-        assert_eq!((h2d.width, h2d.height, h2d.depth), (65536, 1, 1));
+        let h2d_registered = build_copy_params(
+            Memory::MappedHost,
+            0x0c00_0000_0000,
+            Memory::Device,
+            0x8000,
+            65536,
+            false,
+        )
+        .unwrap();
+        assert_eq!(h2d_registered.source.memory_type, 1);
+        assert_eq!(h2d_registered.source.host as usize as u64, 0x0c00_0000_0000);
+        assert_eq!(h2d_registered.source.device, 0);
+        assert_eq!(h2d_registered.destination.memory_type, 2);
+        assert_eq!(h2d_registered.destination.device, 0x8000);
+        assert_eq!(
+            (h2d_registered.width, h2d_registered.height, h2d_registered.depth),
+            (65536, 1, 1)
+        );
 
-        assert!(build_copy_params(Memory::MappedHost, 0x1000, Memory::MappedHost, 0x2000, 64).is_err());
-        assert!(build_copy_params(Memory::Device, 0x1000, Memory::MappedHost, 0x2000, 64).is_err());
-        assert!(build_copy_params(Memory::MappedHost, 0x1000, Memory::Peer, 0x2000, 64).is_err());
+        let h2d_vmm = build_copy_params(
+            Memory::MappedHost,
+            0x0c00_0000_0000,
+            Memory::Device,
+            0x8000,
+            65536,
+            true,
+        )
+        .unwrap();
+        assert_eq!(h2d_vmm.source.memory_type, 4);
+        assert_eq!(h2d_vmm.source.device, 0x0c00_0000_0000);
+        assert!(h2d_vmm.source.host.is_null());
+        assert_eq!(h2d_vmm.destination.memory_type, 2);
+        assert_eq!(h2d_vmm.destination.device, 0x8000);
+
+        assert!(
+            build_copy_params(Memory::MappedHost, 0x1000, Memory::MappedHost, 0x2000, 64, false)
+                .is_err()
+        );
+        assert!(
+            build_copy_params(Memory::Device, 0x1000, Memory::MappedHost, 0x2000, 64, true)
+                .is_err()
+        );
+        assert!(
+            build_copy_params(Memory::MappedHost, 0x1000, Memory::Peer, 0x2000, 64, true).is_err()
+        );
+    }
+
+    #[test]
+    fn progressive_primary_context_pass_updates_stack_limit_across_green_contexts() {
+        let main_ctx = 0x1000usize as Handle;
+        let worker_ctx = 0x2000usize as Handle;
+        let compute_ctx = 0x3000usize as Handle;
+        let codec_ctx = 0x4000usize as Handle;
+        let limits_pass1 = [[stack_limit::STACK_LIMIT_ID, 32]];
+        let limits_pass2 = [[stack_limit::STACK_LIMIT_ID, 256]];
+        let limits_pass3 = [[stack_limit::STACK_LIMIT_ID, 1024]];
+
+        // Pass 1 (initial primary load): already handled by apply_context_settings, so no duplicate calls.
+        let mut applied = Vec::new();
+        apply_stack_limit_to_contexts(
+            true,
+            true,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass1,
+            |ctx, bytes| {
+                applied.push((ctx as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(applied.is_empty());
+
+        // Pass 2 (progressive batch catalog on primary context): updates main + every non-null Green Context.
+        apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, null_mut()],
+            &limits_pass2,
+            |ctx, bytes| {
+                applied.push((ctx as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![(0x1000, 256), (0x2000, 256), (0x3000, 256)]);
+
+        // Pass 3 (unbounded kernel restores 1024 B across all 4 contexts including codec).
+        applied.clear();
+        apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass3,
+            |ctx, bytes| {
+                applied.push((ctx as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            applied,
+            vec![(0x1000, 1024), (0x2000, 1024), (0x3000, 1024), (0x4000, 1024)]
+        );
+
+        // Non-primary context updates only main_ctx.
+        applied.clear();
+        apply_stack_limit_to_contexts(
+            false,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass2,
+            |ctx, bytes| {
+                applied.push((ctx as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![(0x1000, 256)]);
     }
 }
 

@@ -243,22 +243,7 @@ def test_discrete_tuning_rejects_nonpositive_usable_memory(monkeypatch, free, he
         host_memory.tuning_limits("cuda:0", 0, headroom_bytes=headroom, tuning_growth_bytes=growth)
 
 
-def test_tuning_margin_override_parses_nonnegative_mib(monkeypatch):
-    from ignition.preparation import export_speed
-
-    monkeypatch.delenv(export_speed.TUNING_MARGIN_MIB_ENV, raising=False)
-    assert export_speed.tuning_margin_bytes() is None
-
-    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "0")
-    assert export_speed.tuning_margin_bytes() == 0
-
-    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "256")
-    assert export_speed.tuning_margin_bytes() == 256 << 20
-
-    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "-1")
-    with pytest.raises(ValueError, match=export_speed.TUNING_MARGIN_MIB_ENV):
-        export_speed.tuning_margin_bytes()
-
+def test_tuning_margin_parameters_scale_discrete_budget(monkeypatch):
     import torch
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))

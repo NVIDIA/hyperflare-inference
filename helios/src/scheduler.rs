@@ -3310,6 +3310,10 @@ impl RequestScheduler {
                 }
             }
         }
+        if !cleared_pages.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+            self.reclaimed_snapshot_pages
+                .retain(|&page| !cleared_pages.contains(&PageId(page)));
+        }
         self.note_ttft_round(step);
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);

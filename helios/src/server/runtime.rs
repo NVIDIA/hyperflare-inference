@@ -1331,45 +1331,41 @@ impl ModelRuntime {
                 }
                 sync_cold_spec_shapes(&mut scheduler, &executor);
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                let graph_cost_cache = if cost_cache::cost_cache_enabled() {
-                    graph_cost_cache.and_then(|(root, core, rank_devices)| {
-                        match cost_cache::Cache::new(
-                            root,
-                            core,
-                            &rank_devices,
-                            &worker_config,
-                            executor.manifest(),
-                        ) {
-                            Ok(cache) => {
-                                let restored = match cache.load(&mut scheduler) {
-                                    Ok(n) => {
-                                        if n > 0 && log_to_stderr {
-                                            eprintln!("Scheduler graph costs restored: {n}");
-                                        }
-                                        n
+                let graph_cost_cache = graph_cost_cache.and_then(|(root, core, rank_devices)| {
+                    match cost_cache::Cache::new(
+                        root,
+                        core,
+                        &rank_devices,
+                        &worker_config,
+                        executor.manifest(),
+                    ) {
+                        Ok(cache) => {
+                            let restored = match cache.load(&mut scheduler) {
+                                Ok(n) => {
+                                    if n > 0 && log_to_stderr {
+                                        eprintln!("Scheduler graph costs restored: {n}");
                                     }
-                                    Err(error) => {
-                                        if log_to_stderr {
-                                            eprintln!(
-                                                "warning: scheduler graph cost cache: {error}"
-                                            );
-                                        }
-                                        0
-                                    }
-                                };
-                                Some((cache, restored))
-                            }
-                            Err(error) => {
-                                if log_to_stderr {
-                                    eprintln!("warning: scheduler graph cost cache: {error}");
+                                    n
                                 }
-                                None
-                            }
+                                Err(error) => {
+                                    if log_to_stderr {
+                                        eprintln!(
+                                            "warning: scheduler graph cost cache: {error}"
+                                        );
+                                    }
+                                    0
+                                }
+                            };
+                            Some((cache, restored))
                         }
-                    })
-                } else {
-                    None
-                };
+                        Err(error) => {
+                            if log_to_stderr {
+                                eprintln!("warning: scheduler graph cost cache: {error}");
+                            }
+                            None
+                        }
+                    }
+                });
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1871,9 +1867,6 @@ impl Drop for ImagePreparation {
     }
 }
 
-mod read_ahead;
-use read_ahead::ReadAhead;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CopyoutResources {
     completed: crate::cache::Fence,
@@ -1939,7 +1932,6 @@ struct Worker<'a> {
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
-    read_ahead: Option<ReadAhead>,
     deferred_metrics: Option<DeferredCompleteMetrics>,
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
@@ -2024,7 +2016,6 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
-            read_ahead: None,
             deferred_metrics: None,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
@@ -2090,11 +2081,6 @@ impl<'a> Worker<'a> {
         crate::os::pin_current_thread(1);
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
-        self.read_ahead = executor
-            .manifest()
-            .engram
-            .as_ref()
-            .and_then(|binding| ReadAhead::new(&binding.shared, self.config.limits.max_active));
         let mut idle_polls = 0u32;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
@@ -4803,9 +4789,6 @@ impl<'a> Worker<'a> {
                 .map(|submitted| submitted.requires_feedback),
             Some(feedback),
         );
-        if let Some(read_ahead) = &mut self.read_ahead {
-            read_ahead.submit(step, fence.0, &self.scheduler, &self.admissions);
-        }
         let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut selections = Vec::new();
@@ -7343,7 +7326,6 @@ mod tests {
                         hashes: "h".into(),
                         event: "ready".into(),
                         request: Some("req".into()),
-                        hash: None,
                         prefetch: Some(("prefetch".into(), 64)),
                     }],
                 },

@@ -7,12 +7,10 @@
 from fractions import Fraction
 import heapq
 from math import isqrt
-import os
 
 MAX_CONCURRENCY = 64
 DEFAULT_COMPLETION_TOKEN_CAPACITY = 8
 BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64)
-PACKED_ALIGN_SM120_ENV = "FLARE_PACKED_ALIGN_SM120"
 SM120_SM_COUNT = 188
 # SM120 (188 SMs) wave-aligned packed speculative targets:
 #   - (6, 32): fills the B=6 D=5 gap at 128K context
@@ -32,10 +30,6 @@ SM120_PACKED_SNAPS: dict[tuple[int, int], int] = {
 }
 
 
-def _env_flag_enabled(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in ("1", "true", "on", "yes")
-
-
 def sm120_wave_aligned(
     aligned_sm120: bool | None = None,
     *,
@@ -45,9 +39,6 @@ def sm120_wave_aligned(
     """Determine whether SM120 (188 SM) wave-aligned packed targets apply."""
     if aligned_sm120 is not None:
         return bool(aligned_sm120)
-    raw = os.environ.get(PACKED_ALIGN_SM120_ENV)
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() in ("1", "true", "on", "yes")
     if capability is not None and sm_count is not None:
         return tuple(capability) == (12, 0) and sm_count == SM120_SM_COUNT
     return False
@@ -211,7 +202,7 @@ def packed_speculative_shapes(
     canonical 2x points, then canonical 1.5x points, then integer geometric midpoints across the
     largest remaining multiplicative gap.
     ``batches`` restricts the catalog to a subset of the concurrency's batch capacities (default: all of them).
-    When ``aligned_sm120`` is True (or ``FLARE_PACKED_ALIGN_SM120=1`` / SM120 188-SM geometry when omitted),
+    When ``aligned_sm120`` is True (or SM120 188-SM geometry is detected when omitted),
     seeds SM120 wave-aligned anchors and applies SM120 snap overrides while keeping the graph count within
     ``graph_budget`` and every shape within ``[lower, upper]``.
     """

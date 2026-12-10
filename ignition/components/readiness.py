@@ -5,7 +5,6 @@
 """Frame-owned GPU timestamps around captured external readiness waits."""
 
 import itertools
-import os
 import weakref
 
 import torch
@@ -30,17 +29,6 @@ def _timestamp(timestamps, frame, write_next, STRIDE: tl.constexpr, SLOT: tl.con
         tl.store(base + 1, now)
 
 
-def readiness_timestamps_enabled() -> bool:
-    """Whether captured readiness waits emit GPU ``_timestamp`` kernels and export ``readiness_timestamps``.
-
-    Defaults off (``FLARE_READINESS_TIMESTAMPS=0``) so production graphs avoid 2 ``_timestamp``
-    kernel launches + ``globaltimer()`` bubbles per Engram layer and per-step timestamp readbacks.
-    Set ``FLARE_READINESS_TIMESTAMPS=1`` to re-enable readiness timing diagnostics.
-    """
-    raw = os.environ.get("FLARE_READINESS_TIMESTAMPS", "0").strip().lower()
-    return raw in ("1", "true", "on", "yes")
-
-
 def record_timestamp(timestamps, frame, slot, *, write_next=0):
     _timestamp[(1,)](timestamps, frame, write_next, timestamps.shape[1], slot, num_warps=1)
 
@@ -48,7 +36,7 @@ def record_timestamp(timestamps, frame, slot, *, write_next=0):
 def wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier_handle):
     from cuda.bindings import driver
 
-    emit_timestamps = readiness_timestamps_enabled() and timings.numel() > 0
+    emit_timestamps = timings.numel() > 0
     if emit_timestamps:
         record_timestamp(timings, frame, 3 * interval)
     stream = torch.cuda.current_stream(source.device)
@@ -67,24 +55,25 @@ def wait_for_readiness(source, event, timings, frame, interval, barrier_input, b
 
 
 class ReadinessTimings:
-    def __init__(self, frame, intervals):
+    def __init__(self, frame, intervals, *, enabled: bool = True):
         if (frame.shape != (1,) or frame.dtype != torch.int32 or frame.device.type != "cuda"
                 or type(intervals) is not int or not 0 < intervals <= 64):
             raise ValueError("readiness timings require a CUDA int32 frame index and 1 to 64 intervals")
         self.frame = frame
         self.intervals = intervals
-        if readiness_timestamps_enabled():
+        self.enabled = bool(enabled)
+        if self.enabled:
             self.timestamps = torch.zeros((2, 3 * intervals), dtype=torch.int64, device=frame.device)
         else:
             # Zero-element tensor allocates no VRAM while remaining a valid custom_op Tensor arg.
             self.timestamps = torch.empty((0, 0), dtype=torch.int64, device=frame.device)
 
     @classmethod
-    def allocate(cls, frame, intervals):
-        return cls(frame, intervals)
+    def allocate(cls, frame, intervals, *, enabled: bool = True):
+        return cls(frame, intervals, enabled=enabled)
 
     def buffers(self):
-        if not readiness_timestamps_enabled() or self.timestamps.numel() == 0:
+        if not self.enabled or self.timestamps.numel() == 0:
             return {}
         return {"readiness_timestamps": self.timestamps}
 

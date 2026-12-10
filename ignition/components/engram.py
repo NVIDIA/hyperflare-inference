@@ -4,7 +4,6 @@
 
 """Compact b12x Engram lookup behind a captured external readiness event."""
 
-import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -121,11 +120,6 @@ def _compact_lookup(
     tl.store(out + local_row * 256 + col.to(tl.int64), tl.where(local, result, 0))
 
 
-def _engram_compact_vec_enabled() -> bool:
-    raw = os.environ.get("FLARE_ENGRAM_COMPACT_VEC", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
-
-
 def _compact_lookup_vec_cfg(heads: int) -> tuple[int, int]:
     """Return ``(heads_per_cta, num_warps)`` for coalesced vectorized compact lookup."""
     if heads % 2 == 0:
@@ -146,7 +140,7 @@ def _compact_lookup_vec(
     ROWS: tl.constexpr,
     HEADS_PER_CTA: tl.constexpr,
 ):
-    """Coalesced 16B-vectorized compact Engram lookup (Wave 30.10 S5.2a).
+    """Coalesced 16B-vectorized compact Engram lookup.
 
     With ``HEADS_PER_CTA=2, num_warps=1``, each warp loads 512 contiguous FP8 bytes
     (16B/thread ``ld.global.v4.b32``), 16 contiguous E8M0 scale bytes (1 coalesced load),
@@ -234,8 +228,7 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
     if tokens:
         weight_fp8 = weight.view(torch.float8_e4m3fn)
         if (
-            _engram_compact_vec_enabled()
-            and weight.is_contiguous()
+            weight.is_contiguous()
             and scales.is_contiguous()
             and hashes.is_contiguous()
             and out.is_contiguous()

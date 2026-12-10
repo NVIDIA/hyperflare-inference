@@ -9,9 +9,7 @@
 mod cache;
 #[cfg(unix)]
 mod prepared;
-mod read_ahead;
 mod reader;
-mod row_ids;
 use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
@@ -21,12 +19,8 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-#[cfg(feature = "runtime-core")]
-pub(crate) use read_ahead::read_ahead_requested;
-use read_ahead::Advisory;
 pub(crate) use reader::{Plane, PlaneSegment, Planes};
 pub use reader::default_gather_threads;
-pub(crate) use row_ids::RowHash;
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
@@ -35,7 +29,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle, Thread},
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -56,12 +50,6 @@ pub(crate) struct Stats {
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
     disk_complete_ns: AtomicU64,
-    read_ahead: AtomicBool,
-    read_ahead_queued: AtomicU64,
-    read_ahead_loaded: AtomicU64,
-    read_ahead_dropped: AtomicU64,
-    read_ahead_errors: AtomicU64,
-    read_ahead_skipped: AtomicU64,
     prefetch_rows_loaded: AtomicU64,
     prefetch_errors: AtomicU64,
 }
@@ -211,47 +199,6 @@ impl Stats {
                 "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {total}"
             );
         }
-        if !stores
-            .clone()
-            .any(|stats| stats.read_ahead.load(Ordering::Relaxed))
-        {
-            return;
-        }
-        for (name, help, field) in [
-            (
-                "read_ahead_rows_total",
-                "Predicted prefill rows handed to disk-table readers ahead of their graph.",
-                (|s: &Self| &s.read_ahead_queued) as Field,
-            ),
-            (
-                "read_ahead_rows_loaded_total",
-                "Rows read ahead from disk into the row cache (resident rows are pinned, not counted).",
-                (|s: &Self| &s.read_ahead_loaded) as Field,
-            ),
-            (
-                "read_ahead_rows_dropped_total",
-                "Predicted rows not read ahead because the advisory queue or a batch was full.",
-                (|s: &Self| &s.read_ahead_dropped) as Field,
-            ),
-            (
-                "read_ahead_windows_skipped_total",
-                "Read-ahead windows dropped unread because their gather was already served or their request left.",
-                (|s: &Self| &s.read_ahead_skipped) as Field,
-            ),
-            (
-                "read_ahead_errors_total",
-                "Read-ahead batches that failed; a failure fails the table as a failed gather does.",
-                (|s: &Self| &s.read_ahead_errors) as Field,
-            ),
-        ] {
-            let total = stores.clone().fold(0u64, |acc, stats| {
-                acc.saturating_add(field(stats).load(Ordering::Relaxed))
-            });
-            let _ = writeln!(
-                text,
-                "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} counter\nflare_engram_{name} {total}"
-            );
-        }
     }
 }
 
@@ -278,8 +225,6 @@ pub(crate) struct Table {
     pub(crate) hashes: String,
     pub(crate) event: String,
     pub(crate) request: Option<String>,
-    /// Declared row hash when the host can predict this table's rows (unpartitioned `XOR_MODULO`).
-    pub(crate) hash: Option<Arc<RowHash>>,
     pub(crate) prefetch: Option<(String, usize)>,
 }
 
@@ -1588,14 +1533,8 @@ struct Layer {
     workers: Vec<JoinHandle<()>>,
     states: Vec<Mutex<[State; STAGING_FRAMES]>>,
     cancelled: Arc<AtomicBool>,
-    advisory: Option<(Arc<Advisory>, Thread)>,
 }
 impl Layer {
-    fn wake(&self) {
-        if let Some((_, thread)) = &self.advisory {
-            thread.unpark();
-        }
-    }
     fn lane_routing(&self, rank: usize, ranks: usize) -> (usize, usize, usize) {
         if self.per_rank {
             (rank, 0, 1)
@@ -1610,7 +1549,6 @@ impl Drop for Layer {
         for sender in &mut self.senders {
             sender.take();
         }
-        self.wake();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1678,8 +1616,6 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    read_ahead: bool,
 }
 
 /// CPU/NVMe-loaded Engram table readers prior to binding CUDA staging memory and worker threads.
@@ -1699,7 +1635,6 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
-            read_ahead: false,
         })
     }
 
@@ -1918,7 +1853,6 @@ impl Shared {
         }
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
-        let mut read_ahead = false;
         let mut next_pin_cpu = pin_cpu_base;
         let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
         for (table, mut reader) in index.tables.iter().zip(readers) {
@@ -1956,7 +1890,7 @@ impl Shared {
             } else {
                 0
             };
-            let advisory = if per_rank && reader.ram_planes().is_some() {
+            if per_rank && reader.ram_planes().is_some() {
                 let (ram_weights, ram_scales) = {
                     let (w, s) = reader.ram_planes().unwrap();
                     (w.clone(), s.cloned())
@@ -2002,16 +1936,11 @@ impl Shared {
                     senders.push(Some(sender));
                     workers.push(worker);
                 }
-                None
             } else {
-                let reader_stats = stats.clone();
                 let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES * lanes);
                 let all_buffers = staging.clone();
                 let targets = host_targets.clone();
                 let stop = cancelled.clone();
-                let advisory = read_ahead::advisory_for(&reader, table.hash.as_ref());
-                let worker_advisory = advisory.clone();
-                let hash = advisory.as_ref().and(table.hash.clone());
                 let pin_cpu = next_pin_cpu.map(|cpu| {
                     next_pin_cpu = Some(cpu + 1);
                     cpu
@@ -2023,21 +1952,6 @@ impl Shared {
                     .spawn(move || {
                         if let Some(cpu) = pin_cpu {
                             crate::os::pin_current_thread(cpu);
-                        }
-                        if let (Some(advisory), Some(hash)) = (worker_advisory, hash) {
-                            read_ahead::run_reader(
-                                receiver,
-                                &advisory,
-                                &hash,
-                                &mut reader,
-                                &planes,
-                                &all_buffers,
-                                &targets,
-                                row_bytes,
-                                &stop,
-                                &reader_stats,
-                            );
-                            return;
                         }
                         let mut held: Vec<Job> = Vec::with_capacity(STAGING_FRAMES * lanes);
                         let mut warm = WarmAccumulator::new(lanes, prefetch_cap);
@@ -2481,14 +2395,11 @@ impl Shared {
                         }
                     })
                     .map_err(|e| format!("start Engram reader: {e}"))?;
-                let advisory = advisory.map(|advisory| (advisory, worker.thread().clone()));
                 for _ in 0..lanes {
                     senders.push(Some(sender.clone()));
                 }
                 workers.push(worker);
-                advisory
             };
-            read_ahead |= advisory.is_some();
             let states = (0..lanes)
                 .map(|_| Mutex::new(std::array::from_fn(|_| State::default())))
                 .collect();
@@ -2500,17 +2411,14 @@ impl Shared {
                 senders,
                 workers,
                 states,
-                advisory,
             });
         }
-        stats.read_ahead.store(read_ahead, Ordering::Relaxed);
         Ok(Arc::new(Self {
             index,
             layers,
             ranks,
             max_tokens,
             stats,
-            read_ahead,
         }))
     }
 
@@ -2580,7 +2488,6 @@ impl Shared {
                     requests,
                 })
                 .map_err(|_| "Engram reader disconnected")?;
-            layer.wake();
         }
         states[frame] = state;
         Ok((rows, state.generation))
@@ -2640,7 +2547,6 @@ impl Drop for Transfers {
                 if let Some(layer) = self.binding.shared.layers.get(i) {
                     if !sync_ok {
                         layer.cancelled.store(true, Ordering::Release);
-                        layer.wake();
                     }
                     layer.host_targets.unregister_and_drain(self.binding.rank);
                 }
@@ -2940,7 +2846,6 @@ impl Transfers {
     pub fn cancel(&self) {
         for layer in &self.binding.shared.layers {
             layer.cancelled.store(true, Ordering::Release);
-            layer.wake();
         }
     }
     pub fn drain(&self) -> Result<()> {
@@ -2978,7 +2883,7 @@ mod tests {
             ),
             partition: None,
             heads: 4, per_rank: false, weights: "weights".into(), scales: Some("scales".into()),
-            hashes: "hashes".into(), event: "ready".into(), request: None, hash: None,
+            hashes: "hashes".into(), event: "ready".into(), request: None,
             prefetch: None,
         };
         let index = Index { tables: vec![table.clone(), table] };
@@ -2994,7 +2899,7 @@ mod tests {
             ),
             partition: None,
             heads: 8, per_rank: true, weights: "weights".into(), scales: Some("scales".into()),
-            hashes: "hashes".into(), event: "ready".into(), request: Some("requests".into()), hash: None,
+            hashes: "hashes".into(), event: "ready".into(), request: Some("requests".into()),
             prefetch: None,
         };
         let legacy = Table { heads: 24, per_rank: false, ..compact.clone() };

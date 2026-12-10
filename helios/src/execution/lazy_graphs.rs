@@ -31,13 +31,10 @@
 //!    or `cuGraphUpload` on CUDA's `CUcontext` lock or same-template state during live decode.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::OnceLock;
 
 use crate::cache::Fence;
 
-/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`16` default, `3..=64`).
-/// Tunable via `FLARE_LAZY_PREFILL_CACHE_SLOTS`.
-pub const LAZY_PREFILL_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_PREFILL_CACHE_SLOTS";
+/// Maximum concurrently uploaded lazy prefill/vision `CUgraphExec`s per rank (`16`).
 pub const DEFAULT_LAZY_PREFILL_CACHE_SLOTS: usize = 16;
 pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
@@ -50,9 +47,7 @@ pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
 pub const EAGER_TINY_PREFILL_MAX_TOKENS: usize = 64;
 
 /// Maximum concurrently uploaded lazy speculative `CUgraphExec`s per rank (`24` default, `10`
-/// compact default when `<= 30` deferred speculative graphs; `3..=64` via
-/// `FLARE_LAZY_SPEC_CACHE_SLOTS`).
-pub const LAZY_SPEC_CACHE_SLOTS_ENV: &str = "FLARE_LAZY_SPEC_CACHE_SLOTS";
+/// compact default when `<= 30` deferred speculative graphs).
 pub const DEFAULT_LAZY_SPEC_CACHE_SLOTS: usize = 24;
 pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
 pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
@@ -122,63 +117,19 @@ impl DeferredSelection<'_> {
     }
 }
 
-/// Parse `FLARE_LAZY_PREFILL_CACHE_SLOTS`: defaults to 16 and clamps to `3..=64`.
-pub(crate) fn parse_lazy_prefill_cache_slots(value: Option<&str>) -> usize {
-    parse_clamped_slots(value, DEFAULT_LAZY_PREFILL_CACHE_SLOTS)
+/// Bounded per-rank LRU slot count for cached lazy prefill/vision `CUgraphExec`s.
+pub(crate) fn lazy_prefill_cache_slots() -> usize {
+    DEFAULT_LAZY_PREFILL_CACHE_SLOTS
 }
 
-/// Parse `FLARE_LAZY_SPEC_CACHE_SLOTS`: defaults to 24 (or 10 for compact catalogs with
-/// `<= 30` deferred speculative graphs) and clamps to `3..=64`.
-#[cfg(test)]
-pub(crate) fn parse_lazy_spec_cache_slots(value: Option<&str>) -> usize {
-    parse_clamped_slots(value, DEFAULT_LAZY_SPEC_CACHE_SLOTS)
-}
-
-pub(crate) fn parse_lazy_spec_cache_slots_for(
-    value: Option<&str>,
-    deferred_spec_count: usize,
-) -> usize {
-    let default = if deferred_spec_count > 0 && deferred_spec_count <= COMPACT_LAZY_SPEC_GRAPH_THRESHOLD {
+/// Bounded per-rank LRU slot count for cached lazy speculative `CUgraphExec`s, selecting the
+/// compact default (`10`) when `deferred_spec_count <= 30` (`24` otherwise).
+pub(crate) fn lazy_spec_cache_slots_for(deferred_spec_count: usize) -> usize {
+    if deferred_spec_count > 0 && deferred_spec_count <= COMPACT_LAZY_SPEC_GRAPH_THRESHOLD {
         COMPACT_LAZY_SPEC_CACHE_SLOTS
     } else {
         DEFAULT_LAZY_SPEC_CACHE_SLOTS
-    };
-    parse_clamped_slots(value, default)
-}
-
-fn parse_clamped_slots(value: Option<&str>, default: usize) -> usize {
-    let Some(raw) = value else {
-        return default;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return default;
     }
-    trimmed
-        .parse::<usize>()
-        .ok()
-        .filter(|&slots| slots > 0)
-        .map_or(default, |slots| {
-            slots.clamp(MIN_LAZY_PREFILL_CACHE_SLOTS, MAX_LAZY_PREFILL_CACHE_SLOTS)
-        })
-}
-
-/// Bounded per-rank LRU slot count for cached lazy prefill/vision `CUgraphExec`s.
-pub(crate) fn lazy_prefill_cache_slots() -> usize {
-    static SLOTS: OnceLock<usize> = OnceLock::new();
-    *SLOTS.get_or_init(|| {
-        let value = std::env::var(LAZY_PREFILL_CACHE_SLOTS_ENV).ok();
-        parse_lazy_prefill_cache_slots(value.as_deref())
-    })
-}
-
-/// Bounded per-rank LRU slot count for cached lazy speculative `CUgraphExec`s, respecting
-/// `FLARE_LAZY_SPEC_CACHE_SLOTS` when set or selecting the compact default (`10`) when
-/// `deferred_spec_count <= 30` (`24` otherwise).
-pub(crate) fn lazy_spec_cache_slots_for(deferred_spec_count: usize) -> usize {
-    static RAW: OnceLock<Option<String>> = OnceLock::new();
-    let value = RAW.get_or_init(|| std::env::var(LAZY_SPEC_CACHE_SLOTS_ENV).ok());
-    parse_lazy_spec_cache_slots_for(value.as_deref(), deferred_spec_count)
 }
 
 /// Eviction protection tier for a speculative graph by `batch_capacity`:
@@ -466,8 +417,19 @@ struct CacheEntry<H> {
     graph_index: usize,
     handle: H,
     last_fence: Fence,
+    /// Optional fence after which a prewarmed entry's `cuGraphUpload` is guaranteed complete.
+    /// Checked against `completed` only if this entry is chosen as the eviction victim; kept
+    /// separate from `last_fence` (`Fence(0)` on prewarm) so prewarmed entries never displace
+    /// launched in-flight frames from `PIPELINE_PROTECTED_RECENT`.
+    upload_fence: Option<Fence>,
     hits: u32,
     priority: u8,
+}
+
+impl<H> CacheEntry<H> {
+    fn busy_fence(&self) -> Fence {
+        self.last_fence.max(self.upload_fence.unwrap_or(Fence(0)))
+    }
 }
 
 /// Single-threaded bounded cache of instantiated lazy `CUgraphExec`s owned by `GraphExecutor`.
@@ -544,7 +506,7 @@ impl<H: Copy> LazyGraphCache<H> {
         if !self.needs_idle_evict() {
             return Ok(false);
         }
-        let victim_pos = self.select_victim_pos();
+        let victim_pos = self.select_victim_pos(None);
         let victim = self.entries.swap_remove(victim_pos);
         self.age_entries();
         destroy(victim.handle)?;
@@ -559,9 +521,8 @@ impl<H: Copy> LazyGraphCache<H> {
     /// in-flight frames from `PIPELINE_PROTECTED_RECENT`. Returns `Ok(true)` if instantiated,
     /// `Ok(false)` if already cached or skipped because no free slot exists.
     ///
-    /// `upload_fence` records the fence strictly after which `cuGraphUpload` on the compute
-    /// stream is guaranteed complete, preventing premature eviction/destruction while the
-    /// upload is still queued on the GPU stream.
+    /// `upload_fence` is stored separately from `last_fence` and checked against `completed`
+    /// only if this entry is chosen as the eviction victim before its upload completes.
     pub(crate) fn prewarm<E, Inst>(
         &mut self,
         graph_index: usize,
@@ -579,7 +540,8 @@ impl<H: Copy> LazyGraphCache<H> {
         self.entries.push(CacheEntry {
             graph_index,
             handle,
-            last_fence: upload_fence,
+            last_fence: Fence(0),
+            upload_fence: Some(upload_fence),
             hits: 1,
             priority: 0,
         });
@@ -587,7 +549,7 @@ impl<H: Copy> LazyGraphCache<H> {
     }
 
     /// Deterministically choose a victim slot outside the 2 most recently launched entries.
-    fn select_victim_pos(&self) -> usize {
+    fn select_victim_pos(&self, current_fence: Option<Fence>) -> usize {
         debug_assert!(self.entries.len() > PIPELINE_PROTECTED_RECENT);
         let mut newest = (usize::MAX, Fence(0));
         let mut second = (usize::MAX, Fence(0));
@@ -599,6 +561,16 @@ impl<H: Copy> LazyGraphCache<H> {
                 second = (pos, entry.last_fence);
             }
         }
+        // Prefer evicting completed entries before freshly prewarmed entries whose upload is
+        // still within the 2-frame pipeline window. Depends only on the lockstep submission
+        // `current_fence`, preserving cross-rank eviction determinism.
+        let upload_in_pipeline = |entry: &CacheEntry<H>| -> bool {
+            current_fence.is_some_and(|cur| {
+                entry.upload_fence.is_some_and(|uf| {
+                    uf.0.saturating_add(PIPELINE_PROTECTED_RECENT as u64) > cur.0
+                })
+            })
+        };
         if self.smart_evict {
             self.entries
                 .iter()
@@ -612,6 +584,7 @@ impl<H: Copy> LazyGraphCache<H> {
                     let effective_priority = if entry.hits > 0 { entry.priority } else { 0 };
                     let bonus = u32::from(effective_priority).saturating_mul(2);
                     (
+                        upload_in_pipeline(entry),
                         entry.hits.saturating_add(bonus),
                         effective_priority,
                         entry.last_fence,
@@ -624,7 +597,7 @@ impl<H: Copy> LazyGraphCache<H> {
                 .iter()
                 .enumerate()
                 .filter(|&(pos, _)| pos != newest.0 && pos != second.0)
-                .min_by_key(|(_, entry)| (entry.hits, entry.last_fence))
+                .min_by_key(|(_, entry)| (upload_in_pipeline(entry), entry.hits, entry.last_fence))
                 .map(|(pos, _)| pos)
                 .expect("full lazy graph cache (>=3 slots) must contain an evictable entry")
         }
@@ -690,13 +663,14 @@ impl<H: Copy> LazyGraphCache<H> {
             .find(|entry| entry.graph_index == graph_index)
         {
             entry.last_fence = fence;
+            entry.upload_fence = None;
             entry.hits = entry.hits.saturating_add(1).min(MAX_HOT_HITS);
             entry.priority = entry.priority.max(priority);
             return Ok(entry.handle);
         }
         if self.entries.len() >= self.max_slots {
-            let victim_pos = self.select_victim_pos();
-            if self.entries[victim_pos].last_fence > completed {
+            let victim_pos = self.select_victim_pos(Some(fence));
+            if self.entries[victim_pos].busy_fence() > completed {
                 sync_stream()?;
             }
             let victim = self.entries.swap_remove(victim_pos);
@@ -708,6 +682,7 @@ impl<H: Copy> LazyGraphCache<H> {
             graph_index,
             handle,
             last_fence: fence,
+            upload_fence: None,
             hits: 1,
             priority,
         });
@@ -817,24 +792,12 @@ mod tests {
     }
 
     #[test]
-    fn cache_slots_parsing_defaults_and_clamps_to_safe_bounds() {
-        assert_eq!(parse_lazy_prefill_cache_slots(None), 16);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("")), 16);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("invalid")), 16);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("0")), 16);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("1")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("2")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("3")), 3);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("8")), 8);
-        assert_eq!(parse_lazy_prefill_cache_slots(Some("999")), 64);
-
-        assert_eq!(parse_lazy_spec_cache_slots(None), 24);
-        assert_eq!(parse_lazy_spec_cache_slots_for(None, 28), 10);
-        assert_eq!(parse_lazy_spec_cache_slots_for(None, 30), 10);
-        assert_eq!(parse_lazy_spec_cache_slots_for(None, 54), 24);
-        assert_eq!(parse_lazy_spec_cache_slots_for(Some("16"), 28), 16);
-        assert_eq!(parse_lazy_spec_cache_slots(Some("2")), 3);
-        assert_eq!(parse_lazy_spec_cache_slots(Some("999")), 64);
+    fn cache_slots_defaults_select_compact_spec_budget() {
+        assert_eq!(lazy_prefill_cache_slots(), 16);
+        assert_eq!(lazy_spec_cache_slots_for(0), 24);
+        assert_eq!(lazy_spec_cache_slots_for(28), 10);
+        assert_eq!(lazy_spec_cache_slots_for(30), 10);
+        assert_eq!(lazy_spec_cache_slots_for(54), 24);
     }
 
     #[test]
@@ -1010,6 +973,55 @@ mod tests {
             .unwrap();
         assert!(synced, "evicting a prewarmed graph before upload_fence completes must sync stream");
         assert_eq!(destroyed, vec![30]);
+    }
+
+    #[test]
+    fn prewarm_never_displaces_in_flight_frame_or_triggers_sync_stream() {
+        // 5-slot cache with 2 completed entries (1, 2) and 1 in-flight frame A (graph 10 at Fence(5)).
+        let mut cache = LazyGraphCache::<usize>::new(5);
+        cache.resolve::<&str, _, _, _>(1, Fence(1), Fence(0), || Ok(100), || Ok(()), |_| Ok(())).unwrap();
+        cache.resolve::<&str, _, _, _>(2, Fence(2), Fence(0), || Ok(200), || Ok(()), |_| Ok(())).unwrap();
+        cache.resolve::<&str, _, _, _>(10, Fence(5), Fence(4), || Ok(1000), || Ok(()), |_| Ok(())).unwrap();
+
+        // Two prewarms run while frame A (Fence(5)) is in flight, both with upload_fence = Fence(6).
+        // They must store last_fence = Fence(0) so neither displaces A from PIPELINE_PROTECTED_RECENT.
+        assert!(cache.prewarm::<&str, _>(20, Fence(6), || Ok(2000)).unwrap());
+        assert!(cache.prewarm::<&str, _>(21, Fence(6), || Ok(2100)).unwrap());
+        assert_eq!(cache.len(), 5);
+
+        // Next cold miss D (graph 30) at Fence(6), completed = Fence(4): must evict completed graph 1,
+        // keep in-flight A (graph 10) protected, and NEVER trigger sync_stream().
+        let mut synced = false;
+        let mut destroyed = Vec::new();
+        cache
+            .resolve::<&str, _, _, _>(
+                30,
+                Fence(6),
+                Fence(4),
+                || Ok(3000),
+                || {
+                    synced = true;
+                    Ok(())
+                },
+                |h| {
+                    destroyed.push(h);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!synced, "prewarms must never displace in-flight frame A or trigger sync_stream");
+        assert_eq!(destroyed, vec![100]);
+        assert!(cache.contains(10), "in-flight frame A must remain resident and protected");
+        assert!(cache.contains(20));
+        assert!(cache.contains(21));
+
+        // Once 2 frames advance (Fence(8), completed = Fence(6)), unused prewarm 20's upload is
+        // complete and it can be evicted cleanly without calling sync_stream().
+        cache
+            .resolve::<&str, _, _, _>(31, Fence(8), Fence(6), || Ok(3100), || { synced = true; Ok(()) }, |h| { destroyed.push(h); Ok(()) })
+            .unwrap();
+        assert!(!synced);
+        assert!(destroyed.contains(&2000) || destroyed.contains(&2100));
     }
 
     #[test]

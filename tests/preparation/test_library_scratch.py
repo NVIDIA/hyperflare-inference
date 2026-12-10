@@ -8,15 +8,6 @@ from types import SimpleNamespace
 from ignition.preparation import library_scratch
 
 
-def test_enabled_defaults_on_and_disables_on_zero(monkeypatch):
-    monkeypatch.delenv("FLARE_EXPORT_LIBRARY_SCRATCH", raising=False)
-    assert library_scratch.enabled()
-    monkeypatch.setenv("FLARE_EXPORT_LIBRARY_SCRATCH", "1")
-    assert library_scratch.enabled()
-    monkeypatch.setenv("FLARE_EXPORT_LIBRARY_SCRATCH", "0")
-    assert not library_scratch.enabled()
-
-
 def test_new_library_allocations_filters_preexisting_small_host_and_torch_segments():
     before = {0x1000: (16 << 20, "device")}
     after = {

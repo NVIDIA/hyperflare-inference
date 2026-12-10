@@ -1078,6 +1078,9 @@ trait ThreadedRankEngine {
     fn prewarm_lazy_graph(&mut self, _graph_index: usize, _safe_completed: Fence) -> Result<bool> {
         Ok(false)
     }
+    fn is_graph_resident(&self, _graph_index: usize) -> bool {
+        true
+    }
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         Ok(false)
     }
@@ -1185,6 +1188,9 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn prewarm_lazy_graph(&mut self, graph_index: usize, safe_completed: Fence) -> Result<bool> {
         GraphExecutor::prewarm_lazy_graph(self, graph_index, safe_completed)
+    }
+    fn is_graph_resident(&self, graph_index: usize) -> bool {
+        GraphExecutor::is_graph_resident(self, graph_index)
     }
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         GraphExecutor::evict_idle_prefill(self)
@@ -1546,6 +1552,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> bool {
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         self.poison.is_none()
             && self.shutdown.is_none()
             && protocol::can_submit_pending_step(
@@ -1613,6 +1620,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(None);
         };
         let blocks_following = blocks_following || !kind.pipelines();
+        let requires_empty_queue = requires_empty_queue || !self.local.is_graph_resident(graph);
         if self.poison.is_some()
             || self.shutdown.is_some()
             || !protocol::can_submit_pending_step(
@@ -2737,7 +2745,6 @@ mod tests {
                                 hashes: "hashes".into(),
                                 event: "ready".into(),
                                 request: Some("requests".into()),
-                                hash: None,
                                 prefetch: None,
                             }],
                         },
@@ -2872,7 +2879,6 @@ mod tests {
                                     hashes: "hashes".into(),
                                     event: "ready".into(),
                                     request: Some("requests".into()),
-                                    hash: None,
                                     prefetch: None,
                                 }],
                             },

@@ -7,7 +7,6 @@
 import pytest
 
 from ignition.components.capacity import (
-    PACKED_ALIGN_SM120_ENV,
     batch_capacities,
     default_packed_graph_budget,
     packed_speculative_shapes,
@@ -148,8 +147,7 @@ def test_sm120_alignment_selects_wave_aligned_shapes_within_budget(capacity, bud
     assert (8, 48) in shapes_w6
 
 
-def test_sm120_env_architecture_and_override_hooks(monkeypatch):
-    monkeypatch.delenv(PACKED_ALIGN_SM120_ENV, raising=False)
+def test_sm120_architecture_and_override_hooks():
     default_shapes = packed_speculative_shapes(16, 8, 128, 64)
     assert (8, 48) in default_shapes
     assert (16, 47) not in default_shapes
@@ -160,13 +158,9 @@ def test_sm120_env_architecture_and_override_hooks(monkeypatch):
     assert sm120_wave_aligned(capability=(12, 0), sm_count=128) is False
     auto_aligned = packed_speculative_shapes(16, 8, 128, 64, capability=(12, 0), sm_count=188)
     assert auto_aligned == packed_speculative_shapes(16, 8, 128, 64, aligned_sm120=True)
-
-    monkeypatch.setenv(PACKED_ALIGN_SM120_ENV, "1")
-    env_aligned = packed_speculative_shapes(16, 8, 128, 64)
-    assert env_aligned == packed_speculative_shapes(16, 8, 128, 64, aligned_sm120=True)
     assert packed_speculative_shapes(16, 8, 128, 64, aligned_sm120=False) == default_shapes
 
-    parallel = parallel_speculative_shapes(16, (1, 8), 128, 64)
+    parallel = parallel_speculative_shapes(16, (1, 8), 128, 64, aligned_sm120=True)
     assert (16, 8, 47) in parallel
     assert (6, 8, 32) in parallel
     assert (8, 8, 47) in parallel

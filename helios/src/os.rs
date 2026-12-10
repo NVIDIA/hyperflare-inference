@@ -29,26 +29,33 @@ fn online_cpus() -> usize {
     if n > 0 { n as usize } else { 1 }
 }
 
+#[cfg(target_os = "linux")]
+fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for cpu in 0..(libc::CPU_SETSIZE as usize) {
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            cpus.push(cpu);
+        }
+    }
+    cpus
+}
+
 /// Process-initial allowed CPU list from `sched_getaffinity`, so `taskset`/cgroup
-/// CPU sets are preserved instead of colliding multiple instances onto global CPUs `1..N`.
+/// CPU sets (including sparse masks or offlined lower CPUs) are preserved instead
+/// of colliding multiple instances onto global CPUs `1..N`.
 #[cfg(target_os = "linux")]
 fn allowed_cpus() -> &'static [usize] {
     static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
     ALLOWED.get_or_init(|| {
-        let max_cpus = online_cpus().min(libc::CPU_SETSIZE as usize);
         let mut cpus = Vec::new();
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-                for cpu in 0..max_cpus {
-                    if libc::CPU_ISSET(cpu, &set) {
-                        cpus.push(cpu);
-                    }
-                }
+                cpus = decode_cpu_set(&set);
             }
         }
         if cpus.is_empty() {
-            cpus.extend(0..max_cpus);
+            cpus.extend(0..online_cpus().min(libc::CPU_SETSIZE as usize));
         }
         cpus
     })
@@ -67,7 +74,12 @@ pub(crate) fn pin_current_thread(slot: usize) {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
         libc::CPU_SET(cpu, &mut set);
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            eprintln!(
+                "warning: sched_setaffinity(cpu={cpu}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 
@@ -85,7 +97,12 @@ pub(crate) fn unpin_current_thread() {
                 libc::CPU_SET(cpu, &mut set);
             }
         }
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            eprintln!(
+                "warning: sched_setaffinity(unpin) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
     }
 }
 
@@ -125,4 +142,34 @@ pub(crate) fn terminal_size() -> (usize, usize) {
         (info.srWindow.Right - info.srWindow.Left + 1) as usize,
         (info.srWindow.Bottom - info.srWindow.Top + 1) as usize,
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_cpu_set_preserves_sparse_ids_at_or_above_online_cpus() {
+        let onln = online_cpus();
+        let max_id = (libc::CPU_SETSIZE as usize) - 1;
+        let expected: Vec<usize> = [
+            0,
+            onln.min(max_id),
+            onln.saturating_add(2).min(max_id),
+            max_id,
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            for &cpu in &expected {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        assert_eq!(decode_cpu_set(&set), expected);
+    }
 }

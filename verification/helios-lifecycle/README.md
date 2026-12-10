@@ -56,8 +56,10 @@ The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
 trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
 queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
-slot 2 only when both it and the preceding queue slot 1 are prefill steps with
-slot 1 having `barrier = 0`), and exclusive feedback-barrier
+slot 2 only when queue slot 1 has `barrier = 0` and either both slots are
+prefill steps or queue slot 2 is a non-prefill step whose participants are
+strictly disjoint from queue slot 1 — covering `Init`/`Resume`/`Snapshot`
+chaining behind pipelining work), and exclusive feedback-barrier
 enforcement whenever a live grammar-constrained slot is queued
 (`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot

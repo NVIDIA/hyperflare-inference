@@ -363,7 +363,9 @@ def main():
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "          \\/ (prefill = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",

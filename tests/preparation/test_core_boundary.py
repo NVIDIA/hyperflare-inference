@@ -14,7 +14,6 @@ RETAINED_IGNITION_COMPONENTS = frozenset({
     "completion",
     "engram",
     "flashinfer_sampling",
-    "host_embed",
     "logprobs",
     "ngram_delivery",
     "readiness",

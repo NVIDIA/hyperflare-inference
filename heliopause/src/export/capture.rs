@@ -1545,14 +1545,16 @@ fn external_allocations_isolating(
             ));
         }
         let start = address & !(granule - 1);
-        let end = address
+        let span_end = address
             .checked_add(nbytes)
-            .and_then(|n| n.checked_add(granule - 1))
+            .ok_or_else(|| invalid("external allocation address overflow"))?;
+        let end = span_end
+            .checked_add(granule - 1)
             .map(|n| n & !(granule - 1))
             .ok_or_else(|| invalid("external allocation address overflow"))?;
         let alone = {
             let index = isolated.partition_point(|&(begin, _)| begin <= address);
-            index > 0 && address + nbytes <= isolated[index - 1].1
+            index > 0 && span_end <= isolated[index - 1].1
         };
         if let Some(group) = groups
             .last_mut()

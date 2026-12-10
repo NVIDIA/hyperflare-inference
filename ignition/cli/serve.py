@@ -6,7 +6,6 @@
 
 import ipaddress
 import json
-import os
 import socket
 import sys
 import traceback
@@ -279,7 +278,6 @@ def _export_unified(
     from ignition.progress import StartupProgress, phase
     from .publishing import _public_profiles
 
-    _refuse_tune_only("a unified export")
     if args.ranks > 1:
         raise UsageError(
             "unified multi-deployment export is supported on single-host exports"
@@ -503,51 +501,11 @@ def _export_unified(
     return 0
 
 
-def _refuse_tune_only(command) -> None:
-    """FLARE_EXPORT_TUNE_ONLY=1 belongs to a single-host `ignition export` only."""
-    from ignition.preparation.export_speed import TUNE_ONLY_ENV, tune_only
-
-    try:
-        requested = tune_only()
-    except ValueError as error:
-        raise UsageError(str(error)) from error
-    if requested:
-        raise UsageError(f"{TUNE_ONLY_ENV}=1 applies to a single-host export, not {command}; unset it")
-
-
-def _check_export_speed(args) -> None:
-    """Validate the FLARE_EXPORT_* export-speed switches before any model or GPU work."""
-    from ignition.preparation import export_speed
-
-    try:
-        export_speed.forward_workers()
-        export_speed.forward_worker_bytes()
-        export_speed.forward_worker_device_bytes()
-        requested = export_speed.tune_only()
-    except ValueError as error:
-        raise UsageError(str(error)) from error
-    if requested and getattr(args, "tuning_gpus", None) is not None:
-        raise UsageError(f"{export_speed.TUNE_ONLY_ENV}=1 does not combine with --tuning-gpus")
-
-
-# Debug switches whose counters live in Python ops: a debug-serve reads them; an exported core must never carry them.
-DEBUG_SERVE_ONLY_ENV = ("FLARE_DS41_INDEX_ROW_SPLIT_CHECK",)
-
-
-def _refuse_debug_serve_only(environ=None) -> None:
-    environ = os.environ if environ is None else environ
-    found = [name for name in DEBUG_SERVE_ONLY_ENV if environ.get(name, "") not in ("", "0")]
-    if found:
-        raise UsageError(f"{', '.join(found)} is debug-serve only; unset it to export")
-
-
 def export(args) -> int:
     import math
     from ignition.parameters import ParameterContext
     from ignition.preparation.core_snapshot import export_options
     from .publishing import validate_repository
-    _refuse_debug_serve_only()
-    _check_export_speed(args)
     configuration = Configuration.load(args.config)
     _check_host_shape(args)
     model = resolve_model(configuration, args.model)
@@ -627,9 +585,6 @@ def export(args) -> int:
             code, result = _prepare(args, destination=destination)
         else:
             code, result = _prepare(args)
-    if result is None:
-        print("Tune-only export: kernel tuning selections are in the kernel cache; no package was written")
-        return code
     if destination is not None:
         print(f'Exported core: {destination}')
         return code
@@ -646,7 +601,6 @@ def _export_hosts(args):
     from ignition.progress import phase
     from ignition.preparation.host_ranks import HostRendezvous, local_topology, source_identity, topology_gpu
 
-    _refuse_tune_only("a multi-host export")
     _check_host_shape(args)
     if args.rendezvous is None:
         raise UsageError("--ranks greater than one requires --rendezvous ADDRESS:PORT for the peer hosts")
@@ -768,11 +722,9 @@ def _prepare(args, *, destination=None):
     signals = flare_heliopause.CliSignals()
     signals.__enter__()
     try:
-        from ignition.preparation.export_speed import tune_only
-        from ignition.preparation.tuning_replicas import TuningComplete, prepare_recipe
-
         try:
             from ignition.preparation.module_images import ModuleImages
+            from ignition.preparation.tuning_replicas import prepare_recipe
 
             recorder = ModuleImages()
             preparation_options = {"retain_graphs": True}
@@ -789,10 +741,6 @@ def _prepare(args, *, destination=None):
                         model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
                         kernel_cache=configuration.directory("kernel_cache"), progress=progress,
                         **preparation_options)
-        except TuningComplete:
-            if tune_only():
-                return 0, None
-            raise
         except FlareError:
             raise
         except MemoryError as error:
@@ -849,7 +797,6 @@ def debug_serve(args) -> int:
     """
     from ignition.progress import phase
 
-    _refuse_tune_only("debug-serve")
     _check_host_shape(args)
     _checkpoint_fabric(args)
     if args.ranks > 1 and args.tuning_gpus is not None:

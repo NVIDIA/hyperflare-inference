@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU-only unit tests for Wave 31.1 export-speed Pillars C1, C3 (Python), C4, C5, and C6."""
+"""CPU-only unit tests for export-speed optimizations (forward retention, inventory, prefetch, tuning sync)."""
 
 from __future__ import annotations
 
@@ -68,28 +68,15 @@ class _FakeResult:
 # ---------------------------------------------------------------------------
 
 
-def test_c1_retain_compiled_forwards_env_and_auto(monkeypatch):
-    monkeypatch.delenv(export_speed.RETAIN_FORWARDS_ENV, raising=False)
+def test_c1_retain_compiled_forwards_auto_threshold(monkeypatch):
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
     assert export_speed.retain_compiled_forwards() is True
 
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 16 << 30)
     assert export_speed.retain_compiled_forwards() is False
 
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "1")
-    assert export_speed.retain_compiled_forwards() is True
-
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "0")
-    monkeypatch.setattr(host_memory, "available_bytes", lambda: 128 << 30)
-    assert export_speed.retain_compiled_forwards() is False
-
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "maybe")
-    with pytest.raises(ValueError, match=export_speed.RETAIN_FORWARDS_ENV):
-        export_speed.retain_compiled_forwards()
-
 
 def test_c1_retain_compiled_forwards_agrees_across_ranks(monkeypatch):
-    monkeypatch.delenv(export_speed.RETAIN_FORWARDS_ENV, raising=False)
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
     seen_groups = []
 
@@ -113,7 +100,7 @@ def test_c1_capture_forwards_retains_without_leaking_retired_forwards(monkeypatc
     monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", lambda: "graph")
     monkeypatch.setattr(capture.torch.cuda, "graph", lambda graph, **kwargs: nullcontext())
     monkeypatch.setattr(capture.torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "1")
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
 
     retired = []
     seen_kwargs = []
@@ -144,6 +131,7 @@ def test_c1_capture_forwards_retains_without_leaking_retired_forwards(monkeypatc
             return {name: RetainedForward(name) for name in funcs}
 
     monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+    monkeypatch.setattr(capture, "retain_compiled_forwards", lambda coordinator=None: True)
     session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
     sigs = {"a": SimpleNamespace(kind="decode"), "b": SimpleNamespace(kind="prefill")}
     graphs, compiled = capture.capture_forwards(
@@ -486,7 +474,6 @@ def test_c4e_warm_serving_graphs_skips_empty_barriers_when_all_compiled(monkeypa
         "all_gather_object",
         lambda out, obj, group=None: out.__setitem__(slice(None), [obj, obj]),
     )
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "1")
 
     barriers = []
 
@@ -520,6 +507,7 @@ def test_c4e_warm_serving_graphs_skips_empty_barriers_when_all_compiled(monkeypa
             return {name: FakeCompiledForward() for name in funcs}
 
     monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+    monkeypatch.setattr(capture, "retain_compiled_forwards", lambda coordinator=None: True)
 
     session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
     sigs = {"a": SimpleNamespace(kind="decode"), "b": SimpleNamespace(kind="prefill")}
@@ -736,9 +724,7 @@ def test_c6_b12x_forward_env_excludes_orchestration_and_keeps_execution_flags(mo
             monkeypatch.delenv(key, raising=False)
 
     base = aot._b12x_forward_env()
-    monkeypatch.setenv("FLARE_EXPORT_RETAIN_FORWARDS", "1")
-    monkeypatch.setenv("FLARE_EXPORT_MEMORY_INVENTORY", "fast")
-    monkeypatch.setenv("FLARE_B12X_RECLAIM_THRESHOLD_MIB", "512")
+    monkeypatch.setenv("OTHER_EXPORT_OPTION", "1")
     monkeypatch.setenv("B12X_RECLAIM_THRESHOLD_MIB", "512")
     monkeypatch.setenv("B12X_COLLECTIVE_FAST_SYNC", "1")
     monkeypatch.setenv("B12X_LOG_LEVEL", "debug")
@@ -780,7 +766,7 @@ def test_c6_forward_cache_normalizes_mapping_namespace(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# C3 (Python): Fast owner_claims traversal & FLARE_EXPORT_MEMORY_INVENTORY modes
+# Fast owner_claims traversal & empty memory inventory printing
 # ---------------------------------------------------------------------------
 
 
@@ -821,20 +807,7 @@ def test_c3_owner_claims_skips_metadata_and_composite_wrappers():
     assert memory_inventory.owner_claims(prepared) == []
 
 
-def test_c3_memory_inventory_modes_and_none_print(monkeypatch):
-    monkeypatch.delenv(export_speed.MEMORY_INVENTORY_ENV, raising=False)
-    assert export_speed.memory_inventory_mode() == "full"
-
-    monkeypatch.setenv(export_speed.MEMORY_INVENTORY_ENV, "fast")
-    assert export_speed.memory_inventory_mode() == "fast"
-
-    monkeypatch.setenv(export_speed.MEMORY_INVENTORY_ENV, "0")
-    assert export_speed.memory_inventory_mode() == "off"
-
-    monkeypatch.setenv(export_speed.MEMORY_INVENTORY_ENV, "bogus")
-    with pytest.raises(ValueError, match=export_speed.MEMORY_INVENTORY_ENV):
-        export_speed.memory_inventory_mode()
-
+def test_c3_memory_inventory_none_print():
     printed = []
     console = SimpleNamespace(print=lambda *a, **kw: printed.append(a))
     memory_inventory.print_inventory([None, None], console=console)
@@ -842,23 +815,14 @@ def test_c3_memory_inventory_modes_and_none_print(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Wave 31.4 Track B: Cold-export SIGSEGV hardening, CompilePool joins, tuning/capture
+# Forward prefetcher hardening, CompilePool joins, and capture priming
 # ---------------------------------------------------------------------------
 
 
-def test_w314_prefetch_forwards_env_and_disable(tmp_path, monkeypatch):
-    assert export_speed.prefetch_forwards_enabled({}) is True
-    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "1"}) is True
-    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "true"}) is True
-    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "0"}) is False
-    assert export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "off"}) is False
-    with pytest.raises(ValueError, match=export_speed.PREFETCH_FORWARDS_ENV):
-        export_speed.prefetch_forwards_enabled({export_speed.PREFETCH_FORWARDS_ENV: "invalid"})
-
-    monkeypatch.setenv(export_speed.PREFETCH_FORWARDS_ENV, "0")
+def test_forward_prefetcher_can_be_explicitly_disabled(tmp_path):
     path = tmp_path / "a.bin"
     path.write_bytes(b"abc")
-    with aot._ForwardPrefetcher() as prefetcher:
+    with aot._ForwardPrefetcher(enabled=False) as prefetcher:
         assert prefetcher._executor is None
         prefetcher.prefetch(path)
         assert prefetcher.take(path) is None
@@ -1040,7 +1004,7 @@ def test_w314_capture_priming_uses_max_carry_across_asymmetric_staged_forwards(m
     monkeypatch.setattr(capture.torch.cuda, "graph", lambda graph, **kwargs: nullcontext())
     monkeypatch.setattr(capture.torch.distributed, "is_initialized", lambda: False)
     monkeypatch.setattr(capture.torch, "empty", fake_empty)
-    monkeypatch.setenv(export_speed.RETAIN_FORWARDS_ENV, "1")
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
 
     class StagedForward:
         def __init__(self, work_bytes, carry_bytes):
@@ -1070,6 +1034,7 @@ def test_w314_capture_priming_uses_max_carry_across_asymmetric_staged_forwards(m
             }
 
     monkeypatch.setattr(capture, "ForwardCache", FakeCache)
+    monkeypatch.setattr(capture, "retain_compiled_forwards", lambda coordinator=None: True)
     session = SimpleNamespace(namespace=SimpleNamespace(to_dict=lambda: {}), capture=nullcontext, autotune=False)
     sigs = {"fwd_a": SimpleNamespace(kind="prefill"), "fwd_b": SimpleNamespace(kind="prefill")}
     capture.capture_forwards(

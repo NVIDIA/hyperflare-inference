@@ -55,33 +55,6 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-/// `FLARE_FAST_EXIT=1`: once a signalled shutdown has confirmed the drain (HTTP joined, every
-/// request failed or finished, replay streams synchronized, host prefix store closed), end the
-/// process with `_exit(0)` instead of releasing the model object by object. The kernel and the
-/// GPU driver reclaim host mappings, pinned/registered memory, VMM allocations and contexts at
-/// process exit. Nothing on disk depends on the skipped destructors: the prefix store is closed
-/// (durable records flushed) before the drain is reported. Unconfirmed drains, errors and
-/// unexpected stops keep the normal path. Default off (orderly release).
-#[cfg(unix)]
-fn fast_exit_requested() -> bool {
-    env_switch(std::env::var("FLARE_FAST_EXIT").ok().as_deref())
-}
-
-#[cfg(any(unix, test))]
-fn env_switch(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
-}
-
-#[cfg(unix)]
-fn fast_exit() -> ! {
-    use std::io::Write as _;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // SAFETY: Terminates the process without running destructors or atexit handlers; the caller
-    // has confirmed that no GPU work, host transfer or durable write is outstanding.
-    unsafe { libc::_exit(0) }
-}
-
 #[cfg(all(feature = "roce", not(target_os = "linux")))]
 compile_error!("the roce feature requires Linux");
 
@@ -221,18 +194,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
     };
-    if args
-        .scheduler
-        .apply_environment(std::env::var(cli::PREFILL_MERGE_ENV).ok().as_deref())?
-    {
-        eprintln!(
-            "scheduler: prefill merge below {} rows (from {})",
-            args.scheduler
-                .scheduler_prefill_merge_min_rows
-                .unwrap_or_default(),
-            cli::PREFILL_MERGE_ENV
-        );
-    }
     #[cfg(windows)]
     if args.rank.is_some()
         || args.rendezvous.is_some()
@@ -890,20 +851,8 @@ fn serve_local(
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
     #[cfg(target_os = "linux")]
-    {
-        let cost_cache_disabled = std::env::var("FLARE_COST_CACHE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| {
-                matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "off" | "none" | "no"
-                )
-            });
-        if !cost_cache_disabled && let Ok(home) = environment::home_directory() {
-            loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
-        }
+    if let Ok(home) = environment::home_directory() {
+        loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
     }
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
@@ -949,12 +898,6 @@ fn serve_local(
     }
     if !STOP.load(Ordering::Relaxed) {
         return Err("native server stopped unexpectedly".into());
-    }
-    #[cfg(unix)]
-    if fast_exit_requested() {
-        phase.finish(format!("drain {drained_in:.1}s · fast exit"));
-        drop(progress);
-        fast_exit();
     }
     let release = std::time::Instant::now();
     drop(session);

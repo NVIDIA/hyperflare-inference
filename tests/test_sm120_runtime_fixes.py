@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for Wave 31 local bug fixes in ignition."""
+"""Unit tests for ignition preparation, memory-planning, scratch, sampling, and readiness fixes."""
 
 from types import SimpleNamespace
 
@@ -37,7 +37,7 @@ class _FakePool:
 
 
 def test_declaration_tensor_rotates_scratch_pool_before_allocating_and_clears_on_factory_error():
-    """Wave 31 FC-H2: rotate to fresh pool BEFORE allocating storage; clear _POOL before release/factory."""
+    """Rotate to fresh pool before allocating storage and clear _POOL before release/factory."""
     events = []
     created = []
 
@@ -91,7 +91,7 @@ def test_declaration_tensor_rotates_scratch_pool_before_allocating_and_clears_on
 
 
 def test_memory_planning_handles_degenerate_live_ranges_and_removes_dead_helper():
-    """Wave 31 FC-H6: beg[i] >= end[i] live ranges never crash conflict/peak/pack."""
+    """Degenerate beg[i] >= end[i] live ranges never crash conflict/peak/pack."""
     assert not hasattr(memory_planning, "_greedy_place_above")
 
     # _build_conflict_graph rejects degenerate beg >= end explicitly, while _live_peak_and_max_active ignores them.
@@ -123,8 +123,7 @@ def test_memory_planning_handles_degenerate_live_ranges_and_removes_dead_helper(
 
 
 def test_scratch_compatible_asymmetric_views_narrows_relaxation():
-    """Wave 31 FC-M6: allow per-rank shape asymmetry while rejecting dtype/ndim/count mismatches."""
-    # Asymmetric row counts (e.g. PF30-1 13, 12, 11) with matching structure, ndim, and dtypes pass.
+    """Allow per-rank shape asymmetry while rejecting dtype/ndim/count mismatches."""
     r0 = [[((26, 5120), torch.bfloat16), ((13, 128), torch.float32)]]
     r1 = [[((24, 5120), torch.bfloat16), ((12, 128), torch.float32)]]
     r2 = [[((22, 5120), torch.bfloat16), ((11, 128), torch.float32)]]
@@ -146,12 +145,8 @@ def test_scratch_compatible_asymmetric_views_narrows_relaxation():
     assert not _compatible_asymmetric_views([r0, r1, [*r2, []]])
 
 
-def test_sampling_histogram_host_does_not_leak_without_explicit_host_allocator(monkeypatch):
-    """Wave 31 FC-H1: FLARE_DS41_HISTOGRAM_HOST=1 without host_allocator allocates cleanly without leaking."""
-    monkeypatch.setenv("FLARE_DS41_HISTOGRAM_HOST", "1")
-    assert sampling.histogram_host_enabled() is True
-    # Without host_allocator, DeviceRequestState.allocate allocates a normal tensor on device and does NOT
-    # attempt a discarded host allocation on active_core_storage().
+def test_sampling_histogram_host_does_not_leak_without_explicit_host_allocator():
+    """Without host_allocator, DeviceRequestState allocates cleanly on device without leaking host regions."""
     state = sampling.DeviceRequestState.allocate("cpu", vocab_size=64, capacity=2)
     assert state.histogram.shape == (2, 64)
     assert state.histogram.dtype == torch.int32
@@ -170,17 +165,9 @@ def test_sampling_histogram_host_does_not_leak_without_explicit_host_allocator(m
     assert calls == [("request_histogram", (2, 64), torch.int32)]
     assert torch.all(state2.histogram == 0)
 
-    # Default (unset) keeps histogram_host_enabled() False.
-    monkeypatch.delenv("FLARE_DS41_HISTOGRAM_HOST", raising=False)
-    assert sampling.histogram_host_enabled() is False
-
 
 def test_readiness_timestamps_disabled_allocates_zero_elements(monkeypatch):
-    """Wave 31 FC-M7: FLARE_READINESS_TIMESTAMPS=0 skips allocating timestamp buffer elements."""
-    monkeypatch.setenv("FLARE_READINESS_TIMESTAMPS", "0")
-    assert readiness.readiness_timestamps_enabled() is False
-
-    # Stub device check for CPU test: inspect allocation branch directly via a fake CUDA frame.
+    """ReadinessTimings(enabled=False) skips allocating timestamp buffer elements."""
     class _FakeCudaFrame:
         shape = (1,)
         dtype = torch.int32
@@ -202,15 +189,13 @@ def test_readiness_timestamps_disabled_allocates_zero_elements(monkeypatch):
     monkeypatch.setattr(torch, "empty", spy_empty)
     monkeypatch.setattr(torch, "zeros", spy_zeros)
 
-    timings = readiness.ReadinessTimings(_FakeCudaFrame(), 4)
+    timings = readiness.ReadinessTimings(_FakeCudaFrame(), 4, enabled=False)
     assert timings.timestamps.shape == (0, 0)
     assert timings.timestamps.numel() == 0
     assert timings.buffers() == {}
     assert empty_calls == [((0, 0), torch.int64)]
     assert zeros_calls == []
 
-    monkeypatch.setenv("FLARE_READINESS_TIMESTAMPS", "1")
-    assert readiness.readiness_timestamps_enabled() is True
     timings_on = readiness.ReadinessTimings(_FakeCudaFrame(), 4)
     assert timings_on.timestamps.shape == (2, 12)
     assert "readiness_timestamps" in timings_on.buffers()

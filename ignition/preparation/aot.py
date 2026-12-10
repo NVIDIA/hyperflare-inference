@@ -235,10 +235,8 @@ class _ForwardPrefetcher:
     when the prefetched bytes are consumed.
     """
 
-    def __init__(self, *, enabled: bool | None = None):
-        from .export_speed import prefetch_forwards_enabled
-
-        self._enabled = prefetch_forwards_enabled() if enabled is None else bool(enabled)
+    def __init__(self, *, enabled: bool = True):
+        self._enabled = bool(enabled)
         self._executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="flare-forward-prefetch")
             if self._enabled
@@ -2350,7 +2348,6 @@ class ForwardCache:
                 workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
                 stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
                 if progress is not None:
-                    # TP3 fork (export_speed.py): the admission sample behind the count, one line in the log.
                     progress(admission_report([resources for _, resources, _ in demand], counts, workers))
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):

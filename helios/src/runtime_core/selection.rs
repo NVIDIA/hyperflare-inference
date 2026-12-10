@@ -47,8 +47,8 @@ pub struct LoadOptions {
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
     /// Override `CU_LIMIT_STACK_SIZE` in bytes per thread when creating CUDA contexts (default:
-    /// `FLARE_CUDA_STACK_LIMIT` environment variable, then automatic/recorded limit). The load
-    /// refuses any value below the largest statically bounded kernel stack requirement.
+    /// automatic/recorded limit). The load refuses any value below the largest statically bounded
+    /// kernel stack requirement.
     pub cuda_stack_limit: Option<usize>,
 }
 
@@ -91,60 +91,6 @@ impl EmbeddingTableStorageSpec {
             entries.push((selector, storage));
         }
         Ok(Self { entries })
-    }
-
-    pub fn from_legacy_lists(ram_groups: &str, ram_tables: &str) -> Result<Self> {
-        let mut entries = Vec::new();
-        for group in ram_groups
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-        {
-            entries.push((
-                TableSelector::Group(parse_index(group)?),
-                crate::engram::Storage::Ram,
-            ));
-        }
-        for table in ram_tables
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-        {
-            entries.push((
-                TableSelector::Table(parse_index(table)?),
-                crate::engram::Storage::Ram,
-            ));
-        }
-        Ok(Self { entries })
-    }
-
-    /// Compatibility shim for `FLARE_ENGRAM_RAM_TABLES` (groups) and `FLARE_ENGRAM_RAM_LAYERS`
-    /// (tables within every group). Returns `None` when neither variable is set.
-    pub fn from_legacy_env() -> Result<Option<Self>> {
-        let read = |name: &str| -> Result<Option<String>> {
-            match std::env::var_os(name) {
-                None => Ok(None),
-                Some(value) => value
-                    .into_string()
-                    .map(Some)
-                    .map_err(|_| invalid(format!("{name} is not valid UTF-8"))),
-            }
-        };
-        let groups = read("FLARE_ENGRAM_RAM_TABLES")?;
-        let tables = read("FLARE_ENGRAM_RAM_LAYERS")?;
-        if groups.is_none() && tables.is_none() {
-            return Ok(None);
-        }
-        Self::from_legacy_lists(
-            groups.as_deref().unwrap_or(""),
-            tables.as_deref().unwrap_or(""),
-        )
-        .map(Some)
-        .map_err(|error| {
-            invalid(format!(
-                "FLARE_ENGRAM_RAM_TABLES/FLARE_ENGRAM_RAM_LAYERS: {error}"
-            ))
-        })
     }
 
     pub fn resolve(
@@ -209,21 +155,6 @@ fn parse_storage(text: &str) -> Result<crate::engram::Storage> {
             "embedding table storage must be \"ram\" or \"disk\", got {other:?}"
         ))),
     }
-}
-
-pub(super) fn resolve_embedding_table_storage(
-    options: &LoadOptions,
-    tables_per_group: &[usize],
-    legacy: &Result<Option<EmbeddingTableStorageSpec>>,
-) -> Result<EmbeddingTableStorage> {
-    let legacy_set = !matches!(legacy, Ok(None));
-    if tables_per_group.is_empty() && legacy_set {
-        return Ok(Vec::new());
-    }
-    if let Err(error) = legacy {
-        return Err(invalid(error.to_string()));
-    }
-    options.embedding_table_storage(tables_per_group)
 }
 
 impl LoadOptions {

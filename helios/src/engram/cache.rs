@@ -80,11 +80,7 @@ impl Frequency {
 }
 
 pub(super) struct Insertion {
-    /// The row is resident after the call.
-    pub admitted: bool,
-    /// It took a previously empty slot.
     pub added: bool,
-    /// It displaced a different row.
     pub evicted: bool,
 }
 
@@ -225,7 +221,6 @@ impl RowCache {
         let now = self.tick();
         let Some(slot) = self.admit(id, hash, now) else {
             return Insertion {
-                admitted: false,
                 added: false,
                 evicted: false,
             };
@@ -234,7 +229,6 @@ impl RowCache {
         self.entries[slot] = Entry { id, accessed: now };
         self.fill(slot, weights, scales);
         Insertion {
-            admitted: true,
             added: previous == -1,
             evicted: previous >= 0 && previous != id,
         }
@@ -251,7 +245,6 @@ impl RowCache {
         let previous = self.entries[slot];
         if previous.id >= 0 && previous.id != id && self.is_pinned(previous) {
             return Insertion {
-                admitted: false,
                 added: false,
                 evicted: false,
             };
@@ -263,7 +256,6 @@ impl RowCache {
         };
         self.fill(slot, weights, scales);
         Insertion {
-            admitted: true,
             added: previous.id == -1,
             evicted: previous.id >= 0 && previous.id != id,
         }

@@ -16,7 +16,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .scratch_preference import from_environment, select_shard_winner
+from .scratch_preference import default_preference, select_shard_winner
 
 
 @dataclass(frozen=True)
@@ -229,7 +229,7 @@ def _format_deadlock(all_ranks, states):
 
 def _tuning_results(contributions):
     """Select the fastest completed candidate for each sharded tuning race."""
-    preference = from_environment()
+    preference = default_preference()
     races = {}
     for item in contributions:
         races.setdefault(item.key, []).append(item)
@@ -335,7 +335,11 @@ class CollectivePreparation:
             return None
         ranks = tuple(getattr(ready_cache, "ranks", self.ranks))
         control_groups = getattr(self, "control_groups", None)
-        if control_groups and ranks in control_groups:
+        if (
+            control_groups
+            and ranks in control_groups
+            and isinstance(control_groups[ranks], dist.ProcessGroup)
+        ):
             return _ReadyCacheHeader(ranks)
         return ready_cache
 
@@ -505,7 +509,12 @@ class CollectivePreparation:
             gathered = [None] * len(self.ranks)
             dist.all_gather_object(gathered, local, group=self.group)
         else:
-            gathered = probe
+            gathered = [
+                local
+                if (isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_selection_digests_v1")
+                else item
+                for item in probe
+            ]
         differing = set()
         for name in local:
             ranks = operation_ranks.get(name, self.ranks)
@@ -573,7 +582,12 @@ class CollectivePreparation:
                 gathered = [None] * len(self.ranks)
                 dist.all_gather_object(gathered, local, group=self.group)
             else:
-                gathered = probe
+                gathered = [
+                    local
+                    if (isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_reconcile_digest_v1")
+                    else item
+                    for item in probe
+                ]
         else:
             gathered = [None] * len(self.ranks)
             dist.all_gather_object(gathered, local, group=self.group)

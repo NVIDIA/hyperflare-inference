@@ -337,7 +337,7 @@ fn waiting_prefills_do_not_simulate_checkpoint_storage() {
     assert!(scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).all(|r| r.consumed_tokens >= 1024));
 }
 
-fn init(scheduler: &mut RequestScheduler, fence: u64) {
+pub(super) fn init(scheduler: &mut RequestScheduler, fence: u64) {
     let step = scheduler.plan().unwrap();
     assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
     scheduler.commit(&step, Fence(fence)).unwrap();
@@ -537,7 +537,7 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
         )
         .unwrap();
     let step = scheduler.plan().unwrap();
-    assert_eq!((step.token_capacity, step.lanes[0].tokens), (128, 17));
+    assert_eq!((step.token_capacity, step.lanes[0].tokens), (256, 17));
     scheduler.commit(&step, Fence(3)).unwrap();
     assert_eq!(scheduler.request(handle).unwrap().pages().count(), 9);
     scheduler
@@ -581,7 +581,7 @@ fn prefill_uses_only_declared_capacities() {
 #[test]
 fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents() {
     for (chunk_size, tail, tail_capacity) in
-        [(4096, 17, 128), (3072, 2050, 2560), (8192, 513, 1024)]
+        [(4096, 17, 256), (3072, 2050, 2560), (8192, 513, 1024)]
     {
         let mut scheduler = RequestScheduler::new(
             [9; 32],

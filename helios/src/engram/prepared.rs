@@ -130,7 +130,6 @@ impl PreparedTables {
                 hashes: source.hashes.clone(),
                 event: source.event.clone(),
                 request: source.request.clone(),
-                hash: None,
                 prefetch: None,
             });
         }

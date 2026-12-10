@@ -21,31 +21,11 @@ use std::{
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SCHEMA: u32 = 2;
 const MAX_BYTES: u64 = 1024 * 1024;
-pub(crate) const COST_CACHE_ENV: &str = "FLARE_COST_CACHE";
 pub(super) const PROFILER_ENV_VARS: [&str; 3] = [
     "NSYS_PROFILING_SESSION_ID",
     "CUDA_INJECTION64_PATH",
     "NVTX_INJECTION64_PATH",
 ];
-
-fn parse_cost_cache_enabled(value: Option<&str>) -> bool {
-    let Some(raw) = value else {
-        return true;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    !matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "none" | "no"
-    )
-}
-
-pub(super) fn cost_cache_enabled() -> bool {
-    let value = std::env::var(COST_CACHE_ENV).ok();
-    parse_cost_cache_enabled(value.as_deref())
-}
 
 fn profiler_active_in_env<F>(mut get_var: F) -> bool
 where
@@ -377,17 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn cost_cache_env_opt_out_and_profiler_auto_skip() {
-        assert!(parse_cost_cache_enabled(None));
-        assert!(parse_cost_cache_enabled(Some("")));
-        assert!(parse_cost_cache_enabled(Some("1")));
-        assert!(parse_cost_cache_enabled(Some("true")));
-        assert!(!parse_cost_cache_enabled(Some("0")));
-        assert!(!parse_cost_cache_enabled(Some("false")));
-        assert!(!parse_cost_cache_enabled(Some("OFF")));
-        assert!(!parse_cost_cache_enabled(Some("none")));
-        assert!(!parse_cost_cache_enabled(Some("no")));
-
+    fn cost_cache_profiler_auto_skip() {
         assert!(!profiler_active_in_env(|_| None));
         assert!(!profiler_active_in_env(|_| Some("   ".into())));
         for var in PROFILER_ENV_VARS {

@@ -167,6 +167,9 @@ trait ParallelRankEngine {
     fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
         Ok(())
     }
+    fn is_graph_resident(&self, _graph: usize) -> bool {
+        true
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
         Ok(())
@@ -217,6 +220,9 @@ impl ParallelRankEngine for GraphExecutor {
     }
     fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         GraphExecutor::zero_kv_pages(self, pages)
+    }
+    fn is_graph_resident(&self, graph: usize) -> bool {
+        GraphExecutor::is_graph_resident(self, graph)
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
@@ -517,7 +523,6 @@ impl TensorParallelExecutor {
         self.0.zero_kv_pages(pages)
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
         self.0.local.is_graph_resident(graph_index)
     }
@@ -637,24 +642,50 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             self.local.zero_kv_pages(pages)?;
             let manifest = self.local.manifest();
-            for (index, peer) in self.peers.iter_mut().enumerate() {
-                let deadline = Instant::now() + self.timeout;
-                loop {
-                    let (tag, bytes) = peer.channel.wait(false)?;
-                    if tag == ZEROED_KV_PAGES {
-                        if !bytes.is_empty() {
-                            return Err(invalid("unexpected zero_kv_pages reply payload"));
+            let deadline = Instant::now() + self.timeout;
+            let mut remaining = self.peers.len();
+            let mut done = vec![false; self.peers.len()];
+            for peer in &mut self.peers {
+                peer.channel.nonblocking(true)?;
+            }
+            let wait_result = (|| -> Result<()> {
+                while remaining > 0 {
+                    let mut progressed = false;
+                    for (index, peer) in self.peers.iter_mut().enumerate() {
+                        if done[index] {
+                            continue;
                         }
-                        self.watchdog_state.record_progress();
+                        while let Some((tag, bytes)) = peer.channel.poll()? {
+                            progressed = true;
+                            if tag == ZEROED_KV_PAGES {
+                                if !bytes.is_empty() {
+                                    return Err(invalid("unexpected zero_kv_pages reply payload"));
+                                }
+                                self.watchdog_state.record_progress();
+                                done[index] = true;
+                                remaining -= 1;
+                                break;
+                            }
+                            apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
+                            self.watchdog_state.record_progress();
+                        }
+                    }
+                    if remaining == 0 {
                         break;
                     }
-                    apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
-                    self.watchdog_state.record_progress();
                     if Instant::now() >= deadline {
                         return Err(invalid("rank zero_kv_pages deadline expired"));
                     }
+                    if !progressed {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
                 }
+                Ok(())
+            })();
+            for peer in &mut self.peers {
+                let _ = peer.channel.nonblocking(false);
             }
+            wait_result?;
             Ok(())
         })();
         if let Err(error) = &result {
@@ -678,7 +709,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
+        let cold_lazy = !self.local.is_graph_resident(graph);
         let barrier = grammar
+            || cold_lazy
             || self
                 .local
                 .manifest()

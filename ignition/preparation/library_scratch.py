@@ -15,17 +15,10 @@ coincidence costs 64 MiB of KV cache per GPU on that rank.
 ``prime`` runs one GEMM of each kind PyTorch issues for a projection, with the recorder active and before
 core storage exists, and records the device allocations cuBLAS made outside PyTorch. ``export_model`` passes
 them to the exporter as inactive: the conservative scan ignores values inside them, so they are not
-retained. Explicit references (relocations, execution buffers) are unaffected. ``FLARE_EXPORT_LIBRARY_SCRATCH=0``
-turns this off.
+retained. Explicit references (relocations, execution buffers) are unaffected.
 """
 
-import os
-
 MINIMUM_BYTES = 8 << 20
-
-
-def enabled():
-    return os.environ.get("FLARE_EXPORT_LIBRARY_SCRATCH", "1") != "0"
 
 
 def new_library_allocations(before, after, torch_segments, minimum=MINIMUM_BYTES):
@@ -54,7 +47,7 @@ def prime(images, device):
     (bf16_gemv/_preparation.py ``_torch_projection``: bf16 x bf16 -> bf16, -> fp32 via ``out_dtype``, addmm with bias,
     all with ``out=``) on the rank's device on two streams, release PyTorch's own workspaces and blocks, and record what
     cuBLAS kept. Never fails the export: any error is logged and the export continues without exclusion."""
-    if images is None or not enabled() or getattr(images, "library_scratch", None) is None:
+    if images is None or getattr(images, "library_scratch", None) is None:
         return []
     import sys
 

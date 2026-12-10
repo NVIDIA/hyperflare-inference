@@ -16,7 +16,7 @@ from ignition.progress import graph_catalog, phase
 from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
-from .export_speed import forward_compile_settings, retain_compiled_forwards
+from .export_speed import retain_compiled_forwards
 from .host_memory import release_unused
 from .memory_inventory import _cublas_workspace_sizes
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
@@ -274,16 +274,6 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
         target_stream.synchronize()
 
 
-def _clear_warmup_cublas_workspaces_enabled():
-    raw = getattr(os, "environ", {}).get("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
-
-
-def _trim_cublas_workspaces_enabled():
-    raw = getattr(os, "environ", {}).get("FLARE_TRIM_CUBLAS_WORKSPACES", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
-
-
 def _pool_id(pool):
     if pool is None:
         return None
@@ -303,7 +293,7 @@ def _stream_handle(stream):
 
 
 def _should_trim_cublas_workspaces(warmup_storage, pool):
-    if not _trim_cublas_workspaces_enabled() or warmup_storage is None:
+    if warmup_storage is None:
         return False
     if not callable(getattr(warmup_storage, "cublas_workspace_pool", None)):
         return False
@@ -540,8 +530,6 @@ def _clear_warmup_cublas_workspaces(
     recorded capture pool on ``device`` already holds live segments, clearing is skipped so
     earlier captured graphs never lose their bound workspace addresses.
     """
-    if not _clear_warmup_cublas_workspaces_enabled():
-        return False
     if torch.device(device).type != "cuda":
         return False
     if _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=snapshot):
@@ -682,7 +670,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     cleared_after_compile = False
     with ExitStack() as capture_scope:
         if compile_decoder:
-            compile_workers, forward_worker_bytes, forward_worker_device_bytes = forward_compile_settings(session)
+            compile_workers = getattr(session, "requested_compile_workers", None)
             forward_ns = getattr(session, "forward_namespace", None)
             if forward_ns is None:
                 forward_ns = session.namespace
@@ -694,8 +682,6 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 headroom_bytes=getattr(session, "headroom_bytes", 0),
                 options=compile_options,
                 compile_workers=compile_workers,
-                forward_worker_bytes=forward_worker_bytes,
-                forward_worker_device_bytes=forward_worker_device_bytes,
                 lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune,
             )
             if hasattr(session, "compile_headroom_bytes"):

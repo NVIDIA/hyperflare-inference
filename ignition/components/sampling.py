@@ -11,7 +11,6 @@ Recipes own model history and supply vocabulary size and EOS token IDs.
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -35,20 +34,6 @@ EOS_CAPACITY = 8
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 INVALID_DISTRIBUTION, UNCONSUMED_PENDING, INVALID_CONSUMPTION, DUPLICATE_SLOT = 1, 2, 3, 4
 INVALID_ADMISSION = 5
-
-ENV_HISTOGRAM_HOST = "FLARE_DS41_HISTOGRAM_HOST"
-
-
-def histogram_host_enabled(env=None) -> bool:
-    """Return True when ``DeviceRequestState.histogram`` opts into MappedHost memory.
-
-    Keeping ``int32`` counts in MappedHost preserves 100% lossless counts (>32K tokens) while
-    reclaiming ``capacity * vocab_size * 4`` bytes (~7.89 MiB on DS4.1 C=16) of device VRAM.
-    Opt-in via ``FLARE_DS41_HISTOGRAM_HOST=1`` (default off).
-    """
-    mapping = os.environ if env is None else env
-    raw = mapping.get(ENV_HISTOGRAM_HOST, "0").strip().lower()
-    return raw in ("1", "true", "on", "yes")
 
 
 @dataclass(frozen=True)
@@ -126,11 +111,10 @@ class DeviceRequestState:
         ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
 
-        When ``FLARE_DS41_HISTOGRAM_HOST=1`` and ``host_allocator`` is explicitly
-        provided, ``histogram`` is placed in zero-copy ``MappedHost`` memory as
-        ``int32`` (100% lossless >32K counts, reclaiming VRAM). Callers that pack
-        ``DeviceRequestState`` afterwards leave ``host_allocator=None`` so no
-        discarded host region is allocated.
+        When ``host_allocator`` is explicitly provided, ``histogram`` is placed
+        in zero-copy ``MappedHost`` memory as ``int32`` (lossless >32K counts,
+        reclaiming VRAM). Callers that pack ``DeviceRequestState`` afterwards
+        leave ``host_allocator=None`` so no discarded host region is allocated.
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
@@ -146,12 +130,11 @@ class DeviceRequestState:
         if consumed.stride(0) <= 0:
             raise ValueError("consumed_tokens requires positive row stride")
         parameter_count = 7 if steering else 6
-        histogram = None
-        if host_allocator is not None and histogram_host_enabled():
+        if host_allocator is not None:
             region = host_allocator("request_histogram", (capacity, vocab_size), torch.int32)
             region.host_view.zero_()
             histogram = region.device_view
-        if histogram is None:
+        else:
             histogram = zeros((capacity, vocab_size), torch.int32)
         return cls(zeros(capacity), consumed, zeros(capacity),
             torch.full((capacity,), -1, dtype=torch.int64, device=device),

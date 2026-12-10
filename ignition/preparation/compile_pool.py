@@ -67,9 +67,8 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
 
     Host admission leaves the greater of `compile_headroom_bytes` and, on integrated GPUs,
     `headroom_bytes` free. `forward_worker_bytes` replaces the per-worker host estimate
-    `host_memory.FORWARD_WORKER_BYTES` (FLARE_EXPORT_FORWARD_WORKER_GIB);
-    `forward_worker_device_bytes` replaces a discrete GPU's per-worker device estimate
-    (FLARE_EXPORT_FORWARD_WORKER_VRAM_MIB). Integrated GPUs keep their estimate.
+    `host_memory.FORWARD_WORKER_BYTES`; `forward_worker_device_bytes` replaces a discrete GPU's
+    per-worker device estimate. Integrated GPUs keep their estimate.
     """
     for name, value in (("forward_worker_bytes", forward_worker_bytes),
                         ("forward_worker_device_bytes", forward_worker_device_bytes)):

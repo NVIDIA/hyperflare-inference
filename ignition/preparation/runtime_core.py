@@ -531,15 +531,10 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             rebuild_weights_metadata(prepared.rebuild_weights),
         weight_payload=weight_payload_request(getattr(prepared, "rebuild_weights", None)),
         options=_cache_options(cache, options), sources=sources)
-    from .export_speed import memory_inventory_mode
-
     core = RuntimeCore(allocations=allocations, modules={}, kernels=(), owners=(prepared, storage, images))
     core.source_path = Path(path)
     core._capture(request, core.owners, images.native)
-    if memory_inventory_mode() == "off":
-        core.memory_inventory = None
-    else:
-        core.memory_inventory = collect_inventory(prepared, storage, core, external=core.external)
-    if publisher is not None and core.memory_inventory is not None:
+    core.memory_inventory = collect_inventory(prepared, storage, core, external=core.external)
+    if publisher is not None:
         print_inventory([core.memory_inventory], console=getattr(progress, "console", None))
     return core

@@ -296,10 +296,9 @@ def collect_inventory(prepared, storage, core, *, external=()):
     """
     import flare_heliopause
     import torch
-    from .export_speed import memory_inventory_mode
 
     native = flare_heliopause.memory_inventory()
-    claims = [] if memory_inventory_mode() == "fast" else owner_claims(prepared)
+    claims = owner_claims(prepared)
     claims.extend(Claim(start, end, "Weights / numeric constants", "checkpoint tensors", priority=30)
                   for start, end in storage.numeric_storage.ranges())
     claims.extend(Claim(start, start + size, "Disposable storage", "export_zero_ranges", priority=10)

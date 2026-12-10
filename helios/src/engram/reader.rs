@@ -30,53 +30,10 @@ const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 8 << 20;
 const LOAD_READERS: usize = 16;
-const MAX_LOAD_READERS: usize = 64;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
 const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
-
-/// Threads that read one RAM-resident plane at startup: `FLARE_ENGRAM_LOAD_READERS` (1..=64),
-/// default 16 (`LOAD_READERS`). The reads are disjoint 8 MiB (`LOAD_CHUNK`) ranges.
-fn load_readers() -> usize {
-    static READERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *READERS.get_or_init(|| {
-        parse_load_readers(std::env::var("FLARE_ENGRAM_LOAD_READERS").ok().as_deref())
-    })
-}
-
-fn parse_load_readers(value: Option<&str>) -> usize {
-    match value.map(str::trim) {
-        None | Some("") => LOAD_READERS,
-        Some(text) => match text.parse::<usize>() {
-            Ok(count) if (1..=MAX_LOAD_READERS).contains(&count) => count,
-            _ => {
-                eprintln!(
-                    "FLARE_ENGRAM_LOAD_READERS={text:?} is not 1..={MAX_LOAD_READERS}; using {LOAD_READERS}"
-                );
-                LOAD_READERS
-            }
-        },
-    }
-}
-
-/// `FLARE_ENGRAM_PRIVATE_TABLES=1`: RAM-resident planes that `Reader::from_files` loads live in
-/// anonymous, process-private memory (read-only after loading) on 4 KiB pages (`MADV_NOHUGEPAGE`)
-/// instead of a sealed memfd. Private planes have no descriptor to share, so `PreparedTables`
-/// (`Resident::load_segments`) keep the memfd. Default off.
-#[cfg(unix)]
-fn private_tables() -> bool {
-    static PRIVATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PRIVATE.get_or_init(|| {
-        matches!(
-            std::env::var("FLARE_ENGRAM_PRIVATE_TABLES")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "on" | "yes")
-        )
-    })
-}
 
 /// Default cap on CPU threads one RAM-resident gather fans out across.
 pub fn default_gather_threads() -> usize {
@@ -501,7 +458,7 @@ impl Resident {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        let readers = load_readers();
+        let readers = LOAD_READERS;
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
             if let [seg] = plane.segments.as_slice() {
                 Self::read_single_segment(
@@ -558,7 +515,7 @@ impl Resident {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        let readers = readers.clamp(1, MAX_LOAD_READERS);
+        let readers = readers.clamp(1, LOAD_READERS);
         let mut destination = 0usize;
         for seg in &plane.segments {
             let end = destination
@@ -677,7 +634,7 @@ impl Resident {
                 address,
                 extent,
                 required,
-                load_readers(),
+                LOAD_READERS,
                 None,
                 None,
                 None,
@@ -699,7 +656,7 @@ impl Resident {
     ) -> Result<()> {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
-        let readers = readers.clamp(1, MAX_LOAD_READERS);
+        let readers = readers.clamp(1, LOAD_READERS);
         std::thread::scope(|scope| -> Result<()> {
             let mut workers = Vec::new();
             for reader in 0..readers.min(extent.div_ceil(LOAD_CHUNK)) {
@@ -1931,65 +1888,6 @@ impl CachedReader {
     fn is_poisoned(&self) -> bool {
         self.disk.is_poisoned()
     }
-
-    /// Warm the row cache with predicted ids, without a staging frame. Advisory: ids that are
-    /// negative, outside the table, already resident (pinned for their coming use instead), or
-    /// repeated are skipped, and a failed read is returned for the caller to count.
-    fn prefetch(&mut self, planes: &Planes, ids: &[i64]) -> Result<usize> {
-        self.clear_pending_commit();
-        let weights = planes.weights.row_bytes;
-        let scales = planes.scale_row_bytes();
-        let rows = planes.weights.nbytes / weights;
-        self.miss_ids.clear();
-        self.miss_ids
-            .extend(ids.iter().copied().filter(|&id| id >= 0 && (id as usize) < rows));
-        self.miss_ids.sort_unstable();
-        self.miss_ids.dedup();
-        self.miss_ids.retain(|&id| !self.cache.pin_if_present(id));
-        let stats = &self.disk.stats;
-        if self.miss_ids.len() > self.max_rows {
-            stats.read_ahead_dropped.fetch_add(
-                (self.miss_ids.len() - self.max_rows) as u64,
-                Ordering::Relaxed,
-            );
-            self.miss_ids.truncate(self.max_rows);
-        }
-        let count = self.miss_ids.len();
-        if count == 0 {
-            return Ok(0);
-        }
-        if let Err(error) = self.disk.gather(
-            planes,
-            &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
-        ) {
-            self.miss_ids.clear();
-            return Err(error);
-        }
-        let mut admitted = 0usize;
-        for index in 0..count {
-            let id = self.miss_ids[index];
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
-                [count * weights + index * scales..count * weights + (index + 1) * scales];
-            let inserted = self.cache.insert_advisory(id, w, s);
-            admitted += usize::from(inserted.admitted);
-            self.disk
-                .stats
-                .resident_rows
-                .fetch_add(u64::from(inserted.added), Ordering::Relaxed);
-            self.disk
-                .stats
-                .evictions
-                .fetch_add(u64::from(inserted.evicted), Ordering::Relaxed);
-        }
-        self.miss_ids.clear();
-        self.disk
-            .stats
-            .read_ahead_loaded
-            .fetch_add(admitted as u64, Ordering::Relaxed);
-        Ok(admitted)
-    }
 }
 
 enum Data {
@@ -2845,9 +2743,6 @@ impl Reader {
             return Err("embedding plane references an unknown file".into());
         }
         let data = if resident {
-            #[cfg(unix)]
-            let private = private_tables();
-            #[cfg(not(unix))]
             let private = false;
             if let Some(scale_plane) = &planes.scales {
                 // Load weights and scales planes concurrently on 4 KiB pages (`MADV_NOHUGEPAGE`
@@ -2989,17 +2884,6 @@ impl Reader {
     /// Maximum total rows across all lanes in one coalesced multi-rank gather batch.
     pub(super) fn max_batch_rows(&self) -> usize {
         self.max_warm_rows()
-    }
-
-    pub fn caches_rows(&self) -> bool {
-        matches!(self.data, Data::Cached(_))
-    }
-
-    pub fn prefetch(&mut self, planes: &Planes, ids: &[i64]) -> Result<usize> {
-        match &mut self.data {
-            Data::Cached(reader) => reader.prefetch(planes, ids),
-            Data::Disk(_) | Data::Ram(_, _) => Ok(0),
-        }
     }
 
     #[cfg(test)]

@@ -10,10 +10,8 @@ import pytest
 from ignition.preparation.scratch_preference import (
     DEFAULT_MIN_SAVING_MIB,
     DEFAULT_TOLERANCE,
-    MIN_SAVING_ENV,
     ScratchPreference,
-    TOLERANCE_ENV,
-    from_environment,
+    default_preference,
     select_shard_winner,
 )
 
@@ -22,30 +20,19 @@ def _cand(idx, latency_us, scratch_nbytes):
     return SimpleNamespace(candidate_index=idx, latency_us=latency_us, scratch_nbytes=scratch_nbytes)
 
 
-def test_from_environment_defaults_and_validation(monkeypatch):
-    monkeypatch.delenv(TOLERANCE_ENV, raising=False)
-    monkeypatch.delenv(MIN_SAVING_ENV, raising=False)
-    # Default ON: 2% latency tolerance, 16 MiB minimum scratch saving.
-    default_pref = from_environment()
-    assert default_pref == ScratchPreference(tolerance=DEFAULT_TOLERANCE, min_saving_bytes=DEFAULT_MIN_SAVING_MIB << 20)
-    assert default_pref.identity == {"version": 1, "tolerance": 0.02, "min_saving_bytes": 16 << 20}
+def test_default_preference_and_validation():
+    pref = default_preference()
+    assert pref == ScratchPreference(
+        tolerance=DEFAULT_TOLERANCE, min_saving_bytes=DEFAULT_MIN_SAVING_MIB << 20
+    )
+    assert pref.identity == {"version": 1, "tolerance": 0.02, "min_saving_bytes": 16 << 20}
 
-    monkeypatch.setenv(TOLERANCE_ENV, "0")
-    assert from_environment() is None
-
-    monkeypatch.setenv(TOLERANCE_ENV, "0.02")
-    monkeypatch.setenv(MIN_SAVING_ENV, "32")
-    pref2 = from_environment()
-    assert pref2 == ScratchPreference(tolerance=0.02, min_saving_bytes=32 << 20)
-
-    monkeypatch.setenv(TOLERANCE_ENV, "1.5")
-    with pytest.raises(ValueError, match=TOLERANCE_ENV):
-        from_environment()
-
-    monkeypatch.setenv(TOLERANCE_ENV, "0.02")
-    monkeypatch.setenv(MIN_SAVING_ENV, "-1")
-    with pytest.raises(ValueError, match=MIN_SAVING_ENV):
-        from_environment()
+    with pytest.raises(ValueError):
+        ScratchPreference(tolerance=1.5, min_saving_bytes=16 << 20)
+    with pytest.raises(ValueError):
+        ScratchPreference(tolerance=0.0, min_saving_bytes=16 << 20)
+    with pytest.raises(ValueError):
+        ScratchPreference(tolerance=0.02, min_saving_bytes=0)
 
 
 def test_select_shard_winner_respects_tolerance_and_min_saving():

@@ -33,8 +33,7 @@ except ImportError:
     FixedMemoryRequirements = _UnavailableFixedMemoryRequirements
 
 from .scratch import ScratchArena
-from .scratch_preference import from_environment as scratch_preference_from_environment
-from .export_speed import TUNE_ONLY_ENV, tune_only, tuning_margin_bytes
+from .scratch_preference import default_preference as default_scratch_preference
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
 from .host_memory import (
     COMPILE_HEADROOM_BYTES, _TUNING_GROWTH_BYTES, candidate_scratch_limit, cpu_workers,
@@ -232,22 +231,15 @@ class RecordedPreparationSession(PreparationSession):
             raise ValueError("compile_headroom_bytes must be a nonnegative byte count")
         self.compile_headroom_bytes = compile_headroom_bytes
         # Near-equal race candidates resolve to the smaller workspace when supported by b12x.
-        self.scratch_preference = scratch_preference_from_environment()
-        if self.scratch_preference is not None:
-            configure = getattr(self, "configure_scratch_preference", None)
-            if configure is None:
-                warnings.warn("FLARE_TUNE_SCRATCH_TOLERANCE requires FlashInfer scratch-preference "
-                              "support; tuning keeps the fastest candidates", RuntimeWarning, stacklevel=2)
-                self.scratch_preference = None
-            elif hasattr(self, "_thread"):
-                configure(self.scratch_preference)
+        self.scratch_preference = default_scratch_preference()
+        configure = getattr(self, "configure_scratch_preference", None)
+        if configure is None:
+            self.scratch_preference = None
+        elif hasattr(self, "_thread"):
+            configure(self.scratch_preference)
         cpu_workers(compile_workers)
         self.requested_compile_workers = compile_workers
         self.tuning_replica = tuning_replica
-        # FLARE_EXPORT_TUNE_ONLY=1 ends preparation after tuning, as a replica does.
-        self._tune_only = tune_only()
-        if self._tune_only and tuning_replica is not None:
-            raise ValueError(f"{TUNE_ONLY_ENV}=1 does not combine with --tuning-gpus replicas")
         self._replica_coordinator = None
         self._coordinator = coordinator
         self._recorded_requests = {}
@@ -532,15 +524,13 @@ class RecordedPreparationSession(PreparationSession):
             pools = 1 if self._coordinator is None else self._coordinator.local_ranks
             if self.tuning_replica is not None:
                 pools = self.tuning_replica.processes
-            configured_margin = tuning_margin_bytes()
-            margin = None if configured_margin is None or self._integrated else configured_margin
             limit = candidate_scratch_limit(
                 self.device.ordinal,
                 pools=pools,
-                headroom_bytes=0 if margin is not None else self.headroom_bytes,
+                headroom_bytes=self.headroom_bytes,
                 pending_persistent_bytes=envelope.pending_persistent_nbytes,
                 compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
-                tuning_growth_bytes=_TUNING_GROWTH_BYTES if margin is None else margin,
+                tuning_growth_bytes=_TUNING_GROWTH_BYTES,
             )
             if self._replica_coordinator is not None:
                 limit = min(self._replica_coordinator.gather(limit))
@@ -640,16 +630,14 @@ class RecordedPreparationSession(PreparationSession):
             preserve_default = self.requested_compile_workers is None and self.tuning_replica is None
             self.configure_compile_workers(None if preserve_default else
                 cpu_workers(self.requested_compile_workers, pools=pools))
-            configured_margin = tuning_margin_bytes()
-            margin = None if configured_margin is None or self._integrated else configured_margin
             bounded, self.race_budget = tuning_limits(
                 self.device.ordinal,
                 self.compile_workers,
                 pools=pools,
-                headroom_bytes=0 if margin is not None else self.headroom_bytes,
+                headroom_bytes=self.headroom_bytes,
                 race_budget=self.race_budget,
                 compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
-                tuning_growth_bytes=_TUNING_GROWTH_BYTES if margin is None else margin,
+                tuning_growth_bytes=_TUNING_GROWTH_BYTES,
             )
             if self._integrated and self.compile_workers:
                 # Compiling in this process would keep every program it compiles through serving;
@@ -831,7 +819,7 @@ class RecordedPreparationSession(PreparationSession):
                     raise
             self._replica_coordinator = None
             replica = self.tuning_replica is not None and self.tuning_replica.index
-            if self._tune_status == "ready" and (replica or getattr(self, "_tune_only", False)):
+            if self._tune_status == "ready" and replica:
                 from .tuning_replicas import TuningComplete
 
                 if self._coordinator is not None:

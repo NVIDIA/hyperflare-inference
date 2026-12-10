@@ -501,10 +501,8 @@ impl LoadCatalog {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
         let mut options = options.clone();
-        options.cuda_stack_limit = super::stack_limit::resolve_stack_limit(
-            options.cuda_stack_limit,
-            std::env::var(super::STACK_LIMIT_ENV).ok().as_deref(),
-        )?;
+        options.cuda_stack_limit =
+            super::stack_limit::resolve_stack_limit(options.cuda_stack_limit)?;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -691,22 +689,9 @@ impl LoadCatalog {
                 }
             }
         }
-        let legacy_storage = if options.embedding_table_storage_per_table.is_none() {
-            let env_spec = super::selection::EmbeddingTableStorageSpec::from_legacy_env();
-            if let Ok(Some(spec)) = &env_spec {
-                options.embedding_table_storage_per_table = Some(spec.clone());
-            }
-            env_spec
-        } else {
-            Ok(None)
-        };
         let tables_per_group: Vec<usize> =
             engram.iter().map(|(index, _)| index.tables.len()).collect();
-        let table_storage = super::selection::resolve_embedding_table_storage(
-            options,
-            &tables_per_group,
-            &legacy_storage,
-        )?;
+        let table_storage = options.embedding_table_storage(&tables_per_group)?;
         let has_disk_tables = table_storage
             .iter()
             .flatten()

@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 
 use flare_helios::runtime_core::{
-    AuthorizedCore, STACK_LIMIT_ENV, parse_stack_limit,
+    AuthorizedCore,
     plan::{
         IDLE_DEVICE_RESERVE_BYTES, MemoryPlan, PlannedDevice, device_total_memory, plan_memory,
     },
@@ -65,15 +65,7 @@ pub fn run(args: &crate::cli::Run, authorized: AuthorizedCore) -> Result<()> {
     let options = args.load_options();
     let plan = plan_memory(authorized, &devices, &options)?;
     print!("{}", render(&plan, assumed.is_none()));
-    let stack = match options.cuda_stack_limit {
-        Some(bytes) => Some(bytes),
-        None => std::env::var(STACK_LIMIT_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|value| parse_stack_limit(&value).map_err(|e| format!("{STACK_LIMIT_ENV}: {e}")))
-            .transpose()?,
-    };
-    if let Some(bytes) = stack {
+    if let Some(bytes) = options.cuda_stack_limit {
         println!("{}", stack_note(bytes));
     }
     Ok(())

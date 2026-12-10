@@ -1294,10 +1294,8 @@ impl RequestScheduler {
     /// Callers must zero these pages on the GPU before any kernel or host-to-GPU
     /// restore uses them.
     pub fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
-        let pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
-        for &page in &pages {
-            self.page_holds_row_bytes[page as usize] = false;
-        }
+        let mut pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
+        pages.retain(|&page| std::mem::take(&mut self.page_holds_row_bytes[page as usize]));
         pages
     }
 }
@@ -1333,6 +1331,35 @@ mod tests {
         s.release_snapshot(SnapshotId(0));
         assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1, 2]);
         assert!(s.take_reclaimed_snapshot_pages().is_empty());
+    }
+
+    #[test]
+    fn commit_removes_reused_snapshot_pages_from_take_reclaimed_snapshot_pages() {
+        let mut s = super::super::tests::scheduler(1, 2, 1);
+        s.share_snapshot_pages(&[0..2]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        // Releasing the snapshot returns pages 0 and 1 to both page_holds_row_bytes and
+        // reclaimed_snapshot_pages.
+        s.release_snapshot(SnapshotId(0));
+
+        // Admit, initialize, and commit a prefill step that allocates 1 page BEFORE
+        // take_reclaimed_snapshot_pages() drains the list.
+        let handle = s.admit(super::super::tests::spec(1, 1)).unwrap();
+        super::super::tests::init(&mut s, 1);
+        let plan = s.plan().unwrap();
+        s.commit(&plan, Fence(2)).unwrap();
+        let cleared = s.cleared_pages(Fence(2)).unwrap();
+        assert_eq!(cleared.len(), 1);
+        let reused = cleared[0].0;
+        assert!(reused == 0 || reused == 1);
+
+        // Single zeroing owner: the live in-use page claimed by commit() must NOT also be
+        // returned by take_reclaimed_snapshot_pages().
+        let remaining = s.take_reclaimed_snapshot_pages();
+        assert!(!remaining.contains(&reused), "commit() must remove reused page {reused} from reclaimed_snapshot_pages");
+        assert_eq!(remaining.len(), 1);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+        let _ = handle;
     }
 
     #[test]

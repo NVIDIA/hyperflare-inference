@@ -1102,45 +1102,66 @@ pub struct Run {
     pub serving: ServingOptions,
 }
 
+fn serialize_tail_merge<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value.as_deref() {
+        Some("true") => serializer.serialize_bool(true),
+        Some("false") => serializer.serialize_bool(false),
+        Some(mode) => serializer.serialize_str(mode),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Scheduler utility coefficients and the first-token guard; omitted values keep the policy's.
-#[derive(Debug, Args, Clone, Default, PartialEq)]
+#[derive(Debug, Args, Clone, Default, PartialEq, serde::Serialize)]
 pub struct SchedulerOptions {
     /// Value of one output token in prompt-token units [default: 64].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "VALUE", value_parser = scheduler_positive, help_heading = "Scheduler options")]
     pub scheduler_output_token_value: Option<f64>,
 
     /// Price of unserved token throughput relative to other requests [default: 16].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
     pub scheduler_token_fairness: Option<f64>,
 
     /// Price of unserved output deliveries [default: 4; throughput: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
     pub scheduler_delivery_fairness: Option<f64>,
 
     /// Waiting cost of a decoding request per ms of output age [default: 0.1; throughput: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
     pub scheduler_decode_age_price: Option<f64>,
 
     /// Time constant of the served-rate estimates in ms [default: 100].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "MS", value_parser = scheduler_positive, help_heading = "Scheduler options")]
     pub scheduler_adaptation_ms: Option<f64>,
 
     /// Force the next round for a prompt still without output this long after arrival; 0 disables
     /// [default: 0; interactive: 50].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "MS", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
     pub scheduler_ttft_target_ms: Option<f64>,
 
     /// Largest prefill chunk a forced round may use; 0 allows the largest prepared [default: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "TOKENS", help_heading = "Scheduler options")]
     pub scheduler_ttft_max_chunk: Option<usize>,
 
     /// Other rounds allowed between two forced rounds of one prompt [default: 1].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "N", help_heading = "Scheduler options")]
     pub scheduler_ttft_decode_interleave: Option<u32>,
 
     /// Which overdue prompt forced rounds serve: oldest (arrival order), or shortest (fewest
     /// remaining prefill chunks first; after each forced chunk of another prompt the next forced
     /// round goes to the oldest, so long prompts keep at least every second one) [default: oldest].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "ORDER", value_parser = ["oldest", "shortest"], help_heading = "Scheduler options")]
     pub scheduler_ttft_order: Option<String>,
 
@@ -1149,6 +1170,7 @@ pub struct SchedulerOptions {
     /// still captured). true: every request except one without tools whose generation prompt
     /// opens reasoning (a thinking chat's next turn resumes from its last message's checkpoint);
     /// false; or tools-only: requests with tools [default: tools-only].
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_tail_merge")]
     #[arg(long, value_name = "MODE", value_parser = ["true", "false", "tools-only"],
         help_heading = "Scheduler options")]
     pub scheduler_prefill_tail_merge: Option<String>,
@@ -1156,6 +1178,7 @@ pub struct SchedulerOptions {
     /// Offer message checkpoints to the host prefix cache at capture, even when the prompt
     /// checkpoint follows within one KV page (upstream PR #227); false defers them until
     /// exact reuse [default: true].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
     pub scheduler_eager_message_offers: Option<bool>,
 
@@ -1163,65 +1186,37 @@ pub struct SchedulerOptions {
     /// as its own prefill graph, when the chunk starts at the request's own checkpoint (an agent
     /// turn's one-token answer end joins its next message). Skipped message checkpoints are never
     /// a linear next turn's resume point; the last message stays whenever the tail merge does not
-    /// apply. 0 = off [default: FLARE_SCHEDULER_PREFILL_MERGE_MIN_ROWS, then 0].
+    /// apply. 0 = off [default: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[arg(long, value_name = "ROWS", help_heading = "Scheduler options")]
     pub scheduler_prefill_merge_min_rows: Option<usize>,
 }
 
-/// Read by rank zero's `flare run` when `--scheduler-prefill-merge-min-rows` is absent.
-pub const PREFILL_MERGE_ENV: &str = "FLARE_SCHEDULER_PREFILL_MERGE_MIN_ROWS";
-
 impl SchedulerOptions {
-    fn values(&self) -> [(&'static str, Option<serde_json::Value>); 12] {
-        [
-            ("output_token_value", self.scheduler_output_token_value.map(Into::into)),
-            ("token_fairness", self.scheduler_token_fairness.map(Into::into)),
-            ("delivery_fairness", self.scheduler_delivery_fairness.map(Into::into)),
-            ("decode_age_price", self.scheduler_decode_age_price.map(Into::into)),
-            ("adaptation_ms", self.scheduler_adaptation_ms.map(Into::into)),
-            ("ttft_target_ms", self.scheduler_ttft_target_ms.map(Into::into)),
-            ("ttft_max_chunk", self.scheduler_ttft_max_chunk.map(Into::into)),
-            ("ttft_decode_interleave", self.scheduler_ttft_decode_interleave.map(Into::into)),
-            ("ttft_order", self.scheduler_ttft_order.as_deref().map(Into::into)),
-            ("prefill_tail_merge", self.scheduler_prefill_tail_merge.as_deref().map(|mode| match mode {
-                "true" => true.into(),
-                "false" => false.into(),
-                mode => mode.into(),
-            })),
-            ("eager_message_offers", self.scheduler_eager_message_offers.map(Into::into)),
-            ("prefill_merge_min_rows", self.scheduler_prefill_merge_min_rows.map(Into::into)),
-        ]
-    }
-
-    /// Takes `--scheduler-prefill-merge-min-rows` from `value` (the `PREFILL_MERGE_ENV`
-    /// environment variable) when the flag is absent; true when the environment set it.
-    pub fn apply_environment(&mut self, value: Option<&str>) -> Result<bool, String> {
-        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(false);
-        };
-        if self.scheduler_prefill_merge_min_rows.is_some() {
-            return Ok(false);
+    fn entries(&self) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(self).expect("SchedulerOptions serializes to a JSON object") {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!("SchedulerOptions always serializes as a JSON object"),
         }
-        let rows = value.parse().map_err(|_| format!("{PREFILL_MERGE_ENV} must be a nonnegative integer, got {value:?}"))?;
-        self.scheduler_prefill_merge_min_rows = Some(rows);
-        Ok(true)
     }
 
     /// The equivalent command-line flags, for forwarding to rank zero.
     pub fn options(&self) -> Vec<String> {
-        self.values().into_iter()
-            .filter_map(|(name, value)| value.map(|value| [format!("--scheduler-{}", name.replace('_', "-")),
-                value.as_str().map_or_else(|| value.to_string(), str::to_owned)]))
-            .flatten()
+        self.entries()
+            .into_iter()
+            .flat_map(|(name, value)| {
+                [
+                    format!("--{}", name.replace('_', "-")),
+                    value.as_str().map_or_else(|| value.to_string(), str::to_owned),
+                ]
+            })
             .collect()
     }
 
     /// Writes the given values as `scheduler_*` server configuration keys.
     pub fn configure(&self, config: &mut serde_json::Value) {
-        for (name, value) in self.values() {
-            if let Some(value) = value {
-                config[format!("scheduler_{name}")] = value;
-            }
+        for (name, value) in self.entries() {
+            config[name] = value;
         }
     }
 }
@@ -1294,7 +1289,7 @@ pub struct ServingOptions {
     /// (1024 on exported cores). The driver reserves this much local memory for every thread the
     /// GPU can hold resident, so a smaller limit leaves more memory for the KV cache. The load
     /// refuses a value below the largest stack of any kernel the core registers
-    /// [default: FLARE_CUDA_STACK_LIMIT, then the recorded limit].
+    /// [default: automatic/recorded limit].
     #[arg(long, value_name = "BYTES", value_parser = parse_stack_limit, help_heading = "Serving options")]
     pub cuda_stack_limit: Option<usize>,
 

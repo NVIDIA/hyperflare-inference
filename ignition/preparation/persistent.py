@@ -244,9 +244,8 @@ def persistent_copy(tensor, *, alignment=256, preserve_host: bool = False):
     """Copy a final tensor into packed device storage while preserving its shape and strides.
 
     When ``preserve_host=True`` and ``tensor`` is already backed by an active ``CoreStorage``
-    ``MappedHost`` region (e.g. opt-in ``FLARE_DS41_HISTOGRAM_HOST=1``), it is retained in
-    place rather than copied back into device VRAM. Default ``preserve_host=False`` guarantees
-    callers always materialize a true VRAM copy.
+    ``MappedHost`` region, it is retained in place rather than copied back into device VRAM.
+    Default ``preserve_host=False`` guarantees callers always materialize a true VRAM copy.
     """
     if preserve_host:
         storage = active_core_storage()

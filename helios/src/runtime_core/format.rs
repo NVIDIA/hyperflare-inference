@@ -741,23 +741,16 @@ impl Core {
         }
         Ok(())
     }
-    pub fn validate_reference(&self, r: &Reference, size: usize) -> Result<()> {
-        if !self
-            .allocations
+    pub fn validate_reference(&self, r: &Reference, size: usize) -> Result<&Allocation> {
+        self.allocations
             .iter()
             .find(|a| a.name == r.allocation)
-            .is_some_and(|a| {
+            .filter(|a| {
                 r.offset
                     .checked_add(size)
                     .is_some_and(|end| end <= a.extent())
             })
-        {
-            return Err(invalid(format!(
-                "reference exceeds allocation {:?}",
-                r.allocation
-            )));
-        }
-        Ok(())
+            .ok_or_else(|| invalid(format!("reference exceeds allocation {:?}", r.allocation)))
     }
     pub fn validate_relocations(&self, size: usize, values: &[Relocation]) -> Result<()> {
         let mut fields: Vec<_> = values.iter().collect();
@@ -858,25 +851,15 @@ impl Core {
                 if *nbytes == 0 {
                     return Err(invalid("empty graph copy"));
                 }
-                self.validate_reference(source, *nbytes)?;
-                self.validate_reference(destination, *nbytes)?;
-                let src_mem = self
-                    .allocations
-                    .iter()
-                    .find(|a| a.name == source.allocation)
-                    .map(|a| a.memory);
-                let dst_mem = self
-                    .allocations
-                    .iter()
-                    .find(|a| a.name == destination.allocation)
-                    .map(|a| a.memory);
-                if matches!(dst_mem, Some(Memory::MappedHost)) {
+                let src = self.validate_reference(source, *nbytes)?;
+                let dst = self.validate_reference(destination, *nbytes)?;
+                if matches!(dst.memory, Memory::MappedHost) {
                     return Err(invalid(
                         "graph copy destination cannot be mapped host memory",
                     ));
                 }
-                if matches!(src_mem, Some(Memory::MappedHost))
-                    && matches!(dst_mem, Some(Memory::Peer))
+                if matches!(src.memory, Memory::MappedHost)
+                    && matches!(dst.memory, Memory::Peer)
                 {
                     return Err(invalid("host-to-peer graph copy is unsupported"));
                 }

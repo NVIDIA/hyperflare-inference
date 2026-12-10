@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, PlaneSegment, Planes, RowHash, Table},
+    engram::{Index, Plane, PlaneSegment, Planes, Table},
     execution::GraphKind,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 /// Payload ownership follows the table layout; absent partitions retain shared storage.
 pub(super) fn spans(
@@ -205,11 +205,6 @@ pub(super) fn decode<F: super::payload::Files>(
     let mut buffers = HashSet::new();
     let mut events = HashSet::new();
     let mut tables = Vec::new();
-    let token_map: Arc<[u32]> = if crate::engram::read_ahead_requested() {
-        value.token_map.clone().into()
-    } else {
-        Arc::from([])
-    };
     for table in value.tables {
         let gpu = !table.request_buffer.is_empty();
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
@@ -359,21 +354,6 @@ pub(super) fn decode<F: super::payload::Files>(
                 .collect();
             (weights, scales)
         };
-        let hash = (crate::engram::read_ahead_requested()
-            && table.shards.is_empty()
-            && matches!(method, wire::engram_hash::Method::XorModulo)
-            && !token_map.is_empty())
-        .then(|| {
-            Arc::new(RowHash {
-                orders: geometry.orders.clone(),
-                multipliers: geometry.multipliers.clone(),
-                primes: geometry.primes.clone(),
-                offsets: geometry.offsets.clone(),
-                rows: table.rows,
-                token_map: token_map.clone(),
-                pad_token_id: value.pad_token_id,
-            })
-        });
         let planes = Planes {
             weights: make_plane(&weight_segments, row_bytes)?,
             scales: scale_bytes
@@ -540,7 +520,6 @@ pub(super) fn decode<F: super::payload::Files>(
             hashes: table.hash_buffer,
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
-            hash,
             prefetch: has_prefetch.then_some((table.prefetch_buffer, prefetch_max_rows)),
         });
     }

@@ -491,15 +491,54 @@ sources and re-plan image work from the restored endpoint
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
+| `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
+| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
+| `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
+| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
+| `prefill_tail_merge` | `tools-only` | Absorb a final message tail (`<= chunk/16`, clamped 64–512 tokens) into the preceding chunk: `true`, `false`, or `tools-only` |
+| `eager_message_offers` | `true` | Offer interior message checkpoints to host offload immediately at capture (`false` defers until exact reuse) |
+| `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
-Coefficients express throughput/cadence preferences, not latency guarantees
+Coefficients express throughput/cadence preferences, not hard latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
 `--scheduler-policy throughput` zeroes `delivery_fairness` and
 `decode_age_price` while keeping token fairness, output-token value, and
-terminal terms. `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
-and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
+terminal terms; `--scheduler-policy interactive` keeps `balanced` coefficients
+with `ttft_target_ms = 50`. All policy fields can be overridden via
+`--scheduler-*` and `--mtp-adaptive-verification-alpha` ([CLI design](cli-design.md)).
+On Linux, authenticated single-device and local-TP deployments persist measured
+graph duration priors under `~/.cache/flare/scheduler-costs` (skipped when a
+CUDA profiler such as Nsight Systems is attached) and restore them as stale
+priors across restarts so the scheduler avoids cold-start mispredictions.
+
+## Multi-rank wire compatibility & KV page zeroing
+
+The cross-rank control wire protocol (`helios/src/execution/parallel/wire.rs`)
+identifies its schema version in the `HELLO` `layout()` header (protocol
+version **8**; mixed-version ranks fail fast at handshake before any step
+preparation):
+
+- **In-stream cleared pages (`PREPARE`):** The terminal `PREPARE` packet appends
+  the `cleared_pages` count and page IDs (`u64` entries) so every rank zeroes
+  reused snapshot-aliased KV pages in-stream on `resources.model` immediately
+  before the graph launch that writes them.
+- **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
+  When host prefix restore requires reclaimed snapshot-aliased pages to be zeroed
+  before host-to-GPU copyout, rank 0 broadcasts `ZERO_KV_PAGES` (packed 4-byte
+  `u32` page IDs) to all peers, zeroes locally on `resources.zero`, and waits for
+  all peers' `ZEROED_KV_PAGES` replies against a single shared `self.timeout`
+  deadline. `RequestScheduler::commit()` removes pages already claimed via
+  `cleared_pages` from `reclaimed_snapshot_pages` so every reclaimed page has a
+  single zeroing owner and live in-use KV pages are never zeroed asynchronously.
+- **Cold-miss draining & timing flags:** When a deferred lazy graph executable
+  requires cold instantiation on a rank with `AsyncTransfer` channels, ranks
+  drain outstanding work (`must_be_empty = true`) before `cuGraphInstantiateWithFlags`
+  to avoid the 3-way `CUcontext` lock deadlock with copy workers, and `COMPLETE`
+  timing flags carry bit 0 (`queued`) and bit 1 (`cold_graph_build`) so cold
+  instantiation overhead is excluded from scheduler duration priors.
 
 ## Mixed execution contract
 

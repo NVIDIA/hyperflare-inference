@@ -34,33 +34,6 @@ pub(super) fn preferred_kv_tokens(options: &LoadOptions, has_device_pool: bool) 
     }
 }
 
-/// `FLARE_ENGINE_HEADROOM_MIB` replaces [`HEADROOM_BYTES`] (unset or empty = 64 MiB) for the
-/// loader and the memory dry run alike. Accepted 16..=1024 MiB; any other value fails the load.
-pub(super) const HEADROOM_ENV: &str = "FLARE_ENGINE_HEADROOM_MIB";
-
-pub(super) fn parse_headroom_mib(value: &str) -> std::result::Result<u64, String> {
-    let mib: u64 = value
-        .trim()
-        .parse()
-        .map_err(|_| format!("{HEADROOM_ENV}={value:?}: expected a whole number of MiB"))?;
-    if !(16..=1024).contains(&mib) {
-        return Err(format!("{HEADROOM_ENV}={mib}: must be 16..=1024 MiB"));
-    }
-    Ok(mib << 20)
-}
-
-/// Engine headroom in bytes: [`HEADROOM_ENV`] when set, else [`HEADROOM_BYTES`]. Read once per process.
-pub(super) fn headroom_bytes() -> Result<u64> {
-    static VALUE: std::sync::OnceLock<std::result::Result<u64, String>> =
-        std::sync::OnceLock::new();
-    VALUE
-        .get_or_init(|| match std::env::var(HEADROOM_ENV) {
-            Ok(value) if !value.trim().is_empty() => parse_headroom_mib(&value),
-            _ => Ok(HEADROOM_BYTES),
-        })
-        .clone()
-        .map_err(invalid)
-}
 /// Conservative allowance for CUDA context creation, module images, and graph runtime structures
 /// when estimating pre-context device memory feasibility before `cuCtxCreate`.
 pub(super) const PRE_CONTEXT_OVERHEAD_BYTES: u64 = 512 << 20;
@@ -621,7 +594,7 @@ fn headroom(config: &serde_json::Value) -> Result<u64> {
         .transpose()?
         .unwrap_or(0);
     reserve
-        .checked_add(headroom_bytes()?)
+        .checked_add(HEADROOM_BYTES)
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -1546,7 +1519,7 @@ pub(super) fn capacities(
 /// Cache geometry and non-cache headroom derived from the selected cores and serving options.
 /// Both the loader and the offline memory dry run size caches from these.
 pub(super) struct CacheSizingSummary {
-    /// Core serving reserve plus [`headroom_bytes`], subtracted from each rank's free memory.
+    /// Core serving reserve plus [`HEADROOM_BYTES`], subtracted from each rank's free memory.
     pub reserve: u64,
     /// Tokens per physical page on each rank.
     pub page_tokens: u64,
@@ -2583,7 +2556,7 @@ impl NativeModel {
         );
         match options
             .memory_limit
-            .unwrap_or(MemoryLimit::Reserve(reserve - headroom_bytes()?))
+            .unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES))
         {
             MemoryLimit::Reserve(0) => {}
             MemoryLimit::Reserve(bytes) => {
@@ -4470,14 +4443,5 @@ SwapTotal:              0 kB
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
-    }
-
-    #[test]
-    fn engine_headroom_override_parses_and_rejects_out_of_range_values() {
-        assert_eq!(parse_headroom_mib("32"), Ok(32 << 20));
-        assert_eq!(parse_headroom_mib(" 64 "), Ok(HEADROOM_BYTES));
-        assert!(parse_headroom_mib("8").is_err());
-        assert!(parse_headroom_mib("2048").is_err());
-        assert!(parse_headroom_mib("32MiB").is_err());
     }
 }

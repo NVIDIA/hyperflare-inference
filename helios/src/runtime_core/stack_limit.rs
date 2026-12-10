@@ -46,9 +46,6 @@ use std::collections::{HashMap, HashSet};
 /// `CUlimit` id of `CU_LIMIT_STACK_SIZE`.
 pub(super) const STACK_LIMIT_ID: usize = 0;
 
-/// Environment variable read when `LoadOptions::cuda_stack_limit` is absent.
-pub const STACK_LIMIT_ENV: &str = "FLARE_CUDA_STACK_LIMIT";
-
 /// Largest explicit override accepted (1 MiB per thread); larger values are almost certainly a typo.
 const MAX_STACK_LIMIT: usize = 1 << 20;
 
@@ -88,20 +85,11 @@ pub fn parse_stack_limit(value: &str) -> Result<usize, String> {
     Ok(bytes)
 }
 
-/// The explicit override in effect: the option when given, else a nonempty environment value.
-pub(super) fn resolve_stack_limit(
-    option: Option<usize>,
-    environment: Option<&str>,
-) -> crate::Result<Option<usize>> {
-    if let Some(bytes) = option {
-        return Ok(Some(parse_stack_limit(&bytes.to_string())?));
-    }
-    match environment.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(value) => parse_stack_limit(value)
-            .map(Some)
-            .map_err(|error| format!("{STACK_LIMIT_ENV}: {error}").into()),
-    }
+/// Validate an explicit `cuda_stack_limit` override when provided.
+pub(super) fn resolve_stack_limit(option: Option<usize>) -> crate::Result<Option<usize>> {
+    option
+        .map(|bytes| parse_stack_limit(&bytes.to_string()).map_err(Into::into))
+        .transpose()
 }
 
 /// The context limits with the stack entry replaced (or prepended) by `bytes`.
@@ -1327,24 +1315,12 @@ mod tests {
     }
 
     #[test]
-    fn option_wins_over_environment_and_empty_environment_means_none() {
-        assert_eq!(resolve_stack_limit(None, None).unwrap(), None);
-        assert_eq!(resolve_stack_limit(None, Some("")).unwrap(), None);
-        assert_eq!(resolve_stack_limit(None, Some(" ")).unwrap(), None);
-        assert_eq!(resolve_stack_limit(None, Some("256")).unwrap(), Some(256));
-        assert_eq!(
-            resolve_stack_limit(Some(512), Some("256")).unwrap(),
-            Some(512)
-        );
-        assert_eq!(
-            resolve_stack_limit(Some(512), Some("junk")).unwrap(),
-            Some(512)
-        );
-        let error = resolve_stack_limit(None, Some("junk"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(STACK_LIMIT_ENV), "{error}");
-        assert!(resolve_stack_limit(Some(0), None).is_err());
+    fn resolve_stack_limit_validates_option() {
+        assert_eq!(resolve_stack_limit(None).unwrap(), None);
+        assert_eq!(resolve_stack_limit(Some(256)).unwrap(), Some(256));
+        assert_eq!(resolve_stack_limit(Some(512)).unwrap(), Some(512));
+        assert!(resolve_stack_limit(Some(0)).is_err());
+        assert!(resolve_stack_limit(Some(MAX_STACK_LIMIT + 1)).is_err());
     }
 
     #[test]

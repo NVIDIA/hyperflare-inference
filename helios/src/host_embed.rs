@@ -1174,7 +1174,7 @@ fn run_worker_loop(
         .unwrap_or_else(|_| Err("host embedding gather worker panicked".into()));
 
         if let Err(error) = result {
-            // Wave 31 FC-C2: Never zero `stage_ptr` unless the GPU release wait succeeded
+            // Never zero `stage_ptr` unless the GPU release wait succeeded
             // without cancellation; otherwise the GPU may still be reading `stage_ptr`.
             if stage_free
                 && !cancelled.load(Ordering::Acquire)
@@ -1386,7 +1386,7 @@ impl Transfers {
             &mut ids,
         );
 
-        // Wave 31 FC-H3: Enqueue CUDA stream waits/writes before mutating `last_embed_sequence`
+        // Enqueue CUDA stream waits/writes before mutating `last_embed_sequence`
         // or sending `GatherJob`, rolling back cleanly on any CUDA or channel error so the worker
         // never blocks on an un-enqueued `stream_free_word` and the GPU stream never deadlocks.
         // SAFETY: `stream_free_word` (when present), `ready_frames[frame]`, and `ready_event`
@@ -1475,7 +1475,7 @@ impl Drop for Transfers {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        // Wave 31 FC-C2: Ensure the CUDA transfer stream has completed all memory ops
+        // Ensure the CUDA transfer stream has completed all memory ops
         // referencing `ready_frames` and `stream_free_word` before dropping their PinnedHost.
         let _ = self.stream.synchronize();
     }
@@ -1854,7 +1854,7 @@ mod tests {
         handle.join().unwrap();
 
         // Ready flag MUST still be signaled so CUDA stream drain never hangs!
-        // Wave 31 FC-C2: Because `wait_consumed_i64` exited early due to cancellation before
+        // Because `wait_consumed_i64` exited early due to cancellation before
         // the GPU released `stage`, the worker must NOT overwrite `stage` with zeros.
         assert_eq!(ready[1].load(Ordering::Acquire), 7);
         assert!(errors[1].lock().unwrap().is_some());
@@ -2483,7 +2483,7 @@ mod tests {
     #[test]
     fn asym_sharded_half_pair_rank1_does_not_misclassify_uniform_and_rejects_bad_peers() {
         let row_bytes = 5120 * 2;
-        // Wave 31 FC-H4: DS41 TP3 asymmetric split 13, 12, 11 for half=36 (token_capacity=72).
+        // TP3 asymmetric split 13, 12, 11 for half=36 (token_capacity=72).
         // Rank 1 has 12 rows/half (24 total = 72/3), matching the uniform divisor, so it MUST
         // check all peers first and resolve to AsymShardedHalfPair with shard_offset=13 (NOT 12).
         let peers = [26 * row_bytes, 24 * row_bytes, 22 * row_bytes];
@@ -2558,7 +2558,7 @@ mod tests {
 
     #[test]
     fn wide_gather_pool_assigns_dense_worker_chunk_indices() {
-        // Wave 31 FC-C3: With 4 total threads (main chunk 0 + 3 helper workers 1..=3),
+        // With 4 total threads (main chunk 0 + 3 helper workers 1..=3),
         // every chunk across an uneven large payload must be populated with zero gaps.
         let row_bytes = 5120 * 2;
         let table_rows = 96usize;
@@ -2582,7 +2582,7 @@ mod tests {
 
     #[test]
     fn input_mirror_apply_and_live_guards_bounds_overflow_and_alignment() {
-        // Wave 31 FC-H3: Out-of-bounds base, misaligned offsets, and usize overflow must not panic.
+        // Out-of-bounds base, misaligned offsets, and usize overflow must not panic.
         let manifest = ExecutionManifest {
             engram: None,
             host_embed: None,
@@ -2685,7 +2685,7 @@ mod tests {
 
     #[test]
     fn cancellation_during_release_wait_does_not_zero_live_stage_buffer() {
-        // Wave 31 FC-C2: When `wait_consumed_i64` exits due to cancellation, the GPU may still
+        // When `wait_consumed_i64` exits due to cancellation, the GPU may still
         // be reading `stage`, so the worker must NOT overwrite `stage` with zeros.
         let table = vec![7u8; 32];
         let mut stage = vec![0xAAu8; 32];
