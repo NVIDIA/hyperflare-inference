@@ -3172,10 +3172,12 @@ impl RequestScheduler {
                 candidate.kind == GraphKind::Speculative
                     && self.active_spec_bin_for_mask(candidate.mask) == 1
             });
+            let ordinary_spec_bin = (ordinary.kind == GraphKind::Speculative)
+                .then(|| self.active_spec_bin_for_mask(ordinary.mask));
             let mut targets: Vec<_> = self
                 .costs
                 .stale_keys_for_refresh(has_deep_spec_candidate)
-                .filter(|key| *key != ordinary.cost_key())
+                .filter(|key| key.kind == GraphKind::Speculative || *key != ordinary.cost_key())
                 .map(|key| {
                     (
                         self.costs
@@ -3196,7 +3198,9 @@ impl RequestScheduler {
                     }
                     if candidate.kind == GraphKind::Speculative {
                         let bin = self.active_spec_bin_for_mask(candidate.mask);
-                        if self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
+                        if (candidate.cost_key() == ordinary.cost_key()
+                            && Some(bin) == ordinary_spec_bin)
+                            || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
                         {
                             return false;

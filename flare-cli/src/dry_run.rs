@@ -56,16 +56,18 @@ fn planned_devices(
     assumed: Option<&[u64]>,
     driver_totals: std::result::Result<Vec<u64>, String>,
 ) -> Result<Vec<PlannedDevice>> {
+    if let Ok(totals) = &driver_totals
+        && totals.len() != labels.len()
+    {
+        return Err(format!(
+            "driver reported {} GPU totals for {} selected GPUs",
+            totals.len(),
+            labels.len()
+        )
+        .into());
+    }
     let totals = match (driver_totals, assumed) {
         (Ok(totals), Some(free)) => {
-            if totals.len() != labels.len() {
-                return Err(format!(
-                    "driver reported {} GPU totals for {} selected GPUs",
-                    totals.len(),
-                    labels.len()
-                )
-                .into());
-            }
             for ((&label, &free_bytes), &total_bytes) in labels.iter().zip(free).zip(&totals) {
                 if free_bytes > total_bytes {
                     return Err(format!(
@@ -347,6 +349,14 @@ mod tests {
                 total_bytes: 300u64 << 30,
                 free_bytes: 300u64 << 30,
             }]
+        );
+
+        let mismatch_default = planned_devices(&[0, 1], None, Ok(vec![total]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch_default.contains("driver reported 1 GPU totals for 2 selected GPUs"),
+            "unexpected mismatch error: {mismatch_default}"
         );
     }
 }

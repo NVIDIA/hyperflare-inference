@@ -13314,3 +13314,186 @@ fn surplus_history_table_supports_draft_depths_at_and_above_sixteen() {
         "expected surplus factor == 1.0 at full quota 24/24, got {factor_at_full}"
     );
 }
+
+#[test]
+fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
+    use crate::execution::GraphDescriptor;
+    let spec = |name: &str, batch, drafts, width| GraphDescriptor {
+        name: name.into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        confidence_width: drafts,
+        draft_tokens: drafts,
+        handle: batch * 100 + width,
+        batch_capacity: batch,
+        token_capacity: width,
+        packed_token_capacity: batch * width,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    };
+    let build = |graphs: &[GraphDescriptor]| {
+        let mut s = RequestScheduler::new(
+            [12; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 131_072,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 4,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.graph_durations(graphs).unwrap();
+        s.enable_speculation(&[1, 2, 4]).unwrap();
+        s
+    };
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    graphs.push(spec("spec-b1-w2", 1, 1, 2));
+    graphs.push(spec("spec-b1-w4", 1, 3, 4));
+    graphs.push(spec("spec-b4-w2", 4, 1, 2));
+    graphs.push(spec("spec-b4-w4", 4, 3, 4));
+
+    let make_step = |batch, drafts, width, req, pos| ScheduledStep {
+        draft_tokens: drafts,
+        kind: GraphKind::Speculative,
+        batch_capacity: batch,
+        token_capacity: width,
+        packed_token_capacity: batch * width,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: req,
+            start_position: pos,
+            tokens: width,
+        }],
+        requires_feedback: false,
+    };
+    let set_decode = |s: &mut RequestScheduler, handle: RequestHandle, pos: u64, now_ns: u64| {
+        let r = s.request_mut(handle).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = pos;
+        r.scheduled_consumed = pos;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now_ns);
+    };
+
+    let b1_w2_key = super::cost::Key {
+        drafts: 1,
+        kind: GraphKind::Speculative,
+        batch: 1,
+        tokens: 2,
+        prefill: 0,
+        packed: 2,
+    };
+
+    // Case A: Winning shallow ordinary shape (`b1-w2` in bin 0) is the SOLE shape unmeasured in bin 1.
+    // All other speculative shapes are fresh in BOTH bin 0 and bin 1.
+    let mut s = build(&graphs);
+    s.advance_to(10 * MS).unwrap();
+    let shallow_req = add(&mut s, 1, 1_024, 128);
+    let deep_req = add(&mut s, 2, 80_000, 128);
+    set_decode(&mut s, shallow_req, 1_024, 10 * MS);
+    set_decode(&mut s, deep_req, 80_000, 10 * MS);
+    // Fresh bin 0 for all shapes (`b1-w2` = 6 ms wins shallow ordinary).
+    for (batch, drafts, width, bin0_ms) in [(1, 1, 2, 6), (1, 3, 4, 14), (4, 1, 2, 20), (4, 3, 4, 35)] {
+        let st0 = make_step(batch, drafts, width, shallow_req, 1_024);
+        s.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        s.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    // Fresh bin 1 for all shapes EXCEPT `b1-w2`, which stays unmeasured in bin 1 (shallow fallback 6 ms, Stale).
+    for (batch, drafts, width, bin1_ms) in [(1, 3, 4, 25), (4, 1, 2, 30), (4, 3, 4, 40)] {
+        let st1 = make_step(batch, drafts, width, deep_req, 80_000);
+        s.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        s.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    // Make sure shallow `b1-w2` strictly beats deep `b1-w2` as ordinary (e.g. shallow has higher age
+    // or wait: give `b1-w2` a stale expired bin-1 cost or confirm ordinary picks shallow first!).
+    // With unmeasured bin 1, shallow fallback for `b1-w2` is 6 ms; let `shallow_req` have slightly
+    // earlier `last_output_ns` so shallow `b1-w2` unambiguously wins `ordinary` in bin 0.
+    s.request_mut(shallow_req).unwrap().accounting.last_output_ns = Some(5 * MS);
+    let ord = s.plan().unwrap();
+    assert_eq!(ord.origin, PlanOrigin::Ordinary);
+    assert_eq!(super::cost::Key::from_step(&ord.step), b1_w2_key);
+    assert!(
+        ord.step.lanes.iter().all(|lane| lane.start_position < 65_536),
+        "ordinary winner must be in shallow bin 0"
+    );
+
+    // Fund refresh credit: RefreshStart must NOT drop `b1_w2_key` across all bins; it must probe
+    // `b1_w2_key` in bin 1 (with `deep_req`) and commit cleanly.
+    s.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let refresh_plan = s.plan().unwrap();
+    assert_eq!(refresh_plan.origin, PlanOrigin::RefreshStart(b1_w2_key));
+    assert_eq!(super::cost::Key::from_step(&refresh_plan.step), b1_w2_key);
+    assert!(
+        refresh_plan.step.lanes.iter().any(|lane| lane.start_position >= 65_536),
+        "RefreshStart must probe b1-w2 in deep bin 1, got lanes {:?}",
+        refresh_plan.step.lanes
+    );
+    assert_eq!(refresh_plan.selected_cost.freshness, CostFreshness::Stale);
+    s.commit(&refresh_plan, Fence(1))
+        .expect("committing opposite-bin RefreshStart on winning ordinary shape must succeed");
+
+    // Case B (symmetric): Winning deep ordinary shape (`b1-w2` in bin 1) is the SOLE shape stale in bin 0.
+    let mut sym = build(&graphs);
+    sym.advance_to(1_000).unwrap();
+    let rs = add(&mut sym, 3, 1_024, 128);
+    let rd = add(&mut sym, 4, 80_000, 128);
+    set_decode(&mut sym, rs, 1_024, 1_000);
+    set_decode(&mut sym, rd, 80_000, 1_000);
+    // Measure bin 0 for all shapes at t=1_000 ns, then advance past 30 s TTL.
+    for (batch, drafts, width, bin0_ms) in [(1, 1, 2, 18), (1, 3, 4, 24), (4, 1, 2, 28), (4, 3, 4, 40)] {
+        let st0 = make_step(batch, drafts, width, rs, 1_024);
+        sym.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        sym.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    sym.advance_to(35_000 * MS).unwrap();
+    set_decode(&mut sym, rs, 1_024, 35_000 * MS);
+    set_decode(&mut sym, rd, 80_000, 35_000 * MS);
+    // Refresh bin 1 for ALL shapes (with `b1-w2` fastest at 6 ms so deep `b1-w2` wins ordinary),
+    // and refresh bin 0 for all shapes EXCEPT `b1-w2` (which remains stale in bin 0 at 18 ms).
+    for (batch, drafts, width, bin1_ms) in [(1, 1, 2, 6), (1, 3, 4, 20), (4, 1, 2, 26), (4, 3, 4, 38)] {
+        let st1 = make_step(batch, drafts, width, rd, 80_000);
+        sym.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        sym.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    for (batch, drafts, width, bin0_ms) in [(1, 3, 4, 24), (4, 1, 2, 28), (4, 3, 4, 40)] {
+        let st0 = make_step(batch, drafts, width, rs, 1_024);
+        sym.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        sym.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    let ord_deep = sym.plan().unwrap();
+    assert_eq!(ord_deep.origin, PlanOrigin::Ordinary);
+    assert_eq!(super::cost::Key::from_step(&ord_deep.step), b1_w2_key);
+    assert!(
+        ord_deep.step.lanes.iter().any(|lane| lane.start_position >= 65_536),
+        "ordinary winner must be in deep bin 1"
+    );
+
+    sym.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let refresh_shallow = sym.plan().unwrap();
+    assert_eq!(refresh_shallow.origin, PlanOrigin::RefreshStart(b1_w2_key));
+    assert_eq!(super::cost::Key::from_step(&refresh_shallow.step), b1_w2_key);
+    assert!(
+        refresh_shallow.step.lanes.iter().all(|lane| lane.start_position < 65_536),
+        "RefreshStart must probe b1-w2 in shallow bin 0, got lanes {:?}",
+        refresh_shallow.step.lanes
+    );
+    assert_eq!(refresh_shallow.selected_cost.freshness, CostFreshness::Stale);
+    sym.commit(&refresh_shallow, Fence(1))
+        .expect("committing shallow opposite-bin RefreshStart on deep ordinary winner must succeed");
+}
