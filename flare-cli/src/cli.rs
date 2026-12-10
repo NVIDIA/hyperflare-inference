@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use flare_helios::execution::roce_fabric::Shape;
+use flare_helios::execution::roce_fabric::{Selection, Shape};
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
@@ -581,6 +581,28 @@ pub enum OrbitCommand {
         #[arg(value_name = "GROUP")]
         group: Option<String>,
     },
+    /// Put running groups to sleep and release GPU physical memory without terminating processes.
+    Sleep {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Sleep level: 1 backs up weights to host RAM; 2 drops weights and reloads from core files on wake.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+        level: u8,
+        /// Seconds to wait for in-flight requests to drain before aborting sleep.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout: u64,
+        /// Only the group with this name or identifier.
+        #[arg(value_name = "GROUP")]
+        group: Option<String>,
+    },
+    /// Wake sleeping groups, remapping GPU physical memory and resuming admission.
+    Wake {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Only the group with this name or identifier.
+        #[arg(value_name = "GROUP")]
+        group: Option<String>,
+    },
     /// Remove a stopped group's saved definition and retained run history.
     Rm {
         /// Group name or exact launch identifier; a launch identifier keeps its saved definition.
@@ -1094,18 +1116,12 @@ pub struct ServingOptions {
         help_heading = "Serving options")]
     pub gpus: Vec<i32>,
 
-    /// Limit KV capacity by available memory, one context, or context times concurrency.
+    /// Shared KV capacity: memory, context, concurrency, or a positive token count (e.g. 262144).
     #[arg(
         long,
         default_value = "memory",
-        value_name = "MODE",
-        help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["concurrency", "context", "memory"])
-            .map(|value| match value.as_str() {
-                "concurrency" => KvCacheLimit::Concurrency,
-                "context" => KvCacheLimit::Context,
-                _ => KvCacheLimit::Memory,
-            })
+        value_name = "MODE|TOKENS",
+        help_heading = "Serving options"
     )]
     pub kv_cache_limit: KvCacheLimit,
 
@@ -1143,6 +1159,12 @@ pub struct ServingOptions {
     /// alone, leaving direct cables between ranks unused.
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_switch_only: bool,
+
+    /// This host's RoCE devices and queue-pair traffic class from `[roce]` in this process's
+    /// configuration. Never a flag and never forwarded to peer ranks: device names belong to each
+    /// host, and ranks exchange the resulting endpoints instead.
+    #[arg(skip)]
+    pub roce: Selection,
 
     /// Maximum simultaneous requests [default: model/default configuration, then core setting].
     #[arg(long, value_name = "N", help_heading = "Serving options")]
@@ -2788,6 +2810,22 @@ mod tests {
     }
 
     #[test]
+    fn numeric_kv_limit_reaches_local_and_peer_load_options() {
+        let args = run(&["flare", "run", "core", "--kv-cache-limit", "262144"]);
+        let forwarded = args.rank_options();
+        let mut peer = vec!["flare", "run", "core"];
+        peer.extend(forwarded.iter().map(String::as_str));
+        for options in [args.load_options(), run(&peer).load_options()] {
+            assert_eq!(options.kv_cache_limit.to_string(), "262144");
+        }
+        for bad in ["0", "-1", "0.5", "18446744073709551616"] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "core", "--kv-cache-limit", bad]).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn pool_memory_limits_accept_zero_sizes_reserves_fractions_and_reach_every_rank() {
         for (vram, ram) in [
             ("12G", "0"),
@@ -3253,5 +3291,78 @@ mod cache_cli_tests {
             .is_err(),
             "blank --deployment ID must be rejected on inspect"
         );
+    }
+
+    #[test]
+    fn orbit_sleep_and_wake_parse_defaults_and_validate_ranges() {
+        let sleep_default = Cli::try_parse_from(["flare", "orbit", "sleep"]).unwrap();
+        let Command::Orbit(orbit) = sleep_default.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } = orbit.command
+        else {
+            panic!("expected orbit sleep");
+        };
+        assert_eq!(cluster, None);
+        assert_eq!(level, 1);
+        assert_eq!(timeout, 30);
+        assert_eq!(group, None);
+
+        let sleep_custom = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "sleep",
+            "--cluster",
+            "prod",
+            "--level",
+            "2",
+            "--timeout",
+            "90",
+            "qwen-tp4",
+        ])
+        .unwrap();
+        let Command::Orbit(orbit) = sleep_custom.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } = orbit.command
+        else {
+            panic!("expected orbit sleep");
+        };
+        assert_eq!(cluster.as_deref(), Some("prod"));
+        assert_eq!(level, 2);
+        assert_eq!(timeout, 90);
+        assert_eq!(group.as_deref(), Some("qwen-tp4"));
+
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--level", "0"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--level", "3"]).is_err());
+        assert!(Cli::try_parse_from(["flare", "orbit", "sleep", "--timeout", "0"]).is_err());
+
+        let wake = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "wake",
+            "--cluster",
+            "prod",
+            "qwen-tp4",
+        ])
+        .unwrap();
+        let Command::Orbit(orbit) = wake.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Wake { cluster, group } = orbit.command else {
+            panic!("expected orbit wake");
+        };
+        assert_eq!(cluster.as_deref(), Some("prod"));
+        assert_eq!(group.as_deref(), Some("qwen-tp4"));
     }
 }

@@ -109,6 +109,14 @@ impl LoadOptions {
                 "exact and maximum verification token budgets are mutually exclusive",
             ));
         }
+        if let super::KvCacheLimit::Tokens(tokens) = self.kv_cache_limit
+            && let Some(chunk) = config["prefill_chunk_size"].as_u64()
+            && tokens.get() < chunk
+        {
+            return Err(invalid(format!(
+                "KV limit of {tokens} tokens cannot hold one prepared prefill chunk of {chunk} tokens"
+            )));
+        }
         if let Some(limit) = self.memory_limit {
             limit.validate()?;
         }
@@ -351,28 +359,9 @@ impl LoadOptions {
             if names != resources || resources.len() != core.graphs.len() {
                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
             }
-            let generation_kind = if enabled { "speculative" } else { "decode" };
-            let max_batch = execution
-                .graphs
-                .iter()
-                .filter(|g| {
-                    g.kind == generation_kind
-                        && (!enabled || g.draft_source == 1)
-                        && g.batch_capacity >= active as u64
-                })
-                .map(|g| g.batch_capacity)
-                .min()
-                .unwrap_or(active as u64);
+            let max_batch = generation_batch(&execution.graphs, enabled, active);
             execution.graphs.retain(|graph| {
-                let packed_prefill =
-                    matches!(graph.kind.as_str(), "prefill" | "terminal_prefill")
-                        && graph.batch_capacity >= 2;
-                let limit = if (graph.kind == "mixed" || packed_prefill) && active < 2 {
-                    0
-                } else {
-                    max_batch
-                };
-                graph.batch_capacity <= limit
+                within_batch_limit(graph, active, max_batch)
                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
                     && (graph.kind != "decode" || !enabled)
                     && (!(graph.kind == "speculative" || graph.kind == "mixed" && enabled)
@@ -519,6 +508,188 @@ pub(super) fn codec_gpu_module(config: &Value) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+fn generation_batch(
+    graphs: &[super::protobuf::wire::ExecutionGraph],
+    speculative: bool,
+    active: usize,
+) -> u64 {
+    let kind = if speculative { "speculative" } else { "decode" };
+    graphs
+        .iter()
+        .filter(|g| {
+            g.kind == kind
+                && (!speculative || g.draft_source == 1)
+                && g.batch_capacity >= active as u64
+        })
+        .map(|g| g.batch_capacity)
+        .min()
+        .unwrap_or(active as u64)
+}
+
+fn within_batch_limit(
+    graph: &super::protobuf::wire::ExecutionGraph,
+    active: usize,
+    max_batch: u64,
+) -> bool {
+    let needs_multiple = graph.kind == "mixed"
+        || graph.batch_capacity >= 2
+            && matches!(graph.kind.as_str(), "prefill" | "terminal_prefill");
+    graph.batch_capacity <= max_batch && (active >= 2 || !needs_multiple)
+}
+
+/// Keep the authenticated graph metadata while selecting a batch. Fixed allocations,
+/// payload spans, and relocations stay on the rank throughout startup.
+pub(super) struct BatchCatalog {
+    modules: Vec<super::format::Module>,
+    functions: Vec<super::format::Function>,
+    graphs: Vec<super::format::Graph>,
+    execution: super::protobuf::wire::Execution,
+}
+
+impl BatchCatalog {
+    pub(super) fn take(core: &mut Core) -> Self {
+        Self {
+            modules: std::mem::take(&mut core.modules),
+            functions: std::mem::take(&mut core.functions),
+            graphs: std::mem::take(&mut core.graphs),
+            execution: core.execution.take().unwrap(),
+        }
+    }
+
+    pub(super) fn select(
+        &self,
+        core: &mut Core,
+        slots: usize,
+        codec_module: Option<&str>,
+    ) -> Result<()> {
+        core.modules.clone_from(&self.modules);
+        core.functions.clone_from(&self.functions);
+        core.graphs.clone_from(&self.graphs);
+        core.execution = Some(self.execution.clone());
+        reduce_batch_catalog(core, slots, codec_module)?;
+        Ok(())
+    }
+}
+
+/// Serialized cubins and graph records provide a relative size across nested catalogs.
+/// CUDA's resident charge for these resources is measured on the serving device.
+pub(super) fn batch_resource_bytes(core: &Core, skip_module: Option<&str>) -> Option<u64> {
+    core.modules
+        .iter()
+        .filter(|m| skip_module != Some(m.name.as_str()))
+        .map(|m| &m.file)
+        .chain(core.graphs.iter().map(|g| &g.resource))
+        .try_fold(0u64, |sum, key| {
+            sum.checked_add(core.resources.get(key)?.nbytes)
+        })
+        .filter(|&bytes| bytes > 0)
+}
+
+/// Increasing the batch must keep auxiliary host staging constant: even on a discrete GPU,
+/// a larger image window can shrink the pinned expert pool and its device page-table charge.
+pub(super) fn fixed_batch_staging(
+    execution: &super::protobuf::wire::Execution,
+    contract: &crate::model::PreparedContract,
+    embedding_tokens: Option<usize>,
+) -> bool {
+    if !execution.persistent_workers.is_empty() {
+        return false;
+    }
+    let graphs = &execution.graphs;
+    let speculative = graphs.iter().any(|g| g.kind == "speculative");
+    let batch = generation_batch(graphs, speculative, 1);
+    let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, batch);
+    let same_embedding = embedding_tokens.is_none_or(|tokens| {
+        graphs
+            .iter()
+            .filter(|g| {
+                base(g)
+                    && crate::execution::GraphKind::try_from(g.kind.as_str())
+                        .is_ok_and(crate::engram::consumes)
+            })
+            .map(|g| g.packed_tokens())
+            .max()
+            == Some(tokens as u64)
+    });
+    same_embedding
+        && (execution.async_transfers.is_empty()
+            || graphs.iter().filter(|g| !base(g)).all(|g| {
+                contract.graph(&g.name).is_ok_and(|graph| {
+                    graph.inputs.iter().all(|input| {
+                        input.source != crate::model::contract::ValueSource::ImageTensor
+                    })
+                })
+            }))
+}
+
+/// Consecutive request counts that select the same nested set of prepared graphs.
+pub(super) fn batch_catalog_ranges(core: &Core, maximum: usize) -> Vec<(usize, usize)> {
+    let graphs = &core.execution.as_ref().unwrap().graphs;
+    let speculative = graphs.iter().any(|g| g.kind == "speculative");
+    let mut ranges = Vec::new();
+    let mut previous_count = 0;
+    for slots in 1..=maximum {
+        let batch = generation_batch(graphs, speculative, slots);
+        let count = graphs
+            .iter()
+            .filter(|g| within_batch_limit(g, slots, batch))
+            .count();
+        if count != previous_count || slots == 1 {
+            ranges.push((slots, slots));
+            previous_count = count;
+        } else {
+            ranges.last_mut().unwrap().1 = slots;
+        }
+    }
+    ranges
+}
+
+/// Narrow a validated catalog during startup. Preserve all selected speculation widths,
+/// tuning producers and persistent workers still reachable at the smaller batch capacity.
+pub(super) fn reduce_batch_catalog(
+    core: &mut Core,
+    active: usize,
+    keep_module: Option<&str>,
+) -> Result<bool> {
+    let execution = core
+        .execution
+        .as_mut()
+        .ok_or_else(|| invalid("rank lacks serving contract"))?;
+    let speculative = execution.graphs.iter().any(|g| g.kind == "speculative");
+    let max_batch = generation_batch(&execution.graphs, speculative, active);
+    let before = execution.graphs.len();
+    execution
+        .graphs
+        .retain(|g| within_batch_limit(g, active, max_batch));
+    if execution.graphs.len() == before {
+        return Ok(false);
+    }
+    let producers: HashSet<_> = execution
+        .graphs
+        .iter()
+        .flat_map(|g| &g.tuned_bindings)
+        .map(|b| b.tuning_graph.as_str())
+        .collect();
+    execution
+        .tuning_graphs
+        .retain(|g| producers.contains(g.name.as_str()));
+    let names: HashSet<_> = execution
+        .graphs
+        .iter()
+        .map(|g| g.name.as_str())
+        .chain(execution.tuning_graphs.iter().map(|g| g.name.as_str()))
+        .chain(
+            execution
+                .persistent_workers
+                .iter()
+                .map(|w| w.graph.as_str()),
+        )
+        .collect();
+    core.graphs.retain(|g| names.contains(g.name.as_str()));
+    prune_kernels(core, keep_module)?;
+    Ok(true)
+}
+
 fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     let used: HashSet<_> = core
         .graphs
@@ -536,6 +707,7 @@ fn prune_kernels(core: &mut Core, keep_module: Option<&str>) -> Result<()> {
     core.modules.retain(|module| {
         modules.contains(module.name.as_str())
             || !module.globals.is_empty()
+            || module.name == crate::queued_copy::MODULE_NAME
             || keep_module == Some(module.name.as_str())
     });
     Ok(())
@@ -818,6 +990,62 @@ mod tests {
 
     fn config() -> Value {
         serde_json::json!({"speculative_token_capacity": 24, "speculative_widths": [1,2,3,4,5,6], "speculative_fixed_width": null})
+    }
+
+    #[test]
+    fn numeric_kv_limit_must_hold_one_prepared_prefill_chunk() {
+        let opts = LoadOptions { kv_cache_limit: "4096".parse().unwrap(), ..Default::default() };
+        let mut cfg = config();
+        cfg["prefill_chunk_size"] = 8192.into();
+        let message = opts.select(&mut [core()], &mut cfg).unwrap_err().to_string();
+        assert!(message.contains("4096 tokens cannot hold one prepared prefill chunk of 8192"));
+    }
+
+    #[test]
+    fn narrowing_automatic_slots_matches_explicit_batch_catalogs() {
+        for drafts in [None, Some(0)] {
+            let options = LoadOptions {
+                mtp_draft_tokens: drafts,
+                ..Default::default()
+            };
+            let mut automatic = core();
+            options
+                .select(std::slice::from_mut(&mut automatic), &mut config())
+                .unwrap();
+            for slots in (1..=4).rev() {
+                let mut explicit = core();
+                LoadOptions {
+                    max_concurrency: Some(slots),
+                    ..options.clone()
+                }
+                .select(std::slice::from_mut(&mut explicit), &mut config())
+                .unwrap();
+                let reinitialize = reduce_batch_catalog(&mut automatic, slots, None).unwrap();
+                assert_eq!(reinitialize, matches!(slots, 1 | 2));
+                assert_eq!(automatic.execution, explicit.execution);
+                assert!(
+                    automatic
+                        .graphs
+                        .iter()
+                        .map(|g| &g.name)
+                        .eq(explicit.graphs.iter().map(|g| &g.name))
+                );
+                assert!(
+                    automatic
+                        .functions
+                        .iter()
+                        .map(|f| f.id)
+                        .eq(explicit.functions.iter().map(|f| f.id))
+                );
+                assert!(
+                    automatic
+                        .modules
+                        .iter()
+                        .map(|m| &m.name)
+                        .eq(explicit.modules.iter().map(|m| &m.name))
+                );
+            }
+        }
     }
 
     #[test]
@@ -1469,6 +1697,20 @@ mod tests {
     }
 
     #[test]
+    fn queued_upload_module_survives_batch_selection() {
+        let mut core = core();
+        core.modules.push(Module {
+            name: crate::queued_copy::MODULE_NAME.into(),
+            file: "uploads.cubin".into(),
+            globals: vec![],
+        });
+        let mut cores = [core];
+        LoadOptions { max_concurrency: Some(1), ..Default::default() }
+            .select(&mut cores, &mut config()).unwrap();
+        assert!(cores[0].modules.iter().any(|m| m.name == crate::queued_copy::MODULE_NAME));
+    }
+
+    #[test]
     fn globals_remain_even_when_their_module_has_no_selected_kernel() {
         let mut core = core();
         core.modules.push(Module {
@@ -1783,6 +2025,39 @@ mod tests {
 
     fn round_config(budget: usize) -> Value {
         serde_json::json!({"speculative_token_capacity": budget, "speculative_widths": [1,6]})
+    }
+
+    #[test]
+    fn every_count_in_a_batch_range_selects_the_same_resources_up_to_32_slots() {
+        let maximum = 32;
+        let mut core = round_core(maximum, 48, false);
+        LoadOptions::default()
+            .select(std::slice::from_mut(&mut core), &mut round_config(48))
+            .unwrap();
+        let ranges = batch_catalog_ranges(&core, maximum);
+        assert_eq!(ranges.first().unwrap().0, 1);
+        assert_eq!(ranges.last().unwrap().1, maximum);
+        assert!(ranges.len() < maximum);
+        let catalog = BatchCatalog::take(&mut core);
+        let mut previous = HashSet::new();
+        let mut expected = 1;
+        for (first, last) in ranges {
+            assert_eq!(first, expected);
+            let mut at_first = None;
+            for slots in first..=last {
+                catalog.select(&mut core, slots, None).unwrap();
+                let names: HashSet<_> = core.graphs.iter().map(|g| g.name.clone()).collect();
+                if let Some(ref names_at_first) = at_first {
+                    assert_eq!(&names, names_at_first);
+                } else {
+                    assert!(previous.is_subset(&names) && previous != names);
+                    at_first = Some(names);
+                }
+                expected += 1;
+            }
+            previous = at_first.unwrap();
+        }
+        assert_eq!(expected, maximum + 1);
     }
 
     #[test]

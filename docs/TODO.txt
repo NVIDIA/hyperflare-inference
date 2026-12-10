@@ -31,10 +31,6 @@
     runs pass and the notes in docs/api.md and docs/direct-execution.md are
     updated.
 
-[ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
-    host memory admission. Its nine-worker assertion requires 296 GiB available
-    under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
-
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
     helios/proto/runtime_core.proto. Validate their original captured graphs
@@ -54,11 +50,6 @@
     in-flight drain, poison, and repeated checked teardown). See
     verification/helios-lifecycle/README.md#assumptions-and-limits.
 
-[ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
-    extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
-    control loop against readiness, completion identity/order, partial dispatch,
-    and drain/release invariants.
-
 [ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
     Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
     catalogs, host copy-out pressure, and tensor-parallel execution. See
@@ -69,14 +60,9 @@
     to host cache tiers and image-request preemption, cancellation, and shallower
     restore. See prefix-cache-offload.md.
 
-[ ] Make test_cache_memory.py's reservation workload force checkpoint backing
-    reclamation under growable admission. Large output limits alone do not
-    reserve their full page extent; the resident-prompts case exercises pressure.
-
 [ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
-    with a loaded core on Linux, and through `flare run` and the desktop
-    application on Windows, where flare/src/mdns.rs is type-checked only. See
-    api.md#mdns-advertisement.
+    and the desktop application on Windows, where flare/src/mdns.rs is
+    type-checked only. See api.md#mdns-advertisement.
 
 [ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
@@ -99,10 +85,14 @@
 [ ] Validate native runtime-core export on Windows, including unbuffered
     bulk I/O, positioned tails, and cache reuse.
 
-[ ] Resolve fixed external-address core loading collisions: cuInit's
-    randomized 8.0625 GiB host VA reservation can cover a recorded high 1 GiB
-    window. test_core_replays_without_python with fixed_core_fixture.py
-    and exec_handover reproduces with both Python and native exporters.
+[ ] Confirm fixed external-address core loading with the native exporter under
+    repeated `test_core_replays_without_python` + `exec_handover` runs
+    (`helios/src/runtime_core/va_guard.rs` now places best-effort exterior
+    one-page `PROT_NONE` bookends before `cuInit(0)` on Linux to block
+    contiguous `mmap(NULL, L)` placements larger than each `< 8.0625 GiB`
+    merged interval without mapping the recorded interiors; qualified live on
+    SM120 / CUDA 13.2 across `fixed_core_fixture.py` legacy/payload + 5x
+    `exec_handover` + 25x fresh-process replays).
 
 [ ] Qualify retained graph costs and funded remeasurement in live Helios:
     idle/resume, concurrent decode latency, cost-change recovery, and queued
@@ -132,20 +122,12 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Verify scripts/build_deb.sh end-to-end on amd64 and arm64. Close when
-    scripts/build_deb.sh exits 0 cleanly and dpkg-deb -c confirms that its
-    emitted package contains every helios/licenses/*.txt file.
-
 [ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
     description in ignition/cli/__init__.py and ignition/cli/help.py reads
     "package requires speculation at runtime".
 
 [ ] Reduce export memory with deferred graph executables and packed sparse
-    initializers. Preflight aggregate metadata bounds before payload publication.
-    Preserve core compatibility. See runtime-core-design.md.
-
-[ ] Extend cached-weight reuse to retained tensor ranges when allocations
-    disappear or compatible views move independently. See preparation-development.md.
+    initializers. Preserve core compatibility. See runtime-core-design.md.
 
 [ ] Measure the serving cost of the 258-field completion_logprobs output and of
     width-masked mixed-graph merges on an exported core against a core whose
@@ -188,34 +170,16 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Qualify two Flare instances sharing a compressed pool namespace across
-    heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
-    instance and restore it through the other after arena release, comparing
-    with a raw restore.
-
-[ ] Qualify multi-host `--rank` local-disk compression (`--prefix-cache-disk`
-    + `--lossless-kv-compression cpu|gpu`) on a multi-host cluster; unit tests
-    cover sharded v4 store/fetch/truncate/agreement and mismatch rejection.
-
 [ ] Support `--lossless-kv-compression cpu|gpu` with multi-host `--rank` +
     `--prefix-cache-pool` by building world-wide packed offers and teaching
     `selene/src/pool/records.rs` v4 headers, directories, and packed slicing
     (currently rejected at startup in `selene/src/offload.rs`).
-
-[ ] Qualify pool-only host retention for ranks on separate hosts on live
-    multi-host GPUs. ModelRuntime::start and selene/src/offload/sharded.rs
-    now accept joined pool-only rank processes (covered by CPU tests); close
-    when a live multi-host pool-only launch serves and restores checkpoints.
 
 [ ] Decide whether durable Selene manager records are isolated by pool name. A
     manager started with a different --name on the same --root recovers the
     records under its own name (selene-manager/src/disk.rs). Close when the
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
-
-[ ] Add a two-host data-channel procedure over TCP and TLS, with pass
-    conditions, to selene-manager/README.md; the suites in
-    selene-manager/tests/ use loopback only.
 
 [ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
     Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
@@ -250,13 +214,15 @@
     address collision; and format-4 and format-6 container loading. See
     windows.md#serve-a-prepared-core.
 
-[ ] Qualify the selene test suite on Windows (cargo test --locked --release
-    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
-    test stalls on ARM64. See windows.md.
+[ ] Qualify the selene test suite on Windows ARM64 (cargo test --locked
+    --release --manifest-path selene/Cargo.toml) and investigate the cache
+    read-ahead test stalls on ARM64; Windows x86_64 selene passes in
+    .github/workflows/rust-cpu.yml under --test-threads=1. See windows.md.
 
-[ ] Run the Helios release tests on Windows (cargo test --locked --release
-    --manifest-path helios/Cargo.toml --features runtime-core,server) to
-    qualify the full test suite on a Windows host.
+[ ] Run the Helios release tests on Windows ARM64 (cargo test --locked
+    --release --manifest-path helios/Cargo.toml --features runtime-core,server)
+    to qualify the full test suite on an ARM64 Windows host; Windows x86_64
+    Helios passes in .github/workflows/rust-cpu.yml.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
     inference, flare-app.exe on a machine without the development environment,
@@ -269,14 +235,11 @@
     Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
     to check device numbering, download selection, and compatibility filtering.
 
-[ ] Run .github/workflows/release.yml on GitHub-hosted runners through
-    workflow_dispatch; it has never run there. The run must establish that
-    ubuntu-24.04-arm provides Docker for the clean-container check, that both
-    Windows images provide the Visual Studio components, Windows SDK
-    10.0.26100.0, Clang, and winget that scripts/setup_windows.ps1 and
-    flare-winui/build.ps1 expect, that the x64 desktop links, and that a hosted
-    Windows session can open the desktop window. Close when one dispatched run
-    passes on all four runners. See packaging-and-release.md#binary-releases.
+[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
+    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
+    emitted by b12x kernels, and re-enable
+    tests/preparation/test_core_snapshot.py and
+    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
 
 [ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
     Windows desktop archive redistributes the Windows App SDK and Visual C++
@@ -291,12 +254,6 @@
     checkpoint tokenizer and prepared chat template; Muse Spark remains
     inaccessible in this test environment. Close when Muse Spark has a
     generation-prompt case and a continued-message case.
-
-[ ] Measure the latency and peak host memory of the extra encoding pass over a
-    prompt region that spells a control, on a GB10 (DGX Spark) host. Close when
-    a committed harness measures both against the headroom described at
-    Frontend::push_segment (helios/src/frontend/mod.rs) and the cost is accepted
-    or reduced.
 
 [ ] Run helios/tests/ordinary_tokens.rs against the gated Muse Spark tokenizer
     and read its pre-tokenizer for prefix-prepending Metaspace (see the test
@@ -320,3 +277,19 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) on a two-host physical RoCE RDMA deployment (verifying
+    that RDMA memory-region-backed allocations stay mapped across peer sleep
+    and wake and that post-wake collectives match pre-sleep output) and on
+    TP4 Level-1 sleep on a host with enough free DRAM to back up all four
+    ranks. Close when both configurations pass end-to-end on hardware.
+
+[ ] Support and qualify GPU sleep and wake on cores declaring
+    `Execution.async_transfers` (currently rejected with HTTP 400
+    `unsupported_feature` in `RankVmmState::validate_sleepable`). Requires
+    preserving `device_completions` monotonic state across wake and defining
+    how graph-owned `DEVICE_POOL` slot directories remain coherent when
+    `DEVICE_POOL` physical backing is unmapped and re-created. Close when
+    implemented, covered by conformance tests, and qualified on hardware with
+    an `Execution.async_transfers` core.

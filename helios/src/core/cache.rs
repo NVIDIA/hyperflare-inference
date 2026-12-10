@@ -10107,6 +10107,12 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&blob_a_path, fs::Permissions::from_mode(0o644)).unwrap();
             }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&blob_a_path).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&blob_a_path, perms).unwrap();
+            }
             let mut blob_raw = fs::read(&blob_a_path).unwrap();
             let last = blob_raw.len() - 1;
             blob_raw[last] ^= 0xff;

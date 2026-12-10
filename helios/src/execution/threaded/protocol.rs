@@ -7,16 +7,36 @@
 use std::{fmt::Write as _, time::Duration};
 
 use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
+use crate::execution::GraphKind;
 
 pub(crate) trait PendingFrame {
     fn fence(&self) -> Fence;
     fn graph(&self) -> usize;
-    fn grammar(&self) -> bool;
+    fn blocks_following(&self) -> bool;
     fn committed(&self) -> bool;
     fn ready(&self) -> &[bool];
     fn ready_mut(&mut self) -> &mut [bool];
     fn completions(&self) -> &[Option<FrameCompletion>];
     fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>];
+}
+
+/// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
+///
+/// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
+/// behind any committed non-blocking step. Trailing feedback barriers (`blocks_following`)
+/// on `Prefill` or `TerminalPrefill` may chain only behind non-feedback `Prefill` work;
+/// all other blocking steps (including `Decode` or `Speculative` with `blocks_following`)
+/// require an empty queue.
+pub(in crate::execution) fn step_requires_empty_queue(
+    kind: GraphKind,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    pending_all_non_feedback_prefill: bool,
+) -> bool {
+    let can_chain = (kind.pipelines() && !blocks_following)
+        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && pending_all_non_feedback_prefill);
+    requires_empty_queue || !can_chain
 }
 
 pub(crate) fn can_submit_pending<P: PendingFrame>(
@@ -28,8 +48,31 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         && pending.back().is_none_or(|frame| frame.committed())
         && (!barrier || pending.is_empty())
         && !pending.iter().any(|frame| {
-            frame.grammar() || !manifest.graphs[frame.graph()].kind.pipelines()
+            frame.blocks_following() || !manifest.graphs[frame.graph()].kind.pipelines()
         })
+}
+
+pub(crate) fn can_submit_pending_step<P: PendingFrame>(
+    pending: &VecDeque<P>,
+    graph: usize,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    manifest: &ExecutionManifest,
+) -> bool {
+    let Some(kind) = manifest.graphs.get(graph).map(|g| g.kind) else {
+        return false;
+    };
+    let blocks_following = blocks_following || !kind.pipelines();
+    let pending_all_non_feedback_prefill = pending.iter().all(|frame| {
+        !frame.blocks_following() && manifest.graphs[frame.graph()].kind == GraphKind::Prefill
+    });
+    let must_be_empty = step_requires_empty_queue(
+        kind,
+        requires_empty_queue,
+        blocks_following,
+        pending_all_non_feedback_prefill,
+    );
+    can_submit_pending(pending, must_be_empty, manifest)
 }
 
 pub(crate) fn record_ready<P: PendingFrame>(
@@ -154,9 +197,9 @@ pub(crate) fn format_completion_deadline_error<P: PendingFrame>(
     }
     let _ = write!(
         message,
-        " fence={} grammar={} committed={} pending={} elapsed_ms={} ranks_done={ranks_done:?} ranks_pending={ranks_pending:?}",
+        " fence={} barrier={} committed={} pending={} elapsed_ms={} ranks_done={ranks_done:?} ranks_pending={ranks_pending:?}",
         frame.fence().0,
-        frame.grammar(),
+        frame.blocks_following(),
         frame.committed(),
         pending_count,
         elapsed.as_millis(),

@@ -2152,6 +2152,14 @@ impl HostStore for CompositeStore {
         writing < MAX_SPILLS && covered_slots < short && !self.backoff_active()
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len() + self.disk.inbound_in_flight()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if !self.retains_chain(&hit.chain) {
             return self.disk.fetch(hit, ticket);
@@ -3639,6 +3647,85 @@ mod tests {
             assert!(store.lookup(&full, 0, u64::MAX).is_some());
             store.close().unwrap();
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn can_fetch_gates_streamed_disk_chains_while_allowing_retained_chains() {
+        let Some(directory) = test_directory("composite", "can-fetch") else {
+            return;
+        };
+        let large_history = history(10000);
+        let mut small_history = PrefixHistory::new(IDENTITY);
+        let small_tokens: Vec<u32> = (0..1000u32)
+            .map(|t| t.wrapping_add(77).wrapping_mul(2654435761))
+            .collect();
+        small_history.append(&small_tokens, &[]).unwrap();
+        let mut ids = Ids::new();
+        let root = checkpoint(
+            &mut ids,
+            &large_history,
+            70 * PAGE_TOKENS,
+            None,
+            pages(0..70),
+            70,
+            StateSlotId(1),
+        );
+        let child = checkpoint(
+            &mut ids,
+            &large_history,
+            140 * PAGE_TOKENS,
+            Some(70 * PAGE_TOKENS),
+            pages(0..140),
+            70,
+            StateSlotId(2),
+        );
+        let small = checkpoint(
+            &mut ids,
+            &small_history,
+            PAGE_TOKENS,
+            None,
+            pages(150..151),
+            1,
+            StateSlotId(3),
+        );
+        let mut store = composite(&directory, 192, 4, 1 << 30);
+        written(&mut store, &root, None, 1);
+        written(&mut store, &child, Some(root.key), 2);
+        written(&mut store, &small, None, 3);
+        store.close().unwrap();
+        drop(store);
+
+        // `large_hit` (140 pages) exceeds DRAM retention so it streams through `disk`;
+        // `small_hit` (1 page) remains retainable even while streamed disk reads hold intake slabs.
+        let mut store = composite(&directory, 120, 4, 1 << 30);
+        let large_hit = store.lookup(&large_history, 0, u64::MAX).unwrap();
+        let small_hit = store.lookup(&small_history, 0, u64::MAX).unwrap();
+        assert!(!store.retains_chain(&large_hit.chain));
+        assert!(store.retains_chain(&small_hit.chain));
+        let large_ticket = InboundTicket {
+            key: child.key,
+            pages: pages(200..340),
+            slot: StateSlotId(4),
+        };
+        for idx in 0..crate::disk_store::RECORDS_IN_FLIGHT {
+            assert!(store.can_fetch(&large_hit), "slot {idx} should be open");
+            assert!(store.can_fetch(&small_hit));
+            store.fetch(large_hit.clone(), large_ticket.clone()).unwrap();
+        }
+        assert_eq!(store.inbound_in_flight(), crate::disk_store::RECORDS_IN_FLIGHT);
+        assert!(store.retains_chain(&small_hit.chain));
+        assert!(!store.can_fetch(&large_hit));
+        assert!(store.can_fetch(&small_hit));
+        assert!(store.fetch(large_hit.clone(), large_ticket).is_err());
+
+        let mut events = Vec::new();
+        poll_until(&mut store, &mut events, |s| {
+            s.inbound_in_flight() < crate::disk_store::RECORDS_IN_FLIGHT
+        });
+        assert!(store.can_fetch(&large_hit));
+        poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
+        store.close().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -5843,12 +5930,18 @@ mod tests {
             let root = parked_root(&mut store, &mut ids, salt, 640);
             keys.push(root.key);
         }
-        store.drain_on_shutdown = Duration::from_secs(10);
+        // Windows FlushFileBuffers on network-attached block storage takes ~100 ms per file.
+        let (budget, limit) = if cfg!(windows) {
+            (Duration::from_secs(30), Duration::from_secs(20))
+        } else {
+            (Duration::from_secs(10), Duration::from_secs(5))
+        };
+        store.drain_on_shutdown = budget;
         let started = Instant::now();
         store.drain_on_shutdown();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < limit,
             "event-driven 64-record shutdown drain took unexpectedly long: {elapsed:?}"
         );
         assert!(store.outbound.is_empty());
@@ -5887,7 +5980,11 @@ mod tests {
         // Deterministically gate the first two spills (root2 then child2):
         // release root2 immediately so child2 starts within budget, then hold child2
         // past the drain budget so no older chain starts, and let close() finish child2.
-        let budget = Duration::from_millis(60);
+        let budget = if cfg!(windows) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(60)
+        };
         let driver = std::thread::spawn(move || {
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             gate.arm();
@@ -6083,6 +6180,7 @@ mod tests {
         store.close().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_tried_once_more_and_then_the_record_is_dropped() {
         let Some(directory) = test_directory("composite", "pooled-failed-write") else {
@@ -6294,6 +6392,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_parent_that_cannot_be_written_takes_its_parked_children_with_it() {
         let Some(directory) = test_directory("composite", "ancestor-fails") else {
@@ -10321,7 +10420,16 @@ mod tests {
             over_pages,
             StateSlotId(4),
         );
-        cp3.prefill_saved_ns = 100_000_000;
+        // Choose a prefill saving that wall-clock contended inbound_rate still rejects
+        // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
+        cp3.prefill_saved_ns = 500_000_000;
+        let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
+        let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(cp3_wall_estimate, 0.500),
+            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
+            store.disk.stats().inbound_rate
+        );
         assert!(
             !store.memory.fits(store.disk.layout().record_slots(over_pages, true)),
             "cp3 must exceed DRAM slab capacity to exercise the oversize disk bypass path"

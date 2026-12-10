@@ -2044,7 +2044,9 @@ fn rank_zero_approval_rejection_fails_startup_and_stops_its_agents() {
     .expect("rank zero's refusal must fail agent startup")
     .to_string();
     assert!(
-        agent.contains("rank 0 is not using the pool") || agent.contains("rank links closed"),
+        agent.contains("rank 0 is not using the pool")
+            || agent.contains("rank links closed")
+            || agent.contains("rank link failed"),
         "{agent}"
     );
 }

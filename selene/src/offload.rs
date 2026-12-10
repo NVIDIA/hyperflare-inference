@@ -174,7 +174,10 @@ impl PrefixCacheOffload {
                 None => host_pool_budget(0)?,
             } / layout.page_record_bytes;
             if chain > budget {
-                return Err("host budget cannot hold a full pool capture".into());
+                return Err(crate::Error::caused_by(
+                    "host budget cannot hold a full pool capture",
+                    std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+                ));
             }
             chain
                 .max(intake_slots(layout, inputs.max_active) as u64)

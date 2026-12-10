@@ -303,6 +303,28 @@ addresses under three NVIDIA driver behaviors (characterized on driver
   move, whereas 128 MiB through 1 TiB requests are honored between 8 TiB and
   127 TiB. Cores therefore reserve GiB-aligned enclosing ranges and map
   allocations at recorded offsets inside them.
+- On Linux, `NativeResources::load_prepared` and `NativeModel::load` /
+  `NativeModel::load_agreeing` make a best-effort attempt to place one-page
+  exterior `PROT_NONE` bookend guards (`va_guard.rs`, using
+  `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE`)
+  immediately below and above each merged recorded fixed interval (device
+  reservations page-aligned outward, and fixed `Memory::MappedHost` ranges
+  aligned outward to at least 2 MiB for standard Linux CUDA VMM granules, since
+  `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) before
+  loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
+  (observed on CUDA 13.2 / driver 620.85.02), OS VMAs already mapped during
+  `cuInit(0)` are excluded from subsequent `cuMemAddressReserve` calls even
+  after `munmap`; bracketing only the exterior edges avoids mapping the
+  recorded interiors themselves while preventing any contiguous non-replacing
+  `mmap(NULL, L)` larger than the merged interval span (such as `cuInit`'s
+  randomized 8.0625 GiB host VA reservation over a `< 8.0625 GiB` merged high
+  external window) from overlapping that interval so long as both boundary
+  pages remain occupied. Smaller mappings can still fit inside, pre-existing
+  mappings are never displaced, earlier `cuInit(0)` calls (for example when
+  `NativeResources::visible_device_capabilities` falls back to `Driver::load()`
+  + `cuInit(0)` on integrated GPUs, MIG slices, heterogeneous `FASTEST_FIRST`
+  hosts, or hosts without NVML) cannot be steered, and every bookend installed
+  by `va_guard` is unmapped once `reserve` and `allocate` complete.
 - Host memory mapped with `MAP_FIXED_NOREPLACE` and registered with the driver
   receives the same device address across processes.
 - 128-byte tensor-map parameters and module constants/globals embed global
@@ -315,12 +337,22 @@ on any mismatch.
 ## 4. Rebuild and serving
 
 `NativeResources::load` (`helios/src/runtime_core/mod.rs`) reconstructs each
-rank in order: create the CUDA context with recorded flags, limits, and cache
-config; reserve address ranges and verify exact addresses; back device
+rank in order: create the CUDA context with recorded flags, non-stack limits
+(bounding the recorded persisting L2 cache size by the serving device's
+maximum), and cache config; reserve address ranges and verify exact addresses; back device
 allocations and map host regions; upload payloads or zero-fill; apply typed
-relocations; load modules and resolve functions (verifying parameter sizes);
-set function attributes; build graph nodes, attributes, and edges; instantiate
-and upload graphs; and rebase and validate the execution manifest.
+relocations; read and decompress module cubins once in `prepare_kernels`,
+automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph
+analysis (`helios/src/runtime_core/stack_limit.rs`) across all serving kernels
+and any embedded `kv_codec_gpu` cubin when GPU KV compression is enabled
+(because CUDA Green Contexts share `CU_LIMIT_STACK_SIZE` with the primary
+context, failing closed to the recorded limit if any serving or codec kernel
+cannot be statically bounded or if a codec partition is requested without
+supplying the codec cubin, and applying the verified bound uniformly across
+the primary, worker, compute, and codec contexts); load modules and
+resolve functions (verifying parameter sizes); set function attributes; build
+graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
+and validate the execution manifest.
 
 **Green Contexts, persistent workers, and teardown.** See
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
@@ -360,7 +392,7 @@ JIT-compiling PTX.
 multiple deployments for one TP size, callers may pin one directly with
 `--deployment ID` (bypassing automatic selection and multi-host cluster
 re-negotiation) or let `deployment_select::select_deployment` rank candidates
-structurally by `(has_external_extents, has_async_transfers, has_device_pool,
+within the same concurrency and KV fit by `(has_external_extents, has_async_transfers, has_device_pool,
 has_mapped_host_weights, deployment_id)` ascending using pre-context
 `NativeResources::visible_device_capabilities` probes, host RAM, and configured
 options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
@@ -378,24 +410,61 @@ negotiates across every participating rank's GPU capability and host RAM via
 `deployment_select::select_cluster_deployment` before core transfer or rank
 plans (unless `--deployment ID` pins the deployment), reopening rank zero's
 authorized deployment when cluster-wide feasibility differs from rank zero's
-local-only selection. Pure-VRAM fixed
-residency ranks first, followed by mapped-host-weight fixed residency (checked
+local-only selection. The selector first compares the prepared or explicitly
+requested concurrency. When a candidate offers automatic expert offload, it
+checks whether each deployment can also back 131,072 shared KV tokens within
+the selected KV mode. A numeric KV limit supplies the comparison target
+directly. A deployment that needs the automatic one-request feasibility retry
+ranks behind one that fits at the requested width. At the same fit, pure-VRAM
+fixed residency ranks first, followed by mapped-host-weight fixed residency (checked
 against host RAM on discrete GPUs), non-disk pooled, and disk-capable
 pooled/async deployments whose `Sizing.minimum` fits. Under automatic host-pool
 sizing (`--pool-ram` omitted), Linux `host_memory_bytes` clamps available host
 RAM to cgroup v2 ceilings (`memory.max`, `memory.current`, reclaimable
-`inactive_file`), and `prepare_async_transfers` steps `HOST_POOL` down (halving
-aligned to 2 MiB down to `0`) on pinning failure—yielding a zero-flag
-`resident -> RAM offload -> disk offload` waterfall. Explicit `--pool-ram`
-values fail without step-down.
+`inactive_file`). On discrete Windows GPUs the process's WDDM non-local
+headroom also bounds the automatic pool. A host allocation or registration OOM
+reduces the optional pool in aligned steps down to disk-only operation. Linux
+halves each attempt. Windows uses the smaller decrements described in
+[Windows serving](windows.md#pinned-ram-for-asynchronous-transfers-on-discrete-gpus).
+Explicit `--pool-ram` values fail without step-down.
+
+While sizing automatic device pools, Helios reserves backing for up to 131,072
+shared KV tokens after required device-pool minima and execution storage. A
+numeric `--kv-cache-limit` sets both the preferred capacity and its ceiling in
+total tokens across all requests. Whole logical pages, the prepared extents,
+and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
+specify how explicit pool limits interact with the target.
+
+Automatic concurrency uses the ordinary KV minimum on resident-only deployments
+and with explicit device-pool limits in named KV modes. For automatic device
+pools or an explicit numeric KV limit, it aims for the shared KV target. A
+single-host prefix-pool launch checks local cache capacity before registration.
+If the manager offers regions that exceed the remaining budget, automatic
+concurrency retries with fewer slots before registering those regions.
+On a single discrete GPU with automatic device pools, a fixed
+auxiliary staging footprint, and no prefix offload or persistent worker, Helios
+loads the graphs required for a single request and measures their CUDA charge.
+The relative serialized sizes of each larger set's cubins and graph records
+give a first estimate of its additional device memory. The largest estimated
+fit supplies a starting batch. Missing size data selects incremental probing.
+
+Helios adds only the modules, functions, events and graphs still needed by a
+larger batch. Before upload it checks whether the smallest count using that
+batch could fit with the resources already resident. After upload it uses live
+device memory to resolve the exact count within that batch. A failed upload
+due to CUDA out-of-memory or a measured miss at the smallest count releases
+the context and retries below that batch. The retry grows from the smallest
+catalog. Other topologies and explicit device-pool limits use cold catalog
+sizing. All hosts agree on concurrency before publishing cache capacities.
+Explicit concurrency bypasses the search.
 
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid
-`CopyEngineGate` deadlocks. `allocate_caches` enforces each `Sizing.minimum`
+`CopyEngineGate` deadlocks. Cache sizing enforces each `Sizing.minimum`
 floor across memory-limit checks, prefix-cache sizing, multi-pool sequential
 allocation, and `validate_agreed_device_pools`:
 
-- On discrete GPUs, `allocate_caches` subtracts planned prefix-cache offload
+- On discrete GPUs, Helios subtracts planned prefix-cache offload
   and vision input windows (`host_future`, omitting Selene's implicit host
   reserve when `--pool-ram` is explicit), applies `--pool-ram` host-wide before
   dividing across local discrete ranks, reserves
@@ -411,7 +480,7 @@ allocation, and `validate_agreed_device_pools`:
   above the minimum KV requirement, and
   `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
   unified budget before sizing `DEVICE_POOL`.
-- Each `DEVICE_POOL` leaves room for execution state rows and minimum KV, caps
+- Each `DEVICE_POOL` leaves room for execution state rows and the attainable KV target, caps
   at `--pool-vram`, agrees on the elementwise minimum across local and remote
   ranks via `CacheAgreement::device_pools`, maps at its fixed reserved VA, and
   truncates `Execution.buffers` views to `floor(agreed_bytes / row_bytes)`
@@ -506,12 +575,42 @@ once (failing load if single-dimension reduction cannot fit).
 
 Clean core file pages are released before CUDA context creation and after
 payload load (preventing file cache from shrinking reported free DRAM on
-integrated GPUs). Payload loading opens files with `O_DIRECT` using four reader
-threads per rank and four pinned staging buffers of `4 MiB / rank_count`
-(16 MiB total process-wide plus at most one 4 KiB alignment block per buffer),
-accepting a partial final 4 KiB block when it covers the requested payload and
-draining all async uploads before relocations or module loads. Loader tests
-verify via `/proc/self/maps` that the serving process embeds no Python runtime.
+integrated GPUs). Payload loading opens files with `O_DIRECT` and selects a
+runtime `IoPlan` per memory tier (`Device` and `MappedHost`) from CPU count,
+rank count, Linux block-device `optimal_io_size` when available, and available
+host memory: each rank runs `clamp(cpus / ranks, 4, 8)` file-reader threads,
+and device-tier pinned staging double-buffers up to `2 * readers` slots per
+rank within a process-wide cap of `min(128 MiB, max(16 MiB, MemAvailable / 200))`
+(defaulting to `128 MiB` when available memory is unreadable), starting chunk
+size at up to `8 MiB / ranks` (aligned to 4 KiB and, within budget, to
+`optimal_io_size`) and shrinking so `ranks * slots * (chunk_bytes + 8 KiB)`
+stays within the cap. Reads cover complete 4 KiB blocks (accepting a partial
+final block that covers the requested payload) and write only declared bytes.
+
+Each rank uploads device chunks asynchronously on its own CUDA stream with
+completion events guarding staging reuse. Host-resident `MappedHost` spans whose
+file and destination offsets share 4 KiB alignment read directly into mapped
+host memory via `O_DIRECT` without CUDA staging; unaligned edges,
+alignment-mismatched spans, and strided initializers read through per-worker
+4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
+`cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
+mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
+device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
+pre-faulting run only when Linux transparent huge page policy is non-blocking
+(matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
+coordinated through `RegistrationGate` so `MappedHost` readers stream into each
+chunk as soon as it is registered. Once registration completes, kernel loading,
+graph preparation, and embedding-table setup overlap with remaining
+`MappedHost` reads (except when `Memory::Peer` allocations require host-payload
+peer-table scanning before graph preparation). Cache allocation and host
+prefix-cache setup also overlap unless an integrated GPU requires host bounce
+scratch, in which case cache sizing waits for host readers to join and release
+bounce mappings before sampling system RAM. Readers join and uploads drain
+before relocations, negotiated `memory_capacity` publication, async-transfer
+setup, or graph execution. On single-process non-clustered
+loads, frontend tokenizer and chat-template loading also runs on a background
+CPU thread and is reused at session start. Loader tests verify via
+`/proc/self/maps` that the serving process embeds no Python runtime.
 
 ## 5. Flare CLI
 
@@ -524,8 +623,14 @@ and signals, and drives Helios's loading stages. See
 ## 6. Tensor-parallel ranks as threads
 
 Single-host tensor-parallel serving runs one CUDA execution thread per rank in
-a single Rust process with shared pointers, per-stage concurrent loading within
-the 16 MiB staging bound, and a 120-second collective deadline. See
+a single Rust process with shared pointers, concurrent cross-rank loading
+(overlapping mapped-host VMA setup with device weight uploads, and overlapping
+chunked host registration and runtime setup with mapped-host reads when
+permitted by the core's memory layout, joining rank threads at each barrier and
+before relocations, async-transfer setup, or graph execution) within the
+process-wide `16–128 MiB` device pinned staging cap
+(`min(128 MiB, max(16 MiB, MemAvailable / 200))` divided across ranks), and a
+120-second collective deadline. See
 [tensor-parallel ranks in one process](same-process-tp.md) for peer-access
 grants, `cuMemSetAccess` diagnostics, coordination, and failure/shutdown rules.
 

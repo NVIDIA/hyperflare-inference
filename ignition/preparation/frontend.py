@@ -67,6 +67,24 @@ class ImageProcessorSpec:
             raise ValueError("model_types must contain nonempty strings")
 
 
+def verified_file_asset(path: str | Path) -> dict[str, str]:
+    """Describe a frontend asset file with its absolute path and SHA-256."""
+    if isinstance(path, str) and not path:
+        raise ValueError("frontend asset path must be nonempty")
+    candidate = Path(path)
+    absolute = candidate if candidate.is_absolute() else candidate.absolute()
+    with absolute.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return {"path": str(absolute), "sha256": digest}
+
+
+def verified_text_asset(text: str) -> dict[str, str]:
+    """Describe an inline UTF-8 frontend asset with its SHA-256."""
+    if not isinstance(text, str):
+        raise TypeError("frontend asset text must be a string")
+    return {"text": text, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
 def annotated_template_asset(source: bytes, patch_path: Path):
     """Insert message marks into exact checkpoint bytes, without bundling that source."""
     patch = json.loads(patch_path.read_text())

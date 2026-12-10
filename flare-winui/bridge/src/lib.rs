@@ -1523,6 +1523,10 @@ pub unsafe extern "C" fn flare_app_set_runtime_settings(
     })
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn flare_default_kv_target() -> u64 {
+    flare::settings::DEFAULT_KV_TARGET
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn flare_snapshot_runtime_settings(
     value: *const FlareSnapshot,
     out: *mut FlareRuntimeSettings,

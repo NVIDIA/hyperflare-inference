@@ -26,7 +26,7 @@ cargo build --manifest-path heliopause/Cargo.toml --features extension-module
 ```
 
 Building and running native Rust unit tests requires no CUDA libraries.
-`.github/workflows/native-serving.yml` raises the Linux locked-memory limit to
+`.github/workflows/rust-cpu.yml` raises the Linux locked-memory limit to
 64 MiB and runs:
 
 ```sh

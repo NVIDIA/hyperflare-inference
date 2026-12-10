@@ -194,6 +194,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
         collectives: None,
+        async_transfers: None,
         cache: None,
         offload: None,
         abi_version: ABI_VERSION,
@@ -203,6 +204,8 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
+        async_transfer_channels: 0,
+        queued_upload_module: None,
         peer_copy_graphs: vec![],
     }
 }

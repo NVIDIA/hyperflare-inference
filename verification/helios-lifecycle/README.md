@@ -4,7 +4,7 @@ TLA+ models, Rust observed-edge conformance tests, Kani sequential proofs, and s
 
 ## Run the check
 
-Prerequisites: Java 11+ (CI in `.github/workflows/helios-lifecycle.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
+Prerequisites: Java 11+ (CI in `.github/workflows/formal-verification.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
 
 ```sh
 python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
@@ -36,8 +36,10 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 identities, and two generations per slot. Its initial state represents two
 requests ready for ordinary decode. A slot is free, live, retiring, or paused
 for a checkpoint-preserving park. Each submission retains its fence,
-participating slots and generations, and whether it requires exclusive
-execution. Completion consumes the oldest submission.
+participating slots and generations, whether it sets a feedback barrier
+(`barrier = 1`, preventing subsequent submissions from queuing behind it), and
+whether it is a prefill step (`prefill = 1`).
+Completion consumes the oldest submission.
 
 | Model operation | Rust implementation |
 |---|---|
@@ -52,11 +54,15 @@ execution. Completion consumes the oldest submission.
 
 The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
-exclusive feedback-dependent submissions, and feedback-barrier enforcement
-whenever a live grammar-constrained slot is queued (`GrammarRequiresFeedbackBarrier`).
+trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
+queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
+slot 2 only when both it and the preceding queue slot 1 are prefill steps with
+slot 1 having `barrier = 0`), and exclusive feedback-barrier
+enforcement whenever a live grammar-constrained slot is queued
+(`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
-has no queued submission, and `Commit` requires `barrier = 1` whenever any
-selected slot has `grammar[s] = 1`. Submission and generation bounds stop
+has no queued submission, and `Commit` requires `barrier = 1` and an empty queue
+whenever any selected slot has `grammar[s] = 1`. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
 Confirmed drain clears ownership and grammar flags but does not prohibit later
 admission through the scheduler API.
@@ -76,10 +82,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through a 16-integer
+are connected through an 18-integer
 projection containing submitted/completed fences, slot phases, generations,
-last-use fences, queue fences, participant masks, feedback barriers, and
-per-slot grammar-constrained flags.
+last-use fences, queue fences, participant masks, feedback barriers,
+per-slot grammar-constrained flags, and per-queue prefill flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 
@@ -140,11 +146,16 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, two graph identities, and three ranks.
+`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
-the preceding frame to be committed. Feedback-dependent frames occupy the window
-exclusively. Queue removal requires every rank's completion for the oldest frame.
+the preceding frame to be committed and non-blocking (`barrier = 0`).
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
+frames) either occupy the window exclusively or chain in queue slot 2 behind a
+committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
+trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
+every rank's completion for the oldest frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by
@@ -327,48 +338,76 @@ and scheduler cancellation require their separate contracts and execution tests.
 ## Copy Engine gate
 
 `CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
-with `MaxPeers = 2`, `MaxOffload = 3`, and `MaxStreak = 4`, matching the
-production 2-frame pipelining window and `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`.
-Actions model immediate peer-copy entry, peer waiting, peer wakeup, peer wait
-timeout, peer exit (including bounded offload-wave arming), immediate offload
-entry, offload waiting, offload wakeup, non-blocking `try_enter_offload_batch`
-rejection, and offload exit.
+with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`,
+`MaxBackgroundStreak = 4`, and `MaxBgDeferrals = 2`. The shipped
+`MAX_PEER_STREAK_BACKGROUND = 64` cadence (`MAX_PEER_STREAK_URGENT = 4`,
+`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and `4 MiB` gated background batch
+quantum are not model-checked; streak bounds are kept at `2` and `4` to keep
+exhaustive TLC checking tractable across the 2-frame pipelining window. Actions
+model immediate peer-copy entry, peer waiting, peer wakeup, peer wait timeout,
+peer exit (including independent urgent and background peer streaks with bounded
+deferral aging), immediate/waiting/waking/non-blocking offload entry across both
+`Urgent` (inbound H2D restore) and `Background` (opportunistic outbound D2H
+capture) priorities, offload exit (including peer-free background wave arming
+once urgent deferrals reach the limit), emergency unpin promotion
+(`ToggleBgUrgent`), terminal gate poisoning (`Poison` on post-commit submission
+failure or unconfirmed GPU drain), poisoned waiter aborts (`PeerAbortPoisoned`,
+`OffloadAbortPoisoned`), and poisoned admission rejection (`PoisonedReject`).
 
 Invariants enforce strict mutual exclusion between active peer-copy graphs and
-active offload Copy Engine batches (`MutualExclusion`), drainability of every
-armed offload fairness wave (`OffloadWaveDrainable`: `turn = OffloadTurn`
-implies `0 < waveRemaining <= offloadWaiting` and `peerActive = 0`, while
-`turn = PeerTurn` implies `waveRemaining = 0`), and deadlock freedom whenever
+active offload Copy Engine batches (`MutualExclusion`), permanent exclusion of
+offload Copy Engine batches once `Poison` marks unconfirmed live peer graphs
+even after Rust `PeerGraphGuard` leases drop (`UnconfirmedPeerExcludesOffload`;
+`unconfirmedPeerLive` stays `FALSE` when `Poison` arrives while an offload batch
+is already active and `peerActive = 0`, matching the test-only ghost predicate in
+`State::poison`), zero armed waves once poisoned (`PoisonedHasNoWave`),
+drainability of every armed urgent or background offload wave
+(`OffloadWaveDrainable`: `UrgentTurn` implies `~poisoned`,
+`0 < waveRemaining <= urgentWaiting`, and `peerActive = 0`; `BackgroundTurn`
+implies `~poisoned`, `0 < waveRemaining <= bgWaiting`, and `peerActive = 0`;
+`PeerTurn` implies `waveRemaining = 0`), zero idle streak/deferral counters when
+the matching waiter count is zero (`TypeOK`), and deadlock freedom whenever
 either side is waiting (`ProgressAvailable`).
 
 `offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
 bounded reachable state graph through the production `CopyEngineGate` transition
-helpers, `should_yield_to_offload()`, and `try_enter_offload_batch()`, emitting
-a 7-integer projection (`peerActive`, `peerWaiting`, `offloadActive`,
-`offloadWaiting`, saturated `peerStreak`, `turn`, `waveRemaining`) checked
-against `CopyEngineGate.AllowedEdge`. TLA+ mutations in `check.py --mutations`
-verify that removing mutual-exclusion checks, leaving `turn = OffloadTurn`
-after draining the wave, or starving armed offload waves behind waiting peers
-violates `MutualExclusion`, `OffloadWaveDrainable`, and `ProgressAvailable`.
+helpers, `should_yield_to_offload()`, `try_enter_offload_batch()`,
+`set_background_urgent()`, and `poison()`, emitting a 14-integer projection
+(`peerActive`, `peerWaiting`, `urgentActive`, `bgActive`, `urgentWaiting`,
+`bgWaiting`, `bgUrgent`, saturated `urgentPeerStreak`, saturated `bgPeerStreak`,
+saturated `bgDeferrals`, `turn`, `waveRemaining`, `poisoned`,
+`unconfirmedPeerLive`) checked against `CopyEngineGate.AllowedEdge`. TLA+
+mutations in `check.py --mutations` verify that removing mutual-exclusion
+checks, leaving an offload turn armed after draining the wave, starving armed
+urgent offload waves behind waiting peers, or allowing waiting offload batches
+to enter after `Poison` violates `MutualExclusion`, `OffloadWaveDrainable`,
+`ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Coupled Rust
+mutations in `check.py --mutations` verify that resetting `background_peer_streak`
+on urgent waves, blocking aged-out background waves behind urgent waiters,
+omitting `CopyEngineGate::poison` on post-commit `submit_step` failure, or
+clearing leases on an unconfirmed `!shutdown.drained` close fails
+`offload::copy_gate::tests` and `execution::threaded::coordinator_tests`.
 
 ## Asynchronous extent transfer scheduling
 
 `AsyncTransfer.tla` checks bounded asynchronous extent-transfer scheduling and
 drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
 `FAILED_DRAIN`) with `MaxTotalIo = 2`, `MaxBgIo = 1`, `MaxTotalDma = 2`,
-`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 1`, `MaxEpoch = 2`, and
+`MaxBgDma = 1`, `MaxD2h = 1`, `BounceSlots = 2`, `MaxEpoch = 2`, and
 `MaxQueue = 2`.
 Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
 is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
-(`FailedDrainRetainsResources`), zero in-flight work when stopped
-(`StoppedHasZeroInflight`), bounded total, background, and D2H hardware
+(`FailedDrainRetainsResources`), zero in-flight work when stopped or paused back
+to idle (`StoppedHasZeroInflight`, `IdleHasZeroInflight`), bounded total, background, and D2H hardware
 concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
 slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
-(`BounceSlotConservation`), drained queues once shutdown begins
-(`DrainingHasEmptyQueues`), retained in-flight and bounce ownership after
-partial CUDA H2D or D2H submission faults until confirmed hardware drain
-(`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE counts
-(`UnflushedIoBounded`), and suppression of host error-sentinel writes for
+(`BounceSlotConservation`), bounded aggregate background bounce-slot residency
+across in-flight I/O, queued background DMA, and in-flight background DMA so
+demand reads retain reserved bounce capacity (`BgBounceBounded`), drained queues
+once shutdown begins (`DrainingHasEmptyQueues`), retained in-flight and bounce
+ownership after partial CUDA H2D or D2H submission faults until confirmed
+hardware drain (`FaultedDmaRetainsOwnership`), bounded unflushed storage SQE
+counts (`UnflushedIoBounded`), and suppression of host error-sentinel writes for
 faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 (`HwSignaledFaultedSafe`).
 
@@ -376,15 +415,16 @@ faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 drives production `TransferScheduler` transitions (`start`, `enqueue`,
 `cancel_epoch`, `dispatch_io`, `mark_io_flushed`, `complete_io`, `dispatch_dma`,
 `complete_dma`, `mark_dma_faulted`, `dispatch_d2h`, `complete_d2h`,
-`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `fail_drain`)
+`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `finish_pause`, `fail_drain`)
 across priority preemption, epoch cancellation, partial and full SQE flushes,
 unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
 D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
-and confirmed vs. failed drain. Its 20-integer projection carries the phase,
+confirmed resumable pause (`DRAINING -> IDLE -> RUNNING`), and confirmed vs. failed drain. Its 23-integer projection carries the phase,
 active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
 DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
-count, unflushed I/O count, hardware-signaled faulted DMA count, and queued,
-in-flight, faulted, and hardware-signaled faulted D2H counts. Linux `io_uring`
+count, unflushed I/O count, hardware-signaled faulted DMA count, queued,
+in-flight, faulted, and hardware-signaled faulted D2H counts, and background
+bounce-slot residency across in-flight I/O, queued DMA, and in-flight DMA. Linux `io_uring`
 submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
 signaling, and pinned host memory registration require their separate CUDA
 integration tests.
@@ -405,7 +445,7 @@ cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run all Kani proofs (matches `.github/workflows/helios-lifecycle.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib

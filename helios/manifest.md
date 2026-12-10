@@ -144,14 +144,27 @@ Supported command opcodes are:
 - `DEV_TO_HOST` (`5`, copying from `DEVICE_POOL` to `HOST_POOL` on a dedicated
   D2H Copy Engine stream).
 
-Priorities `DEMAND` (`0`, dispatched on a high-priority H2D Copy Engine stream),
-`PREFETCH` (`1`), and `WARM` (`2`, both on a normal-priority H2D stream) feed a
-preemptible host queue with bounded background I/O and DMA depth. `CANCEL_EPOCH`
-and `ControlHeader.active_epoch` drop queued non-demand commands from older
-epochs while preserving `DEMAND`. Caller `signal_value` cookies occupy the low
-63 bits (`(signal_value & (1 << 63)) == 0`); bit 63 (`COMPLETION_ERROR_BIT`) is
-reserved for fault sentinels (`COMPLETION_ERROR_BIT | error_code`) emitted on
-`IoFailure` or `CudaFailure`.
+Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM` (`2`) feed a
+preemptible host queue with bounded background I/O, DMA depth, and aggregate
+background bounce-slot residency across in-flight I/O, queued stage-2 DMA, and
+in-flight DMA (reserving bounce capacity for `DEMAND` fused reads, while
+non-bounce reads bypass bounce-blocked entries in the same priority queue).
+`CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
+from older epochs while preserving `DEMAND`. Caller `signal_value` cookies
+occupy the low 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
+(`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
+(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure`, `CudaFailure`,
+or `RingOverrun`. GPU consumers polling completion words must check bit 63
+(`COMPLETION_ERROR_BIT`) to reject faulted completion words on-device rather
+than treating them as satisfied sequence numbers. Any runtime `IoFailure`,
+`CudaFailure`, or `RingOverrun` latches a fatal channel error, broadcasts the
+fault sentinel across all completion slots, fail-stops the channel out of
+`Running` into bounded hardware drain (unblocking GPU waiters and preventing
+reuse of faulted completion slots), and causes the serving runtime and
+per-rank graph executors (including multi-host peer ranks and startup tuning
+graphs) to fail active requests before publishing step completions. Malformed
+commands fail validation and increment `rejected_cmds` without stopping the
+channel.
 
 Startup waits for every channel worker to bind its CUDA context, initialize its
 I/O backend, create its Copy Engine streams and event pool, and publish
@@ -315,10 +328,16 @@ events. A frame stays occupied until its transfer finishes and its completion is
 consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
 active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
-`terminal_prefill`, `scored_prefill`, `mixed`, `resume`, `vision`, and state
-operations drain the window before replay. Only grammar-constrained work
-requires an empty window; host string and token-sequence stops do not force
-single-frame serialization. Scheduler dependencies also serialize host-fed
+`terminal_prefill` and sampling `prefill` tail chunks block following steps
+until completion (`blocks_following = true`) but may chain behind an in-flight
+non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
+`ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
+already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
+is active (multi-process `TensorParallelExecutor` conservatively drains the
+window before replay). `scored_prefill`, `mixed`, `resume`, `vision`, and state
+operations drain the window before replay. Among stop constraints, only device
+grammar enforcement requires an empty window; host string and token-sequence
+stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,
 probes, and phase transitions.
 

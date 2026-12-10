@@ -738,6 +738,10 @@ pub struct RequestScheduler {
     /// until the checkpoint leaves the cache so unready or deferred heirs carry
     /// compaction lineage to host stores on later publication.
     compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
+    /// Latched when cache eviction cannot reclaim requested pages or snapshots
+    /// while at least one checkpoint is pinned, signaling outbound offload
+    /// writeback to promote to the urgent gate cadence until checkpoints unpin.
+    pinned_eviction_pressure: bool,
     admissions: u64,
 }
 
@@ -839,6 +843,7 @@ impl RequestScheduler {
             evictions: Vec::new(),
             evictions_lost: false,
             compacted_ancestors: HashMap::new(),
+            pinned_eviction_pressure: false,
             admissions: 0,
         })
     }
@@ -1306,6 +1311,27 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Evict every unpinned ready GPU prefix-cache checkpoint, reclaim storage whose last-use
+    /// fence has already completed, and queue eviction notices for any attached host store.
+    pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
+        let report = self.cache.evict_all_unpinned();
+        self.record_evictions(&report);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let stats = self.cache.stats();
+        Ok(crate::execution::CacheResetReport {
+            evicted_checkpoints: report.retired.len(),
+            evicted_pages: report.pages_scheduled,
+            evicted_snapshots: report.snapshots_scheduled,
+            remaining_checkpoints: stats.published_checkpoints + stats.pending_checkpoints,
+        })
+    }
+
+    /// True when the GPU prefix cache owns zero active or retiring pages and snapshots.
+    pub fn prefix_cache_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         if self.has_active_age_priced_stream() {
             return true;
@@ -1343,6 +1369,48 @@ impl RequestScheduler {
                 request.grammar_constrained))
             || !self.costs.is_fresh(cost::Key::from_step(plan))
             || plan.origin.is_probe()
+    }
+
+    /// Whether `plan` must wait for the in-flight execution queue to drain empty before
+    /// submission.
+    ///
+    /// `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
+    /// so nothing can follow them until completion, but may overlap H2D/Engram preparation
+    /// behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
+    /// checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
+    pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
+        let geometry = (
+            plan.kind,
+            plan.batch_capacity,
+            plan.draft_tokens,
+            plan.token_capacity,
+            plan.packed_token_capacity,
+            plan.prefill_capacity(),
+        );
+        match plan.kind {
+            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
+                !self
+                    .submissions
+                    .values()
+                    .all(|step| step.kind == GraphKind::Prefill && !step.requires_feedback)
+                    || self.has_active_age_priced_stream()
+                    || self
+                        .capabilities
+                        .completion_inputs
+                        .iter()
+                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+                    || plan.lanes.iter().any(|lane| {
+                        self.request(lane.request).map_or(true, |request| {
+                            request.grammar_constrained
+                                || request.prompt_logprobs
+                                || request.checkpoint_capture.is_some()
+                        })
+                    })
+                    || !self.costs.is_fresh(cost::Key::from_step(plan))
+                    || plan.origin.is_probe()
+            }
+            _ => self.plan_requires_feedback(plan),
+        }
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
@@ -1422,6 +1490,10 @@ impl RequestScheduler {
             || !self.tickets.is_empty()
             || self.cache.has_pins()
     }
+    /// Whether an inbound restore ticket for `key` is already in flight.
+    pub(crate) fn has_inbound_ticket(&self, key: &PrefixKey) -> bool {
+        self.tickets.contains_key(key)
+    }
     pub fn has_available_slot(&self) -> bool {
         self.slots.iter().any(|slot| {
             slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64
@@ -1486,6 +1558,9 @@ impl RequestScheduler {
             }
             self.apply_completion(update);
             if evicted.retired.is_empty() {
+                if self.cache.has_pins() {
+                    self.pinned_eviction_pressure = true;
+                }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "live request resources are exhausted or awaiting GPU retirement",
@@ -1581,6 +1656,9 @@ impl RequestScheduler {
                 }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
+                    if self.cache.has_pins() {
+                        self.pinned_eviction_pressure = true;
+                    }
                     break;
                 }
             }
@@ -2277,7 +2355,17 @@ impl RequestScheduler {
     }
 
     pub fn unpin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
-        self.cache.unpin(id)
+        self.cache.unpin(id)?;
+        self.pinned_eviction_pressure = false;
+        Ok(())
+    }
+
+    pub(crate) fn has_pinned_checkpoints(&self) -> bool {
+        self.cache.has_pins()
+    }
+
+    pub(crate) fn has_pinned_eviction_pressure(&self) -> bool {
+        self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }
 
     pub fn record_host_lookup(&mut self) {
@@ -2642,8 +2730,9 @@ impl RequestScheduler {
             }
         }
         let feedback = self.plan_requires_feedback(plan);
+        let empty_queue = self.plan_requires_empty_queue(plan);
         if self.submissions.len() >= 2
-            || (feedback && !self.submissions.is_empty())
+            || (empty_queue && !self.submissions.is_empty())
             || self.submissions.values().any(|step| step.requires_feedback)
         {
             return Err("submission window or feedback barrier is full".into());
@@ -2709,7 +2798,7 @@ impl RequestScheduler {
             },
         };
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
-        self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
+        self.commit_checkpoint_plans(&plan.checkpoint_plans, fence)?;
         self.commit_checkpoint_copies(step)?;
         let non_terminal_prefill = self.is_non_terminal_prefill_step(
             step.kind,
@@ -3161,6 +3250,7 @@ impl RequestScheduler {
                 }
                 if !request.deferred_prefill
                     && let Some(capture) = request.checkpoint_capture
+                    && capture.fence == fence
                     && capture.endpoint == endpoint
                 {
                     let kind = if endpoint == request.prompt_tokens as u64 { BoundaryKind::Prompt } else { BoundaryKind::Message };
@@ -3250,7 +3340,11 @@ impl RequestScheduler {
         }
         for lane in &step.lanes {
             let release = self.request_mut(lane.request).ok().and_then(|request| {
-                let capture = request.checkpoint_capture.take()?;
+                let capture = request.checkpoint_capture?;
+                if capture.fence > fence {
+                    return None;
+                }
+                request.checkpoint_capture = None;
                 request.checkpoints.refund_copy(capture.copy_ns);
                 Some(capture)
             });

@@ -143,7 +143,7 @@ impl Faults {
             thread::sleep(Duration::from_millis(self.delay_ms));
         }
         if self.disk_full.as_ref().is_some_and(|path| path.exists()) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
         }
         Ok(())
     }
@@ -4072,8 +4072,9 @@ mod tests {
         assert_eq!(opened, committed_zero);
         writer.close(JobId(11)).unwrap();
 
-        // File truncated after a valid header retries the block-aligned remainder to confirm
-        // EOF, then falls back to reading the header block and fails reading checksums (4 chunks).
+        // File truncated after a valid header fails the combined read (Linux retries the
+        // block-aligned remainder to confirm EOF before falling back, submitting 4 chunks;
+        // Windows IOCP reports the short read directly, submitting 3 chunks).
         let truncated = directory.join("truncated.ckpt");
         fs::write(&truncated, committed_multi.encode().unwrap()).unwrap();
         writer.ring.submitted_chunks = 0;
@@ -4081,7 +4082,8 @@ mod tests {
             .open(JobId(12), truncated, multi_header)
             .unwrap_err();
         assert!(err.to_string().contains("short direct read"), "{err}");
-        assert_eq!(writer.ring.submitted_chunks, 4);
+        let expected_chunks = if cfg!(windows) { 3 } else { 4 };
+        assert_eq!(writer.ring.submitted_chunks, expected_chunks);
 
         drop(writer);
         fs::remove_dir_all(directory).unwrap();

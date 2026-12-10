@@ -736,6 +736,18 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         self.inner.can_retry_slabs(checkpoint)
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        if hit.pooled && self.plans.contains_key(&(hit.key, hit.resident_tokens)) {
+            true
+        } else {
+            self.inner.can_fetch(hit)
+        }
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inner.inbound_in_flight() + self.restores.len()
+    }
+
     fn stats(&self) -> StoreStats {
         let mut stats = self.inner.stats();
         if let Some(counters) = &self.decode {

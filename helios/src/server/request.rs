@@ -69,6 +69,7 @@ pub(super) struct PreparedInference {
     pub output: Option<crate::output::OutputConfig>,
     pub rendered_prompt: String,
     pub echo: String,
+    pub prefix: Option<crate::frontend::RenderedPrefix>,
 }
 
 pub(super) fn prepare_inference(
@@ -169,6 +170,33 @@ pub(super) fn prepare_validated_inference(
     count_only: bool,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
+    prepare_validated_inference_with_prefix(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if let Some(top) = opts.prompt_logprobs {
@@ -206,7 +234,7 @@ pub(super) fn prepare_validated_inference(
     let object = &object;
     let structured = opts.constraint.is_some();
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
-    let (rendered, echo) = if let Some(raw) = raw {
+    let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
@@ -242,9 +270,14 @@ pub(super) fn prepare_validated_inference(
                 ordinary: Vec::new(),
             },
             echo,
+            None,
         )
+    } else if capture_prefix || previous_prefix.is_some() {
+        let (rendered, next_prefix, _) =
+            frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
+        (rendered, String::new(), next_prefix)
     } else {
-        (frontend.render_chat(&normalized, &options)?, String::new())
+        (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
     let mut output = if raw.is_some() {
@@ -457,6 +490,32 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
+    let tml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
+            })
+            .and_then(|out| {
+                let allow_tools =
+                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
+                let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
+                crate::output::tml::TmlFrameGuard::new(
+                    out.content.start,
+                    &out.control_tokens,
+                    eos_ids,
+                    config.contract.vocabulary,
+                    allow_tools,
+                    allow_thinking,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -475,6 +534,7 @@ pub(super) fn prepare_validated_inference(
             stop_strings,
             grammar,
             grammar_reasoning,
+            tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
@@ -487,6 +547,7 @@ pub(super) fn prepare_validated_inference(
         output,
         rendered_prompt: rendered.text,
         echo,
+        prefix,
     })
 }
 

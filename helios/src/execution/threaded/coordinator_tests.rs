@@ -250,25 +250,66 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(Some(fence))
     }
 
+    fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let fence = self.next_fence()?;
+        self.validate_calls += 1;
+        let call_index = self.validate_calls;
+        if let Some(hook) = self.on_validate.as_mut() {
+            return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
+        }
+        let kind = self.manifest.graphs[graph].kind;
+        let blocks_following = blocks_following || !kind.pipelines();
+        let pending_all_non_feedback_prefill = self.in_flight.iter().all(|&(_, g, is_barrier)| {
+            !is_barrier && self.manifest.graphs[g].kind == GraphKind::Prefill
+        });
+        let must_be_empty = super::protocol::step_requires_empty_queue(
+            kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_all_non_feedback_prefill,
+        );
+        if !self.default_can_submit(must_be_empty) {
+            return Ok(None);
+        }
+        Ok(Some(fence))
+    }
+
     fn submit(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step(graph, _uploads, grammar, grammar)
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        _requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        let blocks_following = blocks_following || !self.manifest.graphs[graph].kind.pipelines();
         if let Some(hook) = self.on_submit.as_mut() {
-            let outcome = hook(graph, fence, self.in_flight.len(), grammar)?;
+            let outcome = hook(graph, fence, self.in_flight.len(), blocks_following)?;
             let Some(submitted) = outcome else {
                 return Ok(None);
             };
             self.next_fence += 1;
-            self.in_flight.push_back((submitted, graph, grammar));
+            self.in_flight.push_back((submitted, graph, blocks_following));
             self.trace.submitted.lock().unwrap().push(submitted);
             return Ok(Some(submitted));
         }
         self.next_fence += 1;
-        self.in_flight.push_back((fence, graph, grammar));
+        self.in_flight.push_back((fence, graph, blocks_following));
         self.trace.submitted.lock().unwrap().push(fence);
         Ok(Some(fence))
     }
@@ -1325,4 +1366,221 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         assert!(local_trace.abandoned.lock().unwrap().is_some());
         assert!(peer2_trace.closed.load(Ordering::Acquire));
     }
+}
+
+#[test]
+fn threaded_coordinator_submit_step_chains_tail_chunks_behind_prefill_only() {
+    let mut manifest = test_manifest();
+    let mut prefill = manifest.graphs[0].clone();
+    prefill.name = "prefill".to_string();
+    prefill.kind = GraphKind::Prefill;
+    manifest.graphs.push(prefill); // index 3 = Prefill, index 2 = TerminalPrefill, index 0 = Decode
+
+    let release = Arc::new(AtomicU64::new(0));
+    let collective = Arc::new(TimedBarrier::new(2));
+    let make_engine = || {
+        let mut engine = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+        let barrier = Arc::clone(&collective);
+        engine.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        engine
+    };
+
+    let mut coord = spawn_coordinator(make_engine(), vec![make_engine()], TEST_TIMEOUT);
+
+    // Non-feedback Prefill (graph 3) followed by chained TerminalPrefill (graph 2).
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.outstanding(), 1);
+    assert!(coord.can_submit(false));
+    assert_eq!(
+        coord.submit_step(2, &[], false, true).unwrap(),
+        Some(Fence(2)),
+        "TerminalPrefill must chain behind non-feedback Prefill when requires_empty_queue=false"
+    );
+    assert_eq!(coord.outstanding(), 2);
+    assert!(!coord.can_submit(false));
+
+    // Completing fence 1 leaves TerminalPrefill (fence 2, blocks_following=true) in flight:
+    // nothing may submit until fence 2 finishes.
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+
+    // Non-feedback Prefill (graph 3) followed by chained sampling Prefill tail (graph 3, blocks_following=true).
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(3)));
+    assert_eq!(
+        coord.submit_step(3, &[], false, true).unwrap(),
+        Some(Fence(4)),
+        "sampling Prefill tail must chain behind non-feedback Prefill"
+    );
+    release.store(3, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+    release.store(4, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(4));
+
+    // Neither TerminalPrefill (graph 2) nor sampling Prefill (graph 3, blocks_following=true)
+    // may chain behind Decode (graph 0), even when requires_empty_queue=false.
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(5)));
+    assert_eq!(coord.submit_step(2, &[], false, true).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], false, true).unwrap(), None);
+    release.store(5, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(5));
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+    use std::sync::atomic::AtomicBool;
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let peer_committed = Arc::new(TimedBarrier::new(2));
+    let peer_hold = Arc::new(TimedBarrier::new(2));
+
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_local = Arc::clone(&peer_committed);
+    local.on_submit = Some(Box::new(move |_graph, _fence, _pending, _grammar| {
+        // Wait until peer rank 1 has observed ring.commit(epoch) and entered its submit hook,
+        // proving the peer-copy graph is live on rank 1 before local_submit fails.
+        pc_local.wait(TEST_TIMEOUT);
+        Err(invalid("simulated post-commit local_submit failure"))
+    }));
+
+    let mut peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_peer = Arc::clone(&peer_committed);
+    let ph_peer = Arc::clone(&peer_hold);
+    peer.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+        pc_peer.wait(TEST_TIMEOUT);
+        // Stay active on peer rank 1 while rank 0 unwinds local_submit failure.
+        ph_peer.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+
+    // Spawn an offload worker that blocks at CopyEngineGate once rank 0 enters submit_step.
+    let g_off = Arc::clone(&gate);
+    let offload_entered = Arc::new(AtomicBool::new(false));
+    let off_flag = Arc::clone(&offload_entered);
+    let start_offload = Arc::new(TimedBarrier::new(2));
+    let so_worker = Arc::clone(&start_offload);
+    let offload_worker = std::thread::spawn(move || {
+        so_worker.wait(TEST_TIMEOUT);
+        match g_off.enter_offload_batch(OffloadPriority::Urgent) {
+            Ok(_lease) => {
+                off_flag.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    });
+
+    // Acquire a baseline peer-copy lease on fence 1 first so offload blocks deterministically
+    // before the post-commit failure on fence 2.
+    let g_seed = leases.enter(0).unwrap();
+    leases.track(Some(Fence(1)), g_seed);
+    start_offload.wait(TEST_TIMEOUT);
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+    // Release fence 1 only after fence 2 enters submit_step, or let fence 2 hold the lease.
+    let err = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .expect_err("post-commit local_submit failure must return Err");
+    assert!(
+        err.to_string().contains("post-commit local_submit failure"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        gate.is_poisoned(),
+        "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"
+    );
+
+    // Waiting offload thread must abort with poisoned error while peer rank 1 is STILL
+    // inside its committed submit hook (before peer_hold releases!).
+    let offload_err = offload_worker
+        .join()
+        .unwrap()
+        .expect_err("waiting offload must fail with poisoned error while peer rank 1 is live");
+    assert!(
+        offload_err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {offload_err}"
+    );
+    assert!(
+        !offload_entered.load(Ordering::Acquire),
+        "offload batch entered Copy Engine while committed peer rank 1 was live"
+    );
+
+    // Let peer rank 1 finish its committed submit hook, then close() (which returns !drained)
+    // and verify finish_shutdown keeps the gate poisoned.
+    peer_hold.wait(TEST_TIMEOUT);
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    leases.finish_shutdown(&shutdown);
+    assert!(gate.is_poisoned());
+    assert!(gate.enter_offload_batch(OffloadPriority::Background).is_err());
+}
+
+#[test]
+fn undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    local.on_close = Some(Box::new(|| Shutdown {
+        drained: false,
+        error: Some(invalid("simulated local close drain failure")),
+    }));
+    let peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let fence = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .unwrap()
+        .expect("step submitted");
+    assert_eq!(fence, Fence(1));
+
+    let g_off = Arc::clone(&gate);
+    let worker = std::thread::spawn(move || g_off.enter_offload_batch(OffloadPriority::Urgent).err());
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained, "close must report undrained shutdown");
+    leases.finish_shutdown(&shutdown);
+
+    let err = worker
+        .join()
+        .unwrap()
+        .expect("waiting offload must fail with poisoned error on undrained close");
+    assert!(
+        err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {err}"
+    );
+    assert!(gate.is_poisoned());
 }

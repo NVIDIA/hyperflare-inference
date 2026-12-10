@@ -887,6 +887,7 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes())
             .unwrap();
         file.write_all(&header).unwrap();
+        drop(file);
         let options = ReviewOptions {
             trust_store: Some(dir.path().join("trust.toml")),
             ..Default::default()

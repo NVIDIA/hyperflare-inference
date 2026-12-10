@@ -30,7 +30,10 @@ _SECTIONS = {
                      "compression": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "cuda": str},
+    "roce": {"devices": list, "traffic_class": int},
 }
+# A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
+_MAX_ROCE_DEVICES = 4
 _MODEL_KEYS = {"max_concurrency": int}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
@@ -51,6 +54,8 @@ _BUILT_IN = {
     "paths.export_staging": "",
     "paths.prefix_cache": "",
     "paths.cuda": "",
+    "roce.devices": (),
+    "roce.traffic_class": 0,
 }
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
 
@@ -172,6 +177,18 @@ class Configuration:
                 raise UsageError(f"{path}: thinking_token_budget in [{section}] must be a positive 32-bit integer")
             if key in ("max_concurrency", "compile_workers") and value < 1:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
+            if key == "traffic_class" and not 0 <= value <= 255:
+                raise UsageError(f"{path}: traffic_class in [{section}] must be 0 through 255")
+            if key == "devices":
+                if len(value) > _MAX_ROCE_DEVICES:
+                    raise UsageError(f"{path}: devices in [{section}] names {len(value)} devices; "
+                                     f"a host opens at most {_MAX_ROCE_DEVICES}")
+                for index, name in enumerate(value):
+                    if type(name) is not str or not name or name.strip() != name or "/" in name:
+                        raise UsageError(f"{path}: devices in [{section}] lists {name!r}, which is not an RDMA "
+                                         "device name")
+                    if name in value[:index]:
+                        raise UsageError(f"{path}: devices in [{section}] names {name} twice")
 
     def get(self, key: str, flag=None) -> Setting:
         """Resolve `section.key` from a flag, the file, or the built-in value."""

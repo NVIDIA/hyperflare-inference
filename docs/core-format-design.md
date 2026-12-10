@@ -213,6 +213,13 @@ Metadata size bounds are checked in strict order before decompression:
    preserves external bodies and compressed catalogs without decoding them;
    consumers decompress one weight catalog at a time.
 
+Before publication reads payload sources or creates executable staging files,
+it checks cubin-before-graph order, decoded executable lengths, and lower bounds
+on signed core, deployment, and rank sizes and per-deployment rank totals.
+These bounds count at least one stored byte and one chunk digest per executable
+frame. Final rank checks use actual compressed lengths and both signed and
+reconstructed catalog sizes; passing preflight does not guarantee publication.
+
 `PreparedWeightView` records source tensor identities, half-open logical
 ranges, concatenation order, padding/fills, packing parameters, locality tiles,
 and quantization domains; `WeightSource` / `WeightPiece` (`core.proto`) allow
@@ -493,9 +500,13 @@ triggering downloads or TP materialization.
 
 Loading resolves selected signed rank metadata, validates allocations and
 initializers, preflights open-file limits, pins all required file handles, and
-schedules payload slices through process-wide bounded pinned staging (16 MiB
-total across ranks). Format dispatch is explicit: `FORMAT_VERSION` 2 for
-payload cores and `ProtectedIndex` versions 4 and 6 for legacy cores.
+streams `Device` payload slices through runtime-sized process-wide bounded
+pinned staging (`16–128 MiB` total across ranks, scaled down under low
+available host memory) while reading 4 KiB-aligned `MappedHost` spans directly
+into mapped host allocations (with per-worker aligned bounce buffers for
+unaligned edges and strided initializers). Format dispatch is explicit:
+`FORMAT_VERSION` 2 for payload cores and `ProtectedIndex` versions 4 and 6 for
+legacy cores.
 
 Legacy cache entries use container-digest companion keys under `blobs/legacy/`
 hardlinked as direct siblings of the legacy primary (never moved into

@@ -246,6 +246,10 @@ def record_export_graph(
         if not template:
             raise ValueError("graph instantiation flags require a retained CUDA graph template")
     pools = (storage.pool, storage.graph_pool)
+    for attr in ("_cublas_workspace_pool", "_retained_pool"):
+        extra_pool = getattr(storage, attr, None)
+        if extra_pool is not None:
+            pools = (*pools, extra_pool)
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")
@@ -388,8 +392,20 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     dynamic = tuple(storage.dynamic_regions)
     zero_ranges = [(address, size) for address, size in prepared.export_zero_ranges
         if not any(region.address <= address < region.address + region.extent for region in dynamic)]
-    zero_ranges.extend((segment["address"], segment["total_size"])
-                       for segment in storage.graph_pool.snapshot(include_traces=False))
+    zero_pool_ids = {tuple(storage.graph_pool.id)}
+    ws_pool = getattr(storage, "_cublas_workspace_pool", None)
+    if ws_pool is not None:
+        zero_pool_ids.add(tuple(ws_pool.id))
+    # Filter unfiltered memory_snapshot() in Python (avoids PyTorch 2.14.1 mempool_id refcount
+    # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
+    import torch
+
+    zero_ranges.extend(
+        (segment["address"], segment["total_size"])
+        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        if segment.get("device") == storage.device
+        and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
+    )
     inactive = storage.unused_ranges()
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]
@@ -423,6 +439,12 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
+    if getattr(prepared, "async_transfers", ()) and torch.cuda.get_device_capability(storage.device) == (8, 9):
+        from .cubin import compile_cubin
+
+        source = Path(__file__).with_name("queued_upload_sm89.ptx")
+        kernel_cache = None if cache is None else cache.kernel_cache
+        extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
     server = None if bundle_only else {**prepared.server_config, **options}
     model_contract = prepared.server_config.get("model_contract")
     has_codec_layout = (

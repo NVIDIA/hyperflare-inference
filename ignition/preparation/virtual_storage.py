@@ -38,7 +38,7 @@ class VirtualStorage:
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Reserve `maximum` units of address space and back the first `units`."""
         import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
@@ -58,8 +58,8 @@ class VirtualStorage:
         region.name, region.group = name, group
         region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
         self.dynamic_regions.append(region)
-        return _tensor_from_pointer(address.value, shape=shape, dtype=dtype,
-                                    device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
+        return tensor_from_pointer(address.value, shape=shape, dtype=dtype,
+                                   device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""

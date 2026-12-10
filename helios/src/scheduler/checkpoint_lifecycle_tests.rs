@@ -1097,3 +1097,150 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
     edge(before, [14, req_id, row], after);
     assert!(s.cache.checkpoint(observation.published[0].0).is_ok());
 }
+
+#[test]
+fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let mut s = tests::scheduler(2, 64, 3);
+    s.prefill_graphs(&[512]).unwrap();
+    s.terminal_prefill_graphs(&[512]).unwrap();
+    let mut graphs = tests::duration_graphs(2);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    graphs.push(GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        name: "prefill-512".into(),
+        kind: GraphKind::Prefill,
+        sampling_mode: SamplingMode::General,
+        draft_tokens: 0,
+        handle: 611,
+        batch_capacity: 1,
+        token_capacity: 512,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 9_000_000,
+        input_bindings: vec![],
+    });
+    graphs.push(GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        name: "terminal-prefill-512".into(),
+        kind: GraphKind::TerminalPrefill,
+        sampling_mode: SamplingMode::General,
+        draft_tokens: 0,
+        handle: 612,
+        batch_capacity: 1,
+        token_capacity: 512,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 12_000_000,
+        input_bindings: vec![],
+    });
+    for g in &mut graphs {
+        if g.kind == GraphKind::Snapshot {
+            g.estimated_duration_ns = 100_000;
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.costs = tests::measured_costs(&graphs);
+
+    let handle = s
+        .admit(RequestSpec {
+            prompt: vec![7; 768],
+            message_boundaries: vec![768],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    s.commit(&init, Fence(1)).unwrap();
+    let records = complete_records(&s, &init, Fence(1));
+    s.complete(Fence(1), &records, Default::default()).unwrap();
+
+    let mut observation = Observation {
+        origin: 1,
+        owners: [0; 3],
+        uses: [0; 3],
+        published: vec![],
+    };
+    let req_id = handle.slot as u64 + 1;
+    let mut before = observation.project(&s);
+
+    // Chunk 0: non-terminal Prefill(512) sets deferred_prefill (Fence(2)).
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.token_capacity, first.lanes[0].tokens),
+        (GraphKind::Prefill, 512, 512)
+    );
+    s.commit(&first, Fence(2)).unwrap();
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    let mut after = observation.project(&s);
+    edge(before, [20, req_id, 0], after);
+    before = after;
+
+    // Chunk 1: TerminalPrefill(512, 256 tokens) chains behind in-flight Chunk 0, arming the
+    // prompt checkpoint capture at Fence(3) while Fence(2) is still in flight.
+    let second = s
+        .plan()
+        .expect("TerminalPrefill tail must chain behind non-feedback Prefill");
+    assert_eq!(
+        (second.kind, second.token_capacity, second.lanes[0].tokens),
+        (GraphKind::TerminalPrefill, 512, 256)
+    );
+    assert!(s.plan_requires_feedback(&second));
+    assert!(!s.plan_requires_empty_queue(&second));
+    s.commit(&second, Fence(3)).unwrap();
+    let capture = s
+        .request(handle)
+        .unwrap()
+        .checkpoint_capture
+        .expect("chained TerminalPrefill must arm boundary capture");
+    assert_eq!(capture.fence, Fence(3));
+    let snapshot = capture.snapshot;
+    let row = snapshot.0 as u64 + 1;
+    after = observation.project(&s);
+    edge(before, [21, req_id, row], after);
+    before = after;
+
+    // Completing Chunk 0 (Fence(2)) must NOT discard or free Fence(3)'s armed capture.
+    let records = complete_records(&s, &first, Fence(2));
+    s.complete(Fence(2), &records, Default::default()).unwrap();
+    assert!(s.request(handle).unwrap().deferred_prefill);
+    assert_eq!(
+        s.request(handle).unwrap().checkpoint_capture.map(|c| (c.snapshot, c.fence)),
+        Some((snapshot, Fence(3))),
+        "armed checkpoint capture must survive predecessor completion"
+    );
+    assert!(!s.free_snapshots.contains(&snapshot));
+    after = observation.project(&s);
+    edge(before, [5, 0, 0], after);
+    before = after;
+
+    // Completing Chunk 1 (Fence(3)) clears deferred_prefill and enters Snapshot.
+    let records = complete_records(&s, &second, Fence(3));
+    s.complete(Fence(3), &records, Default::default()).unwrap();
+    assert!(!s.request(handle).unwrap().deferred_prefill);
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+    after = observation.project(&s);
+    edge(before, [22, req_id, 0], after);
+    before = after;
+
+    let copy = s.plan().unwrap();
+    assert_eq!(copy.kind, GraphKind::Snapshot);
+    s.commit(&copy, Fence(4)).unwrap();
+    after = observation.project(&s);
+    edge(before, [4, req_id, row], after);
+    before = after;
+
+    let records = complete_records(&s, &copy, Fence(4));
+    s.complete(Fence(4), &records, Default::default()).unwrap();
+    after = observation.project(&s);
+    edge(before, [14, req_id, row], after);
+    assert!(s.cache.checkpoint(observation.published[0].0).is_ok());
+}

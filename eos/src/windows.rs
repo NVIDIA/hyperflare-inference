@@ -185,6 +185,11 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
+pub fn thp_prefault_is_nonblocking() -> bool {
+    false
+}
+
 /// Advise Linux `MADV_HUGEPAGE` when THP policy is non-blocking; no-op on Windows.
 ///
 /// # Safety

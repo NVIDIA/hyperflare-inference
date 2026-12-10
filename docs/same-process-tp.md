@@ -81,13 +81,19 @@ retire only when all ranks agree on epochs, consumed tokens, and status; a 120-s
 deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
 all referencing ranks complete.
 
-At most two steps are outstanding: a second step enters only after the first commits and both
-allow pipelining (`can_submit_pending` in [`protocol.rs`](../helios/src/execution/threaded/protocol.rs)
-and `GraphKind::pipelines()` in [`manifest.rs`](../helios/src/execution/manifest.rs):
-`Decode`, `Speculative`, and `Prefill`). Non-terminal `Prefill` pipelines only when
-`plan_requires_feedback` ([`scheduler.rs`](../helios/src/scheduler.rs)) is false (no grammar
-constraint, active age-priced stream, prompt logprobs, feedback-requiring checkpoint capture,
-stale/probe cost, or barrier); all other operations require an empty window.
+At most two steps are outstanding: a second step enters only after the first commits and is
+non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
+[`protocol.rs`](../helios/src/execution/threaded/protocol.rs) and `GraphKind::pipelines()` in
+[`manifest.rs`](../helios/src/execution/manifest.rs): `Decode`, `Speculative`, and `Prefill`).
+Non-terminal `Prefill` pipelines when `plan_requires_feedback`
+([`scheduler.rs`](../helios/src/scheduler.rs)) is false; `TerminalPrefill` and sampling
+`Prefill` tail chunks set `blocks_following = true` (`plan_requires_feedback = true`) while
+setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
+behind a committed non-feedback `Prefill` frame when no grammar constraint, active age-priced
+stream, prompt-logprobs barrier, already-armed checkpoint capture, completion input, stale/probe
+cost, or other barrier is active. All other blocking operations require an empty window, and
+multi-process `RankPeers::Processes` (`TensorParallelExecutor`) conservatively drains the window
+whenever either `requires_empty_queue` or `blocks_following` is set.
 
 ## 4. Execution modes and preparation diagnostics
 

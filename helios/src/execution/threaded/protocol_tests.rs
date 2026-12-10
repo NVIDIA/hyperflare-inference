@@ -12,7 +12,15 @@ use std::collections::{BTreeSet, HashSet};
 
 fn manifest() -> ExecutionManifest {
     let mut manifest = super::super::tests::manifest();
-    manifest.graphs.push(manifest.graphs[0].clone());
+    manifest.graphs[0].kind = GraphKind::Decode;
+    let mut prefill = manifest.graphs[0].clone();
+    prefill.name = "prefill".into();
+    prefill.kind = GraphKind::Prefill;
+    let mut terminal = manifest.graphs[0].clone();
+    terminal.name = "terminal_prefill".into();
+    terminal.kind = GraphKind::TerminalPrefill;
+    manifest.graphs.push(prefill);
+    manifest.graphs.push(terminal);
     manifest
 }
 
@@ -32,7 +40,7 @@ fn completion(fence: u64, graph: usize) -> FrameCompletion {
 struct Pending {
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    blocks_following: bool,
     committed: bool,
     ready: Vec<bool>,
     completions: Vec<Option<FrameCompletion>>,
@@ -45,8 +53,8 @@ impl PendingFrame for Pending {
     fn graph(&self) -> usize {
         self.graph
     }
-    fn grammar(&self) -> bool {
-        self.grammar
+    fn blocks_following(&self) -> bool {
+        self.blocks_following
     }
     fn committed(&self) -> bool {
         self.committed
@@ -65,11 +73,11 @@ impl PendingFrame for Pending {
     }
 }
 
-fn frame(fence: u64, graph: usize, grammar: bool) -> Pending {
+fn frame(fence: u64, graph: usize, blocks_following: bool) -> Pending {
     Pending {
         fence: Fence(fence),
         graph,
-        grammar,
+        blocks_following,
         committed: false,
         ready: vec![false; 2],
         completions: vec![None, None, None],
@@ -93,7 +101,7 @@ impl State {
                 .map(|pending| Pending {
                     fence: pending.fence,
                     graph: pending.graph,
-                    grammar: pending.grammar,
+                    blocks_following: pending.blocks_following,
                     committed: pending.committed,
                     ready: pending.ready.clone(),
                     completions: pending
@@ -132,7 +140,7 @@ impl State {
             result[start..start + 6].copy_from_slice(&[
                 pending.fence.0 as usize,
                 pending.graph,
-                usize::from(pending.grammar),
+                usize::from(pending.blocks_following),
                 ready,
                 usize::from(pending.committed),
                 done,
@@ -161,9 +169,34 @@ fn rank_coordinator_matches_model_edges() {
             edges.insert((before, action, after.projection()));
             work.push(after);
         };
-        for graph in 0..2 {
-            for barrier in [false, true] {
-                if state.submitted < 2 && can_submit_pending(&state.pending, barrier, &manifest) {
+        if state.pending.len() == 1
+            && state.pending[0].committed
+            && state.pending[0].graph == 0
+            && !state.pending[0].blocks_following
+        {
+            assert!(
+                !can_submit_pending_step(&state.pending, 1, false, true, &manifest),
+                "Decode must not chain a blocking Prefill or TerminalPrefill step"
+            );
+            assert!(
+                !can_submit_pending_step(&state.pending, 2, false, true, &manifest),
+                "Decode must not chain a blocking Prefill or TerminalPrefill step"
+            );
+        }
+        for graph in 0..3 {
+            for (requires_empty_queue, blocks_following) in
+                [(false, false), (false, true), (true, true)]
+            {
+                if state.submitted < 2
+                    && can_submit_pending_step(
+                        &state.pending,
+                        graph,
+                        requires_empty_queue,
+                        blocks_following,
+                        &manifest,
+                    )
+                {
+                    let barrier = blocks_following || !manifest.graphs[graph].kind.pipelines();
                     let mut after = state.fork();
                     after.submitted += 1;
                     after
@@ -218,7 +251,9 @@ fn rank_coordinator_matches_model_edges() {
                 }
             }
             let mut rejected = state.fork();
-            assert!(record_ready(&mut rejected.pending, 0, fence, pending.graph ^ 1).is_err());
+            assert!(
+                record_ready(&mut rejected.pending, 0, fence, (pending.graph + 1) % 3).is_err()
+            );
             assert_eq!(rejected.projection(), before);
             edge(rejected, [6, 0, 0]);
         }
@@ -246,6 +281,18 @@ fn rank_coordinator_matches_model_edges() {
         }
     }
     assert!(states.iter().any(|state| state[0] == 2 && state[1] == 2));
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 1 && state[5] == 0 && state[10] == 1 && state[11] == 1),
+        "model exploration must cover chained sampling Prefill tail"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|state| state[2] == 2 && state[4] == 1 && state[5] == 0 && state[10] == 2 && state[11] == 1),
+        "model exploration must cover chained TerminalPrefill tail"
+    );
     println!("RANK_COUNTS states={} edges={}", states.len(), edges.len());
     for (before, action, after) in edges {
         println!("RANK_EDGE [{before:?}, {action:?}, {after:?}]");
@@ -359,18 +406,31 @@ fn rank_coordinator_matches_model_pending_window() {
     assert!(!ready_to_commit(&pending[0]));
     assert!(can_submit_pending(&pending, false, &manifest));
     assert!(!can_submit_pending(&pending, true, &manifest));
+    assert!(
+        !can_submit_pending_step(&pending, 1, false, true, &manifest),
+        "Decode must not chain a blocking Prefill or TerminalPrefill step"
+    );
+    assert!(
+        !can_submit_pending_step(&pending, 2, false, true, &manifest),
+        "Decode must not chain a blocking Prefill or TerminalPrefill step"
+    );
     manifest.graphs[0].kind = GraphKind::Prefill;
     assert!(can_submit_pending(&pending, false, &manifest));
-    pending[0].grammar = true;
+    assert!(can_submit_pending_step(&pending, 1, false, true, &manifest));
+    assert!(can_submit_pending_step(&pending, 2, false, true, &manifest));
+    assert!(!can_submit_pending_step(&pending, 1, true, true, &manifest));
+    pending[0].blocks_following = true;
     assert!(!can_submit_pending(&pending, false, &manifest));
-    pending[0].grammar = false;
+    assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+    pending[0].blocks_following = false;
     manifest.graphs[0].kind = GraphKind::TerminalPrefill;
     assert!(!can_submit_pending(&pending, false, &manifest));
     manifest.graphs[0].kind = GraphKind::Speculative;
     assert!(can_submit_pending(&pending, false, &manifest));
-    pending[0].grammar = true;
+    assert!(!can_submit_pending_step(&pending, 1, false, true, &manifest));
+    pending[0].blocks_following = true;
     assert!(!can_submit_pending(&pending, false, &manifest));
-    pending[0].grammar = false;
+    pending[0].blocks_following = false;
     pending.push_back(frame(2, 1, false));
     pending[1].committed = true;
     for rank in 0..3 {
@@ -540,7 +600,7 @@ fn completion_deadline_error_reports_graph_and_rank_progress() {
         format_completion_deadline_error(&committed, &manifest, Duration::from_millis(120_005), 2);
     assert!(message.starts_with("tensor-parallel graph completion deadline expired:"));
     assert!(message.contains("graph=decode_b4_t1 (index=0, kind=Decode, batch=4, tokens=1, packed=4)"));
-    assert!(message.contains("fence=42 grammar=true committed=true pending=2 elapsed_ms=120005"));
+    assert!(message.contains("fence=42 barrier=true committed=true pending=2 elapsed_ms=120005"));
     assert!(message.contains("ranks_done=[0, 2] ranks_pending=[1]"));
     assert!(!message.contains("peers_ready="));
 

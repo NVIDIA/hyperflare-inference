@@ -45,6 +45,7 @@ struct LocalState {
     fetches: Vec<(HostHit, InboundTicket)>,
     events: Vec<StoreEvent>,
     reject_fetch: bool,
+    fetch_busy: bool,
     pinned: Vec<(Tier, PrefixKey)>,
     refuse_pin: Option<ExportRefusal>,
     announced: bool,
@@ -90,6 +91,10 @@ impl HostStore for FakeLocal {
         let mut state = self.0.lock().unwrap();
         state.stored.push(checkpoint.key);
         Ok(state.store_outcome.unwrap_or(StoreOutcome::Queued))
+    }
+
+    fn can_fetch(&self, _: &HostHit) -> bool {
+        !self.0.lock().unwrap().fetch_busy
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -2062,4 +2067,25 @@ fn shutdown_drain_parks_in_wait_events_and_wakes_on_delayed_put() {
         elapsed < Duration::from_secs(2),
         "delayed put wakeups should finish promptly (elapsed={elapsed:?})"
     );
+}
+
+#[test]
+fn can_fetch_delegates_local_hits_and_allows_planned_pool_hits() {
+    let mut rig = rig();
+    rig.ready(true);
+    rig.local_hit(3 * PT, Tier::Nvme);
+    let local_hit = rig.lookup().unwrap();
+    assert!(!local_hit.pooled);
+    rig.local.0.lock().unwrap().fetch_busy = true;
+    assert!(!rig.store.can_fetch(&local_hit));
+    rig.local.0.lock().unwrap().fetch_busy = false;
+    assert!(rig.store.can_fetch(&local_hit));
+
+    // A planned remote pool hit remains fetchable even when local disk slots are full.
+    rig.local.0.lock().unwrap().hit = None;
+    rig.answer(vec![rig.candidate(Level::NeighbourGpu, 2, 0, 0, &[5 * PT], 10)]);
+    let pool_hit = rig.lookup().unwrap();
+    assert!(pool_hit.pooled);
+    rig.local.0.lock().unwrap().fetch_busy = true;
+    assert!(rig.store.can_fetch(&pool_hit));
 }

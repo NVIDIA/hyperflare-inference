@@ -2926,10 +2926,10 @@ impl RequestScheduler {
             }
         }
         let plan = self.materialize(candidate, log_scale, origin);
-        // A winning feedback operation drains the queue instead of yielding to
-        // lower-value work that would keep its execution window occupied.
+        // A winning operation that requires an empty queue drains the queue instead
+        // of yielding to lower-value work that would keep its execution window occupied.
         if self.checkpoint_anchor_waiting(&plan.checkpoint_plans)
-            || (self.plan_requires_feedback(&plan) && !self.submissions.is_empty()) {
+            || (self.plan_requires_empty_queue(&plan) && !self.submissions.is_empty()) {
             return None;
         }
         Some(plan)
