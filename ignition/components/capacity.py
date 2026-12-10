@@ -11,7 +11,7 @@ import os
 
 MAX_CONCURRENCY = 64
 DEFAULT_COMPLETION_TOKEN_CAPACITY = 8
-BATCH_CAPACITIES = (1, 2, 4, 6, 8, 12, 16, 24, 32, 64)
+BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64)
 PACKED_ALIGN_SM120_ENV = "FLARE_PACKED_ALIGN_SM120"
 SM120_SM_COUNT = 188
 # SM120 (188 SMs) wave-aligned packed speculative targets:
@@ -19,7 +19,12 @@ SM120_SM_COUNT = 188
 #   - (16, 47): exact 47*4=188 CTA single-wave MLA decode for B=16 D=5
 #   - (8, 48) -> (8, 47): avoids the 48*4=192 CTA 2-wave cliff
 #   - (12, 32), (12, 62) (and snaps (12, 31) -> 32, (12, 58) -> 62): aligned intermediate shapes
-SM120_PACKED_ANCHORS: tuple[tuple[int, int], ...] = ((6, 32), (16, 47), (12, 32), (12, 62))
+SM120_PACKED_ANCHORS: tuple[tuple[int, int], ...] = (
+    (6, 32),
+    (16, 47),
+    (12, 32),
+    (12, 62),
+)
 SM120_PACKED_SNAPS: dict[tuple[int, int], int] = {
     (8, 48): 47,
     (12, 31): 32,
@@ -97,12 +102,12 @@ def image_capacity(concurrency: int, capacity: int | None = None) -> int:
 def prefill_capacities(chunk_size: int) -> tuple[int, ...]:
     """Token capacities offered to Helios for prompt chunk scheduling.
 
-    Capacities double from 128 tokens to a step of at least 512 tokens and about an eighth of the
-    chunk, then grow by that step, so a partial chunk pads by less than one step; the chunk size
-    itself is last. Helios's `prefill_capacities` must agree.
+    Capacities start at 256 tokens, double to a step of at least 512 tokens and a quarter of the
+    chunk, then grow by that step; the chunk size itself is last. Helios's `prefill_capacities`
+    must agree.
     """
-    step = max(512, chunk_size // 8 // 512 * 512)
-    capacities, capacity = [], 128
+    step = max(512, chunk_size // 4 // 512 * 512)
+    capacities, capacity = [], 256
     while capacity < min(chunk_size, step):
         capacities.append(capacity)
         capacity *= 2
@@ -211,10 +216,13 @@ def packed_speculative_shapes(
     ``graph_budget`` and every shape within ``[lower, upper]``.
     """
     eligible_batches = batch_capacities(concurrency)
+    max_batch = request_capacity(concurrency)
     if batches is None:
         selected_batches = eligible_batches
-    elif not batches or any(batch not in eligible_batches for batch in batches):
-        raise ValueError("packed verification batches must be batch capacities of the concurrency")
+    elif not batches or any(
+        type(batch) is not int or not 1 <= batch <= max_batch for batch in batches
+    ):
+        raise ValueError("packed verification batches must be positive integers within the concurrency")
     else:
         selected_batches = tuple(batches)
     if type(width) is not int or not 2 <= width < 1 << 31:
@@ -231,14 +239,20 @@ def packed_speculative_shapes(
     ladder = _canonical_packed_ladder(capacity)
     bounds = _packed_batch_bounds(selected_batches, width, capacity)
     bounds_map = {batch: (lower, upper) for batch, lower, upper in bounds}
+    # If an SM120 snap target sits on a mandatory upper endpoint (e.g. (8, 48) at width=6),
+    # preserve the endpoint and seed the wave-aligned target (8, 47) as an anchor instead.
+    for (snap_batch, snap_from), snap_to in snaps.items():
+        bound = bounds_map.get(snap_batch)
+        if bound is not None and snap_from == bound[1] and bound[0] < snap_to < bound[1]:
+            anchors.append((snap_batch, snap_to))
 
     def _apply_snaps(current: set[tuple[int, int]]) -> set[tuple[int, int]]:
         if not snaps:
             return current
         snapped: set[tuple[int, int]] = set()
         for batch, tokens in sorted(current):
-            target = snaps.get((batch, tokens), tokens)
             lo, hi = bounds_map[batch]
+            target = snaps.get((batch, tokens), tokens) if lo < tokens < hi else tokens
             if (
                 type(target) is int
                 and lo <= target <= hi

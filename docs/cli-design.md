@@ -138,7 +138,7 @@ errors, and resolved values serialize into `PreparationManifest`.
   `--speculative-token-capacity` caps physical target rows;
   `--speculative-graph-budget` caps packed round graphs (excluding width-one
   and ordinary graphs) and must cover both physical-row endpoints per eligible
-  bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 / 128 rows, or 20
+  bucket in `BATCH_CAPACITIES` (at least 14 at concurrency 32 / 128 rows, or 16
   at concurrency 64).
 - **Prompt scoring & tuning resources.** `--prompt-logprobs` captures scored
   prefill graphs ([prompt scoring](logprobs-design.md#prompt-scoring)).

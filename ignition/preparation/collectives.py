@@ -535,44 +535,48 @@ class CollectivePreparation:
         entries = _selected_plan_catalog(requests)
         local = [(decl_key, name_key, payload, config)
                  for _, decl_key, name_key, payload, config in entries]
-        by_decl, by_name = {}, {}
-        for decl_key, name_key, payload, _ in local:
-            by_decl.setdefault(decl_key, set()).add(payload)
-            by_name.setdefault(name_key, set()).add(payload)
-        local_digest = None
-        if (all(len(values) == 1 for values in by_decl.values())
-                and all(len(values) == 1 for values in by_name.values())):
-            hashed_items = []
-            seen_triples = set()
+        if len(local) >= 32:
+            by_decl, by_name = {}, {}
             for decl_key, name_key, payload, _ in local:
-                triple = (
-                    hashlib.sha256(pickle.dumps(decl_key, protocol=5)).digest(),
-                    hashlib.sha256(pickle.dumps(name_key, protocol=5)).digest(),
-                    hashlib.sha256(pickle.dumps(payload, protocol=5)).digest(),
-                )
-                if triple not in seen_triples:
-                    seen_triples.add(triple)
-                    hashed_items.append(triple)
-            hashed_items.sort()
-            digest = hashlib.sha256()
-            for decl_hash, name_hash, payload_hash in hashed_items:
-                digest.update(decl_hash)
-                digest.update(name_hash)
-                digest.update(payload_hash)
-            local_digest = digest.digest()
-        probe = [None] * len(self.ranks)
-        dist.all_gather_object(probe, ("_flare_reconcile_digest_v1", local_digest), group=self.group)
-        if all(
-            isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_reconcile_digest_v1"
-            for item in probe
-        ):
-            digests = [item[1] for item in probe]
-            if digests[0] is not None and all(peer == digests[0] for peer in digests[1:]):
-                return {}, False
+                by_decl.setdefault(decl_key, set()).add(payload)
+                by_name.setdefault(name_key, set()).add(payload)
+            local_digest = None
+            if (all(len(values) == 1 for values in by_decl.values())
+                    and all(len(values) == 1 for values in by_name.values())):
+                hashed_items = []
+                seen_triples = set()
+                for decl_key, name_key, payload, _ in local:
+                    triple = (
+                        hashlib.sha256(pickle.dumps(decl_key, protocol=5)).digest(),
+                        hashlib.sha256(pickle.dumps(name_key, protocol=5)).digest(),
+                        hashlib.sha256(pickle.dumps(payload, protocol=5)).digest(),
+                    )
+                    if triple not in seen_triples:
+                        seen_triples.add(triple)
+                        hashed_items.append(triple)
+                hashed_items.sort()
+                digest = hashlib.sha256()
+                for decl_hash, name_hash, payload_hash in hashed_items:
+                    digest.update(decl_hash)
+                    digest.update(name_hash)
+                    digest.update(payload_hash)
+                local_digest = digest.digest()
+            probe = [None] * len(self.ranks)
+            dist.all_gather_object(probe, ("_flare_reconcile_digest_v1", local_digest), group=self.group)
+            if all(
+                isinstance(item, tuple) and len(item) == 2 and item[0] == "_flare_reconcile_digest_v1"
+                for item in probe
+            ):
+                digests = [item[1] for item in probe]
+                if digests[0] is not None and all(peer == digests[0] for peer in digests[1:]):
+                    return {}, False
+                gathered = [None] * len(self.ranks)
+                dist.all_gather_object(gathered, local, group=self.group)
+            else:
+                gathered = probe
+        else:
             gathered = [None] * len(self.ranks)
             dist.all_gather_object(gathered, local, group=self.group)
-        else:
-            gathered = probe
         chosen_decl, decl_participants = {}, {}
         chosen_name, name_participants = {}, {}
         for rank_entries in gathered:

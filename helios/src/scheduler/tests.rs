@@ -2546,17 +2546,9 @@ fn scheduler_uses_only_loaded_verification_shapes() {
 fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
-    assert_eq!(capacities(1000), [128, 256, 512, 1000]);
-    assert_eq!(
-        capacities(4096),
-        [128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
-    );
-    assert_eq!(
-        capacities(8192),
-        [
-            128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192
-        ]
-    );
+    assert_eq!(capacities(1000), [256, 512, 1000]);
+    assert_eq!(capacities(4096), [256, 512, 1024, 2048, 3072, 4096]);
+    assert_eq!(capacities(8192), [256, 512, 1024, 2048, 4096, 6144, 8192]);
 }
 
 fn history(tokens: usize) -> PrefixHistory {
