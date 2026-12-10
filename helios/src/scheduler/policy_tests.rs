@@ -55,7 +55,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), unpenalized_rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -145,7 +145,6 @@ fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> Request
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
-        tools: false,
         preserve_message_anchor: false,
     })
     .unwrap()
@@ -1218,7 +1217,6 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         }).unwrap());
     }
@@ -1806,7 +1804,6 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -2439,7 +2436,6 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .is_err()
@@ -2625,15 +2621,18 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
     complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
 
-    // Conversely, a saved fresh Init plan DOES gain an empty-queue staleness barrier at commit
-    // once its cost expires, and blocks following work once committed.
+    // Conversely, a saved Init plan requires an empty queue (both fresh and stale)
+    // and blocks following work once committed (Lifecycle.tla FeedbackIsExclusive).
     let mut s2 = engine(2, false);
     let d = add(&mut s2, 1, 64, 4096);
     ready(&mut s2, &[d]);
     let w = add(&mut s2, 2, 64, 4096);
     let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
     assert!(s2.plan_requires_feedback(&saved_init));
-    assert!(!s2.plan_requires_empty_queue(&saved_init));
+    assert!(
+        s2.plan_requires_empty_queue(&saved_init),
+        "Init must require an empty queue"
+    );
     s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
     assert!(
         s2.plan_requires_empty_queue(&saved_init),
@@ -2644,7 +2643,7 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     s2.commit(&dec, f_dec).unwrap();
     assert!(
         s2.commit(&saved_init, Fence(f_dec.0 + 1)).is_err(),
-        "stale saved Init must be rejected behind an in-flight Decode"
+        "saved Init must be rejected behind an in-flight Decode"
     );
 }
 
@@ -3168,21 +3167,14 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
+    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     let publications = s.stats().snapshot_publications;
-    // Slot-disjoint terminal Snapshot chains behind in-flight Decode (`other`),
-    // while keeping `requires_feedback = true` so no following work enters until Snapshot completes.
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
-    assert!(s.plan_requires_feedback(&plan));
-    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
-    assert!(
-        s.plan().is_none(),
-        "committed Snapshot must block following submissions until completion"
-    );
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
@@ -3231,7 +3223,6 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         s.commit(&plan, fence).unwrap();
         let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
-            tools: false,
             prompt_logprobs: false, growable_output: false, preserve_message_anchor: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
         assert_eq!(s.stats().snapshot_publications, publications);
@@ -3328,7 +3319,6 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         grammar_constrained: false,
                         prompt_logprobs: false,
                         growable_output: true,
-                        tools: false,
                         preserve_message_anchor: false,
                     })
                     .unwrap()
@@ -3418,15 +3408,10 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
-    // Fresh, slot-disjoint Init chains directly into Frame 1 behind Decode instead of stalling
-    // Frame 0 to drain, while still blocking any following step until Init completes.
-    let feedback = s.plan().expect("fresh slot-disjoint Init should chain behind Decode");
-    assert_eq!(feedback.kind, GraphKind::Init);
-    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
-    assert!(!s.plan_requires_empty_queue(&feedback));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&feedback, next).unwrap();
-    assert!(s.plan().is_none(), "2-frame window is full and Init blocks following work");
+    assert!(
+        s.plan().is_none(),
+        "refilling decode hides higher-value feedback work"
+    );
     let finish = s.submissions[&fence].expected_finish_ns;
     s.advance_to(finish).unwrap();
     complete_timed(
@@ -3437,38 +3422,13 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         true,
         gpu_time(plan.estimated_duration_ns()),
     );
-    // Even after Frame 0 completes (submissions.len() == 1), in-flight Init MUST block following work!
-    assert!(s.plan().is_none(), "feedback Init still owns the window until completion");
-
-    // Non-chainable higher-value feedback work (e.g. a grammar-constrained Init) MUST still
-    // drain the in-flight queue rather than letting lower-value Decode steal Frame 1.
-    let mut s2 = feedback_window_engine(None, PolicyConfig::throughput());
-    set_cost(&mut s2, GraphKind::Decode, 1, 1, 10 * MS);
-    let dec_h = add(&mut s2, 1, 64, 128);
-    ready(&mut s2, &[dec_h]);
-    let dec_plan = s2.plan().unwrap();
-    let f_dec = Fence(s2.submitted.0 + 1);
-    s2.commit(&dec_plan, f_dec).unwrap();
-    for capacity in [64, 128, 256, 512] {
-        set_cost(&mut s2, GraphKind::Prefill, 1, capacity, MS);
-    }
-    let _gram_wait = s2
-        .admit(RequestSpec {
-            prompt: vec![42; 54],
-            message_boundaries: vec![],
-            conditioning: vec![],
-            max_new_tokens: 128,
-            grammar_constrained: true,
-            prompt_logprobs: false,
-            growable_output: false,
-            tools: false,
-            preserve_message_anchor: false,
-        })
-        .unwrap();
-    assert!(
-        s2.plan().is_none(),
-        "refilling decode must not hide non-chainable grammar Init feedback work"
-    );
+    let feedback = s.plan().unwrap();
+    // The arriving request first needs its feedback-only initialization.
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "feedback still owns the entire window");
 }
 
 #[test]
@@ -3626,7 +3586,6 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -4949,7 +4908,6 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -5120,7 +5078,6 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -5267,7 +5224,6 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6286,7 +6242,6 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6315,7 +6270,6 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6407,7 +6361,6 @@ fn run_turn_to_completion(
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7401,7 +7354,6 @@ fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_onl
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7480,7 +7432,6 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7527,7 +7478,6 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7711,7 +7661,6 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7745,7 +7694,6 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7821,7 +7769,6 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -8350,7 +8297,6 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         work: 2048,
         duration_ns: 239 * MS,
         rate: ValueRate::new(239 * MS, 1.0, age_price),
-        unpenalized_rate: ValueRate::new(239 * MS, 1.0, age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
@@ -8570,7 +8516,6 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         work: 128,
         duration_ns: 76 * MS,
         rate: ValueRate::new(76 * MS, 1.0, age_price),
-        unpenalized_rate: ValueRate::new(76 * MS, 1.0, age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
@@ -9298,7 +9243,6 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9415,7 +9359,6 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9521,7 +9464,6 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9572,7 +9514,6 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -10363,7 +10304,6 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
                 grammar_constrained: false,
                 prompt_logprobs: true,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -12258,7 +12198,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
         host_lengths: None, draft_tokens: 0, kind: GraphKind::Mixed, mask: 1u64 << prompt.slot,
         batch: 2, capacity: 1, packed_token_capacity: 0, prefill_capacity: 256,
         prefill_slot: Some(prompt.slot as usize), work: 256, duration_ns: 30 * MS,
-        rate: ValueRate::new(30 * MS, 1.0, 1.0), unpenalized_rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
+        rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
     };
     assert!(!s.candidate_services_age_priced_lane(&prompt_only_cand));
 
@@ -12345,7 +12285,6 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: true,
         })
         .unwrap();
@@ -12375,7 +12314,6 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: true,
         })
         .unwrap();

@@ -101,11 +101,8 @@ pub(super) fn runtime_estimate(core: &Core) -> RuntimeEstimate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RankPlan {
     pub device: PlannedDevice,
-    /// Device bytes of fixed allocations: weights, execution state, scratch, and the device
-    /// prefix of mixed device/host expert banks.
+    /// Device bytes of fixed allocations: weights, execution state, and scratch.
     pub fixed_device_bytes: u64,
-    /// Host bytes of mixed device/host allocations.
-    pub mixed_host_bytes: u64,
     /// Bytes of mapped host allocations.
     pub mapped_host_bytes: u64,
     /// Payload bytes the loader copies into the fixed allocations.
@@ -125,8 +122,6 @@ pub struct RankPlan {
 /// Host memory the load commits beyond the process itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostPlan {
-    /// Mixed device/host expert banks across ranks.
-    pub mixed_host_bytes: u64,
     /// Mapped host allocations across ranks.
     pub mapped_host_bytes: u64,
     /// Embedding table planes kept in RAM: every plane of a RAM table, the scale plane of a disk
@@ -297,20 +292,13 @@ pub(super) fn plan_ranks(
     };
     for (core, &device) in cores.iter().zip(devices) {
         let fixed_device_bytes = memory::fixed_bytes(core, false)?;
-        let (mut mixed_host_bytes, mut mapped_host_bytes, mut stored_bytes) = (0u64, 0u64, 0u64);
+        let (mut mapped_host_bytes, mut stored_bytes) = (0u64, 0u64);
         for allocation in &core.allocations {
-            match allocation.memory {
-                Memory::Device => {
-                    let device_bytes =
-                        super::mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
-                    mixed_host_bytes += (allocation.nbytes - device_bytes) as u64;
-                }
-                Memory::MappedHost => mapped_host_bytes += allocation.nbytes as u64,
-                Memory::Peer => {}
+            if matches!(allocation.memory, Memory::MappedHost) {
+                mapped_host_bytes += allocation.nbytes as u64;
             }
             stored_bytes += allocation.stored_bytes() as u64;
         }
-        host.mixed_host_bytes += mixed_host_bytes;
         host.mapped_host_bytes += mapped_host_bytes;
         let runtime = runtime_estimate(core);
         let loaded = fixed_device_bytes
@@ -332,7 +320,6 @@ pub(super) fn plan_ranks(
         ranks.push(RankPlan {
             device,
             fixed_device_bytes,
-            mixed_host_bytes,
             mapped_host_bytes,
             stored_bytes,
             runtime,
@@ -503,7 +490,7 @@ mod tests {
             context: Context::default(),
             allocations: vec![
                 allocation("weights", weights, Memory::Device, None),
-                allocation("mixed-0-1024", 4096, Memory::Device, None),
+                allocation("extra-device", 4096, Memory::Device, None),
                 allocation("host-table", 2 << 20, Memory::MappedHost, None),
                 allocation(
                     "state",
@@ -598,11 +585,10 @@ mod tests {
         .unwrap();
         assert_eq!(plan.ranks.len(), 2);
         for (rank, core) in plan.ranks.iter().zip(&cores) {
-            let fixed = core.allocations[0].nbytes as u64 + 1024;
+            let fixed = core.allocations[0].nbytes as u64 + 4096;
             assert_eq!(rank.fixed_device_bytes, fixed);
-            assert_eq!(rank.mixed_host_bytes, 3072);
             assert_eq!(rank.mapped_host_bytes, 2 << 20);
-            assert_eq!(rank.stored_bytes, fixed + 3072 + (2 << 20));
+            assert_eq!(rank.stored_bytes, fixed + (2 << 20));
             assert_eq!(rank.runtime, runtime_estimate(core));
             assert_eq!(rank.headroom_bytes, memory::HEADROOM_BYTES);
             assert_eq!(rank.prefix_cache_device_bytes, 0);
@@ -630,7 +616,6 @@ mod tests {
         assert_eq!(
             plan.host,
             HostPlan {
-                mixed_host_bytes: 2 * 3072,
                 mapped_host_bytes: 2 * (2 << 20),
                 engram_resident_bytes: 7,
                 engram_staging_bytes: 8,

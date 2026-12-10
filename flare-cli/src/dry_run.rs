@@ -139,13 +139,6 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
             ),
             bytes(rank.cache_bytes),
         );
-        if rank.mixed_host_bytes != 0 {
-            row(
-                &mut out,
-                "mixed expert banks, host part",
-                bytes(rank.mixed_host_bytes),
-            );
-        }
         if rank.mapped_host_bytes != 0 {
             row(
                 &mut out,
@@ -172,11 +165,6 @@ pub fn render(plan: &MemoryPlan, default_free: bool) -> String {
     let _ = writeln!(out, "{settings}");
     let host = &plan.host;
     let _ = writeln!(out, "\nHost RAM committed by the load");
-    row(
-        &mut out,
-        "mixed expert banks, host part, all ranks",
-        bytes(host.mixed_host_bytes),
-    );
     row(
         &mut out,
         "mapped host allocations, all ranks",
@@ -233,7 +221,6 @@ mod tests {
                     free_bytes: (96 << 30) - IDLE_DEVICE_RESERVE_BYTES,
                 },
                 fixed_device_bytes: 91 << 30,
-                mixed_host_bytes: 3 << 30,
                 mapped_host_bytes: 2 << 30,
                 stored_bytes: 94 << 30,
                 runtime: RuntimeEstimate {
@@ -250,7 +237,6 @@ mod tests {
                 cache_bytes: (2 << 30) - (1 << 20),
             }],
             host: HostPlan {
-                mixed_host_bytes: 3 << 30,
                 mapped_host_bytes: 2 << 30,
                 engram_resident_bytes: 97 << 30,
                 engram_staging_bytes: 51 << 20,

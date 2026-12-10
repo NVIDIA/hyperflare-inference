@@ -686,6 +686,7 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            no_scheduler_cost_cache: false,
             bypass_performance_check: false,
             scheduler: SchedulerOptions::default(),
             serving: self.serving.clone(),
@@ -901,6 +902,7 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            no_scheduler_cost_cache: false,
             bypass_performance_check: false,
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
@@ -1092,6 +1094,11 @@ pub struct Run {
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
+    /// Disable reading and writing the persistent Linux graph duration cache
+    /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
+    #[arg(long, help_heading = "Scheduler options")]
+    pub no_scheduler_cost_cache: bool,
+
     #[arg(long, help_heading = "Serving options")]
     pub bypass_performance_check: bool,
 
@@ -1100,18 +1107,6 @@ pub struct Run {
 
     #[command(flatten)]
     pub serving: ServingOptions,
-}
-
-fn serialize_tail_merge<S: serde::Serializer>(
-    value: &Option<String>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match value.as_deref() {
-        Some("true") => serializer.serialize_bool(true),
-        Some("false") => serializer.serialize_bool(false),
-        Some(mode) => serializer.serialize_str(mode),
-        None => serializer.serialize_none(),
-    }
 }
 
 /// Scheduler utility coefficients and the first-token guard; omitted values keep the policy's.
@@ -1166,14 +1161,12 @@ pub struct SchedulerOptions {
     pub scheduler_ttft_order: Option<String>,
 
     /// Absorb a final message segment of at most chunk/16 tokens (64-512) into the preceding
-    /// prefill chunk instead of running it as its own prefill graph (the prompt-end checkpoint is
-    /// still captured). true: every request except one without tools whose generation prompt
-    /// opens reasoning (a thinking chat's next turn resumes from its last message's checkpoint);
-    /// false; or tools-only: requests with tools [default: tools-only].
-    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_tail_merge")]
-    #[arg(long, value_name = "MODE", value_parser = ["true", "false", "tools-only"],
-        help_heading = "Scheduler options")]
-    pub scheduler_prefill_tail_merge: Option<String>,
+    /// prefill chunk instead of running it as its own prefill graph when the frontend does not
+    /// require preserving the interior message anchor (`!preserve_message_anchor`; the prompt-end
+    /// checkpoint is still captured) [default: false].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
+    pub scheduler_prefill_tail_merge: Option<bool>,
 
     /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
     /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
@@ -1194,13 +1187,6 @@ pub struct SchedulerOptions {
         help_heading = "Scheduler options"
     )]
     pub no_scheduler_prefill_tail_balance: bool,
-
-    /// Offer message checkpoints to the host prefix cache at capture, even when the prompt
-    /// checkpoint follows within one KV page (upstream PR #227); false defers them until
-    /// exact reuse [default: true].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
-    pub scheduler_eager_message_offers: Option<bool>,
 
     /// Run a prefill piece shorter than ROWS tokens together with the pieces after it instead of
     /// as its own prefill graph, when the chunk starts at the request's own checkpoint (an agent
@@ -1906,6 +1892,45 @@ mod tests {
         for value in ["0", "0.05", "1"] {
             assert!(Cli::try_parse_from(["flare", "run", "model", "--scheduler-checkpoint-extra-work-fraction", value]).is_ok());
         }
+    }
+
+    #[test]
+    fn scheduler_tail_merge_and_cost_cache_flags_validate_and_drop_dead_knobs() {
+        let default_run = run(&["flare", "run", "model.safetensors"]);
+        assert!(!default_run.no_scheduler_cost_cache);
+        assert_eq!(default_run.scheduler.scheduler_prefill_tail_merge, None);
+
+        let enabled = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--scheduler-prefill-tail-merge",
+            "true",
+            "--no-scheduler-cost-cache",
+        ]);
+        assert!(enabled.no_scheduler_cost_cache);
+        assert_eq!(enabled.scheduler.scheduler_prefill_tail_merge, Some(true));
+
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--scheduler-prefill-tail-merge",
+                "tools-only",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--scheduler-eager-message-offers",
+                "false",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

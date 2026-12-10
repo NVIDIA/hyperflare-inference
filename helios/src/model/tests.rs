@@ -132,7 +132,6 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
-        tools: false,
         preserve_message_anchor: false,
     };
     // Parameterless plan_admission/admit reject declaring cores at admission time
@@ -389,7 +388,6 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
-        tools: false,
         preserve_message_anchor: false,
     };
     let requests = [0.125f32, 0.25, 0.5, 0.75]
@@ -535,7 +533,6 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -685,7 +682,6 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -999,7 +995,6 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             grammar_constrained: true,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -1116,7 +1111,6 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -1248,7 +1242,6 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     growable_output: false,
-                    tools: false,
                     preserve_message_anchor: false,
                 })
                 .unwrap();
@@ -1464,7 +1457,6 @@ fn state_transfer_and_resume_upload_fixture() {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -1685,7 +1677,6 @@ fn grammar_packing_fixture() -> (
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -2005,7 +1996,6 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: true,
-            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -2115,7 +2105,6 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
-                tools: false,
                 max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
@@ -2278,7 +2267,6 @@ fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requir
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -2568,7 +2556,6 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -3046,7 +3033,6 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();

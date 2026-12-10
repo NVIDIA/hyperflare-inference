@@ -505,24 +505,15 @@ impl Bootstrap {
         }
         if let Some(value) = object.get("scheduler_prefill_tail_merge") {
             reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_merge")?;
-            use crate::scheduler::PrefillTailMerge;
-            scheduling_policy.prefill_tail_merge = match value {
-                serde_json::Value::Bool(false) => PrefillTailMerge::Off,
-                serde_json::Value::Bool(true) => PrefillTailMerge::On,
-                serde_json::Value::String(mode) if mode == "tools-only" => PrefillTailMerge::ToolsOnly,
-                _ => return Err("scheduler_prefill_tail_merge must be true, false or \"tools-only\"".into()),
-            };
+            scheduling_policy.prefill_tail_merge = value
+                .as_bool()
+                .ok_or("scheduler_prefill_tail_merge must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_tail_balance") {
             reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_tail_balance")?;
             scheduling_policy.prefill_tail_balance = value
                 .as_bool()
                 .ok_or("scheduler_prefill_tail_balance must be a boolean")?;
-        }
-        if let Some(value) = object.get("scheduler_eager_message_offers") {
-            reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_eager_message_offers")?;
-            scheduling_policy.eager_message_offers = value.as_bool()
-                .ok_or("scheduler_eager_message_offers must be a boolean")?;
         }
         if let Some(value) = object.get("scheduler_prefill_merge_min_rows") {
             reject_for_diffusion(model.contract.is_diffusion_only(), "scheduler_prefill_merge_min_rows")?;
@@ -1186,7 +1177,7 @@ mod tests {
                 .scheduling_policy
                 .prefill_tail_balance
         );
-        let mut balance_bad = balance_default;
+        let mut balance_bad = balance_default.clone();
         balance_bad["scheduler_prefill_tail_balance"] = json!("off");
         assert!(
             Bootstrap::load(&balance_bad.to_string(), &manifest)
@@ -1194,6 +1185,33 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("scheduler_prefill_tail_balance must be a boolean")
+        );
+
+        // `scheduler_prefill_tail_merge` defaults false, accepts booleans, and rejects strings.
+        assert!(
+            !Bootstrap::load(&balance_default.to_string(), &manifest)
+                .unwrap()
+                .server
+                .scheduling_policy
+                .prefill_tail_merge
+        );
+        let mut merge_on = balance_default.clone();
+        merge_on["scheduler_prefill_tail_merge"] = json!(true);
+        assert!(
+            Bootstrap::load(&merge_on.to_string(), &manifest)
+                .unwrap()
+                .server
+                .scheduling_policy
+                .prefill_tail_merge
+        );
+        let mut merge_bad = balance_default;
+        merge_bad["scheduler_prefill_tail_merge"] = json!("tools-only");
+        assert!(
+            Bootstrap::load(&merge_bad.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("scheduler_prefill_tail_merge must be a boolean")
         );
     }
 }

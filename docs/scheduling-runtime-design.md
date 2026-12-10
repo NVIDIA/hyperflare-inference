@@ -543,9 +543,8 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
-| `prefill_tail_merge` | `tools-only` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk: `true`, `false`, or `tools-only` |
+| `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `true` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
-| `eager_message_offers` | `true` | Offer interior message checkpoints to host offload immediately at capture (`false` defers until exact reuse) |
 | `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
@@ -559,10 +558,11 @@ fairness, output-token value, and terminal terms) and
 coefficients with `ttft_target_ms = 50`. All policy fields can be overridden
 via `--scheduler-*` and `--mtp-adaptive-verification-alpha`
 ([CLI design](cli-design.md)). On Linux, authenticated single-device and
-local-TP deployments persist measured graph duration priors under
-`~/.cache/flare/scheduler-costs` (skipped when a CUDA profiler such as Nsight
-Systems is attached) and restore them as stale priors across restarts so the
-scheduler avoids cold-start mispredictions.
+local-TP deployments persist measured graph duration priors (including separate
+shallow/deep speculative context bins and prefill/mixed context slopes) under
+`~/.cache/flare/scheduler-costs` (disable explicitly via
+`--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
+the scheduler avoids cold-start mispredictions.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the

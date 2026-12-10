@@ -33,8 +33,6 @@ pub struct Prompt {
     pub tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
     pub message_boundaries: Vec<usize>,
-    /// The rendered chat prompt includes tool definitions (prefill tail merge tools-only rule).
-    pub tools: bool,
     pub data: crate::model::PromptData,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
@@ -551,7 +549,6 @@ impl Incoming {
                     && (!speculative || !self.speculative_grammar_reasoning())),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
-            tools: self.prompt.tools,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
     }
@@ -1800,22 +1797,14 @@ impl ModelRuntime {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                     if error.is_none() && shutdown.error.is_none() {
                         if let Some(cache) = worker.take_cost_cache() {
-                            if cost_cache::profiler_active() {
-                                if log_to_stderr {
-                                    eprintln!(
-                                        "Scheduler graph cost cache save skipped: profiler environment detected"
-                                    );
+                            match cache.save(&worker.scheduler) {
+                                Ok(n) if n > 0 && log_to_stderr => {
+                                    eprintln!("Scheduler graph costs saved: {n}")
                                 }
-                            } else {
-                                match cache.save(&worker.scheduler) {
-                                    Ok(n) if n > 0 && log_to_stderr => {
-                                        eprintln!("Scheduler graph costs saved: {n}")
-                                    }
-                                    Err(error) if log_to_stderr => {
-                                        eprintln!("warning: scheduler graph cost cache: {error}")
-                                    }
-                                    _ => {}
+                                Err(error) if log_to_stderr => {
+                                    eprintln!("warning: scheduler graph cost cache: {error}")
                                 }
+                                _ => {}
                             }
                         }
                     }
@@ -3204,16 +3193,13 @@ impl<'a> Worker<'a> {
     }
 
     /// Atomically persist newly measured graph durations once the server has been
-    /// completely idle for 2 seconds, with exponential backoff on `save()` errors and cached
-    /// `profiler_active()` check so idle polling never busy-loops at 500 Hz.
+    /// completely idle for 2 seconds, with exponential backoff on `save()` errors so idle
+    /// polling never busy-loops at 500 Hz.
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     fn maybe_flush_cost_cache_idle(&mut self) {
         const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
         const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
         const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
-        if cost_cache::profiler_active() {
-            return;
-        }
         let Some(cache) = self.graph_cost_cache.as_ref() else {
             return;
         };
@@ -6875,7 +6861,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 20,
             grammar_constrained,
-            tools: false,
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
@@ -6966,7 +6951,6 @@ mod tests {
                 ignore_eos: false,
                 grammar: None,
                 grammar_reasoning: None,
-                tools: false,
                 tml_guard: None,
                 preserve_message_anchor: false,
             },
@@ -7157,7 +7141,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained,
-            tools: false,
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,
@@ -7844,7 +7827,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained: false,
-            tools: false,
             prompt_logprobs: false,
             growable_output: false,
             preserve_message_anchor: false,

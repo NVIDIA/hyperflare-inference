@@ -29,35 +29,6 @@ impl PackedCohort {
     }
 }
 
-/// When the prefill tail merge absorbs a short final message segment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PrefillTailMerge {
-    /// One prefill graph per message segment.
-    Off,
-    /// Merge for every request, except a request without tools whose generation prompt opens a
-    /// reasoning block (`RequestSpec::preserve_message_anchor`): a thinking template that drops
-    /// reasoning from history (DeepSeek V4.1) renders that turn differently in the next one, so
-    /// it keeps its last message's checkpoint, as under `ToolsOnly`. With tools DeepSeek V4.1
-    /// keeps the `<think>` header in history, and without reasoning the generation prompt is
-    /// re-rendered unchanged, so a merged turn's next turn resumes at its prompt-end checkpoint.
-    On,
-    /// Default: merge only for requests that render tools. Without tools, thinking-mode templates
-    /// such as DeepSeek V4.1's render earlier assistant turns differently from the generation
-    /// prompt, so the next turn can only resume from the last message's checkpoint, which the
-    /// merge would never capture.
-    ToolsOnly,
-}
-
-impl PrefillTailMerge {
-    pub fn applies(self, tools: bool, reasoning_prompt: bool) -> bool {
-        match self {
-            Self::Off => false,
-            Self::On => tools || !reasoning_prompt,
-            Self::ToolsOnly => tools,
-        }
-    }
-}
-
 /// Which overdue request the TTFT guard protects first.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TtftOrder {
@@ -98,16 +69,14 @@ pub struct PolicyConfig {
     pub ttft_decode_interleave: u32,
     /// Which overdue request the guard serves: the oldest, or the one closest to its first token.
     pub ttft_order: TtftOrder,
-    /// Absorb a short final message segment into the preceding prefill chunk:
-    /// always, never, or only for requests that render tools (default).
-    pub prefill_tail_merge: PrefillTailMerge,
+    /// Absorb a short final message segment into the preceding prefill chunk when
+    /// `!RequestSpec::preserve_message_anchor` (i.e. when the frontend indicates the generation
+    /// prompt re-renders identically in subsequent turns; default: false).
+    pub prefill_tail_merge: bool,
     /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
     /// short trailing partial chunk (`chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
     /// splitting across two balanced page-aligned catalog chunks (default: true).
     pub prefill_tail_balance: bool,
-    /// Offer message checkpoints to the host cache at capture, even when the prompt
-    /// checkpoint follows within one page; false restores deferral until exact reuse.
-    pub eager_message_offers: bool,
     /// A prefill piece shorter than this many tokens joins the pieces after it instead of
     /// running as its own prefill graph; zero (default) keeps one graph per message piece.
     pub prefill_merge_min_rows: usize,
@@ -132,9 +101,8 @@ impl Default for PolicyConfig {
             ttft_max_chunk: 0,
             ttft_decode_interleave: 1,
             ttft_order: TtftOrder::Oldest,
-            prefill_tail_merge: PrefillTailMerge::ToolsOnly,
+            prefill_tail_merge: false,
             prefill_tail_balance: true,
-            eager_message_offers: true,
             prefill_merge_min_rows: 0,
             coalescing_horizon_tokens: 64.0,
         }
@@ -372,7 +340,6 @@ pub(super) struct Candidate {
     pub work: usize,
     pub duration_ns: u64,
     pub rate: ValueRate,
-    pub unpenalized_rate: ValueRate,
     pub feedback: bool,
     pub cold_seed_prefill: bool,
     pub host_lengths: Option<[usize; REQUEST_LANES]>,
@@ -424,25 +391,6 @@ impl RequestScheduler {
             return false;
         }
         if smaller.kind == GraphKind::Speculative {
-            // Never allow a non-resident (cold) lazy speculative graph to padding-prune
-            // an already-resident superset speculative graph before cold instantiation
-            // penalties are compared.
-            if self.lazy_spec_cold_penalty_ns > 0
-                && self.is_cold_spec_shape(
-                    smaller.batch,
-                    smaller.draft_tokens,
-                    smaller.capacity,
-                    smaller.packed_token_capacity,
-                )
-                && !self.is_cold_spec_shape(
-                    larger.batch,
-                    larger.draft_tokens,
-                    larger.capacity,
-                    larger.packed_token_capacity,
-                )
-            {
-                return false;
-            }
             let short = short();
             let long = long();
             let gpu = self.gpu_prefix_allocation(smaller.batch, smaller.draft_tokens, smaller.capacity,
@@ -664,10 +612,8 @@ impl RequestScheduler {
             .unwrap_or(request.prompt_tokens)
             .min(start.saturating_add(capacity))
             .min(limit);
-        if self
-            .policy
-            .prefill_tail_merge
-            .applies(request.tools, request.preserve_message_anchor)
+        if self.policy.prefill_tail_merge
+            && !request.preserve_message_anchor
             && end < request.prompt_tokens
             && request.prompt_tokens <= start.saturating_add(capacity).min(limit)
             && request.prompt_tokens - end <= Self::prefill_tail_merge_limit(capacity)
@@ -2122,7 +2068,6 @@ impl RequestScheduler {
         output.push(Candidate {
             host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
             batch: 1, capacity, prefill_capacity: 0, prefill_slot: None, work, duration_ns, rate,
-            unpenalized_rate: rate,
             feedback: !kind.pipelines(),
             cold_seed_prefill,
         });
@@ -2471,7 +2416,6 @@ impl RequestScheduler {
                             work: choice.total_work,
                             duration_ns: 0,
                             rate,
-                            unpenalized_rate: rate,
                             feedback: !kind.pipelines(),
                             cold_seed_prefill: true,
                         },
@@ -2506,7 +2450,6 @@ impl RequestScheduler {
                 work: choice.total_work,
                 duration_ns,
                 rate,
-                unpenalized_rate: rate,
                 feedback: !kind.pipelines(),
                 cold_seed_prefill: false,
             });
@@ -2580,7 +2523,7 @@ impl RequestScheduler {
             || bits(selected).any(|slot| {
                 self.slots[slot].request.as_ref().unwrap().grammar_constrained
             });
-        let (selected, unpenalized_rate) = self
+        let (selected, rate) = self
             .continuation_candidate(
                 kind,
                 batch,
@@ -2592,20 +2535,6 @@ impl RequestScheduler {
                 curves,
             )
             .unwrap_or_else(|| (selected, ValueRate::new(duration_ns, expected, age_price)));
-        let cold_penalty = if kind == GraphKind::Speculative && duration_ns > 0 {
-            self.effective_cold_spec_penalty_ns(batch, drafts, capacity, packed)
-        } else {
-            0
-        };
-        let rate = if cold_penalty > 0 {
-            ValueRate::new(
-                duration_ns.saturating_add(cold_penalty),
-                expected,
-                age_price,
-            )
-        } else {
-            unpenalized_rate
-        };
         output.push(Candidate { host_lengths: None, draft_tokens: drafts, packed_token_capacity: packed,
             kind,
             mask: selected,
@@ -2616,7 +2545,6 @@ impl RequestScheduler {
             work: 0,
             duration_ns,
             rate,
-            unpenalized_rate,
             feedback,
             cold_seed_prefill: false,
         });
@@ -2937,7 +2865,6 @@ impl RequestScheduler {
                         work: 0,
                         duration_ns: decode_ns,
                         rate,
-                        unpenalized_rate: rate,
                         feedback: true,
                         cold_seed_prefill: false,
                     });
@@ -3013,7 +2940,6 @@ impl RequestScheduler {
                     work: 0,
                     duration_ns,
                     rate,
-                    unpenalized_rate: rate,
                     feedback: true,
                     cold_seed_prefill: false,
                 });
@@ -3045,45 +2971,6 @@ impl RequestScheduler {
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
-        let cold_spec_demand = if ordinary.kind == GraphKind::Speculative
-            && self.lazy_spec_cold_penalty_ns > 0
-            && !self.cold_spec_shapes.is_empty()
-            && !self.is_cold_spec_shape(
-                ordinary.batch,
-                ordinary.draft_tokens,
-                ordinary.capacity,
-                ordinary.packed_token_capacity,
-            )
-        {
-            candidates[..ordinary_count]
-                .iter()
-                .filter(|c| {
-                    c.kind == GraphKind::Speculative
-                        && c.duration_ns > 0
-                        && self.is_cold_spec_shape(
-                            c.batch,
-                            c.draft_tokens,
-                            c.capacity,
-                            c.packed_token_capacity,
-                        )
-                        && c.unpenalized_rate.compare(ordinary.unpenalized_rate).is_gt()
-                })
-                .max_by(|a, b| {
-                    a.unpenalized_rate
-                        .compare(b.unpenalized_rate)
-                        .then_with(|| compare(a, b))
-                })
-                .map(|c| {
-                    (
-                        c.batch,
-                        c.draft_tokens,
-                        c.capacity,
-                        c.packed_token_capacity,
-                    )
-                })
-        } else {
-            None
-        };
         if self.is_unmeasured_candidate(ordinary) {
             return self.available_plan_inner(
                 ordinary,
@@ -3143,19 +3030,6 @@ impl RequestScheduler {
                         && self.costs.is_fresh_for_spec_bin(
                             target,
                             self.active_spec_bin_for_mask(candidate.mask),
-                        )
-                    {
-                        return false;
-                    }
-                    // Do not evict a warm speculative slot purely for a background
-                    // cost-refresh probe on a non-resident lazy speculative graph.
-                    if candidate.kind == GraphKind::Speculative
-                        && self.lazy_spec_cold_penalty_ns > 0
-                        && self.is_cold_spec_shape(
-                            candidate.batch,
-                            candidate.draft_tokens,
-                            candidate.capacity,
-                            candidate.packed_token_capacity,
                         )
                     {
                         return false;
@@ -3241,16 +3115,14 @@ impl RequestScheduler {
                 );
             }
         }
-        let mut plan = self.available_plan_inner(
+        self.available_plan_inner(
             ordinary,
             values,
             age_price,
             log_scale,
             PlanOrigin::Ordinary,
             defer_empty_queue_check,
-        )?;
-        plan.cold_spec_demand = cold_spec_demand;
-        Some(plan)
+        )
     }
 
     fn compare_candidates(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
@@ -3505,9 +3377,7 @@ impl RequestScheduler {
             } else if changed {
                 candidate.host_lengths = Some(new_lengths);
                 candidate.work = new_work;
-                let rate = ValueRate::new(candidate.duration_ns, new_value, age_price);
-                candidate.rate = rate;
-                candidate.unpenalized_rate = rate;
+                candidate.rate = ValueRate::new(candidate.duration_ns, new_value, age_price);
             }
         }
         let plan = self.materialize(candidate, log_scale, origin);
@@ -3669,13 +3539,7 @@ impl RequestScheduler {
                 )
             }).sum::<f64>();
         }
-        let rate = ValueRate::new(
-            duration_ns,
-            expected,
-            age_price,
-        );
-        candidate.rate = rate;
-        candidate.unpenalized_rate = rate;
+        candidate.rate = ValueRate::new(duration_ns, expected, age_price);
         Some(candidate)
     }
 
@@ -3732,7 +3596,6 @@ impl RequestScheduler {
             rate: candidate.rate,
             selection_value_rate: candidate.rate.score,
             selection_log_scale: log_scale,
-            cold_spec_demand: None,
             step: ScheduledStep { draft_tokens: candidate.draft_tokens, packed_token_capacity: candidate.packed_token_capacity,
                 kind: candidate.kind,
                 batch_capacity: candidate.batch,

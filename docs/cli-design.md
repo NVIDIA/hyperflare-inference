@@ -206,15 +206,18 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--scheduler-ttft-max-chunk TOKENS` (default `0` = largest prepared),
   `--scheduler-ttft-decode-interleave N` (default `1`),
   `--scheduler-ttft-order oldest|shortest` (default `oldest`),
-  `--scheduler-prefill-tail-merge true|false|tools-only` (default `tools-only`,
+  `--scheduler-prefill-tail-merge true|false` (default `false`,
   absorbs a tiny final message segment `<= chunk/16`, clamped 64–512 tokens,
-  into the prior chunk across a message-checkpoint boundary),
+  into the prior chunk across a message-checkpoint boundary when
+  `!preserve_message_anchor`),
   `--scheduler-prefill-tail-balance` / `--no-scheduler-prefill-tail-balance`
   (default enabled, rebalances a penultimate single-request non-terminal prefill
   chunk across two balanced page-aligned catalog chunks when `chunk_size >= 12288`
   and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
-  `--scheduler-eager-message-offers true|false` (default `true`), and
-  `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off).
+  `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off), and
+  `--no-scheduler-cost-cache` (disables reading and writing persistent Linux
+  graph duration priors under `~/.cache/flare/scheduler-costs`, e.g. during
+  profiling runs).
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU

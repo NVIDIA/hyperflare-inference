@@ -377,7 +377,7 @@ pub fn rank_needs(core: &AuthorizedCore) -> Vec<RankNeeds> {
                 .filter(|a| {
                     protobuf::wire::Memory::try_from(a.memory) == Ok(protobuf::wire::Memory::Device)
                 })
-                .map(|a| super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes))
+                .map(|a| a.nbytes)
                 .sum(),
         })
         .collect()

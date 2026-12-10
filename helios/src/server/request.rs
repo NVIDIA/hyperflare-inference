@@ -234,13 +234,6 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let object = &object;
     let structured = opts.constraint.is_some();
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
-    // Tool definitions reach the template through `options` (request tools, or template
-    // kwargs); an empty list renders no tool prompt.
-    let tools = raw.is_none()
-        && options
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty());
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -530,7 +523,6 @@ pub(super) fn prepare_validated_inference_with_prefix(
         prompt: Prompt {
             tokens,
             message_boundaries,
-            tools,
             data,
             conditioned_inputs,
             conditioning,

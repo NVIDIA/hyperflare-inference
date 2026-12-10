@@ -573,8 +573,7 @@ impl RequestScheduler {
     }
 
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0
-            || !(request.preserve_message_anchor && !request.tools)
+        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -912,11 +911,7 @@ impl RequestScheduler {
         } else {
             0
         };
-        let kept = if self
-            .policy
-            .prefill_tail_merge
-            .applies(request.tools, request.preserve_message_anchor)
-        {
+        let kept = if self.policy.prefill_tail_merge && !request.preserve_message_anchor {
             None
         } else {
             request.message_boundaries.last().copied()
@@ -5183,6 +5178,38 @@ mod tests {
         assert_eq!(sel_pres.cuts[0].endpoint, 896);
         assert_eq!(sel_pres.cuts[0].split_ns, 0);
         assert_eq!(scheduler.request_anchor_endpoint(req_pres), Some(896));
+        scheduler.cancel(h_pres).unwrap();
+    }
+
+    #[test]
+    fn prefill_tail_merge_depends_solely_on_preserve_message_anchor() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        linear_costs(&mut scheduler);
+        scheduler
+            .configure_policy(PolicyConfig {
+                prefill_tail_merge: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        // With `preserve_message_anchor = false`, a tiny 64-token tail past message boundary
+        // 960 merges into the 1024-token chunk (`prefill_work = 1024`).
+        let mut mergeable = super::super::tests::spec(1024, 3);
+        mergeable.message_boundaries = vec![960];
+        mergeable.preserve_message_anchor = false;
+        let h_merge = scheduler.admit(mergeable).unwrap();
+        let req_merge = scheduler.request(h_merge).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_merge, 0, 1024, Some(960)), 1024);
+        scheduler.cancel(h_merge).unwrap();
+
+        // With `preserve_message_anchor = true`, the interior message anchor at 960 is
+        // never merged across (`prefill_work = 960`).
+        let mut preserved = super::super::tests::spec(1024, 3);
+        preserved.message_boundaries = vec![960];
+        preserved.preserve_message_anchor = true;
+        let h_pres = scheduler.admit(preserved).unwrap();
+        let req_pres = scheduler.request(h_pres).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_pres, 0, 1024, Some(960)), 960);
         scheduler.cancel(h_pres).unwrap();
     }
 

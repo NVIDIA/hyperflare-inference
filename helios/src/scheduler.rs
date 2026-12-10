@@ -24,7 +24,9 @@ mod utility;
 pub use utility::ValueRate;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{PolicyConfig, PrefillTailMerge, RequestAccounting, TtftOrder};
+#[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+pub use cost::RetainedGraphCost;
+pub use policy::{PolicyConfig, RequestAccounting, TtftOrder};
 type PlanOrigin = refresh::PlanOrigin<cost::Key>;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
@@ -32,7 +34,7 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::cache::{
@@ -120,12 +122,6 @@ const PREFILL_TAIL_BALANCE_MAX_TAIL: usize = 4096;
 /// Minimum `prefill_chunk_size` for tail balancing so small chunk sizes (<= 8192) stay untouched.
 const PREFILL_TAIL_BALANCE_MIN_CHUNK: usize = 12_288;
 
-/// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs —
-/// standard 64-aligned capacities (`>= 64`) plus tiny prefill tail buckets (`16`, `32`).
-pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
-    matches!(tokens, 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
-}
-
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
 /// Prepared prefill token capacities: starting at 256, doubling to a step of at least 512 tokens
 /// and a quarter of the chunk, then growing by that step, then the chunk size itself. Matches
@@ -193,8 +189,6 @@ pub struct SchedulerStats {
     pub inbound_waiting: usize,
     /// Growable requests finished early to free KV pages and requeued by the runtime.
     pub preemptions: u64,
-    pub context_variant_chunks: u64,
-    pub context_variant_tokens: u64,
     pub checkpoint_anchor_captures: u64,
     pub checkpoint_message_captures: u64,
     pub checkpoint_endpoint_captures: u64,
@@ -219,10 +213,9 @@ pub struct RequestSpec {
     pub growable_output: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split
-    /// (also marks generation prompts opening a reasoning block for `PrefillTailMerge`).
+    /// (also guards against merging across the interior message anchor when
+    /// `prefill_tail_merge` is enabled).
     pub preserve_message_anchor: bool,
-    /// The rendered prompt includes tool definitions (`PrefillTailMerge::ToolsOnly`).
-    pub tools: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,7 +319,6 @@ pub struct LiveRequest {
     vision_patches: VecDeque<usize>,
     prefill_spans: Vec<std::ops::Range<usize>>,
     growable_output: bool,
-    tools: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
     /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
@@ -628,9 +620,6 @@ struct SelectedCost {
     selected_at_ns: u64,
 }
 
-/// Shape identity for a speculative execution graph: `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
-pub type SpecShapeKey = (usize, usize, usize, usize);
-
 /// An immutable selection with frozen estimates. Commit rechecks request state,
 /// feedback barriers, and refresh eligibility without rerunning selection.
 #[derive(Clone, Debug)]
@@ -645,9 +634,6 @@ pub struct ScheduledPlan {
     origin: PlanOrigin,
     selected_cost: SelectedCost,
     checkpoint_plans: Vec<checkpoints::CapturePlan>,
-    /// Best cold (non-resident) lazy speculative shape that beat the chosen resident shape on
-    /// unpenalized GPU rate, used by `commit()` to advance consecutive-demand streak tracking.
-    cold_spec_demand: Option<SpecShapeKey>,
     cold_seed_prefill: bool,
 }
 
@@ -675,7 +661,6 @@ pub enum UnifiedPlan {
 
 struct TextSubmission {
     step: ScheduledStep,
-    requires_empty_queue: bool,
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
@@ -900,13 +885,6 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
-    /// Cold instantiation penalty (ns) for non-resident lazy speculative graphs (`0` disables).
-    lazy_spec_cold_penalty_ns: u64,
-    /// Speculative graph shapes currently deferred and not resident in the lazy spec LRU cache.
-    cold_spec_shapes: HashSet<SpecShapeKey>,
-    /// Consecutive committed speculative rounds where the same cold lazy speculative shape beat
-    /// the chosen resident shape on unpenalized GPU rate.
-    cold_spec_streak: Option<(SpecShapeKey, u32)>,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -1010,9 +988,6 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
-            lazy_spec_cold_penalty_ns: 0,
-            cold_spec_shapes: HashSet::new(),
-            cold_spec_streak: None,
         })
     }
 
@@ -1040,7 +1015,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
+            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
             || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -1052,72 +1027,6 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Update the set of currently non-resident (cold) lazy speculative graph shapes
-    /// `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
-    pub fn set_cold_spec_shapes(&mut self, shapes: impl IntoIterator<Item = SpecShapeKey>) {
-        self.cold_spec_shapes.clear();
-        self.cold_spec_shapes.extend(shapes);
-        if let Some((shape, _)) = self.cold_spec_streak
-            && !self.cold_spec_shapes.contains(&shape)
-        {
-            self.cold_spec_streak = None;
-        }
-    }
-
-    /// True if `(batch, drafts, width, packed)` is currently deferred and not resident on the GPU.
-    pub fn is_cold_spec_shape(
-        &self,
-        batch: usize,
-        drafts: usize,
-        width: usize,
-        packed: usize,
-    ) -> bool {
-        self.cold_spec_shapes
-            .contains(&(batch, drafts, width, packed))
-    }
-
-    /// Configure the cold instantiation penalty (ns) applied to non-resident lazy speculative
-    /// graphs (`0` disables resident-aware cold penalization).
-    pub fn set_lazy_spec_cold_penalty_ns(&mut self, penalty_ns: u64) {
-        self.lazy_spec_cold_penalty_ns = penalty_ns;
-    }
-
-    /// Effective cold instantiation penalty (ns) for a speculative shape:
-    /// - `0` when disabled or already resident;
-    /// - full penalty on first demand (`streak == 0`);
-    /// - half penalty on second consecutive demand (`streak == 1`);
-    /// - `0` after `>= 2` consecutive unpenalized demands so sustained regime shifts admit cleanly.
-    pub(super) fn effective_cold_spec_penalty_ns(
-        &self,
-        batch: usize,
-        drafts: usize,
-        width: usize,
-        packed: usize,
-    ) -> u64 {
-        if self.lazy_spec_cold_penalty_ns == 0 {
-            return 0;
-        }
-        let key = (batch, drafts, width, packed);
-        if !self.cold_spec_shapes.contains(&key) {
-            return 0;
-        }
-        let streak = match self.cold_spec_streak {
-            Some((tracked, count)) if tracked == key => count,
-            _ => 0,
-        };
-        match streak {
-            0 => self.lazy_spec_cold_penalty_ns,
-            1 => self.lazy_spec_cold_penalty_ns / 2,
-            _ => 0,
-        }
-    }
-
-    /// The runtime ran a prefill chunk of `tokens` prompt tokens on a long-context variant.
-    pub fn record_context_variant(&mut self, tokens: usize) {
-        self.stats.context_variant_chunks += 1;
-        self.stats.context_variant_tokens += tokens as u64;
-    }
-
     pub fn scored_prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(Slot::has_live_request) {
             return Err("scored prefill graphs must be selected before admission".into());
@@ -1125,7 +1034,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
+            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
             || catalog.windows(2).any(|p| p[0] == p[1])) {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
@@ -1140,7 +1049,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.iter().any(|n| {
-            !is_aligned_prefill_capacity(*n) || *n > self.limits.prefill_chunk_size
+            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
         }) || catalog.windows(2).any(|p| p[0] == p[1])
         {
             return Err(
@@ -1408,9 +1317,6 @@ impl RequestScheduler {
             {
                 return false;
             }
-            if capacity > self.terminal_prefill_window {
-                return true;
-            }
         }
         true
     }
@@ -1579,12 +1485,12 @@ impl RequestScheduler {
     }
 
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
-    pub(crate) fn retained_graph_costs(&self) -> Vec<(String, u64)> {
+    pub(crate) fn retained_graph_costs(&self) -> Vec<RetainedGraphCost> {
         self.costs.retained_durations()
     }
 
     #[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
-    pub(crate) fn restore_graph_costs(&mut self, records: &[(String, u64)]) -> Result<usize> {
+    pub(crate) fn restore_graph_costs(&mut self, records: &[RetainedGraphCost]) -> Result<usize> {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("scheduler costs must be restored before admission".into());
         }
@@ -1756,45 +1662,8 @@ impl RequestScheduler {
                     })
                     || plan.origin.is_probe()
             }
-            GraphKind::Init | GraphKind::Resume | GraphKind::Snapshot => {
-                let in_flight_compatible = self.submissions.values().all(|step| {
-                    !step.requires_feedback
-                        && matches!(
-                            step.kind,
-                            GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
-                        )
-                        && !step.lanes.iter().any(|in_flight| {
-                            plan.lanes
-                                .iter()
-                                .any(|lane| lane.request.slot == in_flight.request.slot)
-                        })
-                });
-                !in_flight_compatible
-                    || !plan.checkpoint_plans.is_empty()
-                    || self
-                        .capabilities
-                        .completion_inputs
-                        .iter()
-                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-                    || plan.lanes.iter().any(|lane| {
-                        self.request(lane.request).map_or(true, |request| {
-                            request.grammar_constrained
-                                || request.prompt_logprobs
-                                || request.checkpoint_capture.is_some()
-                        })
-                    })
-                    || !self.costs.is_fresh(cost::Key::from_step(plan))
-                    || plan.origin.is_probe()
-            }
             _ => self.plan_requires_feedback(plan),
         }
-    }
-
-    pub fn submission_requires_empty_queue(&self, fence: Fence) -> Result<bool> {
-        self.submissions
-            .get(&fence)
-            .map(|submission| submission.requires_empty_queue)
-            .ok_or_else(|| "unknown scheduled submission".into())
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
@@ -2986,7 +2855,6 @@ impl RequestScheduler {
             vision_patches: VecDeque::new(),
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
-            tools: spec.tools,
             preempted: false,
             paused_for_park: false,
             admission_order: self.admissions,
@@ -3665,7 +3533,7 @@ impl RequestScheduler {
             let duration_ns = self
                 .costs
                 .prefill_duration(GraphKind::Prefill, cap, cap, start as u64)?;
-            if cut.is_some() && duration_ns == 0 && plan.estimated_duration_ns > 0 {
+            if duration_ns == 0 && plan.estimated_duration_ns > 0 {
                 return None;
             }
             Some((cap, duration_ns))
@@ -4060,32 +3928,11 @@ impl RequestScheduler {
             .now_ns
             .saturating_add(self.window_remaining().unwrap_or(0))
             .saturating_add(plan.estimated_duration_ns);
-        if step.kind == GraphKind::Speculative {
-            let committed_key = (
-                step.batch_capacity,
-                step.draft_tokens,
-                step.token_capacity,
-                step.packed_token_capacity,
-            );
-            if let Some(demanded) = plan.cold_spec_demand
-                && demanded != committed_key
-                && self.cold_spec_shapes.contains(&demanded)
-            {
-                let next_streak = match self.cold_spec_streak {
-                    Some((prev, count)) if prev == demanded => count.saturating_add(1),
-                    _ => 1,
-                };
-                self.cold_spec_streak = Some((demanded, next_streak));
-            } else {
-                self.cold_spec_streak = None;
-            }
-        }
         self.submissions.insert(
             fence,
             Submission {
                 payload: SubmissionPayload::Text(TextSubmission {
                     step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
-                    requires_empty_queue,
                     expected_tokens,
                     origin,
                     timing: submitted_timing,
@@ -5170,7 +5017,7 @@ mod tail_balance_tests {
     #[test]
     fn balances_128k_ds41_penultimate_chunk_to_12288_plus_8192_page_aligned() {
         let ds41_caps = [
-            16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
@@ -5192,7 +5039,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5214,7 +5060,7 @@ mod tail_balance_tests {
     #[test]
     fn disabling_tail_balance_restores_unbalanced_18432_plus_2048_split() {
         let ds41_caps = [
-            16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
@@ -5236,7 +5082,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5249,7 +5094,7 @@ mod tail_balance_tests {
     #[test]
     fn non_tiny_tail_at_or_above_4096_is_not_rebalanced() {
         let ds41_caps = [
-            16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
@@ -5272,7 +5117,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5305,7 +5149,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5318,7 +5161,7 @@ mod tail_balance_tests {
     #[test]
     fn respects_atomic_prefill_spans_and_does_not_split_span() {
         let ds41_caps = [
-            16, 32, 128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
+            128, 256, 512, 768, 1536, 2304, 3072, 4608, 6144, 8448, 9216, 12288, 15360,
             18432,
         ];
         let ds41_term = [6144, 8448, 9216, 12288, 15360, 18432];
@@ -5340,7 +5183,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5418,7 +5260,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5431,7 +5272,6 @@ mod tail_balance_tests {
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 growable_output: false,
-                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -5513,7 +5353,6 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
-            cold_spec_demand: None,
         };
         let f_dec = Fence(seq);
         sched.commit(&dec_a, f_dec).unwrap();
@@ -5542,12 +5381,11 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
-            cold_spec_demand: None,
         };
         assert!(sched.plan_requires_feedback(&snap_b));
         assert!(
-            !sched.plan_requires_empty_queue(&snap_b),
-            "slot-disjoint Snapshot must chain behind in-flight Decode"
+            sched.plan_requires_empty_queue(&snap_b),
+            "Snapshot must require an empty queue behind in-flight Decode (Lifecycle.tla FeedbackIsExclusive)"
         );
 
         let snap_a = ScheduledPlan {
@@ -5574,11 +5412,155 @@ mod tail_balance_tests {
             origin: PlanOrigin::Ordinary,
             selected_cost: SelectedCost::default(),
             cold_seed_prefill: false,
-            cold_spec_demand: None,
         };
         assert!(
             sched.plan_requires_empty_queue(&snap_a),
-            "slot-overlapping Snapshot must still require empty queue"
+            "slot-overlapping Snapshot must require an empty queue"
+        );
+    }
+
+    #[test]
+    fn tail_balance_never_replaces_measured_chunk_with_unmeasured_candidate() {
+        let caps = [
+            256usize, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432,
+        ];
+        let mut sched = make_ds41_scheduler(&caps, &[], 18_432, 32_768);
+        // Leave every intermediate balanced capacity unmeasured (0 ns), measuring only 18432 & 2048.
+        sched.costs = cost::ActionCosts::prepared(
+            &caps
+                .iter()
+                .map(|&c| GraphDescriptor {
+                    name: format!("p{c}"),
+                    kind: GraphKind::Prefill,
+                    sampling_mode: crate::execution::SamplingMode::General,
+                    confidence_width: 0,
+                    draft_tokens: 0,
+                    handle: c,
+                    batch_capacity: 1,
+                    token_capacity: c,
+                    packed_token_capacity: 0,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                })
+                .chain([
+                    GraphDescriptor {
+                        name: "init".into(),
+                        kind: GraphKind::Init,
+                        sampling_mode: crate::execution::SamplingMode::General,
+                        confidence_width: 0,
+                        draft_tokens: 0,
+                        handle: 1,
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        packed_token_capacity: 0,
+                        prefill_capacity: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        tuned_bindings: vec![],
+                    },
+                    GraphDescriptor {
+                        name: "decode".into(),
+                        kind: GraphKind::Decode,
+                        sampling_mode: crate::execution::SamplingMode::General,
+                        confidence_width: 0,
+                        draft_tokens: 0,
+                        handle: 2,
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        packed_token_capacity: 0,
+                        prefill_capacity: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        tuned_bindings: vec![],
+                    },
+                ])
+                .collect::<Vec<_>>(),
+            1,
+        )
+        .unwrap();
+        let make_step = |kind, cap| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        sched.costs.set_measured(&make_step(GraphKind::Init, 1), 100_000);
+        sched.costs.set_measured(&make_step(GraphKind::Decode, 1), 100_000);
+        sched.costs.set_measured(&make_step(GraphKind::Prefill, 18_432), 18_000_000);
+        sched.costs.set_measured(&make_step(GraphKind::Prefill, 2_048), 4_000_000);
+        sched
+            .configure_policy(PolicyConfig {
+                prefill_tail_balance: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![3; 20_480],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let init_plan = sched.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        sched.commit(&init_plan, Fence(1)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 64];
+        recs[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            ..CompletionRecord::default()
+        };
+        sched.complete(Fence(1), &recs, ExecutionTiming::default()).unwrap();
+
+        let next = sched.plan().unwrap();
+        assert_eq!(next.kind, GraphKind::Prefill);
+        assert_eq!(next.token_capacity, 18_432, "must not replace measured 18432 chunk with unmeasured candidate");
+        assert_eq!(next.origin, PlanOrigin::Ordinary);
+        assert!(next.estimated_duration_ns > 0);
+    }
+
+    #[test]
+    fn prefill_must_complete_terminally_checks_larger_full_state_capacity_past_atomic_span() {
+        let mut sched = make_ds41_scheduler(&[256, 512], &[256], 512, 4096);
+        assert_eq!(sched.terminal_prefill_window, 128);
+        let handle = sched
+            .admit(RequestSpec {
+                prompt: vec![7; 448],
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let slot = handle.slot as usize;
+        // Mark request deferred and add an atomic span [64, 320):
+        // capacity 256 clips at span.start => work = 64 (<= 128 -> TerminalPrefill),
+        // while capacity 512 clears the span => work = 448 (> 128, full-state Prefill).
+        let req = sched.slots[slot].request.as_mut().unwrap();
+        req.deferred_prefill = true;
+        req.prefill_spans.push(64..320);
+        let req = sched.request(handle).unwrap();
+        assert!(
+            !sched.prefill_must_complete_terminally_from(req, 0, None),
+            "full-state capacity 512 clears atomic span with work > 128 and resolves to Prefill"
         );
     }
 }
