@@ -5213,10 +5213,13 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             assert!(!two_way.compute_green_ctx.is_null());
             assert!(two_way.codec_sm_count >= 8);
             assert!(two_way.compute_sm_count >= 16);
-            // Count-based splits on R580/GB10 can report TPC re-split granularity (2), which does
-            // not by itself establish launchable cluster capacity; per-kernel cluster occupancy is
-            // validated in `prepare_graphs`.
+            // A smaller reported alignment is not proof of the requested width.
             assert!(two_way.compute_coscheduled_alignment >= 1);
+            if two_way.compute_coscheduled_alignment < 8 {
+                super::super::cluster_probe_tests::check_partition_occupancy(
+                    &driver, primary, &two_way, 8,
+                );
+            }
             // Also verify Stream::open_lowest_priority detects green context (while primary
             // context reports false) and copy_batch succeeds from registered host memory into a
             // cuMemMap VMM allocation on the green-context stream.
@@ -5318,6 +5321,11 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             assert!(three_way.codec_sm_count >= 8);
             assert!(three_way.compute_sm_count >= 16);
             assert!(three_way.compute_coscheduled_alignment >= 1);
+            if three_way.compute_coscheduled_alignment < 8 {
+                super::super::cluster_probe_tests::check_partition_occupancy(
+                    &driver, primary, &three_way, 8,
+                );
+            }
             three_way.destroy_streams(&driver);
             three_way.destroy_green_contexts(&driver);
 

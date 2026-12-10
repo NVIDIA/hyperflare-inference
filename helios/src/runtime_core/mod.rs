@@ -4112,6 +4112,9 @@ fn check_partition_cluster_status(
 }
 
 #[cfg(test)]
+mod cluster_probe_tests;
+
+#[cfg(test)]
 mod peer_usage_tests {
     use super::*;
     use format::{Allocation, Attribute, Function, Module};
@@ -6604,106 +6607,6 @@ mod peer_usage_tests {
             err_720.contains("CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"),
             "unexpected 720 error: {err_720}"
         );
-    }
-
-    #[test]
-    #[ignore = "requires an SM90+ NVIDIA GPU (e.g. GB10 R580 / SM120); probes cluster-4 occupancy inside a count-split codec+compute green context"]
-    fn cuda_count_split_cluster4_occupancy_probe() {
-        use std::ffi::CString;
-        let driver = Driver::load().expect("load CUDA driver");
-        unsafe {
-            driver.check("cuInit", (driver.init)(0)).unwrap();
-            let mut device = 0;
-            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
-            let mut primary = null_mut();
-            driver
-                .check("cuDevicePrimaryCtxRetain", (driver.primary_ctx_retain)(&mut primary, device))
-                .unwrap();
-            driver
-                .check("cuCtxSetCurrent", (driver.context_set)(primary))
-                .unwrap();
-
-            let mut partition = persistent_worker::GreenContextPartition::create_with_strategy(
-                &driver,
-                device,
-                persistent_worker::PartitionRequest::Codec,
-                0,
-                4,
-                false,
-            )
-            .expect("create count-split (codec, compute) green-context partition");
-
-            assert!(!partition.structured_split, "expected count-split partition");
-            assert!(partition.compute_sm_count >= 4);
-            assert!(partition.compute_coscheduled_alignment >= 1);
-
-            driver
-                .check("cuCtxSetCurrent", (driver.context_set)(partition.compute_context))
-                .unwrap();
-
-            let ptx = CString::new(
-                ".version 8.0\n.target sm_90\n.address_size 64\n.visible .entry noop_cluster4() { ret; }\n",
-            )
-            .unwrap();
-            let mut module = null_mut();
-            driver
-                .check("cuModuleLoadData", (driver.module_load)(&mut module, ptx.as_ptr().cast()))
-                .unwrap();
-            let sym = CString::new("noop_cluster4").unwrap();
-            let mut func = null_mut();
-            driver
-                .check("cuModuleGetFunction", (driver.function)(&mut func, module, sym.as_ptr()))
-                .unwrap();
-
-            let mut cluster_val = [0u64; 8];
-            let dims_bytes: [u8; 12] = [4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-            std::ptr::copy_nonoverlapping(
-                dims_bytes.as_ptr(),
-                cluster_val.as_mut_ptr().cast::<u8>(),
-                dims_bytes.len(),
-            );
-            let cluster_attr = ClusterAttrSpec {
-                id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
-                value: cluster_val,
-            };
-            let probe = query_cluster_support_with(
-                driver.occupancy_max_potential_cluster_size,
-                driver.occupancy_max_active_clusters,
-                func,
-                ClusterLaunchShape {
-                    grid: [4, 1, 1],
-                    block: [128, 1, 1],
-                    shared: 0,
-                    stream: partition.compute_stream,
-                    cluster_attr: Some(cluster_attr),
-                    extra_attrs: &[],
-                    query_potential: true,
-                },
-            );
-            eprintln!(
-                "count-split probe: compute_sms={} coscheduled_alignment={} structured_split={} potential={:?} active={:?}",
-                partition.compute_sm_count,
-                partition.compute_coscheduled_alignment,
-                partition.structured_split,
-                probe.max_potential_cluster,
-                probe.max_active_clusters,
-            );
-
-            let _ = (driver.module_unload)(module);
-            partition.destroy_streams(&driver);
-            partition.destroy_green_contexts(&driver);
-            let _ = (driver.primary_ctx_release)(device);
-
-            match (probe.max_potential_cluster, probe.max_active_clusters) {
-                (ClusterQueryResult::Ok(pot), ClusterQueryResult::Ok(act)) => {
-                    assert!(
-                        pot >= 4 && act >= 1,
-                        "expected cluster-4 support on count-split compute partition, got potential={pot}, active={act}"
-                    );
-                }
-                other => panic!("cluster-4 occupancy probe did not return values: {other:?}"),
-            }
-        }
     }
 }
 

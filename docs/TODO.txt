@@ -294,18 +294,9 @@
     implemented, covered by conformance tests, and qualified on hardware with
     an `Execution.async_transfers` core.
 
-[ ] Qualify count-split green-context cluster validation on live GB10 (SM 12.1,
-    CUDA 13.0 / R580) hardware with --lossless-kv-compression gpu against #807's
-    TP4 core and cuda_split_by_count_fallback_partitions_two_way_and_three_way
-    (extending it or a companion GB10 GPU test with a real cluster-4 occupancy
-    probe so the relaxed >= 1 alignment assertion is paired with hardware cluster
-    verification). Record each attempted cuDevSmResourceSplitByCount target, flag, status, and
-    returned SM geometry plus the resulting max_potential_cluster and
-    max_active_clusters values, and verify on a launch whose partition and
-    full-device occupancy differ whether primary-context CUfunction handles
-    with green-context streams measure the compute partition (both on direct
-    calls and on any 201/400 null-stream retry). Also instantiate and replay a
-    clustered cooperative graph (verifying cooperative-before-cluster attribute
-    setup) carrying preferred cluster attribute 11 and carveout attribute 14.
-    Close when live GB10 R580 loading, replay, and partition-scoped occupancy
-    measurements are confirmed.
+[ ] Qualify cluster placement on a count-split GB10 partition that reports
+    co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
+    occupancy on the compute partition. Load and replay the TP4 core from #807
+    with --lossless-kv-compression gpu. Also qualify structured partition
+    placement on CUDA 13.1 and clustered cooperative replay with an effective
+    preferred cluster dimension (attribute 11).
