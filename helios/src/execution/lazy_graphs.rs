@@ -17,9 +17,10 @@
 //!
 //! Prefill/vision and speculative deferred graphs use **separate** bounded caches
 //! (`lazy_graphs` and `lazy_spec_graphs`) so:
-//! 1. Heavy prefill graphs (~8.0 MiB measured on SM120) and compact speculative graphs
-//!    (~3.10 MiB measured across 71 speculative graphs) each reserve VRAM proportional to their
-//!    own size (`9 MiB/slot` cap vs `4 MiB/slot` cap).
+//! 1. Heavy prefill graphs (~8–24 MiB measured on SM120, scaling with node count up to
+//!    ~7K-node row-sharded DS41 prefill graphs) and compact speculative graphs
+//!    (~3.1–4.0 MiB measured across 71 speculative graphs) each reserve VRAM proportional
+//!    to their own node count (`24 MiB/slot` cap vs `6 MiB/slot` cap).
 //! 2. Prefill/vision launches never evict active speculative decode shapes, and speculative
 //!    acceptance fluctuations never evict hot prefill graphs.
 //! 3. Both caches enforce `max_slots >= 3` while `GraphExecutor` allows at most two frames
@@ -40,7 +41,9 @@ pub const MIN_LAZY_PREFILL_CACHE_SLOTS: usize = 3;
 pub const MAX_LAZY_PREFILL_CACHE_SLOTS: usize = 64;
 
 /// Per-slot VRAM safety cap (MiB) for lazy prefill/vision graphs.
-pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 9;
+/// Measured on SM120 / CUDA 13.2: 6.4K–7.0K-node row-sharded DS41 prefill graphs
+/// consume 20–24 MiB each (~3.3–3.7 KiB/node) upon `cuGraphInstantiateWithFlags` + upload.
+pub const DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB: u64 = 24;
 
 /// Base non-terminal `prefill` graphs at or below this token capacity (e.g. `prefill16`,
 /// `prefill32`, `prefill64`) are pinned eager alongside the largest base prefill graph.
@@ -53,7 +56,7 @@ pub const COMPACT_LAZY_SPEC_CACHE_SLOTS: usize = 10;
 pub const COMPACT_LAZY_SPEC_GRAPH_THRESHOLD: usize = 30;
 
 /// Per-slot VRAM safety cap (MiB) for lazy speculative graphs.
-pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 4;
+pub const DEFAULT_LAZY_SPEC_SLOT_CAP_MIB: u64 = 6;
 
 /// Minimum speculative graph count before `HotOnly` starts deferring cold buckets.
 /// Small or non-packed catalogs (`<= 16` graphs) stay fully eager with negligible VRAM cost.
@@ -327,7 +330,7 @@ pub(crate) fn select_deferred_graphs_with_variants<'a>(
 }
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
-/// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 9 MiB/slot`).
+/// prefill/vision executables (`DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB = 24 MiB/slot`).
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn lazy_graph_reserve_bytes_with_cap(
     deferred_node_counts: &[usize],
@@ -342,17 +345,17 @@ pub(crate) fn lazy_graph_reserve_bytes_with_cap(
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
     let estimate = top_nodes
-        .saturating_mul(2560)
+        .saturating_mul(3584)
         .saturating_add((active_slots as u64).saturating_mul(1 << 20))
-        .saturating_add(6 << 20);
+        .saturating_add(12 << 20);
     let cap = (active_slots as u64)
         .saturating_mul(slot_cap_mib << 20)
-        .min(256 << 20);
+        .min(384 << 20);
     estimate.min(cap)
 }
 
 /// VRAM safety reservation (in bytes) held back during KV-cache sizing for deferred
-/// speculative executables (`DEFAULT_LAZY_SPEC_SLOT_CAP_MIB = 4 MiB/slot`).
+/// speculative executables (`DEFAULT_LAZY_SPEC_SLOT_CAP_MIB = 6 MiB/slot`).
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     deferred_spec_node_counts: &[usize],
@@ -367,8 +370,8 @@ pub(crate) fn lazy_spec_reserve_bytes_with_cap(
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     let top_nodes: u64 = sorted.iter().take(active_slots).map(|&n| n as u64).sum();
     let estimate = top_nodes
-        .saturating_mul(3072)
-        .saturating_add((active_slots as u64).saturating_mul(1280 << 10))
+        .saturating_mul(3584)
+        .saturating_add((active_slots as u64).saturating_mul(1536 << 10))
         .saturating_add(8 << 20);
     let cap = (active_slots as u64)
         .saturating_mul(slot_cap_mib << 20)
@@ -904,14 +907,31 @@ mod tests {
             DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        assert_eq!(huge16, 144 << 20);
+        assert_eq!(huge16, 384 << 20);
+        // Row-sharded DS41 TP3 prefill catalog (11 large 6.4K-7.0K-node graphs + smaller packed/vision)
+        let ds41_tp3_prefill = lazy_graph_reserve_bytes_with_cap(
+            &[
+                7048, 7006, 6930, 6924, 6890, 6844, 6696, 6536, 6364, 6354, 6354, 2475, 2459,
+                2026, 1869, 748,
+            ],
+            DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
+            DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+        );
+        let ds41_tp3_prefill_mib = ds41_tp3_prefill.div_ceil(1 << 20);
+        assert!(
+            (310..=320).contains(&ds41_tp3_prefill_mib),
+            "got {ds41_tp3_prefill_mib} MiB"
+        );
         let spec24_ds41 = lazy_spec_reserve_bytes_with_cap(
             &[650; 63],
             DEFAULT_LAZY_SPEC_CACHE_SLOTS,
             DEFAULT_LAZY_SPEC_SLOT_CAP_MIB,
         );
-        let ds41_total_mib = (huge16 + spec24_ds41).div_ceil(1 << 20);
-        assert!((224..=232).contains(&ds41_total_mib), "got {ds41_total_mib} MiB");
+        let ds41_total_mib = (ds41_tp3_prefill + spec24_ds41).div_ceil(1 << 20);
+        assert!(
+            (405..=420).contains(&ds41_total_mib),
+            "got {ds41_total_mib} MiB"
+        );
     }
 
     #[test]
