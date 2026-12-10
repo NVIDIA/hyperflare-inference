@@ -207,8 +207,8 @@ Selection is bounded to 64 slots without exponential subset search, hardcoded
 batch buckets, duration ceilings, or oldest-request filters. Unconstrained
 shapes take top additive lanes (`best_cohort`), host ragged fits `B` and `P`,
 and adaptive GPU ragged checks cohort prefixes under three orderings (total
-value, pending-token delivery value, value per target row) priced with their
-causal allocation. `prune_padding` discards physically dominated shapes for the
+value, pending-token delivery value, value per target row, deduplicating
+mathematically identical orderings) priced with their causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
 and prompt work for mixed), keeping dominated candidates only in the tail for
 timing refresh.
