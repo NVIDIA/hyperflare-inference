@@ -77,7 +77,10 @@ impl LoadOptions {
 
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && matches!(
+                self.embedding_table_storage.unwrap_or_default(),
+                crate::engram::Storage::Disk | crate::engram::Storage::Mapped
+            )
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
@@ -132,14 +135,20 @@ impl LoadOptions {
             if !matches!(workers, 1 | 2 | 4 | 8) {
                 return Err(invalid("embedding table workers must be 1, 2, 4, or 8"));
             }
-            if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
+            if matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Mapped)
+            ) {
                 return Err(invalid("embedding table workers require disk storage"));
             }
         }
         if self
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
-            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+            && matches!(
+                self.embedding_table_storage,
+                Some(crate::engram::Storage::Ram | crate::engram::Storage::Mapped)
+            )
         {
             return Err(invalid("embedding row cache requires disk table storage"));
         }
@@ -148,6 +157,12 @@ impl LoadOptions {
         {
             return Err(invalid(
                 "resident embedding scales require disk table storage; RAM storage already retains all planes",
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.embedding_table_storage == Some(crate::engram::Storage::Mapped) {
+            return Err(invalid(
+                "mapped embedding table storage is only supported on Linux",
             ));
         }
         let execution = cores
@@ -1310,7 +1325,12 @@ mod tests {
     #[test]
     fn resident_scale_defaults_follow_storage_and_memory_topology() {
         use crate::engram::Storage;
-        for storage in [None, Some(Storage::Disk), Some(Storage::Ram)] {
+        for storage in [
+            None,
+            Some(Storage::Disk),
+            Some(Storage::Mapped),
+            Some(Storage::Ram),
+        ] {
             for override_value in [None, Some(false), Some(true)] {
                 let options = LoadOptions {
                     embedding_table_storage: storage,
@@ -1339,18 +1359,32 @@ mod tests {
 
     #[test]
     fn cached_disk_rows_reject_resident_table_storage_before_cuda() {
-        let options = LoadOptions {
-            embedding_table_storage: Some(crate::engram::Storage::Ram),
-            embedding_table_cache_bytes: Some(1 << 30),
-            ..Default::default()
-        };
-        assert!(
-            options
-                .select(&mut [core()], &mut config())
-                .unwrap_err()
-                .to_string()
-                .contains("embedding row cache requires disk table storage")
-        );
+        for storage in [crate::engram::Storage::Ram, crate::engram::Storage::Mapped] {
+            let options = LoadOptions {
+                embedding_table_storage: Some(storage),
+                embedding_table_cache_bytes: Some(1 << 30),
+                ..Default::default()
+            };
+            assert!(
+                options
+                    .select(&mut [core()], &mut config())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("embedding row cache requires disk table storage")
+            );
+            let workers_options = LoadOptions {
+                embedding_table_storage: Some(storage),
+                embedding_table_workers: Some(4),
+                ..Default::default()
+            };
+            assert!(
+                workers_options
+                    .select(&mut [core()], &mut config())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("embedding table workers require disk storage")
+            );
+        }
     }
 
     #[test]

@@ -216,7 +216,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `AsyncTransfer` host pools, respects `--kv-cache-limit` ceilings, and is a
   no-op on integrated or unsupported devices.
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
-  disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
+  disk|mapped|ram` defaults to `disk`. `mapped` (discrete-GPU Linux hosts only)
+  maps read-only weight planes via `MAP_PRIVATE` with background
+  `MADV_POPULATE_READ` warming, admission-gated `mlock`, GPU-local host NUMA
+  re-homing, and zero disk row cache, failing closed when cgroup-clamped host
+  RAM headroom cannot cover weights, scales, staging, fixed mapped host
+  allocations, explicit prefix-cache memory, and a `max(available / 8, 16 GiB)`
+  reserve. `--embedding-table-workers 1|2|4|8` (disk-only;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
   per table (overlapping worker counters must not be subtracted from elapsed
   gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /

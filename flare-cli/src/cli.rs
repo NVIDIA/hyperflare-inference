@@ -1171,10 +1171,14 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
-    /// Storage for auxiliary embedding tables (PLE/Engram) [default: disk].
+    /// Storage for auxiliary embedding tables (PLE/Engram): disk, mapped (Linux discrete GPUs), or ram [default: disk].
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["disk", "ram"])
-            .map(|value| if value == "disk" { Storage::Disk } else { Storage::Ram }))]
+        value_parser = PossibleValuesParser::new(["disk", "mapped", "ram"])
+            .map(|value| match value.as_str() {
+                "disk" => Storage::Disk,
+                "mapped" => Storage::Mapped,
+                _ => Storage::Ram,
+            }))]
     pub embedding_table_storage: Option<Storage>,
 
     /// Per-host RAM budget for disk-backed embedding rows, including index, counters and miss
@@ -1441,10 +1445,10 @@ impl ServingOptions {
         if let Some(storage) = self.embedding_table_storage {
             options.extend([
                 "--embedding-table-storage".into(),
-                if storage == Storage::Disk {
-                    "disk"
-                } else {
-                    "ram"
+                match storage {
+                    Storage::Disk => "disk",
+                    Storage::Mapped => "mapped",
+                    Storage::Ram => "ram",
                 }
                 .into(),
             ]);
@@ -2005,6 +2009,23 @@ mod tests {
         let options = args.load_options();
         assert_eq!(options.device_labels, Some(vec![2, 0]));
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
+        let mapped_args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "mapped",
+        ]);
+        assert_eq!(
+            mapped_args.load_options().embedding_table_storage,
+            Some(Storage::Mapped)
+        );
+        assert!(
+            mapped_args
+                .rank_options()
+                .windows(2)
+                .any(|pair| pair == ["--embedding-table-storage", "mapped"])
+        );
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
         assert_eq!(

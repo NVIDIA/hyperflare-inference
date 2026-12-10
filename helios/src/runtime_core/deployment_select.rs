@@ -35,7 +35,7 @@ use super::{
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
         PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory,
+        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory_for_host,
         plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
     },
     protobuf::wire as rwire,
@@ -718,7 +718,7 @@ impl DeploymentCapabilities {
             Err(reason) => return Err(invalid(reason)),
         };
         Ok(self
-            .plan_engram_for_ranks(&selected_ranks, integrated, options)?
+            .plan_engram_for_ranks(&selected_ranks, integrated, 0, None, options)?
             .total_bytes)
     }
 
@@ -749,6 +749,8 @@ impl DeploymentCapabilities {
         &self,
         selected_ranks: &[&RankMemoryProfile],
         integrated: bool,
+        mapped_host_bytes: u64,
+        available_host_bytes: Option<u64>,
         options: &LoadOptions,
     ) -> Result<EngramHostPlan> {
         let weight_bytes = selected_ranks.iter().try_fold(
@@ -779,14 +781,16 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        plan_engram_host_memory(
+        plan_engram_host_memory_for_host(
             self.engram.has_tables,
             self.engram.has_scale_planes,
             weight_bytes,
             scale_bytes,
             staging_bytes,
             prefetch_queue_bytes,
+            mapped_host_bytes,
             integrated,
+            available_host_bytes,
             options,
         )
     }
@@ -1544,7 +1548,21 @@ fn check_deployment_feasibility(
             });
         }
     }
-    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
+    let total_fixed_mapped_host_all = selected_ranks
+        .iter()
+        .zip(devices.iter())
+        .filter(|(_, dev)| !dev.integrated)
+        .fold(0u64, |acc, (rank, _)| {
+            acc.saturating_add(rank.fixed_mapped_host_bytes)
+        });
+    let available_host_for_engram = (!any_integrated && host_ram.total > 0).then_some(host_ram.free);
+    let engram_plan = match cap.plan_engram_for_ranks(
+        &selected_ranks,
+        any_integrated,
+        total_fixed_mapped_host_all,
+        available_host_for_engram,
+        options,
+    ) {
         Ok(plan) => plan,
         Err(err) => {
             return Ok(Feasibility::Infeasible {
@@ -1780,10 +1798,13 @@ fn check_deployment_feasibility(
         discrete_execution_rows = discrete_execution_rows.max(cache.execution_rows);
         discrete_minimum_pages = discrete_minimum_pages.max(cache.minimum_pages);
     }
+    let engram_host_footprint = engram_plan
+        .total_bytes
+        .saturating_add(engram_plan.pending_mapped_weight_bytes);
     let host_after_fixed = host_ram
         .free
         .saturating_sub(total_fixed_mapped_host)
-        .saturating_sub(engram_plan.total_bytes);
+        .saturating_sub(engram_host_footprint);
     let offload_plan = match cap.plan_prefix_cache_for_ranks(
         &selected_ranks,
         active,
@@ -1813,7 +1834,7 @@ fn check_deployment_feasibility(
         }
     };
     let total_host_required = total_fixed_mapped_host
-        .saturating_add(engram_plan.total_bytes)
+        .saturating_add(engram_host_footprint)
         .saturating_add(offload_plan.host_future);
     if host_ram.total > 0 && total_host_required > host_ram.free {
         return Ok(Feasibility::Infeasible {
@@ -1822,7 +1843,7 @@ fn check_deployment_feasibility(
                 "{host_prefix}needs {} host memory (mapped host {}, embedding tables {}, prefix cache/inputs {}) > {} available host RAM",
                 format_gib(total_host_required),
                 format_gib(total_fixed_mapped_host),
-                format_gib(engram_plan.total_bytes),
+                format_gib(engram_host_footprint),
                 format_gib(offload_plan.host_future),
                 format_gib(host_ram.free),
             ),

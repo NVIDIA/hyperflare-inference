@@ -1244,9 +1244,14 @@ pub(super) fn min_cache_requirement(
     })
 }
 
+/// Minimum host RAM headroom preserved when mapping embedding weights into shared
+/// read-only `MAP_PRIVATE` file-backed host RAM on discrete-GPU Linux hosts.
+const MAPPED_ENGRAM_MIN_RESERVE_BYTES: u64 = 16 << 30;
+
 /// Host memory breakdown planned for a deployment's Engram embedding tables on one host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EngramHostPlan {
+    pub(super) mapped_weights: bool,
     pub(super) resident_scales: bool,
     pub(super) resident_bytes: u64,
     pub(super) staging_bytes: u64,
@@ -1254,25 +1259,104 @@ pub(super) struct EngramHostPlan {
     pub(super) prefetch_enabled: bool,
     pub(super) prefetch_queue_bytes: u64,
     pub(super) total_bytes: u64,
+    /// File-backed weight bytes scheduled for asynchronous background population when
+    /// `mapped_weights` is active; deducted from subsequent discrete host-pool sizing
+    /// so competing host pools do not double-spend pre-warm `MemAvailable`.
+    pub(super) pending_mapped_weight_bytes: u64,
+}
+
+/// Returns effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 limits
+/// (accounting for reclaimable `inactive_file`) via [`host_ram_bytes`], or `None` on
+/// unsupported platforms.
+pub(super) fn available_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        host_ram_bytes().map(|snapshot| snapshot.free)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Checks whether explicit `--embedding-table-storage mapped` fits within cgroup-clamped
+/// available host RAM while preserving explicit prefix-cache memory and a
+/// `max(available / 8, 16 GiB)` headroom reserve.
+pub(super) fn mapped_engram_fits_host(
+    weight_bytes: u64,
+    scale_bytes: u64,
+    other_host_bytes: u64,
+    integrated: bool,
+    available_host_bytes: Option<u64>,
+    options: &LoadOptions,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || integrated
+        || options.embedding_table_storage != Some(crate::engram::Storage::Mapped)
+    {
+        return false;
+    }
+    let Some(available) = available_host_bytes else {
+        return false;
+    };
+    let reserve = (available / 8).max(MAPPED_ENGRAM_MIN_RESERVE_BYTES);
+    let prefix_reserve = options.prefix_cache.memory_bytes.unwrap_or(0);
+    weight_bytes
+        .checked_add(scale_bytes)
+        .and_then(|tables| tables.checked_add(other_host_bytes))
+        .and_then(|used| used.checked_add(prefix_reserve))
+        .and_then(|total| total.checked_add(reserve))
+        .is_some_and(|needed| available >= needed)
 }
 
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
+/// Explicit `--embedding-table-storage mapped` fails closed unless running on discrete Linux
+/// GPUs with sufficient host RAM headroom (`weights + scales + staging + mapped host +
+/// explicit prefix-cache memory + max(available / 8, 16 GiB)`). Omitted storage stays on
+/// the documented `disk` default with its bounded row cache.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_engram_host_memory(
+pub(super) fn plan_engram_host_memory_for_host(
     has_tables: bool,
     has_scale_planes: bool,
     weight_bytes: u64,
     scale_bytes: u64,
     staging_bytes: u64,
     prefetch_queue_bytes: u64,
+    mapped_host_bytes: u64,
     integrated: bool,
+    available_host_bytes: Option<u64>,
     options: &LoadOptions,
 ) -> Result<EngramHostPlan> {
     if !has_tables {
         return Ok(EngramHostPlan::default());
     }
-    let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
+    let storage = options.embedding_table_storage.unwrap_or_default();
+    let mapped_weights = storage == crate::engram::Storage::Mapped;
+    let ram = storage == crate::engram::Storage::Ram;
     let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
+    let active_scale_bytes = if resident_scales { scale_bytes } else { 0 };
+    if mapped_weights {
+        if !cfg!(target_os = "linux") || integrated {
+            return Err(invalid(
+                "mapped embedding table storage requires discrete Linux GPUs; use --embedding-table-storage disk",
+            ));
+        }
+        let other_host_bytes = mapped_host_bytes.saturating_add(staging_bytes);
+        if let Some(available) = available_host_bytes
+            && !mapped_engram_fits_host(
+                weight_bytes,
+                active_scale_bytes,
+                other_host_bytes,
+                integrated,
+                Some(available),
+                options,
+            )
+        {
+            return Err(invalid(
+                "mapped embedding table storage exceeds available host RAM headroom (weights + scales + staging + mapped host + prefix reserve + max(available/8, 16 GiB)); use --embedding-table-storage disk",
+            ));
+        }
+    }
     let resident_bytes = if ram {
         weight_bytes
             .checked_add(scale_bytes)
@@ -1296,7 +1380,9 @@ pub(super) fn plan_engram_host_memory(
         .ok_or_else(|| {
             invalid("embedding tables, staging, and row cache exceed the memory budget")
         })?;
+    let pending_mapped_weight_bytes = if mapped_weights { weight_bytes } else { 0 };
     Ok(EngramHostPlan {
+        mapped_weights,
         resident_scales,
         resident_bytes,
         staging_bytes,
@@ -1304,6 +1390,7 @@ pub(super) fn plan_engram_host_memory(
         prefetch_enabled,
         prefetch_queue_bytes,
         total_bytes,
+        pending_mapped_weight_bytes,
     })
 }
 
@@ -1767,6 +1854,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
+        pending_engram_weight_bytes: u64,
     ) -> Result<CacheSizing> {
         let probe = matches!(mode, CacheSizingMode::Probe { .. });
         let automatic = options.max_concurrency.is_none() && active > 1;
@@ -1865,7 +1953,9 @@ impl NativeModel {
                     options.memory_limit,
                     future,
                 )),
-                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+                None => Ok(flare_selene::offload::host_pool_budget(
+                    future.saturating_add(pending_engram_weight_bytes),
+                )?),
             }
         };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
@@ -2242,8 +2332,9 @@ impl NativeModel {
         let async_transfer_host_caps = if has_async_transfers {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
+            let discrete_future = host_future.saturating_add(pending_engram_weight_bytes);
             let (mut discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+                async_transfer_host_ram(discrete_future, options.pool_ram_limit.is_none())
             } else {
                 (0, total_host_ram)
             };
@@ -2265,7 +2356,7 @@ impl NativeModel {
                         .as_ref()
                         .and_then(|adapter| adapter.non_local_memory());
                     if options.pool_ram_limit.is_none() {
-                        available = wddm_host_budget(available, host_future, non_local);
+                        available = wddm_host_budget(available, discrete_future, non_local);
                     }
                     let mib = |v: Option<u64>| {
                         v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
@@ -5141,5 +5232,122 @@ SwapTotal:              0 kB
         assert!(rank0_host_bytes < rank1_host_bytes);
         assert!(cluster_root < rank0_local);
         assert_eq!(cluster_peer, rank1_local);
+    }
+
+    #[test]
+    fn explicit_mapped_engram_and_default_disk_plan_respect_headroom_and_overrides() {
+        let weights = 183u64 << 30;
+        let scales = 6u64 << 30;
+        let staging = 128u64 << 20;
+        let prefetch_q = 16u64 << 20;
+        let ample_host = Some(256u64 << 30); // reserve = 32 GiB; needed = 221 GiB <= 256 GiB
+        let tight_host = Some(210u64 << 30); // reserve = 26.25 GiB; needed = 215.25 GiB > 210 GiB
+
+        // Omitted storage stays on the documented disk default (4 GiB row cache, no silent auto-map).
+        let defaults = LoadOptions::default();
+        assert!(!mapped_engram_fits_host(
+            weights, scales, staging, false, ample_host, &defaults
+        ));
+        let default_plan = plan_engram_host_memory_for_host(
+            true, true, weights, scales, staging, prefetch_q, 0, false, ample_host, &defaults,
+        )
+        .unwrap();
+        assert!(!default_plan.mapped_weights);
+        assert!(default_plan.resident_scales);
+        assert_eq!(default_plan.resident_bytes, scales);
+        assert_eq!(default_plan.cache_bytes, 4 << 30);
+        assert!(default_plan.prefetch_enabled);
+        assert_eq!(default_plan.prefetch_queue_bytes, prefetch_q);
+        assert_eq!(default_plan.pending_mapped_weight_bytes, 0);
+
+        // Explicit --embedding-table-storage mapped fits on ample discrete Linux host RAM.
+        let explicit_mapped = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Mapped),
+            ..Default::default()
+        };
+        assert_eq!(
+            mapped_engram_fits_host(weights, scales, staging, false, ample_host, &explicit_mapped),
+            cfg!(target_os = "linux")
+        );
+        assert!(!mapped_engram_fits_host(
+            weights, scales, staging, false, tight_host, &explicit_mapped
+        ));
+        // Competing mapped-host allocations + staging are included in admission accounting.
+        assert!(!mapped_engram_fits_host(
+            weights,
+            scales,
+            40u64 << 30,
+            false,
+            ample_host,
+            &explicit_mapped
+        ));
+        // Explicit prefix-cache host RAM is reserved before admitting mapped weights.
+        let mut mapped_with_prefix = explicit_mapped.clone();
+        mapped_with_prefix.prefix_cache.memory_bytes = Some(40u64 << 30);
+        assert!(!mapped_engram_fits_host(
+            weights,
+            scales,
+            staging,
+            false,
+            ample_host,
+            &mapped_with_prefix
+        ));
+        assert!(!mapped_engram_fits_host(
+            weights, scales, staging, true, ample_host, &explicit_mapped
+        ));
+        assert!(!mapped_engram_fits_host(
+            weights, scales, staging, false, None, &explicit_mapped
+        ));
+
+        // Explicit --embedding-table-storage mapped fails closed on tight RAM or integrated GPU.
+        assert!(
+            plan_engram_host_memory_for_host(
+                true, true, weights, scales, staging, prefetch_q, 0, false, tight_host,
+                &explicit_mapped,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_engram_host_memory_for_host(
+                true, true, weights, scales, staging, prefetch_q, 0, true, ample_host,
+                &explicit_mapped,
+            )
+            .is_err()
+        );
+
+        // Explicit --embedding-table-storage mapped with --no-embedding-table-resident-scales
+        // honors the scale override cleanly.
+        let mapped_no_scales = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Mapped),
+            embedding_table_resident_scales: Some(false),
+            ..Default::default()
+        };
+        let plan_result = plan_engram_host_memory_for_host(
+            true, true, weights, scales, staging, prefetch_q, 0, false, ample_host,
+            &explicit_mapped,
+        );
+        if cfg!(target_os = "linux") {
+            let plan = plan_result.unwrap();
+            assert!(plan.mapped_weights);
+            assert!(plan.resident_scales);
+            assert_eq!(plan.resident_bytes, scales);
+            assert_eq!(plan.cache_bytes, 0);
+            assert!(!plan.prefetch_enabled);
+            assert_eq!(plan.prefetch_queue_bytes, 0);
+            assert_eq!(plan.total_bytes, scales + staging);
+            assert_eq!(plan.pending_mapped_weight_bytes, weights);
+
+            let no_scales_plan = plan_engram_host_memory_for_host(
+                true, true, weights, scales, staging, prefetch_q, 0, false, ample_host,
+                &mapped_no_scales,
+            )
+            .unwrap();
+            assert!(no_scales_plan.mapped_weights);
+            assert!(!no_scales_plan.resident_scales);
+            assert_eq!(no_scales_plan.resident_bytes, 0);
+            assert_eq!(no_scales_plan.pending_mapped_weight_bytes, weights);
+        } else {
+            assert!(plan_result.is_err());
+        }
     }
 }
