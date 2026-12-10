@@ -1696,7 +1696,7 @@ mod coordinator_tests {
         assert_eq!(*peer1_trace.migrated.lock().unwrap(), vec![batch.clone()]);
 
         // Rejects migration while a frame is in flight without poisoning.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = coord.migrate_kv_pages(&batch).unwrap_err();
         assert!(err.to_string().contains("frames are outstanding"), "{err}");
         release.store(1, Ordering::Release);
@@ -1866,14 +1866,14 @@ mod coordinator_tests {
         };
 
         // Pipeline 2 frames so both slots are in flight.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1891,7 +1891,7 @@ mod coordinator_tests {
         // Backpressure holds new submissions until frame 2 drains; no rollover yet.
         assert!(coord.reset_pending);
         assert!(!coord.can_submit(false));
-        assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), None);
         assert!(events.lock().unwrap().is_empty());
 
         // Frame 2 finishes and returns its completion before rollover runs so a rollover
@@ -1928,7 +1928,7 @@ mod coordinator_tests {
         }
 
         // Normal submissions resume cleanly after rollover.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(3)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(3)));
         release.store(3, Ordering::Release);
         let c3 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
         assert_eq!(c3.fence, Fence(3));
@@ -1988,7 +1988,7 @@ mod coordinator_tests {
         };
 
         assert!(coord.can_submit(false));
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
         assert_eq!(c1.fence, Fence(1));
 
@@ -2052,7 +2052,7 @@ mod coordinator_tests {
         };
 
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("peer 1 pause failure must fail and poison coordinator");
         assert!(
             err.to_string().contains("injected peer 1 pause drain failure"),
@@ -2064,7 +2064,7 @@ mod coordinator_tests {
             0,
             "RESET_ROCE must never run when PAUSE_ROCE fails"
         );
-        assert!(coord.submit(0, &[], false).is_err());
+        assert!(coord.submit(0, &[], &[], false).is_err());
         assert!(coord.poll().is_err());
 
         let shutdown = coord.close();
@@ -2124,7 +2124,7 @@ mod coordinator_tests {
         };
 
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("peer 2 reset failure must fail and poison coordinator");
         assert!(
             err.to_string().contains("injected peer 2 counters memset failure"),
@@ -2189,14 +2189,14 @@ mod coordinator_tests {
 
         // Pipeline 2 frames, trip rollover on frame 1 so `reset_pending` is armed with frame 2
         // still in flight, then close().
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -2270,7 +2270,7 @@ mod coordinator_tests {
                 timeout: Duration::from_secs(5),
             };
 
-            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
             rollover_flag.store(true, Ordering::Release);
             release.store(1, Ordering::Release);
 
@@ -2295,7 +2295,7 @@ mod coordinator_tests {
                 assert_eq!(reset_count.load(Ordering::Relaxed), 0);
             }
             assert!(coord.poll().is_err());
-            assert!(coord.submit(0, &[], false).is_err());
+            assert!(coord.submit(0, &[], &[], false).is_err());
 
             let shutdown = coord.close();
             assert!(!shutdown.drained);
@@ -2357,7 +2357,7 @@ mod coordinator_tests {
         // Rank 0 broadcasts PAUSE_ROCE, then fails locally; peers have replied PAUSED_ROCE and
         // are waiting in serve_rank_loop with roce_paused == true.
         let err = coord
-            .submit(0, &[], false)
+            .submit(0, &[], &[], false)
             .expect_err("local rank 0 pause failure must fail closed");
         assert!(err.to_string().contains("local rank 0 pause failed"), "{err}");
         assert!(coord.poison.is_some());

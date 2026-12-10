@@ -541,7 +541,7 @@ and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-
 
 The cross-rank control wire protocol (`helios/src/execution/parallel/wire.rs`)
 identifies its schema version and per-rank execution layout in the `HELLO`
-`layout()` header (protocol version **8**; mixed-version or mismatched-layout
+`layout()` header (protocol version **10**; mixed-version or mismatched-layout
 ranks fail fast at handshake before any step preparation):
 
 - **Handshake layout equality (`HELLO` `layout()` & `threaded::same_layout`):**
@@ -554,7 +554,7 @@ ranks fail fast at handshake before any step preparation):
   reused snapshot-aliased KV pages in-stream on `resources.model` immediately
   before the graph launch that writes them. Normal GPU allocation flows through
   this zero-sync path rather than synchronous `cuStreamSynchronize`.
-- **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
+- **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 24` / `ZEROED_KV_PAGES = 25`):**
   When host prefix restore (`HostStore::fetch`) targets reclaimed
   snapshot-aliased pages (`dirty_reclaimed_pages(&ticket.pages)`), rank 0
   validates page bounds locally, broadcasts `ZERO_KV_PAGES` (length-prefixed

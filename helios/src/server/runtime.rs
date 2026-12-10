@@ -5263,6 +5263,11 @@ struct HostAdmissionProbe<'a> {
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
 
+trait KvAdmissionOps {
+    fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R;
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
+}
+
 struct AdmissionExecutor<'a> {
     executor: Option<&'a mut RankExecutor>,
     allow_migration: bool,
@@ -5270,7 +5275,7 @@ struct AdmissionExecutor<'a> {
     error: Option<Error>,
 }
 
-impl AdmissionExecutor<'_> {
+impl KvAdmissionOps for AdmissionExecutor<'_> {
     fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R {
         if !self.allow_migration {
             return f(None);
@@ -5315,7 +5320,7 @@ impl AdmissionExecutor<'_> {
 #[allow(clippy::too_many_arguments)]
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
-    exec_ops: &mut AdmissionExecutor<'_>,
+    exec_ops: &mut impl KvAdmissionOps,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,

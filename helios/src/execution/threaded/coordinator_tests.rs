@@ -1685,7 +1685,7 @@ fn threaded_coordinator_migrate_kv_pages_runs_across_all_ranks_and_propagates_er
     }
 
     // Cannot migrate while a frame is in flight, without poisoning the coordinator.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     assert_err_contains(coord.migrate_kv_pages(&batch1), "frames are outstanding");
     release.store(1, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));

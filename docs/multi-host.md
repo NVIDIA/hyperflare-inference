@@ -19,7 +19,7 @@ Graph input uploads use rank-control packets of at most 64 MiB. Larger input set
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
 replay begins only after every rank is ready. Ranks must match the rank-control protocol
-version (`9`); packet-framing changes do not require core re-export. When idle (no
+version (`10`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
 peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
@@ -27,7 +27,9 @@ peer permissions across all ranks before resuming graph execution. When idle, ra
 coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
 (`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
 11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+`RESUMED_ROCE` (`23`). Rank zero also coordinates explicit reclaimed KV page zeroing before
+host prefix restores over `ZERO_KV_PAGES` (`24`) and `ZEROED_KV_PAGES` (`25`), and appends
+in-stream `cleared_pages` to terminal `PREPARE` packets.
 
 ## Requirements
 

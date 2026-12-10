@@ -15200,11 +15200,21 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     let mut hit = host_hit(&history, 128);
     hit.pages = 1;
     let mut store = FakeStore::new(Some(hit));
+    struct MigrateOnlyOps<'a>(&'a mut Vec<(crate::cache::PageId, crate::cache::PageId)>);
+    impl KvAdmissionOps for MigrateOnlyOps<'_> {
+        fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R {
+            let mut cb = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+                self.0.extend_from_slice(pairs);
+                Ok(())
+            };
+            f(Some(&mut cb))
+        }
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
+        }
+    }
     let mut migrated = Vec::new();
-    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
-        migrated.extend_from_slice(pairs);
-        Ok(())
-    };
+    let mut exec_ops = MigrateOnlyOps(&mut migrated);
     let spec = RequestSpec {
         prompt: tokens,
         message_boundaries: vec![],
@@ -15219,6 +15229,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
     let mut row_latency = RowRestoreLatency::default();
     let result = admit_with_host_store(
         &mut worker.scheduler,
+        &mut exec_ops,
         &mut store,
         HostAdmissionProbe {
             spec,
@@ -15234,7 +15245,6 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         &mut row_latency,
         &fixture.metrics,
         &mut restore_wait,
-        Some(&mut migrate),
     )
     .unwrap();
     let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
