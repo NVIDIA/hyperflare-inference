@@ -213,6 +213,13 @@ Metadata size bounds are checked in strict order before decompression:
    preserves external bodies and compressed catalogs without decoding them;
    consumers decompress one weight catalog at a time.
 
+Before publication reads payload sources or creates executable staging files,
+it checks cubin-before-graph order, decoded executable lengths, and lower bounds
+on signed core, deployment, and rank sizes and per-deployment rank totals.
+These bounds count at least one stored byte and one chunk digest per executable
+frame. Final rank checks use actual compressed lengths and both signed and
+reconstructed catalog sizes; passing preflight does not guarantee publication.
+
 `PreparedWeightView` records source tensor identities, half-open logical
 ranges, concatenation order, padding/fills, packing parameters, locality tiles,
 and quantization domains; `WeightSource` / `WeightPiece` (`core.proto`) allow

@@ -7,7 +7,8 @@
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, TensorParallelExecutor, Upload,
+    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
+    TensorParallelExecutor, Upload, WakeOutcome,
 };
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
@@ -118,6 +119,61 @@ impl RankExecutorInner {
         }
     }
 
+    fn is_poisoned(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.is_poisoned(),
+            Self::Parallel(executor) => executor.is_poisoned(),
+            Self::Threaded(executor) => executor.is_poisoned(),
+        }
+    }
+
+    fn synchronize_idle(&self) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.synchronize_idle(),
+            Self::Parallel(executor) => executor.synchronize_idle(),
+            Self::Threaded(executor) => executor.synchronize_idle(),
+        }
+    }
+
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.validate_peers_sleep(level),
+        }
+    }
+
+    fn sleep_peers(
+        &mut self,
+        level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.sleep_peers(level, timeout).map(Some),
+        }
+    }
+
+    fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.downgrade_peers(timeout).map(Some),
+        }
+    }
+
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WakeOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.wake_peers(current_level, timeout).map(Some),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -183,12 +239,13 @@ impl RankExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        let guard = self.leases.enter(graph)?;
-        let submitted =
-            self.inner
-                .submit_step(graph, uploads, requires_empty_queue, blocks_following)?;
-        self.leases.track(submitted, guard);
-        Ok(submitted)
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+            |inner| inner.is_poisoned(),
+        )
     }
 
     #[allow(dead_code)]
@@ -198,18 +255,30 @@ impl RankExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        let guard = self.leases.enter(graph)?;
-        let submitted = self.inner.submit(graph, uploads, grammar)?;
-        self.leases.track(submitted, guard);
-        Ok(submitted)
+        let inner = &mut self.inner;
+        self.leases.with_submit_lease(
+            graph,
+            inner,
+            |inner| inner.submit(graph, uploads, grammar),
+            |inner| inner.is_poisoned(),
+        )
     }
 
     pub(crate) fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-        let completion = self.inner.poll()?;
-        if let Some(ref frame) = completion {
-            self.leases.release_through(frame.fence);
+        match self.inner.poll() {
+            Ok(completion) => {
+                if let Some(ref frame) = completion {
+                    self.leases.release_through(frame.fence);
+                }
+                Ok(completion)
+            }
+            Err(error) => {
+                if self.inner.is_poisoned() && !self.leases.is_empty() {
+                    self.leases.poison(error.to_string());
+                }
+                Err(error)
+            }
         }
-        Ok(completion)
     }
 
     /// Wait briefly for this rank's running frame; false when the caller should keep polling.
@@ -244,10 +313,62 @@ impl RankExecutor {
         self.inner.next_fence()
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn has_copy_gate(&self) -> bool {
+        self.leases.has_gate()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn set_offload_background_urgent(&self, urgent: bool) {
+        self.leases.set_background_urgent(urgent);
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        self.inner.synchronize_idle()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.inner.validate_peers_sleep(level)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn sleep_peers(
+        &mut self,
+        level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        self.inner.sleep_peers(level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        self.inner.downgrade_peers(timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WakeOutcome>> {
+        self.inner.wake_peers(current_level, timeout)
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
-        self.leases.clear();
+        self.leases.finish_shutdown(&shutdown);
         shutdown
+    }
+}
+
+impl Drop for RankExecutor {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 

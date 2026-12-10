@@ -46,6 +46,13 @@ pub(crate) fn effort_text(effort: f64) -> String {
     }
 }
 
+/// Returns whether TMLv0 thinking frames are enabled for `options` merged over `frontend.defaults`.
+pub(crate) fn thinking_enabled(frontend: &Frontend, options: &Map<String, Json>) -> bool {
+    merged_options(frontend, options)
+        .and_then(|merged| effort(&merged))
+        .map_or(true, |value| effort_text(value) != "0")
+}
+
 fn effort(options: &Map<String, Json>) -> Result<f64> {
     match options.get("enable_thinking").filter(|v| !v.is_null()) {
         Some(Json::Bool(false)) => return Ok(0.0),
@@ -362,6 +369,16 @@ pub(super) fn render(
     messages: &[Json],
     options: &Map<String, Json>,
 ) -> Result<RenderedPrompt> {
+    Ok(render_with_prefix(frontend, messages, options, None, false)?.0)
+}
+
+pub(super) fn render_with_prefix(
+    frontend: &Frontend,
+    messages: &[Json],
+    options: &Map<String, Json>,
+    previous: Option<&super::RenderedPrefix>,
+    build_prefix: bool,
+) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
     if messages.is_empty() {
         return Err(invalid("cannot encode an empty conversation"));
     }
@@ -395,6 +412,7 @@ pub(super) fn render(
         .position(|m| m["role"] != "system")
         .unwrap_or(messages.len());
     let thinking = format!("Thinking effort level: {}", effort_text(effort));
+    let preamble_key = format!("{thinking}\0{}", declaration.as_deref().unwrap_or(""));
     // The leading system messages come first so that a shared system prompt stays a
     // reusable prefix when the tools differ; SGLang and tinker-cookbook use this order.
     let preamble = |prompt: &mut Prompt| -> Result<()> {
@@ -407,8 +425,56 @@ pub(super) fn render(
         Ok(())
     };
     // A tool result without a name takes the most recent preceding call with its ID.
-    let mut calls: std::collections::HashMap<&str, &str> = Default::default();
-    for (index, message) in messages.iter().enumerate() {
+    let mut calls: std::collections::HashMap<String, String> = Default::default();
+    let mut message_ends = Vec::with_capacity(messages.len());
+    let mut call_bindings = Vec::new();
+    let mut start_index = 0usize;
+    let mut reused_tokens = 0usize;
+    if continued.is_none()
+        && let Some(super::RenderedPrefix {
+            kind: super::prefix::PrefixKind::Tml {
+                preamble_key: prev_key,
+                messages: prev_messages,
+                message_ends: prev_ends,
+                call_bindings: prev_bindings,
+                text: prev_text,
+                token_ids: prev_ids,
+                boundaries: prev_boundaries,
+                image_sources: prev_images,
+                first_turn: prev_first_turn,
+            },
+        }) = previous
+        && *prev_key == preamble_key
+        && *prev_first_turn == first_turn
+        && prev_messages.len() == prev_ends.len()
+    {
+        let matched = messages
+            .iter()
+            .zip(prev_messages.iter())
+            .take_while(|(a, b)| super::prefix::json_eq_ordered(a, b))
+            .count();
+        if matched > 0 {
+            let (text_end, tok_end, img_end, bnd_end) = prev_ends[matched - 1];
+            prompt.text.push_str(&prev_text[..text_end]);
+            prompt.token_ids.extend_from_slice(&prev_ids[..tok_end]);
+            prompt.image_sources.extend_from_slice(&prev_images[..img_end]);
+            prompt.boundaries.extend_from_slice(&prev_boundaries[..bnd_end]);
+            if build_prefix {
+                message_ends.extend_from_slice(&prev_ends[..matched]);
+            }
+            for (msg_idx, id, name) in prev_bindings {
+                if *msg_idx < matched {
+                    calls.insert(id.clone(), name.clone());
+                    if build_prefix {
+                        call_bindings.push((*msg_idx, id.clone(), name.clone()));
+                    }
+                }
+            }
+            start_index = matched;
+            reused_tokens = tok_end;
+        }
+    }
+    for (index, message) in messages.iter().enumerate().skip(start_index) {
         if index == first_turn {
             preamble(&mut prompt)?;
         }
@@ -430,7 +496,7 @@ pub(super) fn render(
                 let name = match text_field(message, "name")?.filter(|name| !name.is_empty()) {
                     Some(name) => name,
                     None => text_field(message, "tool_call_id")?
-                        .and_then(|id| calls.get(id).copied())
+                        .and_then(|id| calls.get(id).map(String::as_str))
                         .unwrap_or(""),
                 };
                 // A failed result's text frames carry the tool-error content kind.
@@ -493,7 +559,10 @@ pub(super) fn render(
                     let body = arguments(name, &function["arguments"])?;
                     prompt.frame(prompt.tokens.model, name, prompt.tokens.invoke, &body)?;
                     if let Some(id) = call["id"].as_str() {
-                        calls.insert(id, name);
+                        calls.insert(id.to_owned(), name.to_owned());
+                        if build_prefix {
+                            call_bindings.push((index, id.to_owned(), name.to_owned()));
+                        }
                     }
                 }
                 if open.is_some() {
@@ -508,23 +577,49 @@ pub(super) fn render(
             _ => return Err(invalid("unsupported TMLv0 message role")),
         }
         prompt.boundary();
+        if build_prefix {
+            message_ends.push((
+                prompt.text.len(),
+                prompt.token_ids.len(),
+                prompt.image_sources.len(),
+                prompt.boundaries.len(),
+            ));
+        }
     }
     if first_turn == messages.len() {
         preamble(&mut prompt)?;
     }
+    let next_prefix = (build_prefix && continued.is_none() && message_ends.len() == messages.len())
+        .then(|| super::RenderedPrefix {
+            kind: super::prefix::PrefixKind::Tml {
+                preamble_key,
+                messages: messages.to_vec(),
+                message_ends,
+                call_bindings,
+                text: prompt.text.clone(),
+                token_ids: prompt.token_ids.clone(),
+                boundaries: prompt.boundaries.clone(),
+                image_sources: prompt.image_sources.clone(),
+                first_turn,
+            },
+        });
     let length = prompt.token_ids.len();
     let mut boundaries = std::mem::take(&mut prompt.boundaries);
     boundaries.retain(|&boundary| 0 < boundary && boundary < length);
     boundaries.sort_unstable();
     boundaries.dedup();
-    Ok(RenderedPrompt {
-        text: prompt.text,
-        token_ids: prompt.token_ids,
-        image_sources: prompt.image_sources,
-        image_checkpoint_hints: Vec::new(),
-        ordinary: Vec::new(),
-        message_boundaries: boundaries,
-    })
+    Ok((
+        RenderedPrompt {
+            text: prompt.text,
+            token_ids: prompt.token_ids,
+            image_sources: prompt.image_sources,
+            image_checkpoint_hints: Vec::new(),
+            ordinary: Vec::new(),
+            message_boundaries: boundaries,
+        },
+        next_prefix,
+        reused_tokens,
+    ))
 }
 
 #[cfg(test)]

@@ -126,6 +126,19 @@ pipelining:
   tokens, cancels the slot without publishing a terminal snapshot, syncs the
   mask at the exact boundary prefix, and readmits with device grammar masking.
 
+Unconstrained TMLv0 chat requests reuse the same `grammar_constrained` width-1
+feedback barrier and transition helpers only on rare frame-protocol violations:
+`TmlFrameGuard` leaves `grammar_constrained = false` on the common path so full
+speculative widths and two-frame pipelining stay active, and on a multi-token
+violation rolls back before the offending token and readmits with a single-step
+`one_shot_mask` (`grammar_constrained = true`). After that masked token is
+accepted, the runtime clears `one_shot_mask` and returns to unconstrained
+decoding via `decide_grammar_transition` (in-place toggle on cores binding
+`ValueSource::GrammarEnabled`, checkpoint-preserving park otherwise, or skip if
+the slot is already preempted, failed, or finishing). On a singleton recovery
+it injects the legal control token and parks unconstrained; on empty-frame spin
+or intervention cap it terminates cleanly via `Termination::ProtocolStop`.
+
 Host-evaluated custom stops (stop strings and token sequences) run at full
 speculative widths with two-frame pipelining and no feedback barrier. On
 completion, Helios scans each accepted burst in token order, halts on the first

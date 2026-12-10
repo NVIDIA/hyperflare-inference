@@ -53,7 +53,7 @@ Physical memory is budgeted across loading, compilation, capture, and serving ac
 
 ## 5. Direct hardware and kernel coupling
 
-Flare targets NVIDIA SM103, SM120, and SM121 GPUs and FlashInfer/b12x directly without interchangeable kernel backends, device portability layers, or general-purpose cluster schedulers. Prefer proven b12x operators and FlashInfer sampling over duplicate kernels.
+Flare supports recipe-declared NVIDIA SM89 preparation alongside its SM87, SM103, SM110, SM120, and SM121 preparation targets. It targets NVIDIA GPUs and FlashInfer/b12x directly without interchangeable kernel backends, device portability layers, or general-purpose cluster schedulers. Prefer proven b12x operators and FlashInfer sampling over duplicate kernels.
 
 ## 6. Permanent model core compatibility
 

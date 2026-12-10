@@ -49,8 +49,8 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
   `reset`), `orbit` (`pair`, `controllers`, `status`, `run`, `attach`, `stop`,
-  `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`, `dashboard`); see
-  [multi-host serving](multi-host.md) and [Orbit](orbit.md).
+  `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`,
+  `dashboard`); see [multi-host serving](multi-host.md) and [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options to paired
 peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
@@ -114,7 +114,16 @@ errors, and resolved values serialize into `PreparationManifest`.
   version's signed weight hashes and mappings (including Engram/PLE tables and
   TP partitions) without reading live weight bytes or rehashing cached blobs,
   requiring matching recipe, checkpoint revision, GPU architecture, TP size,
-  weight views, shapes, strides, packing, and relative in-allocation placement.
+  named weight views, shapes, strides, packing, and checkpoint mappings. Cached
+  allocations that disappear or hold only omitted views are skipped, and
+  retained views may move to different offsets or allocations (including
+  splitting, merging, reordering, or untying aliased views) without requiring a
+  single allocation-wide offset shift; adjacent spans contiguous in both
+  destination and source coalesce, and zero-elided ranges stay elided. Missing
+  payloads, incompatible metadata, overlap with cached non-weight or strided
+  initializers, conflicting destination aliases (including zero-versus-stored
+  overlaps), or declared weight-group spans lacking a matching retained view
+  fail export.
 - **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
   `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
@@ -229,13 +238,37 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 `--kv-cache-limit memory` uses remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
-contexts even on batch-4 graphs). `--max-concurrency` stays unchanged so short
-requests share the pool in `context` mode. History caps round each context up
+contexts even on batch-4 graphs). Short requests share the pool in `context` mode. History caps round each context up
 to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
 in capped modes, and `8,192` tokens/request in `memory` mode; smaller pools
-fail startup. Prefix checkpoints borrow shared KV backing under shared eviction
+fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
+that many total tokens across the shared physical KV pool, including private
+draft storage. It rounds down to complete logical pages and uses fewer pages
+when memory or a prepared extent limits capacity. A value too small for the
+selected requests and their draft pages fails startup. A numeric limit below the
+prepared prefill chunk size is rejected before GPU allocation.
+
+When sizing device pools automatically, Flare first budgets for 131,072 shared
+KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
+staging and execution storage take precedence when VRAM is tight. Additional
+VRAM grows the device pools, and any remainder can grow KV up to its limit.
+An explicit token count replaces the 128K preference. With a numeric target,
+an explicit `--pool-vram` remains an upper bound on the device pool. With a
+named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
+When the full expert pool and 128K KV fit together, both retain their
+usual allocation and remaining space can grow KV. For a resident-only
+deployment, automatic concurrency uses the selected KV mode's normal minimum.
+A numeric KV target applies to both resident and pooled deployments.
+With automatic expert pools, Flare keeps the highest request count that
+fits the preferred KV target. If even one request falls short, it uses the
+available cache. CLI and configuration values for `max_concurrency` fix the
+count. With automatic device pools on a single discrete GPU, Flare can estimate
+the starting count from the core's graph records and compiled kernels, then
+verify the fit on the GPU. It reuses resident weights as it adds graph variants.
+A graph set that exceeds the available budget can require a cold retry.
+Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
@@ -375,12 +408,17 @@ below; additional optional keys are accepted when added manually:
 | `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
+| `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
-`[models.<name>] max_concurrency`, `[prefix_cache]`, and `[paths]`
-(`prefix_cache`, `core_cache`, read-only `hub_cache`), ignoring unused keys
-everywhere except `[prefix_cache]`, which enforces `deny_unknown_fields`.
+`[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
+(`prefix_cache`, `core_cache`, read-only `hub_cache`), and `[roce]`, ignoring unused
+keys everywhere except `[prefix_cache]` and `[roce]`, which enforce
+`deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core
+distribution, the agent's fabric transfers, `flare doctor`, and Ignition
+preparation on the host; it has no command-line flag and is never forwarded to
+other ranks ([RoCE devices and traffic class](multi-host.md#roce-devices-and-traffic-class)).
 `[models.<name>]` matches signed canonical IDs and aliases independently of
 filename or `--served-model-name` (conflicts error unless `--max-concurrency`
 overrides). On `orbit run`, host `[memory] reserve` applies when neither flags
@@ -396,6 +434,7 @@ definitions. Sampling defaults and bounds come from core metadata (only
 | Context, KV & prefix cache | Smaller of prepared ceiling and physical KV pool (after fixed memory, reserves, `--kv-cache-limit`, virtual extents); GPU prefix cache borrows KV backing on demand under extra-work allowance |
 | Headroom & margin | Prep: `1 GiB` (`128 MiB` if all GPUs `<= 16 GiB` Linux integrated SoCs) + `128 KiB`/token above `4,096`; serving margin: `64 MiB` |
 | Live state, buckets & tuning | One null row + recipe rows/slot; `1..=max_concurrency` rounded to recipe buckets; recipe defaults overridden by `--prefill-chunk-size`, `--no-mtp`, `--mtp-*`, `--compile-workers`, `--autotune-effort`, `--tuning-gpus` |
+| RoCE devices & traffic class | Each host's `[roce] devices` and `traffic_class`; otherwise every eligible device and class 0. Ranks must agree on the class |
 | Toolkit, API key & sampling | `[paths] cuda` else non-Windows `CUDA_HOME` -> `/usr/local/cuda`; `--api-key-file` > `[server] api_key` (excluded from cores); recipe defaults + optional clamping ranges |
 
 ## 5. Command behavior
@@ -453,7 +492,9 @@ via NVML without creating a CUDA context:
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,
   `/0` or `/32`, network/broadcast addresses, overlapping non-link-local
   subnets, or link-local IPv4 without LLDP-confirmed direct peer; MTU 9000
-  direct vs 1500 ring/switched).
+  direct vs 1500 ring/switched). Applies the host's `[roce] devices` as serving
+  does, naming the active devices it excludes and warning on a listed device
+  serving cannot use, and states the `[roce] traffic_class` of the queue pairs.
 - **Output.** JSON statuses `pass`, `fail`, `warn`, `unverified`,
   `not_applicable`; only `fail` exits nonzero. Non-Linux hosts report
   `not_applicable` and exit 0.
@@ -464,7 +505,9 @@ Infeasible plans fail pre-load naming required vs available per-GPU memory
 (weights + graphs + live state + `8,192` tokens/request minimum pages) and
 single-option fixes (lower `[memory] reserve`, lower `--max-concurrency`,
 `--no-mtp`, or more GPUs). Mid-preparation OOMs, invalid GPU counts, and HTTP
-admission rejections use the same contract naming the limit and setting.
+admission rejections use the same contract naming the limit and setting. During
+serving deployment selection, automatic concurrency rejects a deployment for
+insufficient capacity only if a single request also exceeds the budget.
 
 ## 7. Caches and model resolution
 

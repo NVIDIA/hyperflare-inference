@@ -151,7 +151,6 @@ def test_host_vmm_region_requires_host_numa_vmm():
 @pytest.mark.parametrize("reserved", [False, True])
 def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
     import sys
-    import types
     from ignition.preparation.core_storage import HostVmmRegion
 
     buf = ctypes.create_string_buffer(4096)
@@ -171,12 +170,11 @@ def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
             elif name == "cuMemCreate":
                 args[0]._obj.value = 7
 
-    fake_seq = types.ModuleType("b12x.sequence")
-    fake_seq.tensor_from_pointer = lambda ptr, **kw: (ptr, kw["device"].type)
-    fake_b12x = types.ModuleType("b12x")
-    fake_b12x.sequence = fake_seq
-    monkeypatch.setitem(sys.modules, "b12x", fake_b12x)
-    monkeypatch.setitem(sys.modules, "b12x.sequence", fake_seq)
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+    monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda ptr, **kw: (ptr, kw["device"].type))
 
     region = HostVmmRegion(StubCuda(), address, 4096, (64,), torch.int64, 0, reserved=reserved)
     region.close()
@@ -250,3 +248,77 @@ def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
     assert len(created) == 1
     assert first.allocator is sentinel_alloc
     assert first.id in storage._preparation_pools
+
+
+def test_transient_pin_check_snapshots_without_mempool_id_and_filters_pool(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def snapshot(*args, **kwargs):
+        calls.append((args, kwargs))
+        assert args == ()
+        assert kwargs == {"include_traces": False}
+        return [
+            {
+                "device": 0,
+                "segment_pool_id": (0, 610),
+                "blocks": [{"address": 0x1000, "requested_size": 64, "state": "active_allocated"}],
+            },
+            {
+                "device": 1,
+                "segment_pool_id": (0, 611),
+                "blocks": [{"address": 0x2000, "requested_size": 64, "state": "active_allocated"}],
+            },
+            {
+                "device": 0,
+                "segment_pool_id": (0, 611),
+                "blocks": [{"address": 0x3000, "requested_size": 0, "state": "inactive"}],
+            },
+        ]
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
+
+    storage._assert_no_pinned_transient_allocations(SimpleNamespace(id=(0, 611)))
+    assert calls == [((), {"include_traces": False})]
+
+
+def test_scratch_pool_release_backing_snapshots_without_mempool_id_and_filters_pool(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.core_storage import ScratchPool
+
+    calls = []
+    unmapped = []
+
+    def snapshot(*args, **kwargs):
+        calls.append((args, kwargs))
+        assert args == ()
+        assert kwargs == {"include_traces": False}
+        return [
+            {"device": 0, "segment_pool_id": (0, 610), "address": 0x100000},
+            {"device": 1, "segment_pool_id": (0, 611), "address": 0x200000},
+            {"device": 0, "segment_pool_id": (0, 611), "address": 0x300000},
+        ]
+
+    class FakeCuda:
+        def call(self, name, addr, size):
+            assert name == "cuMemUnmap"
+            unmapped.append((addr.value, size.value))
+
+    scratch = ScratchPool.__new__(ScratchPool)
+    scratch.pool_id = (0, 611)
+    scratch.unbacked = []
+    scratch.storage = SimpleNamespace(
+        device=0,
+        cuda=FakeCuda(),
+        mappings={0x300000: SimpleNamespace(nbytes=0x200000)},
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
+
+    scratch.release_backing()
+    assert calls == [((), {"include_traces": False})]
+    assert unmapped == [(0x300000, 0x200000)]
+    assert scratch.unbacked == [(0x300000, 0x200000)]

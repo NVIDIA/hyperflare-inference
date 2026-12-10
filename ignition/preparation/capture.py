@@ -4,9 +4,10 @@
 
 """Compile prepared model forwards and capture CUDA graphs for their shapes."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import os
 from time import monotonic
+import weakref
 
 import torch
 
@@ -22,6 +23,37 @@ from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 _warmup_streams = {}
 _warmup_pools = {}
 _captured_cublas_pools = {}
+
+
+def _canonical_device(device):
+    """Resolve an integer or unindexed CUDA device to a concrete torch.device."""
+    if type(device) is int:
+        return torch.device("cuda", device)
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return resolved
+
+
+def _create_raw_stream(device, *, label):
+    """Create a non-blocking CUDA driver stream wrapped in ``ExternalStream``.
+
+    Must run inside ``torch.cuda.device(device)``. Destroys the raw handle if
+    wrapping fails so driver resources are not leaked on error.
+    """
+    from cuda.bindings import driver as cuda
+
+    status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+    if status != cuda.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"cannot create {label} stream: {status}")
+    try:
+        stream = torch.cuda.ExternalStream(int(handle), device=device)
+    except BaseException as error:
+        destroy_status, = cuda.cuStreamDestroy(handle)
+        if destroy_status != cuda.CUresult.CUDA_SUCCESS:
+            error.add_note(f"cannot destroy {label} stream: {destroy_status}")
+        raise
+    return stream, handle
 
 
 def _warmup_stream(device):
@@ -42,13 +74,118 @@ def _warmup_stream(device):
         index = torch.cuda.current_device()
         stream = _warmup_streams.get(index)
         if stream is None:
-            from cuda.bindings import driver as cuda
-
-            status, handle = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                raise RuntimeError(f"cannot create warmup stream: {status}")
-            stream = _warmup_streams[index] = torch.cuda.ExternalStream(int(handle), device=device)
+            stream, _ = _create_raw_stream(device, label="warmup")
+            _warmup_streams[index] = stream
     return stream
+
+
+def _dedicated_capture_stream(device):
+    """Create a non-pooled CUDA stream and return ``(stream, release)``.
+
+    PyTorch's ``CUDAGraph.reset()`` frees cached cuBLAS/cuBLASLt workspaces for
+    the entire capture stream, and ``torch.cuda.Stream`` draws from a fixed-size
+    round-robin pool whose handles can alias. Creating a raw non-blocking stream
+    keeps an independently reset capture group isolated from sibling graphs.
+    ``release()`` destroys the handle explicitly under ``device`` only after
+    every graph captured on ``stream`` has been drained and reset; there is no
+    GC finalizer, so an abandoned owner or traceback-pinned graph cannot race
+    stream destruction against ``~CUDAGraph()``.
+    """
+    owner_device = _canonical_device(device)
+    with torch.cuda.device(owner_device):
+        from cuda.bindings import driver as cuda
+
+        stream, handle = _create_raw_stream(owner_device, label="capture")
+
+    def release():
+        nonlocal handle
+        if handle is None:
+            return
+        with torch.cuda.device(owner_device):
+            destroy_status, = cuda.cuStreamDestroy(handle)
+            if destroy_status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"cannot destroy capture stream: {destroy_status}")
+            handle = None
+
+    return stream, release
+
+
+@contextmanager
+def isolated_capture_stream(device, caller_stream=None):
+    """Run an independently reset capture group on its own non-pooled CUDA stream.
+
+    Yields ``(stream, release)`` where ``stream`` replaces ``caller_stream`` for
+    ``capture_forwards`` and the caller invokes ``release()`` only after every
+    graph captured on ``stream`` has been drained and reset. When
+    ``caller_stream`` is ``None``, yields ``(None, None)``.
+
+    If ``stream.wait_stream(caller_stream)`` fails before capture starts, the
+    unused handle is destroyed immediately. If capture raises (or the exit wait
+    fails after capture), the handle is intentionally leaked for the process
+    lifetime rather than destroyed so a traceback-pinned partial ``CUDAGraph``
+    cannot later clear a recycled handle's cuBLAS workspace.
+    """
+    if caller_stream is None:
+        yield None, None
+        return
+    stream, release = _dedicated_capture_stream(device)
+    try:
+        stream.wait_stream(caller_stream)
+    except BaseException as error:
+        try:
+            release()
+        except Exception as cleanup_error:
+            error.add_note(f"isolated capture stream cleanup failed: {cleanup_error!r}")
+        raise
+    try:
+        yield stream, release
+    except BaseException as error:
+        try:
+            caller_stream.wait_stream(stream)
+        except Exception as wait_error:
+            error.add_note(f"caller stream wait failed during capture unwind: {wait_error!r}")
+        raise
+    caller_stream.wait_stream(stream)
+
+
+def close_captured_graphs(device, graphs, *, clear_owners, release_stream=None, on_reset_error=None):
+    """Drain ``device``, reset ``graphs``, clear owners, and release an isolated stream.
+
+    Drops local and container references to ``graphs`` and calls ``clear_owners()``
+    before invoking ``release_stream()`` so ``~CUDAGraph()`` finishes before the
+    capture stream handle is destroyed. If any weakrefable graph still has an
+    external reference after owner cleanup, retires the stream without calling
+    ``release_stream()``. If ``graph.reset()`` raises and
+    ``on_reset_error`` is supplied, retires the destroy callback without destroying
+    the handle and attaches a diagnostic note when a stream handle was held.
+    """
+    torch.cuda.synchronize(device)
+    try:
+        for graph in graphs.values():
+            graph.reset()
+    except BaseException as error:
+        if on_reset_error is not None:
+            on_reset_error()
+            if release_stream is not None:
+                error.add_note("capture stream handle retained after graph reset failure")
+        raise
+    graph_refs = []
+    for graph in graphs.values():
+        try:
+            graph_refs.append(weakref.ref(graph))
+        except TypeError:
+            pass
+    graph = None
+    graphs.clear()
+    try:
+        clear_owners()
+        survived = any(ref() is not None for ref in graph_refs)
+    except BaseException:
+        if on_reset_error is not None:
+            on_reset_error()
+        raise
+    if release_stream is not None and not survived:
+        release_stream()
 
 
 def _seed_warmup_workspaces(stream, device, pool=None):
@@ -419,7 +556,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     Graphs captured on one stream share that stream's cached workspace;
     resetting any of them frees the workspace the others still reference.
     Callers must reset all of a capture stream's graphs together or keep
-    separately reset groups on separate streams.
+    separately reset groups on separate streams (see ``isolated_capture_stream``).
     ``retain_graphs`` keeps templates and executables for export when
     ``warmup_storage`` supplies external CUDA pool owners.
     ``before_run`` restores caller-owned trial inputs outside compiled warmup

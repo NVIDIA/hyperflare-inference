@@ -36,14 +36,19 @@ pub struct Topology {
     pub links: Vec<Vec<Vec<Link>>>,
 }
 
-pub fn discover() -> Result<Vec<u8>, Failure> {
+/// This host's endpoint record over the devices `selection` admits, the same devices that carry its
+/// RDMA rails.
+pub fn discover(selection: &roce_fabric::Selection) -> Result<Vec<u8>, Failure> {
     #[cfg(target_os = "linux")]
     {
-        let fabric = roce_fabric::discover().map_err(|e| e.to_string())?;
+        let fabric = roce_fabric::discover(selection).map_err(|e| e.to_string())?;
         Ok(roce_fabric::encode(&fabric.endpoints))
     }
     #[cfg(not(target_os = "linux"))]
-    Err("fabric transfers require Linux hosts with active RoCE interfaces".into())
+    {
+        let _ = selection;
+        Err("fabric transfers require Linux hosts with active RoCE interfaces".into())
+    }
 }
 
 impl Topology {

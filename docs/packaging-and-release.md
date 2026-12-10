@@ -15,8 +15,8 @@ version tag is pushed:
 | `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
 | `flare-windows-amd64.zip` | `windows-amd64-cpu16` (desktop launch verified on `windows-2025`) | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
 | `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI), `flare/flare-app.exe` (desktop client) |
-| `flare-inference_VERSION-1_amd64.deb` | `ubuntu-24.04` | `/usr/bin/flare` (Debian package) |
-| `flare-inference_VERSION-1_arm64.deb` | `ubuntu-24.04-arm` | `/usr/bin/flare` (Debian package with RoCE transport) |
+| `flare-inference_VERSION-1_amd64.deb` | `linux-amd64-cpu32` | `/usr/bin/flare` (Debian package) |
+| `flare-inference_VERSION-1_arm64.deb` | `linux-arm64-cpu32` | `/usr/bin/flare` (Debian package with RoCE transport) |
 
 Unversioned archive names keep `releases/latest/download/<asset>` stable across
 releases; Debian packages use `flare-inference_VERSION-1_ARCH.deb`. Each
@@ -52,32 +52,33 @@ release before publishing (`gh release create --draft` then `gh release edit
 --draft=false`) to support GitHub immutable releases and `gh release
 verify-asset`; delete a failed draft before rerunning.
 
-See `.github/workflows/release.yml`, `packaging/archive.py`,
-`packaging/debian/package.sh`, and `packaging/apt_repo.py` for build and
-verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
-`DT_NEEDED`, notices, and CLI help in clean `ubuntu:22.04`/`24.04` containers
-without RDMA packages, then package the verified binary into
-`flare-inference_VERSION-1_ARCH.deb` (requiring `vars.FLARE_DEB_MAINTAINER` on
-tag pushes, or using an `example.invalid` placeholder on unpublished
-`workflow_dispatch` dry-runs) and verify clean `apt-get install` in
-`ubuntu:24.04`. The secret-free `apt-repo` job indexes both `amd64` and `arm64` `.deb`
-packages, signs with an ephemeral verification key, runs `apt_repo.py verify`,
-and tests `apt-get install` for `amd64` in clean `ubuntu:24.04` before
-`publish` (each Linux matrix job also tests local `.deb` installation on its
-native architecture). On tag pushes, serialized `publish-apt` exclusively holds
-`secrets.APT_GPG_PRIVATE_KEY` (plus optional `secrets.APT_GPG_PASSPHRASE`,
-`vars.FLARE_APT_GPG_KEY_ID`, and `vars.FLARE_APT_VALID_DAYS`): if either
-`APT_GPG_PRIVATE_KEY` or `vars.FLARE_APT_BRANCH` is unset, it skips cleanly
-with no hardcoded branch destination; when both are configured, it
-authenticates the existing branch against the active signing key, merges only
-authenticated historical packages plus the new `.deb` files, self-verifies plus
-runs a clean `ubuntu:24.04` `apt-get update` check, and pushes `apt/` to
-`vars.FLARE_APT_BRANCH`. Note that enabling `vars.FLARE_APT_VALID_DAYS`
-requires periodic re-signing before expiry (since `publish-apt` runs only on
-tag pushes), and `GITHUB_TOKEN` pushes do not auto-trigger legacy branch-based
-GitHub Pages builds (serve `apt/` via a Pages deployment workflow or external
-static host/CDN). Windows jobs verify isolated `flare.exe` (`dumpbin
-/dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
+The Linux jobs in `.github/workflows/release.yml` check that the archived `flare`
+binary requires no GLIBC symbols newer than 2.35 and has no `DT_NEEDED` entry
+for `libibverbs.so` or `libstdc++.so`. They check the notices and run CLI help
+in clean Ubuntu 22.04 and 24.04 containers without RDMA packages. Each job
+packages that same binary with `packaging/debian/package.sh` and checks a local
+install on its native architecture in Ubuntu 24.04. Tag builds require
+`vars.FLARE_DEB_MAINTAINER`; unpublished `workflow_dispatch` builds use an
+`example.invalid` address if the variable is unset.
+
+Before release, the `apt-repo` job indexes both architectures, signs with an
+ephemeral key, verifies the index with `packaging/apt_repo.py verify`, and
+tests installation from the signed index on Ubuntu 24.04 `amd64`. It does not
+use release signing credentials.
+
+On tag pushes, only the serialized `publish-apt` job receives the production
+signing key. It skips publication unless both `secrets.APT_GPG_PRIVATE_KEY`
+and `vars.FLARE_APT_BRANCH` are set. It authenticates any existing APT index
+against the active key, merges its authenticated packages with the release
+packages, and verifies the signed result. Before pushing `apt/` to the configured
+branch, it checks that Ubuntu 24.04 accepts the index and lists the tag's package
+version. `secrets.APT_GPG_PASSPHRASE` and `vars.FLARE_APT_GPG_KEY_ID` are
+optional. Setting `vars.FLARE_APT_VALID_DAYS` requires re-signing before expiry;
+the workflow does not renew signatures on a schedule. A `GITHUB_TOKEN` push
+does not trigger a legacy branch-based Pages build. Serve `apt/` via a Pages
+deployment workflow or an external static host.
+
+Windows jobs verify isolated `flare.exe` (`dumpbin /dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
 isolated `flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop
 launch runs in a separate `windows-2025` job because NVIDIA self-hosted Windows
 runners lack an interactive desktop session).

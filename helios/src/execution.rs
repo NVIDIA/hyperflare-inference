@@ -16,7 +16,12 @@ pub use readiness::{MAX_READINESS_INTERVALS, ReadinessIntervals};
 pub mod rendezvous;
 #[cfg(feature = "roce")]
 pub mod roce;
+pub mod roce_proxy;
 pub mod roce_fabric;
+mod sleep;
+pub use sleep::{
+    CacheResetReport, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+};
 mod threaded;
 mod watchdog;
 pub use rank_stream::RankStream;
@@ -24,7 +29,7 @@ pub use ranks::RankPeers;
 mod transport;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
-pub use parallel::{TensorParallelExecutor, serve_rank};
+pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
     CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor, PromptLogprobs, TokenLogprobs,
@@ -36,7 +41,7 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 mod tests;
 
 pub use manifest::{
-    ABI_VERSION, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
+    ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
     GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,
     PersistentWorkerDescriptor, PersistentWorkerReader, PersistentWorkerSnapshot, PrefixAllocation,
     InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,

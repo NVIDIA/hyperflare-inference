@@ -5,7 +5,7 @@
 
 //! User limits select physical backing, independently of the prepared graph catalog.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, num::NonZeroU64, str::FromStr};
 
 /// The history capacity to retain in the shared physical page pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,6 +14,7 @@ pub enum KvCacheLimit {
     Memory,
     Context,
     Concurrency,
+    Tokens(NonZeroU64),
 }
 
 impl FromStr for KvCacheLimit {
@@ -24,7 +25,14 @@ impl FromStr for KvCacheLimit {
             "memory" => Ok(Self::Memory),
             "context" => Ok(Self::Context),
             "concurrency" => Ok(Self::Concurrency),
-            _ => Err("KV cache limit must be memory, context, or concurrency".into()),
+            digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits
+                .parse::<NonZeroU64>()
+                .map(Self::Tokens)
+                .map_err(|_| "KV token count must be a positive 64-bit integer".into()),
+            _ => Err(
+                "KV cache limit must be memory, context, concurrency, or a positive token count"
+                    .into(),
+            ),
         }
     }
 }
@@ -35,6 +43,7 @@ impl fmt::Display for KvCacheLimit {
             Self::Memory => "memory",
             Self::Context => "context",
             Self::Concurrency => "concurrency",
+            Self::Tokens(tokens) => return write!(f, "{tokens}"),
         })
     }
 }

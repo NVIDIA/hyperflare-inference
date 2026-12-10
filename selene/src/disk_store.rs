@@ -4141,6 +4141,14 @@ impl HostStore for DiskStore {
         self.store_excluding(checkpoint, None, None)
     }
 
+    fn can_fetch(&self, _hit: &HostHit) -> bool {
+        self.inbound.len() < RECORDS_IN_FLIGHT
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         if hit.key != ticket.key {
             return Err(invalid(
@@ -6025,6 +6033,46 @@ mod tests {
         // dropped.
         assert_eq!(store.lookup(&full, 0, u64::MAX).unwrap().key, root.key);
         assert!(store.lookup(&full, 700, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn can_fetch_tracks_records_in_flight_limit() {
+        let geometry = geometry();
+        let directory = directory();
+        let full = history(1000);
+        let root = header(&geometry, &full, 700, None);
+        let record = scanned(&directory, root.clone(), 0, true);
+        let bytes = record.bytes;
+        let (mut store, log) = store_with(vec![record], 2 * bytes);
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: (100..100 + hit.pages as u32).map(PageId).collect(),
+            slot: StateSlotId(1),
+        };
+
+        for idx in 0..RECORDS_IN_FLIGHT {
+            assert!(store.can_fetch(&hit), "slot {idx} should be available");
+            store.fetch(hit.clone(), ticket.clone()).unwrap();
+        }
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+        assert!(!store.can_fetch(&hit));
+        assert!(store.fetch(hit.clone(), ticket.clone()).is_err());
+
+        let events = complete(
+            &log,
+            TransportEvent::Fetched {
+                id: JobId(1),
+                result: Ok(hit.bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT - 1);
+        assert!(store.can_fetch(&hit));
+        store.fetch(hit, ticket).unwrap();
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
     }
 
     #[test]

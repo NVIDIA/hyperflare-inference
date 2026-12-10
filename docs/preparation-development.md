@@ -134,10 +134,16 @@ pointer traversal, downloads, serialization, zstd level-3 compression, signing,
 conversion, rank transfers, and publication. Retain graph templates,
 instantiated executables, pools, kernel owners, and buffers until native drain
 confirms (failed drains retain owners). `--reuse-weights` pins and authenticates
-the cached default core and rebinds declared numeric weight ranges only
-(pointer-bearing storage and undeclared initial state keep live export);
-`--no-weights` requires exact cached stored-data blobs; neither falls back on
-missing or incompatible metadata. See
+the cached default core and rebinds each retained declared tensor view's
+occupied numeric byte ranges from the cached weight initializers independently
+(skipping cached allocations that disappear or hold only omitted views, allowing
+views to move, split, merge, reorder, or untie without a single allocation-wide
+offset shift, coalescing adjacent contiguous spans, and keeping zero-elided
+ranges elided; pointer-bearing storage and undeclared initial state keep live
+export, while overlap with cached non-weight or strided initializers,
+conflicting destination aliases, or declared weight-group spans lacking a
+matching retained view fail closed); `--no-weights` requires exact cached
+stored-data blobs; neither falls back on missing or incompatible metadata. See
 [native export transfers](runtime-core-design.md#native-export-transfers-and-progress).
 
 ## Persistent model tensor storage
@@ -233,6 +239,10 @@ Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
 (for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
 retire the pool before releasing native physical-retention references.
+Mutable allocations that must outlive an enclosing `CoreStorage.transient()`
+scope (such as `RecordedPreparationSession.tune()` finalization and retained
+scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
+a distinct core-backed preparation pool registered with `CoreStorage`.
 
 ## Tensor-parallel compilation
 

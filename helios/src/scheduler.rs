@@ -738,6 +738,10 @@ pub struct RequestScheduler {
     /// until the checkpoint leaves the cache so unready or deferred heirs carry
     /// compaction lineage to host stores on later publication.
     compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
+    /// Latched when cache eviction cannot reclaim requested pages or snapshots
+    /// while at least one checkpoint is pinned, signaling outbound offload
+    /// writeback to promote to the urgent gate cadence until checkpoints unpin.
+    pinned_eviction_pressure: bool,
     admissions: u64,
 }
 
@@ -839,6 +843,7 @@ impl RequestScheduler {
             evictions: Vec::new(),
             evictions_lost: false,
             compacted_ancestors: HashMap::new(),
+            pinned_eviction_pressure: false,
             admissions: 0,
         })
     }
@@ -1306,6 +1311,27 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Evict every unpinned ready GPU prefix-cache checkpoint, reclaim storage whose last-use
+    /// fence has already completed, and queue eviction notices for any attached host store.
+    pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
+        let report = self.cache.evict_all_unpinned();
+        self.record_evictions(&report);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let stats = self.cache.stats();
+        Ok(crate::execution::CacheResetReport {
+            evicted_checkpoints: report.retired.len(),
+            evicted_pages: report.pages_scheduled,
+            evicted_snapshots: report.snapshots_scheduled,
+            remaining_checkpoints: stats.published_checkpoints + stats.pending_checkpoints,
+        })
+    }
+
+    /// True when the GPU prefix cache owns zero active or retiring pages and snapshots.
+    pub fn prefix_cache_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         if self.has_active_age_priced_stream() {
             return true;
@@ -1464,6 +1490,10 @@ impl RequestScheduler {
             || !self.tickets.is_empty()
             || self.cache.has_pins()
     }
+    /// Whether an inbound restore ticket for `key` is already in flight.
+    pub(crate) fn has_inbound_ticket(&self, key: &PrefixKey) -> bool {
+        self.tickets.contains_key(key)
+    }
     pub fn has_available_slot(&self) -> bool {
         self.slots.iter().any(|slot| {
             slot.request.is_none() && !slot.retiring && slot.generation < i64::MAX as u64
@@ -1528,6 +1558,9 @@ impl RequestScheduler {
             }
             self.apply_completion(update);
             if evicted.retired.is_empty() {
+                if self.cache.has_pins() {
+                    self.pinned_eviction_pressure = true;
+                }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
                     "live request resources are exhausted or awaiting GPU retirement",
@@ -1623,6 +1656,9 @@ impl RequestScheduler {
                 }
                 self.apply_completion(update);
                 if evicted.retired.is_empty() {
+                    if self.cache.has_pins() {
+                        self.pinned_eviction_pressure = true;
+                    }
                     break;
                 }
             }
@@ -2319,7 +2355,17 @@ impl RequestScheduler {
     }
 
     pub fn unpin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
-        self.cache.unpin(id)
+        self.cache.unpin(id)?;
+        self.pinned_eviction_pressure = false;
+        Ok(())
+    }
+
+    pub(crate) fn has_pinned_checkpoints(&self) -> bool {
+        self.cache.has_pins()
+    }
+
+    pub(crate) fn has_pinned_eviction_pressure(&self) -> bool {
+        self.cache.has_pins() && (self.pinned_eviction_pressure || self.has_starved_request())
     }
 
     pub fn record_host_lookup(&mut self) {
