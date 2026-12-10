@@ -2420,8 +2420,24 @@ impl NativeModel {
             let mut zero_on_level2 = HashSet::new();
             let mut relocations = Vec::new();
             let mut tuning_output_spans = Vec::new();
+            let mut wake_tuning_graphs = Vec::new();
+            let async_device_pools: HashSet<String> = rank
+                .execution
+                .as_ref()
+                .map(|exec| {
+                    exec.async_transfers
+                        .iter()
+                        .map(|ch| ch.device_pool.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
 
             if let Some(exec) = rank.execution.as_ref() {
+                let referenced_tuners: HashSet<&str> = exec
+                    .graphs
+                    .iter()
+                    .flat_map(|g| g.tuned_bindings.iter().map(|b| b.tuning_graph.as_str()))
+                    .collect();
                 let tuning_output_names: HashSet<&str> = exec
                     .tuning_graphs
                     .iter()
@@ -2448,6 +2464,61 @@ impl NativeModel {
                             tuning_output_spans.push((storage.address + offset as u64, nbytes));
                         }
                     }
+                }
+                for graph in &exec.tuning_graphs {
+                    if !referenced_tuners.contains(graph.name.as_str()) {
+                        continue;
+                    }
+                    let Some(graph_idx) = rank.names.iter().position(|n| n == &graph.name) else {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} missing instantiated executable",
+                            graph.name
+                        )));
+                    };
+                    let Some(status_buf) =
+                        exec.buffers.iter().find(|b| b.name == graph.status_buffer)
+                    else {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} references unknown status buffer {:?}",
+                            graph.name, graph.status_buffer
+                        )));
+                    };
+                    let Some(reference) = status_buf.reference.as_ref() else {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} status buffer {:?} lacks allocation reference",
+                            graph.name, graph.status_buffer
+                        )));
+                    };
+                    let Some(storage) = rank.allocations.get(&reference.allocation) else {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} status buffer {:?} references unknown allocation {:?}",
+                            graph.name, graph.status_buffer, reference.allocation
+                        )));
+                    };
+                    if !matches!(storage.memory, Memory::Device) {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} status buffer {:?} must reside in device memory",
+                            graph.name, graph.status_buffer
+                        )));
+                    }
+                    let nbytes = super::protobuf::size(status_buf.nbytes)?;
+                    let offset = super::protobuf::size(reference.offset)?;
+                    if nbytes != 4
+                        || offset % 4 != 0
+                        || offset
+                            .checked_add(nbytes)
+                            .is_none_or(|end| end > storage.nbytes)
+                    {
+                        return Err(invalid(format!(
+                            "startup tuning graph {:?} status buffer {:?} has invalid alignment, size, or offset",
+                            graph.name, graph.status_buffer
+                        )));
+                    }
+                    wake_tuning_graphs.push(super::sleep::WakeTuningGraph {
+                        name: graph.name.clone(),
+                        executable: rank.executables[graph_idx],
+                        status_address: storage.address + offset as u64,
+                    });
                 }
             }
 
@@ -2476,6 +2547,18 @@ impl NativeModel {
                     )
                 {
                     pinned.insert(allocation.name.clone());
+                }
+                let is_device_pool = async_device_pools.contains(&allocation.name)
+                    || allocation.sizing.as_ref().is_some_and(|s| {
+                        s.capacity == super::protobuf::wire::Capacity::DevicePool as i32
+                    });
+                if is_device_pool {
+                    // Reloadable DEVICE_POOL slabs are rebuilt from scratch by tuning_graphs on
+                    // wake; never back them up to host RAM on level-1 sleep and always zero fresh
+                    // backing on wake.
+                    payload_backed.remove(&allocation.name);
+                    zero_on_level2.insert(allocation.name.clone());
+                    continue;
                 }
                 let stored = allocation
                     .stored_bytes()
@@ -2508,6 +2591,7 @@ impl NativeModel {
                 &pinned,
                 &payload_backed,
                 &zero_on_level2,
+                wake_tuning_graphs,
                 Some(reload_plan),
             );
             rank.vmm_sleep = Some(std::sync::Arc::new(std::sync::Mutex::new(vmm)));
