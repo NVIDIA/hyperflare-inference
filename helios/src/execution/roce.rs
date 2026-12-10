@@ -11,38 +11,43 @@
 //! registers that region, exchanges queue-pair records with every peer, connects each peer's
 //! rails, and runs the native Rust posting thread (`roce_proxy`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::roce_fabric::{Shape, Topology};
+use super::roce_proxy::abi::{
+    CTRL_ERROR, CTRL_ERROR_HCA, CTRL_ERROR_KIND, CTRL_ERROR_PEER, CTRL15_ERROR,
+    CTRL15_ERROR_HCA, CTRL15_ERROR_KIND, CTRL15_ERROR_PEER,
+};
 use super::roce_proxy::{
-    LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy,
-    ensure_libibverbs, roce_layout,
+    LiveVerbs, ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_DEFAULT_LANES, RoceProxy, RoceSeqAbi,
+    ensure_libibverbs, roce_layout_for_abi,
 };
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
 
-/// The proxy ABI compiled into this runtime; cores record the one their kernels use.
+/// The highest proxy ABI compiled into this runtime (`15`); legacy 32-bit cores at
+/// ABIs 9, 10, 11, and 14 are also supported via `RoceSeqAbi::V14U32`.
 pub const PROXY_ABI: u32 = ROCE_ABI_VERSION;
 /// Default between-frame sequence rollover threshold for legacy 32-bit sequence transports
 /// (proxy ABIs 9–14): half of `i32::MAX`, leaving over one billion collectives of headroom.
 pub const LEGACY_ROLLOVER_THRESHOLD: u32 = 1 << 30;
 /// Reliable queue pairs per rail; cores record no lane count so every rank uses the same count.
 const PROXY_LANES: usize = ROCE_DEFAULT_LANES;
-/// Control word 7 after a variable-length all-gather met a byte count it cannot send.
+/// Error-kind sentinel written after a variable-length all-gather met a byte count it cannot send.
 const INVALID_VARLEN_COUNT: u32 = 1;
 
 fn failure(message: impl Into<String>) -> crate::Error {
     ExecutionError::Poisoned(Failure::new(message.into())).into()
 }
 
-fn peer_blobs(records: &[Vec<u8>], world: usize) -> Result<Vec<u8>> {
-    // Records carry this runtime's proxy ABI; all live peers must use its wire layout, which
-    // includes the queue-pair lane count.
+fn peer_blobs(records: &[Vec<u8>], world: usize, wire_abi: u32) -> Result<Vec<u8>> {
+    // Records carry the active core's normalized wire ABI (14 for legacy 32-bit cores, 15 for
+    // 64-bit cores); every rank must agree on flag width and queue-pair lane layout before connect.
     let size = ROCE_BLOB_BYTES;
     if records.len() != world
         || records
             .iter()
-            .any(|record| record.len() != size + 4 || record[..4] != PROXY_ABI.to_le_bytes())
+            .any(|record| record.len() != size + 4 || record[..4] != wire_abi.to_le_bytes())
     {
         return Err(failure(
             "RoCE queue-pair records must cover every rank with the same native proxy ABI",
@@ -59,10 +64,10 @@ fn peer_blobs(records: &[Vec<u8>], world: usize) -> Result<Vec<u8>> {
 pub struct RoceTransport {
     proxy: RoceProxy<LiveVerbs>,
     spec: RoceSpec,
+    seq_abi: RoceSeqAbi,
     topology: Topology,
-    // The control record: word 0 is the doorbell sequence; words 2, 3 and 6 name a failed wait's
-    // sequence, peer and rail; word 7 why a kernel stopped without a timeout.
-    control: *const AtomicU32,
+    // Base pointer of the live control page (`ctrl_off`, 4 KiB for V14U32, 8 KiB for V15U64).
+    control: *const u8,
 }
 
 // SAFETY: `RoceProxy` manages its worker thread with internal synchronization and `control` points
@@ -78,20 +83,24 @@ impl RoceTransport {
     /// core restored for this rank and that outlives the transport; no graph may run on it
     /// before `connect` returns.
     pub unsafe fn open(spec: &RoceSpec, topology: &Topology) -> Result<Self> {
-        let abi = ROCE_ABI_VERSION;
-        // ABI 9, 10, 11 and 14 have identical kernel-visible layouts: the same `roce_layout` and
-        // control words. ABI 10's wider CPU ring window is allocated by this runtime at startup.
-        // ABI 11 adds the reduce-scatter and shard-gather op kinds, which cores recording ABI 9 or
-        // 10 never post. ABI 14's queue-pair lanes and start-of-op credits live between the
-        // proxies. ABI 12 and 13 cores are not accepted.
-        if !matches!(spec.proxy_abi, 9 | 10 | 11 | 14) || abi != PROXY_ABI {
+        // ABI 9, 10, 11, and 14 share the 32-bit sequence and 4 KiB control-page layout
+        // (`RoceSeqAbi::V14U32`, with automatic between-frame rollover). ABI 15 widens
+        // sequences, readiness flags, and credits to 64-bit over an 8 KiB control page
+        // (`RoceSeqAbi::V15U64`, rollover disabled). ABI 12, 13, and versions above 15 are
+        // not accepted.
+        let Some(seq_abi) = RoceSeqAbi::from_core_abi(spec.proxy_abi) else {
             return Err(failure(format!(
-                "core RoCE kernels use proxy ABI {}, this runtime provides {abi}",
+                "core RoCE kernels use proxy ABI {}, this runtime supports 9, 10, 11, 14, and {PROXY_ABI}",
                 spec.proxy_abi
             )));
-        }
-        let Some(layout) = roce_layout(spec.world, spec.slot_bytes, spec.pipe_bytes, spec.varlen_bytes)
-        else {
+        };
+        let Some(layout) = roce_layout_for_abi(
+            seq_abi,
+            spec.world,
+            spec.slot_bytes,
+            spec.pipe_bytes,
+            spec.varlen_bytes,
+        ) else {
             return Err(failure(
                 "core RoCE region differs from the proxy's layout for its geometry",
             ));
@@ -160,6 +169,9 @@ impl RoceTransport {
         if spec.region_address == 0 {
             return Err(failure("RoCE transport region address is null"));
         }
+        if spec.region_address % u64::from(seq_abi.flag_bytes()) != 0 {
+            return Err(failure("RoCE transport region address is misaligned"));
+        }
         if let Err(text) = ensure_libibverbs() {
             return Err(failure(format!("RoCE transport setup failed: {text}")));
         }
@@ -169,7 +181,8 @@ impl RoceTransport {
         let hca_names: Vec<&str> = topology.hcas.iter().map(|s| s.as_str()).collect();
         let gid_indices: Vec<i32> = topology.gid_indices.iter().map(|&g| g as i32).collect();
         let proxy = unsafe {
-            RoceProxy::create_with_gids(
+            RoceProxy::create_with_gids_and_abi(
+                seq_abi,
                 spec.world,
                 spec.rank,
                 &hca_names,
@@ -200,8 +213,9 @@ impl RoceTransport {
         Ok(Self {
             proxy,
             spec: spec.clone(),
+            seq_abi,
             topology: topology.clone(),
-            control: (spec.region_address + spec.ctrl_offset) as *const AtomicU32,
+            control: (spec.region_address + spec.ctrl_offset) as *const u8,
         })
     }
 
@@ -220,14 +234,14 @@ impl RoceTransport {
             .local_blob()
             .map_err(|_| failure("RoCE queue-pair record does not fit its buffer"))?;
         let mut versioned = Vec::with_capacity(record.len() + 4);
-        versioned.extend_from_slice(&PROXY_ABI.to_le_bytes());
+        versioned.extend_from_slice(&self.seq_abi.wire_abi().to_le_bytes());
         versioned.extend_from_slice(&record);
         Ok(versioned)
     }
 
     /// Connect every peer's rails from all ranks' records, in rank order, and start posting.
     pub fn connect(&mut self, records: &[Vec<u8>]) -> Result<()> {
-        let joined = peer_blobs(records, self.spec.world)?;
+        let joined = peer_blobs(records, self.spec.world, self.seq_abi.wire_abi())?;
         let rails = self.topology.rails;
         let mut routes = Vec::with_capacity(self.spec.world * rails * 2);
         for (peer, links) in self.topology.routes.iter().enumerate() {
@@ -269,20 +283,24 @@ impl super::manifest::CollectiveTransport for RoceTransport {
     /// either carries no trustworthy collective result.
     fn health(&self) -> Result<()> {
         self.check_running()?;
-        // SAFETY: The control record lies inside the region the transport was opened over.
-        let words = unsafe { std::slice::from_raw_parts(self.control, 8) };
-        check_control(self.spec.rank, words)
+        // SAFETY: `self.control` points to the live control page (`ctrl_bytes` wide,
+        // `seq_abi.flag_bytes()`-aligned).
+        unsafe { check_control(self.seq_abi, self.spec.rank, self.control) }
     }
 
-    /// True when this legacy 32-bit sequence transport (proxy ABI <= 14) has a nonzero device
-    /// counters region and its CPU-tracked proxy sequence has reached the between-frame rollover
-    /// threshold. Reads only CPU proxy state (never GPU-written control words).
+    /// True when this legacy 32-bit sequence transport (proxy ABIs 9, 10, 11, and 14) has a
+    /// nonzero device counters region and its CPU-tracked proxy sequence has reached the
+    /// between-frame rollover threshold. Always `false` for 64-bit ABI 15 transports. Reads only
+    /// CPU proxy state (never GPU-written control words).
     fn needs_rollover(&self) -> bool {
-        if self.spec.proxy_abi > 14 || self.counters_region().is_none() {
+        if !matches!(self.seq_abi, RoceSeqAbi::V14U32) || self.counters_region().is_none() {
             return false;
         }
-        let seq = u32::try_from(self.proxy.last_seq()).unwrap_or(u32::MAX);
-        legacy_needs_rollover(self.spec.proxy_abi, seq, LEGACY_ROLLOVER_THRESHOLD)
+        legacy_needs_rollover(
+            self.seq_abi,
+            self.proxy.last_seq(),
+            LEGACY_ROLLOVER_THRESHOLD,
+        )
     }
 
     /// Device address and byte length of the collective counters buffer reset during rollover.
@@ -306,8 +324,8 @@ impl super::manifest::CollectiveTransport for RoceTransport {
 }
 
 #[inline]
-fn legacy_needs_rollover(proxy_abi: u32, seq: u32, threshold: u32) -> bool {
-    proxy_abi <= 14 && threshold > 0 && seq >= threshold
+fn legacy_needs_rollover(seq_abi: RoceSeqAbi, seq: u64, threshold: u32) -> bool {
+    matches!(seq_abi, RoceSeqAbi::V14U32) && threshold > 0 && seq >= u64::from(threshold)
 }
 
 #[inline]
@@ -320,23 +338,45 @@ fn counters_region_for(spec: &RoceSpec) -> Option<(u64, usize)> {
         .map(|bytes| (spec.counters_address, bytes))
 }
 
-fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
-    let sequence = words[2].load(Ordering::Acquire);
-    if sequence != 0 && words[7].load(Ordering::Relaxed) == INVALID_VARLEN_COUNT {
+/// Inspect the GPU-written error fields on the live control page.
+///
+/// # Safety
+/// `control` must be `seq_abi.flag_bytes()`-aligned and valid for reads across `seq_abi.ctrl_bytes()` bytes.
+unsafe fn check_control(seq_abi: RoceSeqAbi, rank: usize, control: *const u8) -> Result<()> {
+    let (sequence, error_peer, error_hca, error_kind) = match seq_abi {
+        RoceSeqAbi::V14U32 => unsafe {
+            let seq = (&*(control.add(CTRL_ERROR * 4) as *const AtomicU32))
+                .load(Ordering::Acquire) as u64;
+            let peer = (&*(control.add(CTRL_ERROR_PEER * 4) as *const AtomicU32))
+                .load(Ordering::Relaxed);
+            let hca = (&*(control.add(CTRL_ERROR_HCA * 4) as *const AtomicU32))
+                .load(Ordering::Relaxed);
+            let kind = (&*(control.add(CTRL_ERROR_KIND * 4) as *const AtomicU32))
+                .load(Ordering::Relaxed);
+            (seq, peer, hca, kind)
+        },
+        RoceSeqAbi::V15U64 => unsafe {
+            let seq = (&*(control.add(CTRL15_ERROR) as *const AtomicU64)).load(Ordering::Acquire);
+            let peer =
+                (&*(control.add(CTRL15_ERROR_PEER) as *const AtomicU32)).load(Ordering::Relaxed);
+            let hca =
+                (&*(control.add(CTRL15_ERROR_HCA) as *const AtomicU32)).load(Ordering::Relaxed);
+            let kind =
+                (&*(control.add(CTRL15_ERROR_KIND) as *const AtomicU32)).load(Ordering::Relaxed);
+            (seq, peer, hca, kind)
+        },
+    };
+    if sequence != 0 && error_kind == INVALID_VARLEN_COUNT {
         return Err(failure(format!(
             "RoCE variable-length all-gather at sequence {sequence} received an unusable \
-             byte count for rank {}; every rank stopped before sending, and the transport \
-             is poisoned",
-            words[3].load(Ordering::Relaxed),
+             byte count for rank {error_peer}; every rank stopped before sending, and the \
+             transport is poisoned",
         )));
     }
     if sequence != 0 {
         return Err(failure(format!(
-            "RoCE collective on rank {} timed out waiting for rank {}, HCA {}, at sequence \
-             {sequence}; the transport is poisoned",
-            rank,
-            words[3].load(Ordering::Relaxed),
-            words[6].load(Ordering::Relaxed),
+            "RoCE collective on rank {rank} timed out waiting for rank {error_peer}, HCA \
+             {error_hca}, at sequence {sequence}; the transport is poisoned",
         )));
     }
     Ok(())
@@ -356,13 +396,15 @@ fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::roce_proxy::ROCE_ABI_VERSION_V14;
     use super::*;
 
-    fn specification() -> (Vec<u8>, RoceSpec, Topology) {
-        let layout = roce_layout(4, 4096, 4096, 4096).unwrap();
+    fn specification_for_abi(proxy_abi: u32) -> (Vec<u8>, RoceSpec, Topology) {
+        let seq_abi = RoceSeqAbi::from_core_abi(proxy_abi).unwrap();
+        let layout = roce_layout_for_abi(seq_abi, 4, 4096, 4096, 4096).unwrap();
         let mut region = vec![0x5a; layout.total_bytes as usize];
         let spec = RoceSpec {
-            proxy_abi: PROXY_ABI,
+            proxy_abi,
             world: 4,
             rank: 0,
             region_address: region.as_mut_ptr() as u64,
@@ -389,16 +431,28 @@ mod tests {
         (region, spec, topology)
     }
 
+    fn specification() -> (Vec<u8>, RoceSpec, Topology) {
+        specification_for_abi(PROXY_ABI)
+    }
+
     #[test]
     fn native_proxy_abi_matches_core_contract() {
         assert_eq!(ROCE_ABI_VERSION, PROXY_ABI);
+        assert_eq!(PROXY_ABI, 15);
+        assert_eq!(ROCE_ABI_VERSION_V14, 14);
     }
 
     #[test]
     fn compatible_core_abis_still_validate_the_captured_region() {
-        let (region, spec, topology) = specification();
-        for abi in [9, 10, 11, 12, 13, 14, 15] {
-            let mut spec = spec.clone();
+        let (region14, spec14, topology) = specification_for_abi(14);
+        let (region15, spec15, _) = specification_for_abi(15);
+
+        for abi in [8, 9, 10, 11, 12, 13, 14, 15, 16] {
+            let (base_region, mut spec) = if abi == 15 {
+                (&region15, spec15.clone())
+            } else {
+                (&region14, spec14.clone())
+            };
             spec.proxy_abi = abi;
             spec.ctrl_offset += 128;
             let error = unsafe { RoceTransport::open(&spec, &topology) }
@@ -406,14 +460,49 @@ mod tests {
                 .expect("invalid layout must fail")
                 .to_string();
             assert!(
-                error.contains(if matches!(abi, 9 | 10 | 11 | 14) {
+                error.contains(if matches!(abi, 9 | 10 | 11 | 14 | 15) {
                     "region differs"
                 } else {
                     "proxy ABI"
                 }),
                 "ABI {abi}: {error}"
             );
-            assert!(region.iter().all(|byte| *byte == 0x5a));
+            assert!(base_region.iter().all(|byte| *byte == 0x5a));
+        }
+
+        // Cross-ABI layout mismatch: ABI 15 core with ABI 14 4 KiB layout and ABI 14 core with
+        // ABI 15 8 KiB layout must both fail preflight before touching the region.
+        let mut abi15_with_v14_layout = spec14.clone();
+        abi15_with_v14_layout.proxy_abi = 15;
+        let err = unsafe { RoceTransport::open(&abi15_with_v14_layout, &topology) }
+            .err()
+            .expect("ABI 15 core with V14 layout must fail")
+            .to_string();
+        assert!(err.contains("region differs"), "{err}");
+        assert!(region14.iter().all(|byte| *byte == 0x5a));
+
+        let mut abi14_with_v15_layout = spec15.clone();
+        abi14_with_v15_layout.proxy_abi = 14;
+        let err = unsafe { RoceTransport::open(&abi14_with_v15_layout, &topology) }
+            .err()
+            .expect("ABI 14 core with V15 layout must fail")
+            .to_string();
+        assert!(err.contains("region differs"), "{err}");
+        assert!(region15.iter().all(|byte| *byte == 0x5a));
+
+        // Valid ABI 9/10/11/14 (4 KiB layout) and ABI 15 (8 KiB layout) pass ABI + layout
+        // validation and proceed to the null-address check without modifying memory.
+        for abi in [9, 10, 11, 14, 15] {
+            let (_, mut spec, topo) = specification_for_abi(abi);
+            spec.region_address = 0;
+            let err = unsafe { RoceTransport::open(&spec, &topo) }
+                .err()
+                .expect("null address must fail after ABI and layout checks")
+                .to_string();
+            assert!(
+                err.contains("region address is null"),
+                "ABI {abi} should pass layout validation: {err}"
+            );
         }
     }
 
@@ -504,22 +593,32 @@ mod tests {
             bytes.extend(vec![value; size]);
             bytes
         };
-        let records = vec![record(PROXY_ABI, 0x12), record(PROXY_ABI, 0x34)];
-        let expected = [vec![0x12; size], vec![0x34; size]].concat();
-        assert_eq!(peer_blobs(&records, 2).unwrap(), expected);
-        assert!(peer_blobs(&records, 3).is_err());
-        let mut legacy = records.clone();
-        legacy[1].truncate(4 + 1168);
-        assert!(peer_blobs(&legacy, 2).is_err());
-        let mut foreign = records.clone();
-        foreign[1] = record(9, 0x34);
-        assert!(peer_blobs(&foreign, 2).is_err());
-        let mut unversioned = records.clone();
-        unversioned[1] = vec![0; size];
-        assert!(peer_blobs(&unversioned, 2).is_err());
-        let mut truncated = records;
-        truncated[1].truncate(3);
-        assert!(peer_blobs(&truncated, 2).is_err());
+        for wire_abi in [ROCE_ABI_VERSION_V14, PROXY_ABI] {
+            let records = vec![record(wire_abi, 0x12), record(wire_abi, 0x34)];
+            let expected = [vec![0x12; size], vec![0x34; size]].concat();
+            assert_eq!(peer_blobs(&records, 2, wire_abi).unwrap(), expected);
+            assert!(peer_blobs(&records, 3, wire_abi).is_err());
+            let mut legacy = records.clone();
+            legacy[1].truncate(4 + 1168);
+            assert!(peer_blobs(&legacy, 2, wire_abi).is_err());
+            let mut foreign = records.clone();
+            foreign[1] = record(9, 0x34);
+            assert!(peer_blobs(&foreign, 2, wire_abi).is_err());
+            let mut unversioned = records.clone();
+            unversioned[1] = vec![0; size];
+            assert!(peer_blobs(&unversioned, 2, wire_abi).is_err());
+            let mut truncated = records;
+            truncated[1].truncate(3);
+            assert!(peer_blobs(&truncated, 2, wire_abi).is_err());
+        }
+
+        // Cross-rank ABI 14 vs ABI 15 mismatch must be rejected before connecting.
+        let mixed = vec![
+            record(ROCE_ABI_VERSION_V14, 0x12),
+            record(PROXY_ABI, 0x34),
+        ];
+        assert!(peer_blobs(&mixed, 2, ROCE_ABI_VERSION_V14).is_err());
+        assert!(peer_blobs(&mixed, 2, PROXY_ABI).is_err());
     }
 
     #[test]
@@ -563,7 +662,7 @@ mod tests {
 
     #[test]
     fn hairpin_open_rejects_more_than_four_ranks_before_modifying_region() {
-        let layout = roce_layout(6, 4096, 4096, 4096).unwrap();
+        let layout = roce_layout_for_abi(RoceSeqAbi::V15U64, 6, 4096, 4096, 4096).unwrap();
         let mut region = vec![0x5a; layout.total_bytes as usize];
         let spec = RoceSpec {
             proxy_abi: PROXY_ABI,
@@ -637,23 +736,60 @@ mod tests {
 
     #[test]
     fn control_errors_stay_poisoned_across_health_checks() {
-        let words: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
-        check_control(2, &words).unwrap();
-        words[3].store(1, Ordering::Relaxed);
-        words[6].store(1, Ordering::Relaxed);
-        words[7].store(INVALID_VARLEN_COUNT, Ordering::Relaxed);
-        check_control(2, &words).unwrap();
-        words[2].store(37, Ordering::Release);
-        let error = check_control(2, &words).unwrap_err().to_string();
+        // Legacy ABI 14 control page (u32 error words at offsets 8, 12, 24, 28).
+        let words14: [AtomicU32; 16] = std::array::from_fn(|_| AtomicU32::new(0));
+        let ptr14 = words14.as_ptr().cast::<u8>();
+        unsafe { check_control(RoceSeqAbi::V14U32, 2, ptr14).unwrap() };
+        words14[CTRL_ERROR_PEER].store(1, Ordering::Relaxed);
+        words14[CTRL_ERROR_HCA].store(1, Ordering::Relaxed);
+        words14[CTRL_ERROR_KIND].store(INVALID_VARLEN_COUNT, Ordering::Relaxed);
+        unsafe { check_control(RoceSeqAbi::V14U32, 2, ptr14).unwrap() };
+        words14[CTRL_ERROR].store(37, Ordering::Release);
+        let error = unsafe { check_control(RoceSeqAbi::V14U32, 2, ptr14) }
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("variable-length all-gather at sequence 37"));
         assert!(error.contains("rank 1"));
         assert!(error.contains("transport is poisoned"));
-        words[7].store(0, Ordering::Relaxed);
-        let error = check_control(2, &words).unwrap_err().to_string();
+        words14[CTRL_ERROR_KIND].store(0, Ordering::Relaxed);
+        let error = unsafe { check_control(RoceSeqAbi::V14U32, 2, ptr14) }
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("rank 2 timed out waiting for rank 1, HCA 1"));
         assert!(error.contains("sequence 37"));
         assert!(error.contains("transport is poisoned"));
-        assert!(check_control(2, &words).is_err());
+        assert!(unsafe { check_control(RoceSeqAbi::V14U32, 2, ptr14) }.is_err());
+
+        // ABI 15 control page (u64 CTRL15_ERROR at 0x08, u32 diagnostics at 0x30/0x34/0x38).
+        let mut page15 = vec![0u64; 1024];
+        let ptr15 = page15.as_mut_ptr().cast::<u8>();
+        unsafe { check_control(RoceSeqAbi::V15U64, 3, ptr15).unwrap() };
+        let big_seq: u64 = (1u64 << 32) + 42;
+        unsafe {
+            (&*(ptr15.add(CTRL15_ERROR_PEER) as *const AtomicU32)).store(2, Ordering::Relaxed);
+            (&*(ptr15.add(CTRL15_ERROR_HCA) as *const AtomicU32)).store(1, Ordering::Relaxed);
+            (&*(ptr15.add(CTRL15_ERROR_KIND) as *const AtomicU32))
+                .store(INVALID_VARLEN_COUNT, Ordering::Relaxed);
+            check_control(RoceSeqAbi::V15U64, 3, ptr15).unwrap();
+            (&*(ptr15.add(CTRL15_ERROR) as *const AtomicU64)).store(big_seq, Ordering::Release);
+        }
+        let error = unsafe { check_control(RoceSeqAbi::V15U64, 3, ptr15) }
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("variable-length all-gather at sequence {big_seq}")), "{error}");
+        assert!(error.contains("rank 2"), "{error}");
+        assert!(error.contains("transport is poisoned"), "{error}");
+
+        unsafe {
+            (&*(ptr15.add(CTRL15_ERROR_KIND) as *const AtomicU32)).store(0, Ordering::Relaxed);
+        }
+        let error = unsafe { check_control(RoceSeqAbi::V15U64, 3, ptr15) }
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("rank 3 timed out waiting for rank 2, HCA 1"), "{error}");
+        assert!(error.contains(&format!("sequence {big_seq}")), "{error}");
+        assert!(error.contains("transport is poisoned"), "{error}");
+        assert!(unsafe { check_control(RoceSeqAbi::V15U64, 3, ptr15) }.is_err());
     }
 
     #[test]
@@ -815,14 +951,37 @@ mod tests {
     fn legacy_rollover_threshold_and_counters_region_follow_abi_contract() {
         assert_eq!(LEGACY_ROLLOVER_THRESHOLD, 1 << 30);
         for abi in [9, 10, 11, 14] {
-            assert!(!legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD - 1, LEGACY_ROLLOVER_THRESHOLD));
-            assert!(legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD, LEGACY_ROLLOVER_THRESHOLD));
-            assert!(legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD + 5, LEGACY_ROLLOVER_THRESHOLD));
-            assert!(!legacy_needs_rollover(abi, 10, 0));
+            let seq_abi = RoceSeqAbi::from_core_abi(abi).unwrap();
+            assert_eq!(seq_abi, RoceSeqAbi::V14U32);
+            assert!(!legacy_needs_rollover(
+                seq_abi,
+                u64::from(LEGACY_ROLLOVER_THRESHOLD - 1),
+                LEGACY_ROLLOVER_THRESHOLD
+            ));
+            assert!(legacy_needs_rollover(
+                seq_abi,
+                u64::from(LEGACY_ROLLOVER_THRESHOLD),
+                LEGACY_ROLLOVER_THRESHOLD
+            ));
+            assert!(legacy_needs_rollover(
+                seq_abi,
+                u64::from(LEGACY_ROLLOVER_THRESHOLD + 5),
+                LEGACY_ROLLOVER_THRESHOLD
+            ));
+            assert!(!legacy_needs_rollover(seq_abi, 10, 0));
         }
-        for abi in [15, 16] {
-            assert!(!legacy_needs_rollover(abi, u32::MAX, 1));
-            assert!(!legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD, LEGACY_ROLLOVER_THRESHOLD));
+        assert_eq!(RoceSeqAbi::from_core_abi(15), Some(RoceSeqAbi::V15U64));
+        for seq in [
+            u64::from(LEGACY_ROLLOVER_THRESHOLD),
+            u64::from(u32::MAX),
+            (1u64 << 40) + 7,
+        ] {
+            assert!(!legacy_needs_rollover(
+                RoceSeqAbi::V15U64,
+                seq,
+                LEGACY_ROLLOVER_THRESHOLD
+            ));
+            assert!(!legacy_needs_rollover(RoceSeqAbi::V15U64, seq, 1));
         }
 
         let (_region, mut spec, _topology) = specification();
@@ -833,5 +992,26 @@ mod tests {
         assert_eq!(counters_region_for(&spec), Some((0x7f00_0000, 4096)));
         spec.counters_address = 0;
         assert_eq!(counters_region_for(&spec), None);
+    }
+
+    #[test]
+    fn misaligned_region_address_is_rejected_before_modifying_region() {
+        for (abi, offsets) in [(14u32, &[1u64, 2, 3][..]), (15u32, &[1u64, 2, 4, 6][..])] {
+            let (region, base_spec, topology) = specification_for_abi(abi);
+            assert_eq!(base_spec.region_address % 8, 0);
+            for &offset in offsets {
+                let mut spec = base_spec.clone();
+                spec.region_address += offset;
+                let err = unsafe { RoceTransport::open(&spec, &topology) }
+                    .err()
+                    .expect("misaligned region_address must fail")
+                    .to_string();
+                assert!(
+                    err.contains("misaligned"),
+                    "ABI {abi} offset +{offset}: {err}"
+                );
+                assert!(region.iter().all(|byte| *byte == 0x5a));
+            }
+        }
     }
 }

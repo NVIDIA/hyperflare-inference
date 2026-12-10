@@ -159,10 +159,18 @@ fn roce_spec(
     if !(2..=16).contains(&spec.world) || spec.rank >= spec.world {
         return Err(invalid("RoCE transport geometry is inconsistent"));
     }
+    let Some(seq_abi) = crate::execution::roce_proxy::RoceSeqAbi::from_core_abi(spec.proxy_abi)
+    else {
+        return Err(invalid(format!(
+            "unsupported RoCE proxy ABI {}",
+            spec.proxy_abi
+        )));
+    };
+    let ctrl_bytes = seq_abi.ctrl_bytes();
     if spec.region_bytes == 0
         || spec
             .ctrl_offset
-            .checked_add(4096)
+            .checked_add(ctrl_bytes)
             .is_none_or(|end| end > spec.region_bytes)
         || !within(
             spec.region_address,
@@ -3495,6 +3503,20 @@ mod identity_tests {
             &[0],
         );
         assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
+
+        // ABI 15 requires an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
+        let mut wire14_edge = wire();
+        wire14_edge.ctrl_offset = wire14_edge.region_bytes - 4096;
+        assert!(roce_spec(wire14_edge.clone(), &mesh_core).is_ok());
+
+        let mut wire15_too_small = wire14_edge;
+        wire15_too_small.proxy_abi = 15;
+        assert!(roce_spec(wire15_too_small, &mesh_core).is_err());
+
+        let mut wire15_edge = wire();
+        wire15_edge.proxy_abi = 15;
+        wire15_edge.ctrl_offset = wire15_edge.region_bytes - 8192;
+        assert_eq!(roce_spec(wire15_edge, &mesh_core).unwrap().proxy_abi, 15);
     }
 
     #[cfg(feature = "server")]
