@@ -728,7 +728,7 @@ impl RequestScheduler {
     pub(super) fn snapshot_quote_pool(&self) -> SnapshotQuotePool<'_> {
         SnapshotQuotePool {
             scheduler: self,
-            cache: self.cache.clone(),
+            cache: self.cache.clone_for_eviction_simulation(),
             backing: self.free_backing(),
             available_pages: self.free_pages.len(),
             free_snapshots: self.free_snapshots.clone(),
