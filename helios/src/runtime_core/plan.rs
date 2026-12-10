@@ -265,6 +265,14 @@ pub(super) fn plan_ranks(
             "planned device count must match the core's ranks",
         ));
     }
+    for device in devices {
+        if device.free_bytes > device.total_bytes {
+            return Err(invalid(format!(
+                "GPU {} assumed free memory ({} bytes) exceeds total device memory ({} bytes)",
+                device.label, device.free_bytes, device.total_bytes
+            )));
+        }
+    }
     let CacheSizingSummary {
         reserve,
         page_tokens,
@@ -762,6 +770,25 @@ mod tests {
                 Default::default()
             )
             .is_err()
+        );
+        let oversized_free = [PlannedDevice {
+            label: 0,
+            total_bytes: 32 * GIB,
+            free_bytes: 40 * GIB,
+        }];
+        let err = plan_ranks(
+            &cores,
+            &config,
+            &LoadOptions::default(),
+            4,
+            &oversized_free,
+            Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("exceeds total device memory"),
+            "unexpected error for free_bytes > total_bytes: {err}"
         );
     }
 }
