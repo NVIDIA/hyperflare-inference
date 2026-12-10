@@ -728,8 +728,9 @@ impl RequestGrammar {
     /// a cloned matcher consumes `drafts[j - 1]`. If a draft is forbidden by the preceding
     /// position's mask, out of tokenizer range, or is a permitted EOS, position `j` and all
     /// trailing positions `j..width` are filled with all-ones (`-1i32`) so target-score masking
-    /// never reads an all-zero tail row. `self` is left unmutated; `advance` runs only on
-    /// committed verified tokens.
+    /// never reads an all-zero tail row. Committed matcher state is left unmutated (though a
+    /// deferred `mask_dirty` cache may be materialized via `sync_mask()`); `advance` runs only
+    /// on committed verified tokens.
     pub fn fill_packed_masks(
         &mut self,
         drafts: &[i32],

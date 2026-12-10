@@ -104,10 +104,17 @@ from non-speculative decode.
 
 ## Grammar barriers, open reasoning, and host stops
 
-Device-generated drafts cannot reuse a single grammar mask across conditional
-positions, so active device grammar masks restrict speculative requests to
-width one with a step-level feedback barrier until host grammar state and
-uploaded masks are ready.
+Device-generated drafts cannot reuse a single 2-D per-slot grammar mask across
+conditional positions, so active device grammar masks restrict fused
+speculative, unbound `SplitVerify`, and `Mixed` shapes to width one with a
+step-level feedback barrier until host grammar state and uploaded masks are
+ready. On paired `SplitVerify` shapes that bind `packed_grammar_mask`
+(`int32[batch, width, words]`) alongside output-only `packed_grammar_drafts`,
+Helios reads back proposed draft tokens between `SplitProposal` and
+`SplitVerify`, computes per-position vocabulary bitmasks via non-mutating
+`Matcher::deep_clone()` roll-forward (neutralizing unconstrained, padded,
+rejected, EOS, out-of-vocab, and tail positions with `-1i32`), and lifts
+grammar-constrained lanes above width one strictly on those bound shapes.
 
 Inside an open reasoning region declared by the output envelope (including
 reasoning after a constrained recipient or content header), the host validates

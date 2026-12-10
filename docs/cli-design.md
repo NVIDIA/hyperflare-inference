@@ -132,7 +132,11 @@ errors, and resolved values serialize into `PreparationManifest`.
   of routing diverged views per-TP.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
-  rows); standalone proposal/verification graphs are not loadable. `--no-mtp`
+  rows); standalone protobuf proposal/verification operation kinds are not
+  loadable, while structurally paired `SplitProposal` (`P == B`,
+  `confidence_width == D`) and `SplitVerify` (`P > B`, `confidence_width == 0`)
+  graphs over `GraphKind::Speculative` are supported (with optional paired
+  `packed_grammar_drafts` / `packed_grammar_mask` buffers). `--no-mtp`
   omits draft weights/state; `--include-no-mtp` adds ordinary graphs so
   `flare run --mtp-draft-tokens 0` can disable speculation at load time.
   `--speculative-token-capacity` caps physical target rows;

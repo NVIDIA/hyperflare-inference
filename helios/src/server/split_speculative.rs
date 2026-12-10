@@ -43,6 +43,14 @@ pub(crate) struct SplitLadder {
     pub verifiers: Vec<SplitVerifyEntry>,
 }
 
+impl SplitLadder {
+    pub fn max_packed_token_capacity(&self) -> usize {
+        self.verifiers
+            .last()
+            .map_or(self.batch_capacity, |entry| entry.packed_token_capacity)
+    }
+}
+
 /// Manifest-derived catalog of split speculative ladders and optional packed grammar storage.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SplitCatalog {
@@ -51,19 +59,10 @@ pub(crate) struct SplitCatalog {
 }
 
 impl SplitCatalog {
-    /// Enumerates every paired `(SplitProposal, Vec<SplitVerify>)` ladder declared by `manifest`
-    /// across both wide (`is_narrow = false`) and narrow (`is_narrow = true`) families.
-    pub fn from_manifest(manifest: &ExecutionManifest) -> Self {
-        Self::build(manifest, None)
-    }
-
-    /// Enumerates split speculative ladders strictly within one graph family (`narrow = false`
-    /// for wide/standard graphs or `narrow = true` for `narrow-*` graphs).
-    pub fn from_manifest_family(manifest: &ExecutionManifest, narrow: bool) -> Self {
-        Self::build(manifest, Some(narrow))
-    }
-
-    fn build(manifest: &ExecutionManifest, family_filter: Option<bool>) -> Self {
+    /// Enumerates paired `(SplitProposal, Vec<SplitVerify>)` ladders declared by `manifest`.
+    /// When `family_filter` is `None`, includes both wide (`false`) and narrow (`true`) families;
+    /// when `Some(narrow)`, restricts the catalog strictly to that family.
+    pub fn from_manifest(manifest: &ExecutionManifest, family_filter: Option<bool>) -> Self {
         let mut proposals: BTreeMap<(bool, usize, usize, usize), usize> = BTreeMap::new();
         let mut verifiers: BTreeMap<(bool, usize, usize, usize), Vec<SplitVerifyEntry>> =
             BTreeMap::new();
@@ -83,14 +82,10 @@ impl SplitCatalog {
                     proposals.entry(key).or_insert(index);
                 }
                 Some(SpeculativeRole::SplitVerify) => {
-                    let binds_packed_grammar_mask = graph
-                        .input_bindings
-                        .iter()
-                        .any(|binding| binding.buffer_name == "packed_grammar_mask");
                     verifiers.entry(key).or_default().push(SplitVerifyEntry {
                         graph_index: index,
                         packed_token_capacity: graph.packed_token_capacity,
-                        binds_packed_grammar_mask,
+                        binds_packed_grammar_mask: graph.binds_packed_grammar_mask(),
                     });
                 }
                 _ => {}
@@ -181,21 +176,6 @@ impl SplitCatalog {
     pub fn packed_grammar_width(&self) -> usize {
         self.packed_grammar.map_or(0, |layout| layout.width)
     }
-
-    #[cfg(test)]
-    pub fn packed_grammar_width_for_family(&self, is_narrow: bool) -> usize {
-        let Some(layout) = self.packed_grammar else {
-            return 0;
-        };
-        let bound = self.ladders.iter().any(|ladder| {
-            ladder.is_narrow == is_narrow
-                && ladder
-                    .verifiers
-                    .iter()
-                    .any(|entry| entry.binds_packed_grammar_mask)
-        });
-        if bound { layout.width } else { 0 }
-    }
 }
 
 /// Computes cumulative per-position prefix survival probabilities across all active lanes,
@@ -246,34 +226,24 @@ pub(crate) fn demanded_verify_tokens(
 }
 
 /// Chooses the phase-2 verification graph from `ladder` given round-`t` proposal confidence,
-/// active lane token ceilings, an upper packed-token budget `max_budget`, and measured
-/// verifier durations (in nanoseconds, `None` or `Some(0)` when unmeasured).
+/// active lane token ceilings, and measured verifier durations (in nanoseconds, `None` or
+/// `Some(0)` when unmeasured).
 ///
-/// When every eligible verifier in the ladder has a positive measured duration, selects the
-/// rate-optimal verifier maximizing expected committed tokens per nanosecond (tie-breaking
-/// toward smaller packed capacity). Otherwise picks the tightest verifier covering the
-/// useful confidence prefix demand.
+/// When every verifier in the ladder has a positive measured duration, selects the rate-optimal
+/// verifier maximizing expected committed tokens per nanosecond (tie-breaking toward smaller
+/// packed capacity). Otherwise picks the tightest verifier covering the useful confidence prefix
+/// demand.
 pub(crate) fn select_verify_entry<'a>(
     ladder: &'a SplitLadder,
     confidence: &[Vec<f32>],
     lane_ceilings: &[usize],
-    max_budget: usize,
     duration_for: impl Fn(usize) -> Option<u64>,
 ) -> &'a SplitVerifyEntry {
     debug_assert!(!ladder.verifiers.is_empty());
-    let eligible: Vec<&SplitVerifyEntry> = ladder
-        .verifiers
-        .iter()
-        .filter(|entry| entry.packed_token_capacity <= max_budget)
-        .collect();
-    let candidates = if eligible.is_empty() {
-        vec![&ladder.verifiers[0]]
-    } else {
-        eligible
-    };
+    let candidates = &ladder.verifiers;
     let live = lane_ceilings.len();
     if live == 0 || candidates.len() == 1 {
-        return candidates[0];
+        return &candidates[0];
     }
 
     let survivals = sorted_prefix_survivals(confidence, lane_ceilings, ladder.draft_tokens);
@@ -287,7 +257,6 @@ pub(crate) fn select_verify_entry<'a>(
 
     let measured: Vec<(&SplitVerifyEntry, u64)> = candidates
         .iter()
-        .copied()
         .filter_map(|entry| {
             duration_for(entry.packed_token_capacity)
                 .filter(|&ns| ns > 0)
@@ -295,7 +264,7 @@ pub(crate) fn select_verify_entry<'a>(
         })
         .collect();
     if measured.len() == candidates.len() {
-        let mut best = candidates[0];
+        let mut best = &candidates[0];
         let mut best_rate = -1.0_f64;
         for (entry, ns) in measured {
             let extra = entry
@@ -323,9 +292,8 @@ pub(crate) fn select_verify_entry<'a>(
     let target = useful.min(max_possible);
     candidates
         .iter()
-        .copied()
         .find(|entry| entry.packed_token_capacity >= target)
-        .unwrap_or_else(|| *candidates.last().unwrap())
+        .unwrap_or_else(|| candidates.last().unwrap())
 }
 
 /// Adds phase-1 split proposal execution time onto phase-2 verification timing so scheduler
@@ -425,29 +393,24 @@ mod tests {
         // Low confidence: only draft 0 above 0.25 -> live(1) + 1 = 2 -> P=2.
         let low = vec![vec![0.8, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1]];
         assert_eq!(
-            select_verify_entry(&ladder, &low, &[8], usize::MAX, |_| None).packed_token_capacity,
+            select_verify_entry(&ladder, &low, &[8], |_| None).packed_token_capacity,
             2
         );
         // Medium confidence: drafts 0,1,2 survive above 0.25 -> live(1) + 3 = 4 -> P=4.
         let mid = vec![vec![0.9, 0.9, 0.8, 0.1, 0.1, 0.1, 0.1]];
         assert_eq!(
-            select_verify_entry(&ladder, &mid, &[8], usize::MAX, |_| None).packed_token_capacity,
+            select_verify_entry(&ladder, &mid, &[8], |_| None).packed_token_capacity,
             4
         );
         // High confidence: all 7 drafts survive above 0.25 -> live(1) + 7 = 8 -> P=8.
         let high = vec![vec![0.95; 7]];
         assert_eq!(
-            select_verify_entry(&ladder, &high, &[8], usize::MAX, |_| None).packed_token_capacity,
+            select_verify_entry(&ladder, &high, &[8], |_| None).packed_token_capacity,
             8
-        );
-        // Budget cap respected.
-        assert_eq!(
-            select_verify_entry(&ladder, &high, &[8], 4, |_| None).packed_token_capacity,
-            4
         );
         // Zero live rows always chooses smallest verifier.
         assert_eq!(
-            select_verify_entry(&ladder, &high, &[], usize::MAX, |_| None).packed_token_capacity,
+            select_verify_entry(&ladder, &high, &[], |_| None).packed_token_capacity,
             2
         );
     }
@@ -470,7 +433,7 @@ mod tests {
         // E(2) = 1.9, E(4) = 3.439, E(8) ~ 3.52
         let conf = vec![vec![0.9, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1]];
         // Durations: P=2 -> 1000ns (rate 1.9e-3), P=4 -> 1100ns (rate 3.13e-3), P=8 -> 1500ns (rate 2.35e-3)
-        let chosen = select_verify_entry(&ladder, &conf, &[8], usize::MAX, |p| match p {
+        let chosen = select_verify_entry(&ladder, &conf, &[8], |p| match p {
             2 => Some(1000),
             4 => Some(1100),
             8 => Some(1500),
@@ -554,10 +517,8 @@ mod tests {
             collectives: None,
             persistent_workers: vec![],
         };
-        let catalog = SplitCatalog::from_manifest(&manifest);
+        let catalog = SplitCatalog::from_manifest(&manifest, None);
         assert_eq!(catalog.packed_grammar_width(), 8);
-        assert_eq!(catalog.packed_grammar_width_for_family(false), 8);
-        assert_eq!(catalog.packed_grammar_width_for_family(true), 0);
 
         let wide = catalog.ladder(false, 1, 8, 7).expect("wide ladder");
         assert!(!wide.is_narrow);
@@ -583,7 +544,7 @@ mod tests {
         );
 
         // Family-scoped construction isolates packed_grammar_shapes per family.
-        let wide_only = SplitCatalog::from_manifest_family(&manifest, false);
+        let wide_only = SplitCatalog::from_manifest(&manifest, Some(false));
         assert_eq!(wide_only.packed_grammar_width(), 8);
         assert_eq!(
             wide_only.packed_grammar_shapes(),
@@ -591,7 +552,7 @@ mod tests {
         );
         assert!(wide_only.ladder(true, 1, 8, 7).is_none());
 
-        let narrow_only = SplitCatalog::from_manifest_family(&manifest, true);
+        let narrow_only = SplitCatalog::from_manifest(&manifest, Some(true));
         assert_eq!(narrow_only.packed_grammar_width(), 0);
         assert!(narrow_only.packed_grammar_shapes().is_empty());
         assert!(narrow_only.ladder(false, 1, 8, 7).is_none());
@@ -601,7 +562,7 @@ mod tests {
         for g in &mut manifest.graphs {
             g.input_bindings.clear();
         }
-        let catalog_no_mask = SplitCatalog::from_manifest(&manifest);
+        let catalog_no_mask = SplitCatalog::from_manifest(&manifest, None);
         assert_eq!(catalog_no_mask.packed_grammar_width(), 0);
         assert!(catalog_no_mask.packed_grammar_shapes().is_empty());
         assert!(catalog_no_mask.ladder(false, 1, 8, 7).is_some());

@@ -15398,7 +15398,7 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
         g.handle = i + 1;
     }
 
-    let split_catalog = super::super::split_speculative::SplitCatalog::from_manifest(&manifest);
+    let split_catalog = super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
     assert_eq!(split_catalog.packed_grammar_width(), 8);
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
@@ -15478,7 +15478,7 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
     .unwrap();
     let verify_plan = worker
         .scheduler
-        .retarget_split_verify(&prop_plan, 1, 7, 2)
+        .retarget_split_verify(&prop_plan, 1, 7, 2, None)
         .unwrap();
     worker.scheduler.commit(&verify_plan, Fence(seq)).unwrap();
     crate::model::pack_inputs_for_graph_with_packed_grammar(
@@ -15788,7 +15788,7 @@ fn unbound_speculative_shape_clamps_grammar_lanes_even_when_smaller_batch_binds_
     assert_eq!(plan_b1_bound.lanes.len(), 1);
     assert_eq!(plan_b1_bound.lanes[0].tokens, 8);
     let retarget_unbound = scheduler
-        .retarget_split_verify(&plan_b1_bound, 1, 7, 2)
+        .retarget_split_verify(&plan_b1_bound, 1, 7, 2, None)
         .expect("retarget to unbound tokens2");
     assert_eq!(
         retarget_unbound.lanes[0].tokens, 1,
@@ -15808,6 +15808,703 @@ fn unbound_speculative_shape_clamps_grammar_lanes_even_when_smaller_batch_binds_
             policy_plan.lanes.iter().all(|l| l.tokens == 1),
             "ordinary policy plan assigned multi-token grammar lane onto unbound shape: {:?}",
             &*policy_plan
+        );
+    }
+}
+
+#[test]
+fn single_gpu_worker_split_round_discovery_refresh_retarget_and_rollback() {
+    use crate::execution::{BufferDescriptor, Dtype, ExecutionTiming, InputBinding, TokenVector, Upload};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+    use std::collections::{HashMap, VecDeque};
+
+    struct MockSplitExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        confidence: f32,
+        fail_next_proposal: bool,
+        slots: Vec<(i64, i64, i64)>, // (generation, consumed, generated)
+        pending: VecDeque<FrameCompletion>,
+        submitted_verifiers: Vec<(usize, Vec<usize>)>, // (packed_token_capacity, row lengths)
+        gpu_ns_by_packed: HashMap<usize, u64>,
+    }
+
+    impl MockSplitExecutor {
+        fn new(manifest: ExecutionManifest, confidence: f32) -> Self {
+            let cap = manifest.request_capacity();
+            Self {
+                manifest,
+                next_fence: 1,
+                confidence,
+                fail_next_proposal: false,
+                slots: vec![(0, 0, 0); cap],
+                pending: VecDeque::new(),
+                submitted_verifiers: Vec::new(),
+                gpu_ns_by_packed: HashMap::new(),
+            }
+        }
+    }
+
+    impl super::WorkerExecutor for MockSplitExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+
+        fn can_submit_step(
+            &self,
+            _graph: usize,
+            requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> bool {
+            if requires_empty_queue {
+                self.pending.is_empty()
+            } else {
+                self.pending.len() < 2
+            }
+        }
+
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+
+        fn submit_step(
+            &mut self,
+            graph_index: usize,
+            uploads: &[Upload<'_>],
+            _requires_empty_queue: bool,
+            _blocks_following: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = Fence(self.next_fence);
+            self.next_fence += 1;
+            let graph = self.manifest.graphs[graph_index].clone();
+            let mut by_buf: HashMap<&str, &[u8]> = HashMap::new();
+            for u in uploads {
+                if u.offset == 0 {
+                    by_buf.insert(u.buffer, u.bytes);
+                }
+            }
+            let read_i32s = |name: &str| -> Vec<i32> {
+                by_buf
+                    .get(name)
+                    .map(|b| {
+                        b.chunks_exact(4)
+                            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let read_i64s = |name: &str| -> Vec<i64> {
+                by_buf
+                    .get(name)
+                    .map(|b| {
+                        b.chunks_exact(8)
+                            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let live_rows = read_i32s("live_rows")
+                .first()
+                .copied()
+                .or_else(|| read_i32s("admission_count").first().copied())
+                .unwrap_or(0)
+                .max(0) as usize;
+            let cap = self.manifest.request_capacity();
+            let mut records = vec![CompletionRecord::default(); cap];
+            let mut proposal_confidence = None;
+            let mut packed_grammar_drafts = None;
+            let mut gpu_ns = 100_000u64;
+
+            match graph.kind {
+                GraphKind::Init | GraphKind::Restore => {
+                    let adm_slots = read_i32s("admission_slots");
+                    let adm_gens = read_i64s("admission_generations");
+                    let adm_consumed = read_i64s("state_expected_consumed");
+                    for row in 0..live_rows {
+                        let slot = adm_slots[row] as usize;
+                        let generation_id = adm_gens[row];
+                        let consumed = adm_consumed.get(row).copied().unwrap_or(0).max(0);
+                        self.slots[slot] = (generation_id, consumed, 0);
+                        records[slot] = CompletionRecord {
+                            generation: generation_id,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: 1,
+                            ..Default::default()
+                        };
+                    }
+                }
+                GraphKind::Snapshot => {
+                    let slots_vec = read_i32s("row_slot_ids");
+                    let gens = read_i64s("row_generations");
+                    for row in 0..live_rows {
+                        let slot = slots_vec[row] as usize;
+                        let (_, consumed, generated) = self.slots[slot];
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: generated,
+                            token_id: -1,
+                            status: 1,
+                            ..Default::default()
+                        };
+                    }
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    let slots_vec = read_i32s("row_slot_ids");
+                    let gens = read_i64s("row_generations");
+                    let qlens = read_i32s("query_lengths");
+                    let samples = read_i32s("sample_enabled");
+                    for row in 0..live_rows {
+                        let slot = slots_vec[row] as usize;
+                        let (_, consumed, generated) = &mut self.slots[slot];
+                        *consumed += i64::from(qlens[row]);
+                        let sampled = samples.get(row).copied().unwrap_or(1) != 0;
+                        let token_id = if sampled {
+                            *generated += 1;
+                            2
+                        } else {
+                            -1
+                        };
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: *consumed,
+                            generated_tokens: *generated,
+                            token_id,
+                            status: 1,
+                            ..Default::default()
+                        };
+                    }
+                }
+                GraphKind::Speculative => {
+                    let slots_vec = read_i32s("row_slot_ids");
+                    let gens = read_i64s("row_generations");
+                    let qlens = read_i32s("query_lengths");
+                    let prefix_limits = read_i32s("speculative_prefix_limits");
+                    let row_lens: Vec<usize> = (0..live_rows)
+                        .map(|row| {
+                            qlens
+                                .get(row)
+                                .or_else(|| prefix_limits.get(row))
+                                .copied()
+                                .unwrap_or(1)
+                                .max(1) as usize
+                        })
+                        .collect();
+                    let role = self.manifest.speculative_role(&graph);
+                    if role == Some(crate::execution::SpeculativeRole::SplitProposal) {
+                        gpu_ns = 100_000;
+                        let fail = std::mem::take(&mut self.fail_next_proposal);
+                        for row in 0..live_rows {
+                            let slot = slots_vec[row] as usize;
+                            let (_, consumed, generated) = self.slots[slot];
+                            records[slot] = CompletionRecord {
+                                generation: gens[row],
+                                submission_sequence: fence.0 as i64,
+                                consumed_tokens: consumed,
+                                generated_tokens: generated,
+                                token_id: -1,
+                                status: if fail { 3 } else { 1 },
+                                error_code: if fail { 42 } else { 0 },
+                                ..Default::default()
+                            };
+                        }
+                        proposal_confidence =
+                            Some(vec![vec![self.confidence; graph.draft_tokens]; cap]);
+                        if self.manifest.packed_grammar_layout().is_some() {
+                            packed_grammar_drafts =
+                                Some(vec![vec![2i32; graph.draft_tokens]; cap]);
+                        }
+                    } else {
+                        gpu_ns = self
+                            .gpu_ns_by_packed
+                            .get(&graph.packed_token_capacity)
+                            .copied()
+                            .unwrap_or(200_000 + graph.packed_token_capacity as u64 * 25_000);
+                        self.submitted_verifiers
+                            .push((graph.packed_token_capacity, row_lens.clone()));
+                        let mut budget = graph.packed_token_capacity;
+                        for row in 0..live_rows {
+                            let slot = slots_vec[row] as usize;
+                            let (_, consumed, generated) = &mut self.slots[slot];
+                            let min_rest = live_rows - 1 - row;
+                            let lane_budget = budget
+                                .saturating_sub(min_rest)
+                                .min(row_lens[row])
+                                .min(graph.token_capacity)
+                                .max(1);
+                            let emitted = if self.confidence >= 0.8 {
+                                lane_budget
+                            } else {
+                                1
+                            };
+                            budget = budget.saturating_sub(emitted);
+                            *consumed += emitted as i64;
+                            *generated += emitted as i64;
+                            let mut tokens = vec![-1i64; self.manifest.completion_token_capacity];
+                            for t in tokens.iter_mut().take(emitted) {
+                                *t = 2;
+                            }
+                            records[slot] = CompletionRecord {
+                                generation: gens[row],
+                                submission_sequence: fence.0 as i64,
+                                consumed_tokens: *consumed,
+                                generated_tokens: *generated,
+                                token_id: 2,
+                                status: 1,
+                                vector: Some(TokenVector {
+                                    emitted_count: emitted as i64,
+                                    offered_drafts: lane_budget.saturating_sub(1) as i64,
+                                    accepted_drafts: emitted.saturating_sub(1) as i64,
+                                    copy_offered_mask: 0,
+                                    model_reserved: -1,
+                                    draft_cache_consumed: *consumed - 1,
+                                    verification_width: graph.token_capacity as i64,
+                                    tokens,
+                                }),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                }
+                other => panic!("unexpected mock graph kind {other:?}"),
+            }
+
+            let mut timing = ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(gpu_ns);
+            timing.wall_ns = gpu_ns;
+            self.pending.push_back(FrameCompletion {
+                fence,
+                graph_index,
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence,
+                speculative_survival: None,
+                packed_grammar_drafts,
+                timing,
+            });
+            Ok(Some(fence))
+        }
+
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(self.pending.pop_front())
+        }
+
+        fn park(&self) -> bool {
+            false
+        }
+    }
+
+    let build_single_gpu_setup = |use_host_query_lengths: bool,
+                                  batch: usize,
+                                  verifiers: &[(usize, bool)],
+                                  ttl_ns: u64| {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 48;
+        fixture.config.max_new_tokens = 96;
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_token_capacity = 16;
+        fixture.config.completion_token_capacity = 8;
+        let mut manifest = crate::model::testing::manifest(&fixture.config);
+        manifest.completion_token_capacity = 8;
+        manifest.graphs.retain(|g| {
+            g.batch_capacity <= batch
+                && !(g.kind == GraphKind::Speculative
+                    && g.token_capacity > 1
+                    && (g.batch_capacity == batch || g.token_capacity != 8))
+        });
+        fixture
+            .config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        let slots = manifest.request_capacity();
+        let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(4096);
+        let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+        let mut add_buf =
+            |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+                let mut strides = vec![1usize; shape.len()];
+                for i in (0..shape.len().saturating_sub(1)).rev() {
+                    strides[i] = strides[i + 1] * shape[i + 1];
+                }
+                let nbytes = shape.iter().product::<usize>() * dtype.size();
+                manifest.buffers.push(BufferDescriptor {
+                    name: name.into(),
+                    address: next_addr,
+                    nbytes,
+                    dtype,
+                    shape,
+                    strides,
+                });
+                next_addr = (next_addr + nbytes).next_multiple_of(4096);
+                if host {
+                    let offset = next_host.next_multiple_of(dtype.size());
+                    next_host = (offset + nbytes).next_multiple_of(8);
+                    manifest.input_frame_bytes = next_host;
+                    Some(InputBinding {
+                        buffer_name: name.into(),
+                        host_offset: offset,
+                        nbytes,
+                    })
+                } else {
+                    None
+                }
+            };
+        let prefix_binding = (!use_host_query_lengths).then(|| {
+            add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap()
+        });
+        let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+        let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+        let mask_binding = add_buf(
+            "packed_grammar_mask",
+            Dtype::Int32,
+            vec![slots, 8, vocab_words],
+            true,
+        )
+        .unwrap();
+
+        let template = manifest
+            .graphs
+            .iter()
+            .find(|g| {
+                g.kind == GraphKind::Speculative
+                    && g.batch_capacity == batch
+                    && g.token_capacity == 1
+            })
+            .unwrap()
+            .clone();
+        let template_sem = fixture.config.contract.graph(&template.name).unwrap().clone();
+        let make_bindings = |with_mask: bool| {
+            let mut b: Vec<_> = template.input_bindings.clone();
+            if let Some(ref prefix) = prefix_binding {
+                b.retain(|item| item.buffer_name != "query_lengths");
+                b.push(prefix.clone());
+            }
+            if with_mask {
+                b.push(mask_binding.clone());
+            }
+            b
+        };
+        let make_sem = |name: String| {
+            let mut s = template_sem.clone();
+            s.graph = name;
+            if prefix_binding.is_some() {
+                s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+                s.inputs.push(ValueBinding {
+                    buffer: "speculative_prefix_limits".into(),
+                    source: ValueSource::SpeculativePrefixLimit,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+            }
+            s
+        };
+
+        let prop_name = format!("packed-proposal{batch}x8-drafts7");
+        let mut prop = template.clone();
+        prop.name = prop_name.clone();
+        prop.token_capacity = 8;
+        prop.draft_tokens = 7;
+        prop.packed_token_capacity = batch;
+        prop.confidence_width = 7;
+        prop.input_bindings = make_bindings(false);
+        manifest.graphs.push(prop);
+        fixture.config.contract.graphs.push(make_sem(prop_name));
+
+        for &(packed, bind_mask) in verifiers {
+            let vname = format!("packed-verify{batch}x8-drafts7-tokens{packed}");
+            let mut v = template.clone();
+            v.name = vname.clone();
+            v.token_capacity = 8;
+            v.draft_tokens = 7;
+            v.packed_token_capacity = packed;
+            v.confidence_width = 0;
+            v.input_bindings = make_bindings(bind_mask);
+            manifest.graphs.push(v);
+            fixture.config.contract.graphs.push(make_sem(vname));
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        crate::model::catalog::validate(&fixture.config, &manifest).unwrap();
+        let mut policy = crate::scheduler::PolicyConfig::default();
+        policy.estimate_ttl_ns = ttl_ns;
+        let scheduler = super::configure_scheduler(&fixture.config, &manifest, policy).unwrap();
+        (fixture, manifest, scheduler)
+    };
+
+    // (a) Multi-verifier discovery (P=2, 4, 8) without Init/Prefill starvation under both
+    //     constant low (0.05) and constant high (0.95) proposal confidence.
+    for confidence in [0.05_f32, 0.95_f32] {
+        let (fixture, manifest, scheduler) =
+            build_single_gpu_setup(false, 1, &[(2, true), (4, true), (8, true)], 30_000_000_000);
+        let (sender, receiver) = mpsc::channel();
+        let (inc0, _gen0) = fixture.incoming(vec![1; 8], 64);
+        sender.send(vec![inc0]).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(1);
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+        worker.split_catalog =
+            super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
+        let mut mock = MockSplitExecutor::new(manifest.clone(), confidence);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        // Drive request 0 into Decode so Init and Prefill are already measured.
+        let mut req1_sent = false;
+        let mut req1_prefilled = false;
+        let mut _held_gen1 = None;
+        for _ in 0..40 {
+            let _ = worker.admit().unwrap();
+            let (plan, _) = worker.plan().unwrap();
+            let step = plan.expect("expected active plan");
+            let kind = step.kind;
+            if kind == GraphKind::Speculative && !req1_sent {
+                let (inc1, gen1) = fixture.incoming(vec![3; 8], 32);
+                _held_gen1 = Some(gen1);
+                sender.send(vec![inc1]).unwrap();
+                req1_sent = true;
+            }
+            if req1_sent && kind.is_prefill() {
+                req1_prefilled = true;
+            }
+            assert!(worker.submit(&mut mock, &step).unwrap());
+            let frame = mock.poll().unwrap().expect("mock completion");
+            worker.complete(kind, frame).unwrap();
+            if req1_prefilled
+                && [2, 4, 8]
+                    .iter()
+                    .all(|&p| worker.scheduler.speculative_duration_ns(1, 8, 7, p).is_some_and(|ns| ns > 0))
+            {
+                break;
+            }
+        }
+        assert!(
+            req1_prefilled,
+            "second request Init/Prefill starved during split-verifier discovery at confidence={confidence}"
+        );
+        for p in [2, 4, 8] {
+            assert!(
+                worker
+                    .scheduler
+                    .speculative_duration_ns(1, 8, 7, p)
+                    .is_some_and(|ns| ns > 0),
+                "verifier P={p} was never discovered at confidence={confidence}"
+            );
+        }
+    }
+
+    // (b) Post-TTL RefreshStart convergence without livelock on a warm multi-verifier ladder,
+    //     plus (d) rollback of prepare_step_pages on Phase-1 device error prior to commit.
+    {
+        let (fixture, manifest, scheduler) =
+            build_single_gpu_setup(false, 1, &[(2, true), (4, true), (8, true)], 2_000_000);
+        let (sender, receiver) = mpsc::channel();
+        let (inc0, _gen0) = fixture.incoming(vec![1; 8], 96);
+        sender.send(vec![inc0]).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(1);
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+        worker.split_catalog =
+            super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
+        let mut mock = MockSplitExecutor::new(manifest.clone(), 0.05);
+        mock.gpu_ns_by_packed.insert(2, 150_000);
+        mock.gpu_ns_by_packed.insert(4, 350_000);
+        mock.gpu_ns_by_packed.insert(8, 550_000);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        // Warm up Init, Prefill, Snapshot, and all 3 verifiers (P=2, 4, 8).
+        for _ in 0..20 {
+            let (plan, _) = worker.plan().unwrap();
+            let step = plan.expect("warmup plan");
+            let kind = step.kind;
+            assert!(worker.submit(&mut mock, &step).unwrap());
+            let frame = mock.poll().unwrap().expect("mock completion");
+            worker.complete(kind, frame).unwrap();
+            if [2, 4, 8]
+                .iter()
+                .all(|&p| worker.scheduler.speculative_duration_ns(1, 8, 7, p).is_some_and(|ns| ns > 0))
+            {
+                break;
+            }
+        }
+        // Sleep past the 2ms TTL so verifiers become stale, then drive Ordinary + RefreshStart rounds.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut saw_probing_refresh = false;
+        let mut saw_ordinary_after_refresh = false;
+        let mut refreshed_packed = std::collections::BTreeSet::new();
+        for _ in 0..24 {
+            let (plan, _) = worker.plan().unwrap();
+            let step = plan.expect("post-TTL plan");
+            let kind = step.kind;
+            let probing = step.is_probing();
+            let planned_packed = step.packed_token_capacity;
+            assert!(worker.submit(&mut mock, &step).unwrap());
+            let frame = mock.poll().unwrap().expect("mock completion");
+            worker.complete(kind, frame).unwrap();
+            if kind == GraphKind::Speculative {
+                let (actual_packed, _) = *mock.submitted_verifiers.last().unwrap();
+                if probing {
+                    saw_probing_refresh = true;
+                    assert_eq!(
+                        actual_packed, planned_packed,
+                        "probing RefreshStart/AcceptanceStart must execute the planned verifier P={planned_packed}"
+                    );
+                    refreshed_packed.insert(actual_packed);
+                } else if saw_probing_refresh {
+                    saw_ordinary_after_refresh = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_probing_refresh && saw_ordinary_after_refresh,
+            "post-TTL refresh livelocked instead of refreshing and returning to Ordinary (refreshed={refreshed_packed:?})"
+        );
+
+        // (d) Phase-1 failure rolls back prepare_step_pages without stranding promoted pages.
+        let step = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("split speculative plan before fault");
+        assert_eq!(step.kind, GraphKind::Speculative);
+        assert_eq!(step.token_capacity, 8);
+        let handle = step.lanes[0].request;
+        let pages_before: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+        mock.fail_next_proposal = true;
+        assert!(worker.submit(&mut mock, &step).is_err());
+        let pages_after: Vec<_> = worker.scheduler.request(handle).unwrap().pages().collect();
+        assert_eq!(
+            pages_after, pages_before,
+            "Phase-1 error must roll back promoted pages identically"
+        );
+    }
+
+    // (c) QueryLength (Host allocation) + mixed-binding (P=4 unbound, P=8 bound) upward
+    //     retargeting from a smaller planned Ordinary P=4 to max_packed P=8 under high confidence.
+    {
+        let (fixture, manifest, scheduler) =
+            build_single_gpu_setup(true, 2, &[(4, false), (8, true)], 30_000_000_000);
+        let (sender, receiver) = mpsc::channel();
+        let compiler = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &[5],
+            &[],
+        )
+        .unwrap();
+        let make_grammar_req = |tok: u32| {
+            let (mut inc, generation) = fixture.incoming(vec![tok; 8], 32);
+            inc.prompt.grammar = Some(compiler.compile_lark("start: /c+/").unwrap());
+            (inc, generation)
+        };
+        let (inc0, _gen0) = make_grammar_req(1);
+        let (inc1, _gen1) = make_grammar_req(3);
+        sender.send(vec![inc0, inc1]).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(1);
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+        worker.split_catalog =
+            super::super::split_speculative::SplitCatalog::from_manifest(&manifest, None);
+        let mut mock = MockSplitExecutor::new(manifest.clone(), 0.98);
+        // Make P=4 much faster during initial low-acceptance warmup so Ordinary plans P=4 first,
+        // while under 0.98 confidence P=8 (~7.5 tok / 400us) easily beats P=4 (~2 tok / 250us).
+        mock.gpu_ns_by_packed.insert(4, 250_000);
+        mock.gpu_ns_by_packed.insert(8, 400_000);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        // Drive both grammar-constrained requests into Decode and discover P=4 and P=8.
+        for _ in 0..24 {
+            let (plan, _) = worker.plan().unwrap();
+            let step = plan.expect("warmup plan");
+            let kind = step.kind;
+            if kind == GraphKind::Speculative && !step.is_probing() {
+                break;
+            }
+            assert!(worker.submit(&mut mock, &step).unwrap());
+            let frame = mock.poll().unwrap().expect("mock completion");
+            worker.complete(kind, frame).unwrap();
+        }
+        // Construct an Ordinary B=2 Host-allocated plan targeting unbound P=4 (pre-clamped [1, 1]).
+        let small_plan = worker
+            .scheduler
+            .plan_speculative_shape(2, 8, 7, 4)
+            .expect("B=2 P=4 plan");
+        assert!(!small_plan.is_probing());
+        assert_eq!(small_plan.packed_token_capacity, 4);
+        assert_eq!(
+            small_plan.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>(),
+            vec![1, 1],
+            "unbound P=4 Host plan starts pre-clamped to [1, 1]"
+        );
+        mock.submitted_verifiers.clear();
+        assert!(worker.submit(&mut mock, &small_plan).unwrap());
+        let frame = mock.poll().unwrap().expect("retargeted verify completion");
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        let (chosen_packed, ref uploaded_lens) = mock.submitted_verifiers[0];
+        assert_eq!(
+            chosen_packed, 8,
+            "high confidence must retarget upward from pre-clamped P=4 to bound P=8"
+        );
+        let total_len: usize = uploaded_lens.iter().sum();
+        assert!(
+            total_len > 4 && total_len <= 8,
+            "retargeted Host QueryLength verify must expand above P=4 up to P=8, got {uploaded_lens:?}"
+        );
+        assert!(
+            uploaded_lens.iter().any(|&len| len > 1),
+            "retargeted bound P=8 must lift grammar-constrained lanes above width 1, got {uploaded_lens:?}"
         );
     }
 }

@@ -332,16 +332,10 @@ impl RequestScheduler {
                     for &batch in self.costs.batches(GraphKind::Decode) {
                         consider(GraphKind::Decode, batch, 1, 1.0, true);
                     }
-                } else {
+                } else if !request.grammar_constrained {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            let grammar_width =
-                                self.packed_grammar_width_for_batch_width(batch, width);
-                            let tokens = self.speculative_tokens_with_grammar(
-                                request,
-                                width,
-                                grammar_width,
-                            );
+                            let tokens = self.speculative_tokens_with_grammar(request, width, 0);
                             if tokens > 0 {
                                 let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
                                 consider(
@@ -353,6 +347,39 @@ impl RequestScheduler {
                                 );
                             }
                         }
+                    }
+                } else {
+                    for shape in self.costs.packed_round_shapes() {
+                        if shape.nanos == 0
+                            || shape.batch > self.limits.request_slots
+                            || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+                        {
+                            continue;
+                        }
+                        let grammar_width = self.packed_grammar_width_for_shape(
+                            shape.batch,
+                            shape.drafts,
+                            shape.width,
+                            shape.tokens,
+                        );
+                        let tokens = self
+                            .speculative_tokens_with_grammar(
+                                request,
+                                shape.width.min(shape.drafts.saturating_add(1)),
+                                grammar_width,
+                            )
+                            .min(shape.tokens);
+                        if tokens == 0
+                            || (self.speculative_fixed_width.is_some()
+                                && !(shape.drafts + 1 >= tokens && shape.tokens >= tokens))
+                        {
+                            continue;
+                        }
+                        let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
+                        let per_ms = 1e6 / shape.nanos as f64;
+                        token_rate = token_rate
+                            .max(super::rounds::forecast_tokens(curve, tokens) * per_ms);
+                        delivery_rate = delivery_rate.max(per_ms);
                     }
                 }
             }

@@ -395,7 +395,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   two-frame pipelining and transitions via toggle or terminal-checkpoint
   restore with rollback fallback); outside open reasoning (including `"auto"`
   prose), device grammar enforcement runs at MTP width 1 with 1 step in flight
-  for any batch containing the request ([execution manifest](../helios/manifest.md)).
+  for any batch containing the request on fused speculative, unbound
+  `SplitVerify`, and `Mixed` shapes; paired `SplitVerify` graphs binding
+  `packed_grammar_mask` enforce per-position vocabulary bitmasks staged on the
+  host between `SplitProposal` and `SplitVerify`
+  ([execution manifest](../helios/manifest.md)).
   Unconstrained TMLv0 chat requests (without a request grammar or raw prompt)
   attach an always-on O(1) lazy frame guard (`TmlFrameGuard`) with zero
   common-path device masking; on a frame violation, Helios rolls back and either
