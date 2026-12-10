@@ -89,6 +89,45 @@ impl VisionCapabilities {
     }
 }
 
+/// Cross-rank execution topology declared by a prepared model core.
+///
+/// Tensor-parallel cores broadcast one shared batch across all ranks; data-parallel /
+/// expert-parallel cores assign independent request cohorts and KV pools to each rank
+/// while synchronizing cross-rank collective graphs.
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelismContract {
+    #[default]
+    Tp,
+    DpEp {
+        world_size: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(default)
+        )]
+        ep_hetero_recv_tokens: usize,
+    },
+}
+
+impl ParallelismContract {
+    pub fn is_dp_ep(self) -> bool {
+        matches!(self, Self::DpEp { .. })
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if let Self::DpEp { world_size, .. } = self
+            && world_size < 2
+        {
+            return Err("data-parallel expert-parallel topology requires at least two ranks".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub completion_token_capacity: usize,
@@ -115,6 +154,7 @@ pub struct ModelConfig {
     /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
     /// `None` means all pages reside in device memory.
     pub device_pages: Option<u32>,
+    pub parallelism: ParallelismContract,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
