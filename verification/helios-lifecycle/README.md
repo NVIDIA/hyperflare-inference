@@ -56,8 +56,10 @@ The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
 trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
 queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
-slot 2 only when both it and the preceding queue slot 1 are prefill steps with
-slot 1 having `barrier = 0`), and exclusive feedback-barrier
+slot 2 only when queue slot 1 has `barrier = 0` and either both slots are
+prefill steps or queue slot 2 is a non-prefill step whose participants are
+strictly disjoint from queue slot 1 — covering `Init`/`Resume`/`Snapshot`
+chaining behind pipelining work), and exclusive feedback-barrier
 enforcement whenever a live grammar-constrained slot is queued
 (`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
@@ -146,16 +148,19 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
-Readiness is tracked for both peers; completion is tracked for every rank.
-Preparing frames occupy execution-window slots. A second reservation requires
-the preceding frame to be committed and non-blocking (`barrier = 0`).
-Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
-frames) either occupy the window exclusively or chain in queue slot 2 behind a
-committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
-trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
-every rank's completion for the oldest frame.
+`RankProtocol.tla` checks two submissions, four graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`, `3 = Init` covering `Init`/`Resume`), and
+three ranks. Readiness is tracked for both peers; completion is tracked for
+every rank. Preparing frames occupy execution-window slots. A second reservation
+requires the preceding frame to be committed and non-blocking (`barrier = 0`).
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
+`Init`/`Resume` frames) either occupy the window exclusively, chain in queue
+slot 2 behind a committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`)
+when the trailing frame is `Prefill` or `TerminalPrefill`, or chain in queue
+slot 2 behind any committed non-blocking pipelining frame
+(`graph \in {0, 1}, barrier = 0`) when the trailing frame is `Init`/`Resume`
+(`graph = 3`, aligned with `Lifecycle.tla`'s `FeedbackIsExclusive`). Queue
+removal requires every rank's completion for the oldest frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by

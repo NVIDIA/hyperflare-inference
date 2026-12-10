@@ -47,6 +47,7 @@ impl NativeResources {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut peer_copy_graphs = Vec::with_capacity(execution.graphs.len());
+        let mut lazy_graphs = Vec::with_capacity(execution.graphs.len());
         let graphs = execution
             .graphs
             .iter()
@@ -57,6 +58,9 @@ impl NativeResources {
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
                 peer_copy_graphs.push(self.graph_uses_copy_gate(index));
+                let lazy = self.lazy_templates.get(index).copied().flatten();
+                lazy_graphs.push(lazy);
+                let handle = lazy.map_or(self.executables[index] as usize, |tpl| tpl.template);
                 Ok(GraphDescriptor {
                     tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
                         buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
@@ -73,7 +77,7 @@ impl NativeResources {
                     name: g.name.clone(),
                     kind: g.kind.as_str().try_into()?,
                     sampling_mode: g.sampling_mode.as_str().try_into()?,
-                    handle: self.executables[index] as usize,
+                    handle,
                     batch_capacity: size(g.batch_capacity)?,
                     token_capacity: size(g.token_capacity)?,
                     prefill_capacity: size(g.prefill_capacity)?,
@@ -209,6 +213,11 @@ impl NativeResources {
                 },
             ))
         });
+        let lazy_graphs = if lazy_graphs.iter().any(Option::is_some) {
+            lazy_graphs
+        } else {
+            Vec::new()
+        };
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
@@ -230,6 +239,7 @@ impl NativeResources {
                 .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
+            lazy_graphs,
         };
         manifest.validate()?;
         Ok(manifest)

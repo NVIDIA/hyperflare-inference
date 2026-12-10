@@ -1281,61 +1281,7 @@ impl ModelRuntime {
                     .and_then(|()| {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
-                    .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
-                        )
-                    })
+                    .and_then(|()| scheduler.shape_catalogs(&executor.manifest().graphs))
                 {
                     let mut shutdown = executor.close();
                     close_store(store, &mut shutdown);
@@ -1343,6 +1289,7 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
+                sync_cold_spec_shapes(&mut scheduler, &executor);
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1988,8 +1935,10 @@ impl<'a> Worker<'a> {
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
+        crate::os::pin_current_thread(1);
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        let mut idle_polls = 0u32;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -2002,18 +1951,22 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) =
-                self.admit_with_executor(Some(executor))?
+                self.admit_with_executor(Some(executor), true)?
             else {
                 return Ok(());
             };
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
                 self.complete(kind, completion)?;
+                self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
             progress |= self.publish()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             progress |= self.service_store()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             let (step, planned) = self.plan()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
@@ -2021,6 +1974,9 @@ impl<'a> Worker<'a> {
             if let Some(step) = step {
                 let submitted = self.submit(executor, &step)?;
                 progress |= submitted;
+            }
+            if !progress && executor.outstanding() > 0 {
+                progress |= self.prewarm_next_prefill_graph(executor)?;
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -2050,21 +2006,30 @@ impl<'a> Worker<'a> {
                     }),
                 }
             });
-            if !progress {
-                if executor.outstanding() > 0 {
-                    // A park is bounded; the yield keeps the old loop's cooperative handoff.
-                    if !executor.park() {
-                        std::hint::spin_loop();
-                    }
+            if progress {
+                idle_polls = 0;
+            } else if executor.outstanding() > 0 {
+                // A park is bounded; spin briefly before cooperative yield to cut kernel sched_yield overhead.
+                if !executor.park() {
+                    std::hint::spin_loop();
+                }
+                idle_polls += 1;
+                if idle_polls >= 64 {
+                    idle_polls = 0;
                     thread::yield_now();
-                } else {
-                    self.scheduler.assert_idle()?;
-                    let wait = self.idle_wait();
-                    match self.receiver.recv_timeout(wait) {
-                        Ok(request) => self.enqueue(request),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                    }
+                }
+            } else {
+                idle_polls = 0;
+                self.scheduler.assert_idle()?;
+                // Proactively evict one LRU prefill victim while idle (`outstanding == 0`) so
+                // the next in-flight prewarm has a free slot without calling `cuGraphExecDestroy`
+                // while a GPU graph executes.
+                let _ = executor.evict_idle_prefill()?;
+                let wait = self.idle_wait();
+                match self.receiver.recv_timeout(wait) {
+                    Ok(request) => self.enqueue(request),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
         }
@@ -2269,8 +2234,11 @@ impl<'a> Worker<'a> {
                     "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            // Skip tier migration while draining requests right before unmapping the KV cache.
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit_with_executor(None)? else {
+            // Skip tier migration while draining requests right before unmapping the KV cache,
+            // while still allowing reclaimed snapshot KV pages to be zeroed before host restore.
+            let std::ops::ControlFlow::Continue(mut progress) =
+                self.admit_with_executor(Some(executor), false)?
+            else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
@@ -2479,6 +2447,47 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// While a `Prefill` chunk is executing on the GPU and no immediate step can be submitted,
+    /// pre-instantiate and upload the next predicted lazy prefill/tail graph across all ranks so
+    /// the CPU work overlaps behind the in-flight GPU chunk instead of stalling the next chunk.
+    fn prewarm_next_prefill_graph(&self, executor: &mut RankExecutor) -> Result<bool> {
+        let hints = self.scheduler.prefill_prewarm_hints();
+        if hints.is_empty() {
+            return Ok(false);
+        }
+        for hint in hints {
+            let graph = {
+                let manifest = executor.manifest();
+                let Ok(base_graph) = crate::model::catalog::select_shape_with_drafts(
+                    self.config,
+                    manifest,
+                    hint.kind,
+                    hint.batch_capacity,
+                    hint.token_capacity,
+                    0,
+                    hint.packed_token_capacity,
+                    0,
+                    SamplingMode::General,
+                ) else {
+                    continue;
+                };
+                if hint.batch_capacity == 1 {
+                    crate::model::catalog::select_context_variant(
+                        manifest,
+                        base_graph,
+                        hint.start_position,
+                    )
+                } else {
+                    base_graph
+                }
+            };
+            if executor.prewarm_lazy_graph(graph)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn idle_wait(&self) -> std::time::Duration {
         if self
             .store
@@ -2587,14 +2596,23 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn zero_reclaimed_kv_pages(&mut self, executor: &mut RankExecutor) -> Result<()> {
+        let pages = self.scheduler.take_reclaimed_snapshot_pages();
+        if !pages.is_empty() {
+            executor.zero_kv_pages(&pages)?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
-        self.admit_with_executor(None)
+        self.admit_with_executor(None, false)
     }
 
     fn admit_with_executor(
         &mut self,
         mut executor: Option<&mut RankExecutor>,
+        allow_migration: bool,
     ) -> Result<std::ops::ControlFlow<(), bool>> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
@@ -2647,6 +2665,9 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
+        }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
         }
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
@@ -2730,37 +2751,18 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
-            let mut moved_any = false;
-            let mut migration_error: Option<Error> = None;
-            let moved_ref = &mut moved_any;
-            let err_ref = &mut migration_error;
-            let mut migrate_cb = executor
-                .as_deref_mut()
-                .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
-                .map(|exec| {
-                    move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
-                        match exec.migrate_kv_pages(pairs) {
-                            Ok(()) => {
-                                *moved_ref = true;
-                                Ok(())
-                            }
-                            Err(error) => {
-                                *err_ref = Some(error.clone());
-                                Err(error)
-                            }
-                        }
-                    }
-                });
-            let migrate: Option<
-                &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>,
-            > = migrate_cb.as_mut().map(|cb| {
-                cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
-            });
+            let mut exec_ops = AdmissionExecutor {
+                executor: executor.as_deref_mut(),
+                allow_migration,
+                moved_any: false,
+                error: None,
+            };
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
                 admit_with_host_store(
                     &mut self.scheduler,
+                    &mut exec_ops,
                     store.as_mut(),
                     HostAdmissionProbe {
                         spec,
@@ -2776,20 +2778,22 @@ impl<'a> Worker<'a> {
                     &mut self.row_restore_latency,
                     self.metrics,
                     &mut incoming.restore_wait,
-                    migrate,
                 )
             } else {
-                admit_with_checkpoint_accounting(
-                    &mut self.scheduler,
-                    spec,
-                    &incoming.prompt.core_parameters,
-                    checkpoint_accounting,
-                    migrate,
-                )
-                .map(|handle| HostAdmission::Admitted(handle, None))
+                exec_ops
+                    .with_migrate(|migrate| {
+                        admit_with_checkpoint_accounting(
+                            &mut self.scheduler,
+                            spec,
+                            &incoming.prompt.core_parameters,
+                            checkpoint_accounting,
+                            migrate,
+                        )
+                    })
+                    .map(|handle| HostAdmission::Admitted(handle, None))
             };
-            progress |= moved_any;
-            if let Some(error) = migration_error {
+            progress |= exec_ops.moved_any;
+            if let Some(error) = exec_ops.error {
                 return Err(error);
             }
             let handle = match admission {
@@ -2981,6 +2985,9 @@ impl<'a> Worker<'a> {
                 pending_grammar_park: None,
             });
             progress = true;
+        }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
         }
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
@@ -4306,7 +4313,17 @@ impl<'a> Worker<'a> {
         Ok((self.scheduler.plan(), false))
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_for_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_for_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -4344,6 +4361,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -4360,7 +4386,7 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let base_graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
             step.kind,
@@ -4371,6 +4397,19 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        let (graph, variant_tokens) = match (step.kind, step.lanes.as_slice()) {
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, [lane])
+                if step.mixed.is_none() && step.batch_capacity == 1 =>
+            {
+                let variant = crate::model::catalog::select_context_variant(
+                    executor.manifest(),
+                    base_graph,
+                    lane.start_position,
+                );
+                (variant, (variant != base_graph).then_some(lane.tokens))
+            }
+            _ => (base_graph, None),
+        };
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
         if !executor.can_submit_step(graph, empty_queue, feedback)
@@ -4382,7 +4421,11 @@ impl<'a> Worker<'a> {
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_for_graph(step, fence, Some(base_graph))?;
+        self.zero_reclaimed_kv_pages(executor)?;
+        if let Some(tokens) = variant_tokens {
+            self.scheduler.record_context_variant(tokens);
+        }
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -4439,14 +4482,25 @@ impl<'a> Worker<'a> {
                 });
             }
         }
+        let was_cold_spec = step.kind == GraphKind::Speculative
+            && self.scheduler.is_cold_spec_shape(
+                step.batch_capacity,
+                step.draft_tokens,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
         if executor.submit_step(
             graph,
             &uploads,
+            self.scheduler.cleared_pages(fence)?,
             empty_queue,
             feedback,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if was_cold_spec {
+            sync_cold_spec_shapes(&mut self.scheduler, executor);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
@@ -5217,18 +5271,65 @@ struct HostAdmissionProbe<'a> {
     accounting: Option<crate::scheduler::CheckpointAccounting>,
 }
 
+struct AdmissionExecutor<'a> {
+    executor: Option<&'a mut RankExecutor>,
+    allow_migration: bool,
+    moved_any: bool,
+    error: Option<Error>,
+}
+
+impl AdmissionExecutor<'_> {
+    fn with_migrate<R>(&mut self, f: impl FnOnce(Option<KvMigrateFn<'_, '_>>) -> R) -> R {
+        if !self.allow_migration {
+            return f(None);
+        }
+        let Some(exec) = self
+            .executor
+            .as_deref_mut()
+            .filter(|e| e.outstanding() == 0 && e.supports_kv_page_migration())
+        else {
+            return f(None);
+        };
+        let moved_ref = &mut self.moved_any;
+        let err_ref = &mut self.error;
+        let mut cb = move |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| -> Result<()> {
+            match exec.migrate_kv_pages(pairs) {
+                Ok(()) => {
+                    *moved_ref = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    *err_ref = Some(error.clone());
+                    Err(error)
+                }
+            }
+        };
+        f(Some(&mut cb))
+    }
+
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if let Some(exec) = self.executor.as_deref_mut()
+            && let Err(error) = exec.zero_kv_pages(pages)
+        {
+            self.error = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
 #[allow(clippy::too_many_arguments)]
-fn admit_with_host_store<'m>(
+fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
+    exec_ops: &mut AdmissionExecutor<'_>,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,
     row_restore_latency: &mut RowRestoreLatency,
     metrics: &super::metrics::Metrics,
     restore_wait: &mut RestoreWait,
-    mut migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<HostAdmission> {
     let HostAdmissionProbe {
         spec,
@@ -5256,15 +5357,18 @@ fn admit_with_host_store<'m>(
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
             return Ok(HostAdmission::Admitted(
-                admit_planned_with_device_tiering(
-                    scheduler,
-                    spec,
-                    plan,
-                    None,
-                    accounting.clone(),
-                    migrate.as_deref_mut(),
-                )?
-                .handle,
+                exec_ops
+                    .with_migrate(|migrate| {
+                        admit_planned_with_device_tiering(
+                            scheduler,
+                            spec,
+                            plan,
+                            None,
+                            accounting.clone(),
+                            migrate,
+                        )
+                    })?
+                    .handle,
                 None,
             ));
         }
@@ -5339,15 +5443,18 @@ fn admit_with_host_store<'m>(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-                migrate.as_deref_mut(),
-            )?
-            .handle;
+            let handle = exec_ops
+                .with_migrate(|migrate| {
+                    admit_planned_with_device_tiering(
+                        scheduler,
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                        migrate,
+                    )
+                })?
+                .handle;
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
@@ -5360,15 +5467,18 @@ fn admit_with_host_store<'m>(
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             restore_wait.retry_at = None;
-            let handle = admit_planned_with_device_tiering(
-                scheduler,
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-                migrate.as_deref_mut(),
-            )?
-            .handle;
+            let handle = exec_ops
+                .with_migrate(|migrate| {
+                    admit_planned_with_device_tiering(
+                        scheduler,
+                        spec,
+                        plan,
+                        None,
+                        accounting.clone(),
+                        migrate,
+                    )
+                })?
+                .handle;
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
@@ -5381,14 +5491,16 @@ fn admit_with_host_store<'m>(
             consumed_tokens: hit.consumed_tokens,
             pages: hit.pages,
         };
-        let admitted = match admit_planned_with_device_tiering(
-            scheduler,
-            spec.clone(),
-            plan,
-            Some(inbound),
-            accounting.clone(),
-            migrate.as_deref_mut(),
-        ) {
+        let admitted = match exec_ops.with_migrate(|migrate| {
+            admit_planned_with_device_tiering(
+                scheduler,
+                spec.clone(),
+                plan,
+                Some(inbound),
+                accounting.clone(),
+                migrate,
+            )
+        }) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
                 // Resource holders may release snapshot backing without another admission.
@@ -5399,13 +5511,15 @@ fn admit_with_host_store<'m>(
                     return Err(Error::Admission(AdmissionError::Capacity(failure)));
                 }
                 restore_wait.retry_at = None;
-                let handle = admit_with_checkpoint_accounting(
-                    scheduler,
-                    spec,
-                    core_parameters,
-                    accounting.clone(),
-                    migrate.as_deref_mut(),
-                )?;
+                let handle = exec_ops.with_migrate(|migrate| {
+                    admit_with_checkpoint_accounting(
+                        scheduler,
+                        spec,
+                        core_parameters,
+                        accounting.clone(),
+                        migrate,
+                    )
+                })?;
                 record_cost_samples(&cost_samples);
                 scheduler.record_host_lookup();
                 return Ok(HostAdmission::Admitted(
@@ -5426,6 +5540,10 @@ fn admit_with_host_store<'m>(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        let reclaimed = scheduler.take_reclaimed_snapshot_pages();
+        if !reclaimed.is_empty() {
+            exec_ops.zero_kv_pages(&reclaimed)?;
+        }
         if row_only {
             row_restore_latency.start(key, source);
         }
@@ -5436,14 +5554,19 @@ fn admit_with_host_store<'m>(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(
-                scheduler,
-                spec,
-                core_parameters,
-                Some(admitted_accounting),
-                migrate,
-            )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            return exec_ops
+                .with_migrate(|migrate| {
+                    admit_with_checkpoint_accounting(
+                        scheduler,
+                        spec,
+                        core_parameters,
+                        Some(admitted_accounting),
+                        migrate,
+                    )
+                })
+                .map(|handle| {
+                    HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected))
+                });
         }
         Ok(HostAdmission::Admitted(
             admitted.handle,
@@ -5510,6 +5633,32 @@ fn validate_sampling_admissions(
             .ok_or("sampling submission lacks its matching admission")?;
     }
     Ok(())
+}
+
+/// Synchronize the scheduler's cold (non-resident) lazy speculative shape set
+/// from the rank-0 executor's deterministic lazy speculative cache.
+fn sync_cold_spec_shapes(scheduler: &mut RequestScheduler, executor: &RankExecutor) {
+    let manifest = executor.manifest();
+    if manifest.lazy_graphs.is_empty() {
+        scheduler.set_cold_spec_shapes(std::iter::empty());
+        return;
+    }
+    let cold = manifest
+        .graphs
+        .iter()
+        .enumerate()
+        .filter(|&(index, graph)| {
+            graph.kind == GraphKind::Speculative && !executor.is_graph_resident(index)
+        })
+        .map(|(_, graph)| {
+            (
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )
+        });
+    scheduler.set_cold_spec_shapes(cold);
 }
 
 fn observe_submission(
@@ -6977,6 +7126,7 @@ mod tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             peer_copy_graphs: Vec::new(),
+            lazy_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

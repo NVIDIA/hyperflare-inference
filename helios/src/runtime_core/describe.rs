@@ -649,7 +649,11 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             .allocations
             .iter()
             .filter(|a| Memory::try_from(a.memory) == Ok(memory))
-            .map(|a| a.nbytes)
+            .map(|a| match memory {
+                // Merged expert banks (`mixed-<i>-<device bytes>`): only the device prefix is VRAM.
+                Memory::Device => super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes),
+                _ => a.nbytes,
+            })
             .sum()
     };
     let sized: Vec<Value> = bundle
@@ -981,7 +985,12 @@ fn payload_rank_json(
         core.allocations
             .iter()
             .filter(|a| core_memory_wire(a.memory) == memory)
-            .map(|a| a.nbytes as u64)
+            .map(|a| match memory {
+                Memory::Device => {
+                    super::mixed_device_bytes(a).unwrap_or(a.nbytes) as u64
+                }
+                _ => a.nbytes as u64,
+            })
             .sum()
     };
     let sized: Vec<Value> = core

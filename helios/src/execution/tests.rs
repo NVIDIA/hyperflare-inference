@@ -10,6 +10,30 @@ const VECTOR_RECORD_FIELDS: usize = 32;
 use super::*;
 
 #[test]
+fn graph_kind_submission_class_derives_consistent_queue_predicates() {
+    let all = [
+        (GraphKind::Decode, SubmissionClass::Pipelines),
+        (GraphKind::Speculative, SubmissionClass::Pipelines),
+        (GraphKind::Prefill, SubmissionClass::Pipelines),
+        (GraphKind::TerminalPrefill, SubmissionClass::BlocksFollowing),
+        (GraphKind::Init, SubmissionClass::BlocksFollowing),
+        (GraphKind::Resume, SubmissionClass::BlocksFollowing),
+        (GraphKind::Restore, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Snapshot, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::ScoredPrefill, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Mixed, SubmissionClass::RequiresEmptyQueue),
+        (GraphKind::Vision, SubmissionClass::RequiresEmptyQueue),
+    ];
+    for (kind, expected) in all {
+        assert_eq!(kind.submission_class(), expected, "{kind:?}");
+        assert_eq!(kind.pipelines(), !kind.blocks_following(), "{kind:?}");
+        if kind.requires_empty_queue() {
+            assert!(kind.blocks_following(), "{kind:?}");
+        }
+    }
+}
+
+#[test]
 fn optional_readiness_output_preserves_uninstrumented_manifests_and_rejects_invalid_layouts() {
     let mut value = manifest();
     value.validate().unwrap();
@@ -207,6 +231,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         async_transfer_channels: 0,
         queued_upload_module: None,
         peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
     }
 }
 
@@ -286,11 +311,11 @@ fn prefill_transport_alignment_is_independent_of_model_context_limit() {
     let mut manifest = manifest();
     manifest.graphs[0].kind = GraphKind::Prefill;
     manifest.graphs[0].batch_capacity = 1;
-    for capacity in [1, 16, 64, 128, 256, 512, 3072, 4096, 8192, 262144, 262208] {
+    for capacity in [1, 16, 32, 64, 128, 256, 512, 3072, 4096, 8192, 262144, 262208] {
         manifest.graphs[0].token_capacity = capacity;
         manifest.validate().unwrap();
     }
-    for capacity in [0, 2, 15, 32, 63, 65, 513, 4095, usize::MAX] {
+    for capacity in [0, 2, 15, 31, 33, 48, 63, 65, 513, 4095, usize::MAX] {
         manifest.graphs[0].token_capacity = capacity;
         assert!(manifest.validate().is_err());
     }

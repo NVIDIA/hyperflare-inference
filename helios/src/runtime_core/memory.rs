@@ -2024,11 +2024,18 @@ impl NativeModel {
                 let fixed = fixed.checked_add(embedding_host_bytes).ok_or_else(|| {
                     invalid("resident host memory overflows the shared budget")
                 })?;
+                let lazy_reserve = self
+                    .ranks
+                    .iter()
+                    .filter(|r| r.integrated)
+                    .map(NativeResources::lazy_graph_reserve_bytes)
+                    .fold(0u64, u64::saturating_add);
                 (
                     memory,
                     fixed.max(initial[index].free.saturating_sub(memory.free)),
                     offload_bytes
                         .saturating_mul(integrated)
+                        .saturating_add(lazy_reserve)
                         .saturating_add(host_future),
                     integrated,
                 )
@@ -2037,7 +2044,7 @@ impl NativeModel {
                     observations[index],
                     fixed_bytes(core, false)?
                         .max(initial[index].free.saturating_sub(observations[index].free)),
-                    offload_bytes,
+                    offload_bytes.saturating_add(rank.lazy_graph_reserve_bytes()),
                     1,
                 )
             };

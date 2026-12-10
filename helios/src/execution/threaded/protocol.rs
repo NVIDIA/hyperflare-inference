@@ -25,17 +25,22 @@ pub(crate) trait PendingFrame {
 /// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
 /// behind any committed non-blocking step. Trailing feedback barriers (`blocks_following`)
 /// on `Prefill` or `TerminalPrefill` may chain only behind non-feedback `Prefill` work;
-/// all other blocking steps (including `Decode` or `Speculative` with `blocks_following`)
-/// require an empty queue.
+/// `Init` and `Resume` may chain behind any committed non-feedback pipelining step when
+/// `requires_empty_queue == false` (scheduler-verified slot disjointness); all other
+/// blocking steps (including `Decode` or `Speculative` with `blocks_following`) require
+/// an empty queue.
 pub(in crate::execution) fn step_requires_empty_queue(
     kind: GraphKind,
     requires_empty_queue: bool,
     blocks_following: bool,
     pending_all_non_feedback_prefill: bool,
+    pending_all_non_feedback_pipelining: bool,
 ) -> bool {
     let can_chain = (kind.pipelines() && !blocks_following)
         || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-            && pending_all_non_feedback_prefill);
+            && pending_all_non_feedback_prefill)
+        || (matches!(kind, GraphKind::Init | GraphKind::Resume)
+            && pending_all_non_feedback_pipelining);
     requires_empty_queue || !can_chain
 }
 
@@ -48,7 +53,7 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         && pending.back().is_none_or(|frame| frame.committed())
         && (!barrier || pending.is_empty())
         && !pending.iter().any(|frame| {
-            frame.blocks_following() || !manifest.graphs[frame.graph()].kind.pipelines()
+            frame.blocks_following() || manifest.graphs[frame.graph()].kind.blocks_following()
         })
 }
 
@@ -66,11 +71,15 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     let pending_all_non_feedback_prefill = pending.iter().all(|frame| {
         !frame.blocks_following() && manifest.graphs[frame.graph()].kind == GraphKind::Prefill
     });
+    let pending_all_non_feedback_pipelining = pending.iter().all(|frame| {
+        !frame.blocks_following() && manifest.graphs[frame.graph()].kind.pipelines()
+    });
     let must_be_empty = step_requires_empty_queue(
         kind,
         requires_empty_queue,
         blocks_following,
         pending_all_non_feedback_prefill,
+        pending_all_non_feedback_pipelining,
     );
     can_submit_pending(pending, must_be_empty, manifest)
 }

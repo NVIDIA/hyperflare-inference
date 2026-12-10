@@ -257,7 +257,9 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 EosTokenIds | LiveStateRows => 8,
                 PromptHistogram => config.contract.vocabulary,
                 GrammarMask => config.contract.vocabulary.div_ceil(32),
-                PageTable => config.prepared_sequence_tokens / config.contract.cache.page_tokens,
+                PageTable => config
+                    .prepared_sequence_tokens
+                    .div_ceil(config.contract.cache.page_tokens),
                 CopyTokenIds => config.speculative_widths.iter().copied().max().unwrap_or(8).saturating_sub(1).max(1),
                 CopyGrammarMask => config.speculative_widths.iter().copied().max().unwrap_or(8) * config.contract.vocabulary.div_ceil(32),
                 PromptPosition => 3,
@@ -411,6 +413,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         async_transfer_channels: 0,
         queued_upload_module: None,
         peer_copy_graphs: vec![],
+        lazy_graphs: vec![],
         cache: None,
         collectives: None,
         async_transfers: None,

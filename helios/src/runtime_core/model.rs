@@ -494,6 +494,10 @@ impl NativeModel {
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
         authorized.require_loadable()?;
+        let mut options = options.clone();
+        options.cuda_stack_limit =
+            super::stack_limit::resolve_stack_limit(options.cuda_stack_limit)?;
+        let options = &options;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -665,6 +669,7 @@ impl NativeModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_batch_graphs(
         &mut self,
         cores: &[Core],
@@ -673,58 +678,136 @@ impl NativeModel {
         active: usize,
         codec_gpu_module: Option<&str>,
         reserve_codec_partition: bool,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
+        explicit_stack_limit: Option<usize>,
         free_before_upload: Option<&AtomicU64>,
     ) -> Result<()> {
         let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
         let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
         let phase = progress.phase("Prepare kernels", Some(kernels + modules));
         let gpu_codec_cubins = self.gpu_codec_cubins.clone();
+        let recorded_stack_limit = cores
+            .first()
+            .and_then(|core| super::stack_limit::recorded_stack_limit(&core.context.limits));
+        let preloaded_slots = std::sync::Mutex::new(match preloaded_kernels.take() {
+            Some(items) => items.into_iter().map(Some).collect::<Vec<_>>(),
+            None => (0..cores.len()).map(|_| None).collect::<Vec<_>>(),
+        });
         self.parallel(cores, files, |rank, core, path| unsafe {
             let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
-            rank.prepare_kernels_with_codec(
+            let preloaded = preloaded_slots.lock().unwrap()[rank.rank].take();
+            rank.prepare_kernels_with_preloaded_and_codec(
                 path,
                 core,
                 &phase,
                 codec_gpu_module,
                 reserve_codec_partition,
+                preloaded,
                 codec_cubin,
+                explicit_stack_limit,
                 free_before_upload,
             )
         })?;
-        let applied_stack_limits: Vec<_> = self
-            .ranks
-            .iter()
-            .filter_map(|rank| rank.applied_stack_limit.as_ref())
-            .collect();
-        if !applied_stack_limits.is_empty() {
-            let target = applied_stack_limits
-                .iter()
-                .map(|s| s.target)
-                .max()
-                .unwrap_or(0);
-            let largest = applied_stack_limits
-                .iter()
-                .map(|s| s.max_verified)
-                .max()
-                .unwrap_or(0);
-            let recorded = applied_stack_limits
-                .iter()
-                .map(|s| s.recorded)
-                .max()
-                .unwrap_or(0);
-            if applied_stack_limits.len() == cores.len() {
-                phase.finish(format!(
-                    "{kernels} kernels · stack {target} B (max {largest} B, recorded {recorded} B)"
-                ));
+        let format_max_stack = |bytes: u64, symbol: &str| {
+            if bytes > super::stack_limit::MIN_AUTO_STACK_LIMIT && !symbol.is_empty() {
+                format!("max {bytes} B in {symbol}")
             } else {
+                format!("max {bytes} B")
+            }
+        };
+        match explicit_stack_limit {
+            Some(limit) => {
+                let mut largest: Option<(u64, String)> = None;
+                for rank in &self.ranks {
+                    if let Some((bytes, symbol)) = rank.check_stack_limit(limit)?
+                        && largest.as_ref().is_none_or(|(prev, _)| bytes > *prev)
+                    {
+                        largest = Some((bytes, symbol));
+                    }
+                }
+                let recorded = recorded_stack_limit
+                    .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                let (max_bytes, max_symbol) = largest.unwrap_or_else(|| (0, String::new()));
+                let auto_target = super::stack_limit::align_auto_stack_limit(max_bytes)
+                    .map(|aligned| {
+                        recorded_stack_limit.map_or(aligned, |rec| rec.min(aligned))
+                    })
+                    .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                let max_desc = format_max_stack(max_bytes, &max_symbol);
                 phase.finish(format!(
-                    "{kernels} kernels · stack {target} B ({}/{} ranks, max {largest} B, recorded {recorded} B)",
-                    applied_stack_limits.len(),
-                    cores.len(),
+                    "{kernels} kernels · stack {limit} B override (auto {auto_target}, {max_desc}, recorded {recorded})"
                 ));
             }
-        } else {
-            phase.finish(format!("{kernels} kernels"));
+            None => {
+                let applied_stack_limits: Vec<_> = self
+                    .ranks
+                    .iter()
+                    .filter_map(|rank| rank.applied_stack_limit.as_ref())
+                    .collect();
+                if !applied_stack_limits.is_empty() {
+                    let target = applied_stack_limits
+                        .iter()
+                        .map(|s| s.target)
+                        .max()
+                        .unwrap_or(0);
+                    let (largest, largest_sym) = applied_stack_limits
+                        .iter()
+                        .max_by_key(|s| s.max_verified)
+                        .map(|s| (s.max_verified, s.max_symbol.as_str()))
+                        .unwrap_or((0, ""));
+                    let recorded = applied_stack_limits
+                        .iter()
+                        .map(|s| s.recorded)
+                        .max()
+                        .unwrap_or(0);
+                    let max_desc = format_max_stack(largest, largest_sym);
+                    if applied_stack_limits.len() == cores.len() {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B ({max_desc}, recorded {recorded} B)"
+                        ));
+                    } else {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B ({}/{} ranks, {max_desc}, recorded {recorded} B)",
+                            applied_stack_limits.len(),
+                            cores.len(),
+                        ));
+                    }
+                } else if let Some(recorded) = recorded_stack_limit {
+                    let mut max_verified: Option<(u64, String)> = None;
+                    let mut unbounded_reason: Option<&str> = None;
+                    for rank in &self.ranks {
+                        match &rank.kernel_stack {
+                            Ok(Some((bytes, sym))) => {
+                                if max_verified
+                                    .as_ref()
+                                    .is_none_or(|(prev, _)| *bytes > *prev)
+                                {
+                                    max_verified = Some((*bytes, sym.clone()));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) if unbounded_reason.is_none() => {
+                                unbounded_reason = Some(err.as_str());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(reason) = unbounded_reason {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {recorded} B (unbounded: {reason})"
+                        ));
+                    } else if let Some((bytes, sym)) = max_verified {
+                        let max_desc = format_max_stack(bytes, &sym);
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {recorded} B ({max_desc})"
+                        ));
+                    } else {
+                        phase.finish(format!("{kernels} kernels"));
+                    }
+                } else {
+                    phase.finish(format!("{kernels} kernels"));
+                }
+            }
         }
         let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         let nodes = cores
@@ -737,13 +820,43 @@ impl NativeModel {
             rank.prepare_graphs(files, core, &phase)
         })?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        let lazy_prefill = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_prefill_graph_count);
+        let lazy_spec = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_spec_graph_count);
+        if lazy_prefill > 0 || lazy_spec > 0 {
+            let prefill_slots = crate::execution::DEFAULT_LAZY_PREFILL_CACHE_SLOTS;
+            let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
+            let reserve_mib = self
+                .ranks
+                .iter()
+                .map(NativeResources::lazy_graph_reserve_bytes)
+                .max()
+                .unwrap_or(0)
+                .div_ceil(1 << 20);
+            if lazy_spec > 0 {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots) + {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            } else {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            }
+        } else {
+            phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        }
         Ok(())
     }
 
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
     /// estimates larger catalogs. An optimistic check can rule out an upload. The final
     /// choice uses the measured budget after upload.
+    #[allow(clippy::too_many_arguments)]
     fn fit_batch_graphs(
         &mut self,
         core: &mut Core,
@@ -755,6 +868,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[super::memory::MemorySnapshot],
         embedding_host_bytes: u64,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
     ) -> Result<ControlFlow<usize, usize>> {
         use super::memory::{CacheSizing, CacheSizingMode};
         use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
@@ -805,6 +919,8 @@ impl NativeModel {
                 last,
                 codec,
                 false,
+                preloaded_kernels,
+                options.cuda_stack_limit,
                 (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
             ) {
                 Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
@@ -1329,6 +1445,32 @@ impl NativeModel {
             let mut pending_registrations: Vec<super::PendingHostRegistration> = (0..devices.len())
                 .map(|_| super::PendingHostRegistration::default())
                 .collect();
+            let mut preloaded_kernels: Option<Vec<super::PreloadedKernels>> = None;
+            let preload_all_kernels = |files_ref: &FilesRef, cores_ref: &[Core]| -> Result<Vec<super::PreloadedKernels>> {
+                let skip_module = codec_gpu_module.as_deref();
+                thread::scope(|inner| {
+                    let mut workers = Vec::with_capacity(cores_ref.len());
+                    for (rank_idx, core) in cores_ref.iter().enumerate() {
+                        workers.push(
+                            thread::Builder::new()
+                                .name(format!("flare-kernel-preload-{rank_idx}"))
+                                .spawn_scoped(inner, move || {
+                                    super::PreloadedKernels::load(files_ref, core, skip_module)
+                                })
+                                .map_err(|e| invalid(format!("start kernel preloader: {e}")))?,
+                        );
+                    }
+                    let mut out = Vec::with_capacity(workers.len());
+                    for worker in workers {
+                        out.push(
+                            worker
+                                .join()
+                                .map_err(|_| invalid("kernel preloader panicked"))??,
+                        );
+                    }
+                    Ok(out)
+                })
+            };
             if overlap_host_alloc {
                 let collected = std::sync::Mutex::new(
                     (0..devices.len())
@@ -1336,17 +1478,33 @@ impl NativeModel {
                         .collect::<Vec<_>>(),
                 );
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let pending = rank.load_device_overlapping_mapped_host(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        devices.len(),
-                        &device_plans_ref[rank.rank],
-                    )?;
-                    collected.lock().unwrap()[rank.rank] = Some(pending);
-                    Ok(())
-                })?;
+                let (load_res, preload_res) = thread::scope(|scope| {
+                    let cores_ref: &[Core] = &cores;
+                    let kernel_preloader = thread::Builder::new()
+                        .name("flare-kernel-preload".into())
+                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
+                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                        let pending = rank.load_device_overlapping_mapped_host(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            devices.len(),
+                            &device_plans_ref[rank.rank],
+                        )?;
+                        collected.lock().unwrap()[rank.rank] = Some(pending);
+                        Ok(())
+                    });
+                    let preload_res = match kernel_preloader {
+                        Ok(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                            .and_then(|res| res),
+                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+                    };
+                    (load_res, preload_res)
+                });
+                load_res?;
+                preloaded_kernels = Some(preload_res?);
                 pending_registrations = collected
                     .into_inner()
                     .unwrap()
@@ -1356,16 +1514,32 @@ impl NativeModel {
                 drop(va_guard.take());
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let peer_tables = rank.load_device_plan(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        &device_plans_ref[rank.rank],
-                    )?;
-                    rank.record_peer_tables(peer_tables);
-                    Ok(())
-                })?;
+                let (load_res, preload_res) = thread::scope(|scope| {
+                    let cores_ref: &[Core] = &cores;
+                    let kernel_preloader = thread::Builder::new()
+                        .name("flare-kernel-preload".into())
+                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
+                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                        let peer_tables = rank.load_device_plan(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            &device_plans_ref[rank.rank],
+                        )?;
+                        rank.record_peer_tables(peer_tables);
+                        Ok(())
+                    });
+                    let preload_res = match kernel_preloader {
+                        Ok(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                            .and_then(|res| res),
+                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+                    };
+                    (load_res, preload_res)
+                });
+                load_res?;
+                preloaded_kernels = Some(preload_res?);
             }
             // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
             // registration can change the budget between catalogs. Those paths size a cold load.
@@ -1538,6 +1712,7 @@ impl NativeModel {
                         options,
                         &initial,
                         embedding_host_bytes,
+                        &mut preloaded_kernels,
                     )?);
                 } else {
                     model.prepare_batch_graphs(
@@ -1547,6 +1722,8 @@ impl NativeModel {
                         active,
                         codec_gpu_module.as_deref(),
                         reserve_codec_partition,
+                        &mut preloaded_kernels,
+                        options.cuda_stack_limit,
                         None,
                     )?;
                     prepare_embeddings(model, stage_progress)?;

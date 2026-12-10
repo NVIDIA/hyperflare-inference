@@ -285,6 +285,7 @@ impl ParallelRankEngine for MockEngine {
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
+        _cleared_pages: &[crate::cache::PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         if graph >= self.manifest.graphs.len() {
@@ -310,6 +311,7 @@ impl ParallelRankEngine for MockEngine {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        _cleared_pages: &[crate::cache::PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         self.manifest.check_async_transfers()?;
@@ -646,7 +648,7 @@ fn three_rank_pipelined_execution_and_coordinated_drain_on_unix_and_tcp() {
             bytes: &payload1,
         }];
         assert_eq!(
-            coordinator.submit(0, &uploads1, false).unwrap(),
+            coordinator.submit(0, &uploads1, &[], false).unwrap(),
             Some(Fence(1))
         );
         // While frame 1 is uncommitted, a second frame cannot be submitted yet.
@@ -680,7 +682,7 @@ fn three_rank_pipelined_execution_and_coordinated_drain_on_unix_and_tcp() {
             bytes: &payload2,
         }];
         assert_eq!(
-            coordinator.submit(0, &uploads2, false).unwrap(),
+            coordinator.submit(0, &uploads2, &[], false).unwrap(),
             Some(Fence(2))
         );
         assert!(!coordinator.can_submit(false));
@@ -750,7 +752,7 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     let local_ctrl = MockControl::new();
     let (mut coord, mut peers) =
         start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 2);
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     for peer in &mut peers {
         assert_eq!(wait_channel_message(peer).unwrap().0, PREPARE);
     }
@@ -778,7 +780,7 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     assert!(err.contains("readiness identity or state differs"), "{err}");
     assert!(!coord.can_submit(false));
     assert!(coord.next_fence().is_err());
-    assert!(coord.submit(0, &[], false).is_err());
+    assert!(coord.submit(0, &[], &[], false).is_err());
     let shutdown = coord.close();
     assert!(!shutdown.drained && shutdown.error.is_some());
     for peer in &mut peers {
@@ -802,7 +804,7 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(tag, &payload).unwrap();
         let err = poll_until_err(&mut coord);
@@ -815,7 +817,7 @@ fn commit_waits_for_all_peers_ready_and_rejects_bad_readiness_over_socket() {
     // 3. Duplicate READY from the same peer before the second peer is ready.
     let local_ctrl = MockControl::new();
     let (mut coord, mut peers) = start_coordinator_with_raw_peers(manifest, local_ctrl.clone(), 2);
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     for peer in &mut peers {
         assert_eq!(wait_channel_message(peer).unwrap().0, PREPARE);
     }
@@ -855,7 +857,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
 
     // Prepare and commit frame 1 so the peer holds an active CopyEngineGate lease.
-    wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -888,7 +890,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     // Send PREPARE for frame 2: wait until the peer has validated frame 2, passed the
     // should_drain_for_offload() check, and parked in the active loop, then verify READY
     // was held rather than emitted while frame 1 remains active.
-    wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(2), 0, false, &[], &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -942,7 +944,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
     assert_eq!(wait_channel_message(&mut root_chan).unwrap().0, HELLO);
     root_chan.send(READY, &[]).unwrap();
     assert!(root_chan.receive(STARTED).unwrap().is_empty());
-    wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -964,7 +966,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
         let _guard = gate.enter_peer_graph().unwrap();
     }
     assert!(gate.should_yield_to_offload());
-    wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+    wire::prepare(&manifest, Fence(2), 0, false, &[], &[], |tag, bytes| {
         root_chan.send(tag, bytes)
     })
     .unwrap();
@@ -1001,7 +1003,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         let expected = match case {
             "bad-prepare-graph" => {
-                wire::prepare(&manifest, Fence(1), 99, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 99, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1012,7 +1014,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
                 "commit arrived without preparation"
             }
             "commit-mismatch" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1024,7 +1026,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
                 "commit identity differs"
             }
             "double-prepare" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1032,7 +1034,7 @@ fn peer_control_loop_holds_ready_during_offload_drain_and_rejects_protocol_viola
                     read_identity(&root_chan.receive(READY).unwrap()).unwrap(),
                     (Fence(1), 0)
                 );
-                wire::prepare(&manifest, Fence(2), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(2), 0, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1062,7 +1064,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl, 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         let bytes = completion(&default_completion(&manifest, Fence(1), 0, 200));
         peers[0].send(COMPLETE, &bytes).unwrap();
@@ -1080,7 +1082,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
         for seq in [1u64, 2u64] {
-            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(seq)));
+            assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(seq)));
             assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
             peers[0].send(READY, &identity(Fence(seq), 0)).unwrap();
             poll_until_submitted(&mut coord, &local_ctrl, seq as usize);
@@ -1114,7 +1116,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         poll_until_submitted(&mut coord, &local_ctrl, 1);
@@ -1130,7 +1132,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         poll_until_submitted(&mut coord, &local_ctrl, 1);
@@ -1159,7 +1161,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(spec_manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         poll_until_submitted(&mut coord, &local_ctrl, 1);
@@ -1197,7 +1199,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         poll_until_submitted(&mut coord, &local_ctrl, 1);
@@ -1214,7 +1216,7 @@ fn coordinator_enforces_completion_identity_order_size_and_agreement_over_socket
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         poll_until_submitted(&mut coord, &local_ctrl, 1);
@@ -1265,7 +1267,7 @@ fn partial_prepare_dispatch_poisons_coordinator_and_abandons_prepared_peer() {
     // on write even if another test thread concurrently forks a subprocess.
     peer2_chan.stream.shutdown(NetShutdown::Both).unwrap();
     drop(peer2_chan);
-    let err = coord.submit(0, &[], false).unwrap_err().to_string();
+    let err = coord.submit(0, &[], &[], false).unwrap_err().to_string();
     assert!(err.contains("control socket failed"), "{err}");
     assert!(!coord.can_submit(false));
     assert!(coord.next_fence().is_err());
@@ -1294,7 +1296,7 @@ fn partial_commit_dispatch_and_local_launch_failures_poison_and_abandon() {
         let local_ctrl = MockControl::new();
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 2);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         for peer in &mut peers {
             assert_eq!(wait_channel_message(peer).unwrap().0, PREPARE);
             peer.send(READY, &identity(Fence(1), 0)).unwrap();
@@ -1324,7 +1326,7 @@ fn partial_commit_dispatch_and_local_launch_failures_poison_and_abandon() {
         local_ctrl.state.lock().unwrap().override_validate_on_call = Some((2, Ok(Some(Fence(99)))));
         let (mut coord, mut peers) =
             start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_eq!(wait_channel_message(&mut peers[0]).unwrap().0, PREPARE);
         peers[0].send(READY, &identity(Fence(1), 0)).unwrap();
         let err = poll_until_err(&mut coord);
@@ -1359,7 +1361,7 @@ fn partial_commit_dispatch_and_local_launch_failures_poison_and_abandon() {
             Ok(MockEngine::new(m, lc))
         })
         .unwrap();
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = poll_until_err(&mut coord);
         assert!(err.contains(expected), "{err}");
         peer_ctrl.wait_submitted(1);
@@ -1397,7 +1399,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
             Ok(MockEngine::new(m, lc))
         })
         .unwrap();
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let m_done = manifest.clone();
         let l_done = local_ctrl.clone();
         let p_done = peer_ctrl.clone();
@@ -1516,7 +1518,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
         assert!(root_chan.receive(STARTED).unwrap().is_empty());
         match case {
             "drain-prepared" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1532,7 +1534,7 @@ fn drain_and_release_invariants_across_normal_inflight_and_failure_shutdowns() {
                 );
             }
             "drain-active" => {
-                wire::prepare(&manifest, Fence(1), 0, false, &[], |tag, bytes| {
+                wire::prepare(&manifest, Fence(1), 0, false, &[], &[], |tag, bytes| {
                     root_chan.send(tag, bytes)
                 })
                 .unwrap();
@@ -1743,7 +1745,7 @@ fn startup_handshake_tuning_and_peer_failed_propagation_over_socket() {
             Ok(MockEngine::new(m, lc))
         })
         .unwrap();
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = poll_until_err(&mut coord);
         assert!(
             err.contains("tensor-parallel peer failed: peer launch boom"),
@@ -1807,7 +1809,7 @@ fn peer_rank_async_transfer_fault_aborts_before_sending_complete() {
 
     // Submit frame 1 across both ranks while rank 1's async transfer channel is healthy,
     // and drive poll() until rank 1 sends READY and rank 0 sends COMMIT.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     let deadline = Instant::now() + Duration::from_secs(10);
     while !coord.can_submit(false) {
         assert!(Instant::now() < deadline, "frame 1 never committed");
@@ -1915,7 +1917,7 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     .unwrap();
 
     // Run a step before sleep.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     while local_ctrl.state.lock().unwrap().submitted.is_empty() {
         assert!(coord.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(1));
@@ -1951,7 +1953,7 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     assert_eq!(woken_l2.restored_bytes, 4 << 30);
 
     // Run another step after wake to prove the protocol stays aligned.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
     while local_ctrl.state.lock().unwrap().submitted.len() < 2 {
         assert!(coord.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(1));
@@ -2087,7 +2089,7 @@ fn peer_sleep_recoverable_rejection_does_not_poison_coordinator() {
     assert_eq!(woken.restored_bytes, 2 << 30);
 
     // Steps still succeed after recoverable sleep and wake rejections.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     while local_ctrl.state.lock().unwrap().submitted.is_empty() {
         assert!(coord.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(1));
@@ -2465,7 +2467,7 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
     assert!(!sleep1.status().is_sleeping);
     assert!(!sleep2.status().is_sleeping);
 
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     while local_ctrl.state.lock().unwrap().submitted.is_empty() {
         assert!(coord.poll().unwrap().is_none());
         thread::sleep(Duration::from_millis(1));

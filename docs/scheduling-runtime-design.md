@@ -537,6 +537,33 @@ Coefficients express throughput/cadence preferences, not latency guarantees
 terminal terms. `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
 and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
 
+## Multi-rank wire compatibility & KV page zeroing
+
+The cross-rank control wire protocol (`helios/src/execution/parallel/wire.rs`)
+identifies its schema version in the `HELLO` `layout()` header (protocol
+version **8**; mixed-version ranks fail fast at handshake before any step
+preparation):
+
+- **In-stream cleared pages (`PREPARE`):** The terminal `PREPARE` packet appends
+  the `cleared_pages` count and page IDs (`u64` entries) so every rank zeroes
+  reused snapshot-aliased KV pages in-stream on `resources.model` immediately
+  before the graph launch that writes them.
+- **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
+  When host prefix restore requires reclaimed snapshot-aliased pages to be zeroed
+  before host-to-GPU copyout, rank 0 broadcasts `ZERO_KV_PAGES` (length-prefixed
+  `u64` page IDs encoded with the shared wire `number`/`Reader` helpers) to all
+  peers, zeroes locally on `resources.zero`, and waits for all peers'
+  `ZEROED_KV_PAGES` replies against a single shared `self.timeout` deadline.
+  `RequestScheduler::commit()` removes pages already claimed via `cleared_pages`
+  from `reclaimed_snapshot_pages` so every reclaimed page has a single zeroing
+  owner and live in-use KV pages are never zeroed asynchronously.
+- **Cold-miss draining & timing flags:** When a deferred lazy graph executable
+  requires cold instantiation on a rank with `AsyncTransfer` channels, ranks
+  drain outstanding work (`must_be_empty = true`) before `cuGraphInstantiateWithFlags`
+  to avoid the 3-way `CUcontext` lock deadlock with copy workers, and `COMPLETE`
+  timing flags carry bit 0 (`queued`) and bit 1 (`cold_graph_build`) so cold
+  instantiation overhead is excluded from scheduler duration priors.
+
 ## Mixed execution contract
 
 Mixed graphs declare `batch_capacity` in `2..=request_slots` (`<= 64`,

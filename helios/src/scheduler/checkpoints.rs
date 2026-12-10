@@ -1374,6 +1374,7 @@ mod tests {
                 gpu_ns,
                 wall_ns: ns,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             },
         );
@@ -1757,6 +1758,7 @@ mod tests {
                 gpu_ns: snap_gpu,
                 wall_ns: 1_000_000,
                 queued: false,
+                cold_graph_build: false,
                 readiness: None,
             },
         );

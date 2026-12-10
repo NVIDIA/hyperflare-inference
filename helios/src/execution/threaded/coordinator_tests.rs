@@ -5,7 +5,7 @@
  */
 
 use super::{
-    DispatchRing, ExecutionManifest, Fence, FrameCompletion, Peer, Reply, Result, Shutdown,
+    DispatchRing, ExecutionManifest, Fence, FrameCompletion, PageId, Peer, Reply, Result, Shutdown,
     ThreadedCoordinator, ThreadedRankEngine, Upload, VecDeque, WatchdogState,
     finish_startup_handshake, invalid, mpsc, run_peer_thread, thread,
 };
@@ -240,6 +240,7 @@ impl ThreadedRankEngine for FakeRankEngine {
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
+        _cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
@@ -259,6 +260,7 @@ impl ThreadedRankEngine for FakeRankEngine {
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
+        _cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -273,11 +275,15 @@ impl ThreadedRankEngine for FakeRankEngine {
         let pending_all_non_feedback_prefill = self.in_flight.iter().all(|&(_, g, is_barrier)| {
             !is_barrier && self.manifest.graphs[g].kind == GraphKind::Prefill
         });
+        let pending_all_non_feedback_pipelining = self.in_flight.iter().all(|&(_, g, is_barrier)| {
+            !is_barrier && self.manifest.graphs[g].kind.pipelines()
+        });
         let must_be_empty = super::protocol::step_requires_empty_queue(
             kind,
             requires_empty_queue,
             blocks_following,
             pending_all_non_feedback_prefill,
+            pending_all_non_feedback_pipelining,
         );
         if !self.default_can_submit(must_be_empty) {
             return Ok(None);
@@ -285,19 +291,21 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(Some(fence))
     }
 
-    fn submit(
+    fn submit_prepared(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        self.submit_step(graph, _uploads, grammar, grammar)
+        self.submit_prepared_step(graph, _uploads, cleared_pages, grammar, grammar)
     }
 
-    fn submit_step(
+    fn submit_prepared_step(
         &mut self,
         graph: usize,
         _uploads: &[Upload<'_>],
+        _cleared_pages: &[PageId],
         _requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
@@ -426,12 +434,15 @@ fn spawn_coordinator(
     finish_startup_handshake(&peers, || Ok(())).expect("startup handshake failed");
     ThreadedCoordinator {
         local,
+        peer_zeros: Vec::new(),
         peers,
         ring,
         watchdog_state,
         watchdog: None,
         started: true,
         next_epoch: 1,
+        next_prewarm_epoch: 1,
+        all_ranks_completed: Fence(0),
         pending: VecDeque::with_capacity(2),
         poison: None,
         shutdown: None,
@@ -516,22 +527,22 @@ fn happy_path_pipelined_submit_poll_close_and_closed_poll_guard() {
     let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
 
     // Submit 2 pipelined decode frames before releasing either.
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
     assert_eq!(coord.outstanding(), 1);
     assert!(
         !coord.can_submit(true),
         "grammar step must wait for idle pipeline"
     );
-    assert_eq!(coord.submit(0, &[], true).unwrap(), None);
+    assert_eq!(coord.submit(0, &[], &[], true).unwrap(), None);
     assert_eq!(
-        coord.submit(2, &[], false).unwrap(),
+        coord.submit(2, &[], &[], false).unwrap(),
         None,
         "non-pipelining TerminalPrefill must return backpressure None while decode is in flight"
     );
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
     assert_eq!(coord.outstanding(), 2);
     assert!(!coord.can_submit(false));
-    assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), None);
 
     // Release fence 1 and verify merged rank timings + readiness intervals.
     release.store(1, Ordering::Release);
@@ -567,7 +578,7 @@ fn happy_path_pipelined_submit_poll_close_and_closed_poll_guard() {
     );
     assert_err_contains(closed_poll, "rank executor is closed");
     assert_err_contains(coord.next_fence(), "rank executor is closed");
-    assert_err_contains(coord.submit(0, &[], false), "rank executor is closed");
+    assert_err_contains(coord.submit(0, &[], &[], false), "rank executor is closed");
     assert!(!coord.can_submit(false));
     let second_close = coord.close();
     assert!(second_close.drained);
@@ -588,7 +599,7 @@ fn agreement_rejection_after_pop_completed_front_single_frame_poisons_and_abando
     }));
 
     let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
 
     let err = poll_until(&mut coord, TEST_TIMEOUT).expect_err("expected agreement rejection");
     assert!(
@@ -601,7 +612,7 @@ fn agreement_rejection_after_pop_completed_front_single_frame_poisons_and_abando
     assert!(!coord.can_submit(true));
     assert_err_contains(coord.poll(), "rank 2:");
     assert_err_contains(coord.next_fence(), "rank 2:");
-    assert_err_contains(coord.submit(0, &[], false), "rank 2:");
+    assert_err_contains(coord.submit(0, &[], &[], false), "rank 2:");
 
     // Even with pending empty, close() must see poison, drain peers, and abandon local.
     let shutdown = coord.close();
@@ -642,7 +653,7 @@ fn speculative_agreement_rejection_after_pop_completed_front_poisons_and_abandon
     }));
 
     let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-    assert_eq!(coord.submit(1, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(1, &[], &[], false).unwrap(), Some(Fence(1)));
 
     let err = poll_until(&mut coord, TEST_TIMEOUT).expect_err("expected speculative rejection");
     assert!(
@@ -687,7 +698,7 @@ fn timing_merge_rejection_after_pop_completed_front_single_and_pipelined_frames(
         }));
 
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_err_contains(
             poll_until(&mut coord, TEST_TIMEOUT),
             "rank readiness timestamp bindings differ",
@@ -730,8 +741,8 @@ fn timing_merge_rejection_after_pop_completed_front_single_and_pipelined_frames(
         }));
 
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         assert_eq!(coord.outstanding(), 2);
 
         release.store(1, Ordering::Release);
@@ -775,7 +786,7 @@ fn close_draining_pending_frame_that_fails_agreement_abandons_and_joins_peers() 
     }));
 
     let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
 
     // Caller skips poll() and calls close() directly while frame 1 is pending.
     let shutdown = coord.close();
@@ -806,7 +817,7 @@ fn poll_ranks_rejects_local_and_peer_protocol_errors_and_poisons() {
             Ok(make_completion(Fence(99), graph, 100, 42, 1, None))
         }));
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_err_contains(
             poll_until(&mut coord, TEST_TIMEOUT),
             "unexpected rank-zero completion fence",
@@ -830,7 +841,7 @@ fn poll_ranks_rejects_local_and_peer_protocol_errors_and_poisons() {
             .extra_poll_results
             .push_back(Ok(make_completion(Fence(1), 0, 100, 999, 1, None)));
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert!(coord.poll().unwrap().is_none());
         assert_err_contains(coord.poll(), "duplicate rank-zero completion");
         assert_eq!(
@@ -854,7 +865,7 @@ fn poll_ranks_rejects_local_and_peer_protocol_errors_and_poisons() {
             Ok(make_completion(fence, 1, 100, 42, 1, None))
         }));
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_err_contains(
             poll_until(&mut coord, TEST_TIMEOUT),
             "rank completion order or identity differs",
@@ -880,7 +891,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             Err(invalid("injected peer poll failure"))
         }));
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_err_contains(
             poll_until(&mut coord, TEST_TIMEOUT),
             "injected peer poll failure",
@@ -915,6 +926,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         });
         let mut coord = ThreadedCoordinator {
             local,
+        peer_zeros: Vec::new(),
             peers: vec![Peer {
                 sender: cmd_tx,
                 receiver: rep_rx,
@@ -925,6 +937,8 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -951,6 +965,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         });
         let mut coord = ThreadedCoordinator {
             local,
+        peer_zeros: Vec::new(),
             peers: vec![Peer {
                 sender: cmd_tx,
                 receiver: rep_rx,
@@ -961,6 +976,8 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -978,7 +995,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         let (local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
         let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         coord.timeout = Duration::from_millis(20);
         if let Some(past) = Instant::now().checked_sub(Duration::from_millis(50)) {
             coord.pending[0].dispatched = past;
@@ -1011,7 +1028,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
         // 250ms gives generous headroom for Commit handoff while staying well under TEST_TIMEOUT.
         let mut coord = spawn_coordinator(local, vec![peer1], Duration::from_millis(250));
         coord.timeout = TEST_TIMEOUT;
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         assert_err_contains(
             poll_until(&mut coord, TEST_TIMEOUT),
             "rank graph completion deadline expired",
@@ -1042,17 +1059,17 @@ fn submit_rejects_local_validation_without_poison_and_poisons_on_peer_validation
         }));
 
         let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
-        assert_err_contains(coord.submit(0, &[], false), "bad upload argument");
+        assert_err_contains(coord.submit(0, &[], &[], false), "bad upload argument");
         assert!(
             coord.poison.is_none(),
             "local pre-dispatch validation failure must not poison coordinator"
         );
-        assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), None);
         assert!(
             coord.poison.is_none(),
             "cancelled step must not poison coordinator"
         );
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let c1 = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
         assert_eq!(c1.fence, Fence(1));
         let shutdown = coord.close();
@@ -1078,12 +1095,12 @@ fn submit_rejects_local_validation_without_poison_and_poisons_on_peer_validation
         }));
 
         let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
 
         // Release fence 1 so peer 1 can drain it after failing step-2 validation.
         release.store(1, Ordering::Release);
         assert_err_contains(
-            coord.submit(0, &[], false),
+            coord.submit(0, &[], &[], false),
             "peer 1 step-2 validation failed",
         );
         assert_err_contains(coord.poll(), "peer 1 step-2 validation failed");
@@ -1170,7 +1187,7 @@ fn close_peers_preserves_drain_error_and_handles_peer_panic_and_drop_teardown() 
 
         {
             let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
-            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
             assert_err_contains(
                 poll_until(&mut coord, TEST_TIMEOUT),
                 "rank execution thread panicked",
@@ -1213,6 +1230,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         });
         let mut coord = ThreadedCoordinator {
             local,
+        peer_zeros: Vec::new(),
             peers: vec![Peer {
                 sender: cmd_tx,
                 receiver: rep_rx,
@@ -1223,6 +1241,8 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1259,6 +1279,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         });
         let mut coord = ThreadedCoordinator {
             local,
+        peer_zeros: Vec::new(),
             peers: vec![Peer {
                 sender: cmd_tx,
                 receiver: rep_rx,
@@ -1269,6 +1290,8 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1348,6 +1371,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
 
         let mut coord = ThreadedCoordinator {
             local,
+        peer_zeros: Vec::new(),
             peers: vec![
                 Peer {
                     sender: p1_cmd_tx,
@@ -1365,12 +1389,14 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             watchdog: None,
             started: true,
             next_epoch: 1,
+            next_prewarm_epoch: 1,
+            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
         };
-        assert_err_contains(coord.submit(0, &[], false), "idle peer 1 crashed");
+        assert_err_contains(coord.submit(0, &[], &[], false), "idle peer 1 crashed");
         let shutdown = coord.close();
         assert!(!shutdown.drained);
         assert!(
@@ -1407,11 +1433,11 @@ fn threaded_coordinator_submit_step_chains_tail_chunks_behind_prefill_only() {
     let mut coord = spawn_coordinator(make_engine(), vec![make_engine()], TEST_TIMEOUT);
 
     // Non-feedback Prefill (graph 3) followed by chained TerminalPrefill (graph 2).
-    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), Some(Fence(1)));
     assert_eq!(coord.outstanding(), 1);
     assert!(coord.can_submit(false));
     assert_eq!(
-        coord.submit_step(2, &[], false, true).unwrap(),
+        coord.submit_step(2, &[], &[], false, true).unwrap(),
         Some(Fence(2)),
         "TerminalPrefill must chain behind non-feedback Prefill when requires_empty_queue=false"
     );
@@ -1423,30 +1449,30 @@ fn threaded_coordinator_submit_step_chains_tail_chunks_behind_prefill_only() {
     release.store(1, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
     assert!(!coord.can_submit(false));
-    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), None);
 
     release.store(2, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
 
     // Non-feedback Prefill (graph 3) followed by chained sampling Prefill tail (graph 3, blocks_following=true).
-    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(3)));
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), Some(Fence(3)));
     assert_eq!(
-        coord.submit_step(3, &[], false, true).unwrap(),
+        coord.submit_step(3, &[], &[], false, true).unwrap(),
         Some(Fence(4)),
         "sampling Prefill tail must chain behind non-feedback Prefill"
     );
     release.store(3, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
     assert!(!coord.can_submit(false));
-    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], &[], false, false).unwrap(), None);
     release.store(4, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(4));
 
     // Neither TerminalPrefill (graph 2) nor sampling Prefill (graph 3, blocks_following=true)
     // may chain behind Decode (graph 0), even when requires_empty_queue=false.
-    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(5)));
-    assert_eq!(coord.submit_step(2, &[], false, true).unwrap(), None);
-    assert_eq!(coord.submit_step(3, &[], false, true).unwrap(), None);
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), Some(Fence(5)));
+    assert_eq!(coord.submit_step(2, &[], &[], false, true).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], &[], false, true).unwrap(), None);
     release.store(5, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(5));
     assert!(coord.close().drained);
@@ -1514,7 +1540,7 @@ fn copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_cl
         .with_submit_lease(
             0,
             &mut coord,
-            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.submit_step(0, &[], &[], false, false),
             |coord| coord.is_poisoned(),
         )
         .expect_err("post-commit local_submit failure must return Err");
@@ -1574,7 +1600,7 @@ fn undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing() {
         .with_submit_lease(
             0,
             &mut coord,
-            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.submit_step(0, &[], &[], false, false),
             |coord| coord.is_poisoned(),
         )
         .unwrap()

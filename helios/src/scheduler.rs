@@ -108,6 +108,12 @@ impl SchedulerLimits {
     }
 }
 
+/// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs —
+/// standard 64-aligned capacities (`>= 64`) plus tiny prefill tail buckets (`16`, `32`).
+pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
+    matches!(tokens, 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
 /// Prepared prefill token capacities: starting at 256, doubling to a step of at least 512 tokens
 /// and a quarter of the chunk, then growing by that step, then the chunk size itself. Matches
@@ -183,6 +189,8 @@ pub struct SchedulerStats {
     pub checkpoint_skip_storage: u64,
     pub checkpoint_extra_work_ns: u64,
     pub checkpoint_anchor_guards: usize,
+    pub context_variant_chunks: u64,
+    pub context_variant_tokens: u64,
 }
 
 #[derive(Clone)]
@@ -567,6 +575,15 @@ impl ScheduledStep {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPrewarmHint {
+    pub kind: GraphKind,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+    pub start_position: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CostFreshness {
     #[default]
@@ -604,6 +621,9 @@ struct SelectedCost {
     selected_at_ns: u64,
 }
 
+/// Shape identity for a speculative execution graph: `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
+pub type SpecShapeKey = (usize, usize, usize, usize);
+
 /// An immutable selection with frozen estimates. Commit rechecks request state,
 /// feedback barriers, and refresh eligibility without rerunning selection.
 #[derive(Clone, Debug)]
@@ -634,6 +654,7 @@ impl ScheduledPlan {
 
 struct Submission {
     step: ScheduledStep,
+    cleared_pages: Vec<PageId>,
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
     participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
@@ -745,6 +766,9 @@ pub struct RequestScheduler {
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
+    reclaimed_snapshot_pages: Vec<u32>,
+    /// Released alias pages whose bytes are snapshot rows, not KV, until cleared.
+    page_holds_row_bytes: Vec<bool>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
@@ -789,6 +813,8 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
+    /// Speculative graph shapes currently deferred and not resident in the lazy spec LRU cache.
+    cold_spec_shapes: std::collections::HashSet<SpecShapeKey>,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -855,6 +881,8 @@ impl RequestScheduler {
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
+            reclaimed_snapshot_pages: Vec::new(),
+            page_holds_row_bytes: vec![false; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
                 cache_memory::ProjectionScratch::default(),
@@ -893,6 +921,7 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            cold_spec_shapes: std::collections::HashSet::new(),
         })
     }
 
@@ -920,7 +949,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
             || catalog.windows(2).any(|pair| pair[0] == pair[1])
         {
             return Err(
@@ -932,6 +961,74 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// The shape catalogs of a prepared model, in start-up order: mixed, scored prefill,
+    /// terminal prefill, prefill, packed prefill, and speculative shapes. Context variants
+    /// (`<base>-split-ctx<N>`) are left out; they share their base's shape and the runtime swaps
+    /// them in at submit.
+    pub fn shape_catalogs(&mut self, graphs: &[crate::execution::GraphDescriptor]) -> Result<()> {
+        let graphs = crate::model::catalog::scheduling_graphs(graphs);
+        let of = |kind: GraphKind| graphs.iter().filter(move |g| g.kind == kind);
+        self.mixed_graphs(
+            &of(GraphKind::Mixed)
+                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+                .collect::<Vec<_>>(),
+        )?;
+        let mut scored = Vec::new();
+        let mut terminal = Vec::new();
+        let mut prefill = Vec::new();
+        let mut packed = Vec::new();
+        for graph in &graphs {
+            match (graph.kind, graph.batch_capacity) {
+                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
+                (GraphKind::TerminalPrefill, 1) => terminal.push(graph.token_capacity),
+                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
+                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed.push((
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                )),
+                _ => {}
+            }
+        }
+        self.scored_prefill_graphs(&scored)?;
+        self.terminal_prefill_graphs(&terminal)?;
+        self.prefill_graphs(&prefill)?;
+        self.packed_prefill_graphs(&packed)?;
+        self.speculative_graphs(
+            &of(GraphKind::Speculative)
+                .map(|g| (g.batch_capacity, g.token_capacity))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Update the set of currently non-resident (cold) lazy speculative graph shapes
+    /// `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
+    pub fn set_cold_spec_shapes(&mut self, shapes: impl IntoIterator<Item = SpecShapeKey>) {
+        self.cold_spec_shapes.clear();
+        self.cold_spec_shapes.extend(shapes);
+    }
+
+    /// True if `(batch, drafts, width, packed)` is currently deferred and not resident on the GPU.
+    pub fn is_cold_spec_shape(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> bool {
+        self.cold_spec_shapes
+            .contains(&(batch, drafts, width, packed))
+    }
+
+    /// The runtime ran a prefill chunk of `tokens` prompt tokens on a long-context variant.
+    pub fn record_context_variant(&mut self, tokens: usize) {
+        self.stats.context_variant_chunks += 1;
+        self.stats.context_variant_tokens += tokens as u64;
+    }
+
     pub fn scored_prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("scored prefill graphs must be selected before admission".into());
@@ -939,7 +1036,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if !catalog.is_empty() && (catalog.last() != Some(&self.limits.prefill_chunk_size)
-            || catalog.iter().any(|n| *n == 0 || !n.is_multiple_of(64))
+            || catalog.iter().any(|n| !is_aligned_prefill_capacity(*n))
             || catalog.windows(2).any(|p| p[0] == p[1])) {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
@@ -954,7 +1051,7 @@ impl RequestScheduler {
         let mut catalog = capacities.to_vec();
         catalog.sort_unstable();
         if catalog.iter().any(|n| {
-            *n == 0 || !n.is_multiple_of(64) || *n > self.limits.prefill_chunk_size
+            !is_aligned_prefill_capacity(*n) || *n > self.limits.prefill_chunk_size
         }) || catalog.windows(2).any(|p| p[0] == p[1])
         {
             return Err(
@@ -1054,6 +1151,23 @@ impl RequestScheduler {
         self.resolve_prefill_kind_from(request, Self::prefill_cursor(request), capacity, work, cut)
     }
 
+    const SUFFIX_REPLAY_WINDOW: usize = 128;
+
+    pub(super) fn completes_deferred_prefill(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+        work: usize,
+    ) -> bool {
+        if kind == GraphKind::TerminalPrefill {
+            return true;
+        }
+        kind == GraphKind::Prefill
+            && !self.is_non_terminal_prefill(kind, capacity)
+            && capacity > Self::SUFFIX_REPLAY_WINDOW
+            && work > Self::SUFFIX_REPLAY_WINDOW
+    }
+
     pub(super) fn resolve_prefill_kind_from(
         &self,
         request: &LiveRequest,
@@ -1061,6 +1175,25 @@ impl RequestScheduler {
         capacity: usize,
         work: usize,
         cut: Option<usize>,
+    ) -> GraphKind {
+        self.resolve_prefill_kind_with_deferred(
+            request,
+            start,
+            capacity,
+            work,
+            cut,
+            request.deferred_prefill,
+        )
+    }
+
+    pub(super) fn resolve_prefill_kind_with_deferred(
+        &self,
+        request: &LiveRequest,
+        start: usize,
+        capacity: usize,
+        work: usize,
+        cut: Option<usize>,
+        deferred_prefill: bool,
     ) -> GraphKind {
         if request.prompt_logprobs {
             return GraphKind::ScoredPrefill;
@@ -1074,7 +1207,7 @@ impl RequestScheduler {
         let needs_terminal =
             end >= next_stop || (window > 0 && next_stop.saturating_sub(end) <= window);
         if self.terminal_prefill_catalog.binary_search(&capacity).is_err() {
-            return if request.deferred_prefill {
+            return if deferred_prefill {
                 GraphKind::TerminalPrefill
             } else {
                 GraphKind::Prefill
@@ -1408,7 +1541,7 @@ impl RequestScheduler {
             plan.packed_token_capacity, plan.prefill_capacity());
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
-            kind => !kind.pipelines(),
+            kind => kind.blocks_following(),
         };
         plan.requires_feedback
             || kind_requires_feedback
@@ -1476,6 +1609,14 @@ impl RequestScheduler {
         self.submissions
             .get(&fence)
             .map(|submission| &submission.step)
+            .ok_or_else(|| "unknown scheduled submission".into())
+    }
+    /// KV pages newly entering a request at `fence` whose backing previously held aliased snapshot
+    /// rows and must be zeroed on the model stream before launching the graph.
+    pub fn cleared_pages(&self, fence: Fence) -> Result<&[PageId]> {
+        self.submissions
+            .get(&fence)
+            .map(|submission| submission.cleared_pages.as_slice())
             .ok_or_else(|| "unknown scheduled submission".into())
     }
     pub fn cache(&self) -> &PrefixCheckpointCache {
@@ -3305,12 +3446,13 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
+        let mut cleared_pages = Vec::new();
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
                 .collect();
-            request.private_pages.extend(allocated);
+            request.private_pages.extend(allocated.iter().copied());
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
                 request.deferred_prefill = true;
@@ -3320,6 +3462,17 @@ impl RequestScheduler {
             if let Some(prefix) = request.prefix {
                 self.cache.mark_used(prefix, fence)?;
             }
+            for page in allocated {
+                if std::mem::take(&mut self.page_holds_row_bytes[page.0 as usize]) {
+                    cleared_pages.push(page);
+                }
+            }
+        }
+        if !cleared_pages.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+            let mut cleared_ids: Vec<u32> = cleared_pages.iter().map(|page| page.0).collect();
+            cleared_ids.sort_unstable();
+            self.reclaimed_snapshot_pages
+                .retain(|page| cleared_ids.binary_search(page).is_err());
         }
         self.submitted = fence;
         self.refresh.commit(origin, fence, step);
@@ -3336,6 +3489,7 @@ impl RequestScheduler {
             fence,
             Submission {
                 step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                cleared_pages,
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
                 participants,

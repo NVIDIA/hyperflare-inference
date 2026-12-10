@@ -32,6 +32,29 @@ pub fn pack_inputs(
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
 ) -> Result<()> {
+    pack_inputs_with_graph(inputs, config, scheduler, step, admissions, None)
+}
+
+/// Pack using the already-resolved manifest `graph_index` to avoid linear contract scans.
+pub fn pack_inputs_for_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+) -> Result<()> {
+    pack_inputs_with_graph(inputs, config, scheduler, step, admissions, Some(graph_index))
+}
+
+fn pack_inputs_with_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: Option<usize>,
+) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
         if mixed.speculative != !config.speculative_widths.is_empty()
@@ -90,7 +113,10 @@ pub fn pack_inputs(
                     == Some(live.prompt_tokens as u64),
         );
     }
-    inputs.pack(&frame)
+    match graph_index {
+        Some(idx) => inputs.pack_for_graph(&frame, idx),
+        None => inputs.pack(&frame),
+    }
 }
 
 pub fn append_pages(

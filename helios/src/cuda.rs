@@ -19,12 +19,16 @@ type StreamCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
 type StreamGetGreenCtx = unsafe extern "C" fn(Handle, *mut Handle) -> c_int;
 type StreamOperation = unsafe extern "C" fn(Handle) -> c_int;
 type GraphLaunch = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphInstantiate = unsafe extern "C" fn(*mut Handle, Handle, u64) -> c_int;
+type GraphUpload = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphExecDestroy = unsafe extern "C" fn(Handle) -> c_int;
 type ErrorText = unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int;
 type HostAlloc = unsafe extern "C" fn(*mut Handle, usize, c_uint) -> c_int;
 type HostFree = unsafe extern "C" fn(Handle) -> c_int;
 type Upload = unsafe extern "C" fn(u64, *const c_void, usize, Handle) -> c_int;
 type Download = unsafe extern "C" fn(Handle, u64, usize, Handle) -> c_int;
 type Download2D = unsafe extern "C" fn(*const Copy2D, Handle) -> c_int;
+type Fill = unsafe extern "C" fn(u64, u8, usize, Handle) -> c_int;
 type EventCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
 type EventRecord = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type EventElapsed = unsafe extern "C" fn(*mut f32, Handle, Handle) -> c_int;
@@ -144,6 +148,9 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+
+const CU_STREAM_WAIT_VALUE_EQ: c_uint = 0x1;
+
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
@@ -180,6 +187,9 @@ struct Driver {
     stream_synchronize: StreamOperation,
     stream_destroy: StreamOperation,
     graph_launch: GraphLaunch,
+    graph_instantiate: GraphInstantiate,
+    graph_upload: GraphUpload,
+    graph_exec_destroy: GraphExecDestroy,
     error_name: ErrorText,
     error_string: ErrorText,
     host_alloc: HostAlloc,
@@ -187,6 +197,7 @@ struct Driver {
     upload: Upload,
     download: Download,
     download_2d: Download2D,
+    fill: Fill,
     event_create: EventCreate,
     event_record: EventRecord,
     event_elapsed: EventElapsed,
@@ -264,6 +275,9 @@ impl Driver {
                 stream_synchronize: symbol!("cuStreamSynchronize"),
                 stream_destroy: symbol!("cuStreamDestroy_v2"),
                 graph_launch: symbol!("cuGraphLaunch"),
+                graph_instantiate: symbol!("cuGraphInstantiateWithFlags"),
+                graph_upload: symbol!("cuGraphUpload"),
+                graph_exec_destroy: symbol!("cuGraphExecDestroy"),
                 error_name: symbol!("cuGetErrorName"),
                 error_string: symbol!("cuGetErrorString"),
                 host_alloc: symbol!("cuMemHostAlloc"),
@@ -271,6 +285,7 @@ impl Driver {
                 upload: symbol!("cuMemcpyHtoDAsync_v2"),
                 download: symbol!("cuMemcpyDtoHAsync_v2"),
                 download_2d: symbol!("cuMemcpy2DAsync_v2"),
+                fill: symbol!("cuMemsetD8Async"),
                 event_create: symbol!("cuEventCreate"),
                 event_record: symbol!("cuEventRecord"),
                 event_elapsed: symbol!("cuEventElapsedTime"),
@@ -398,6 +413,21 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// CUDA driver API version used for graph timing cache compatibility.
+#[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+pub(crate) fn driver_version() -> Result<i32> {
+    let driver = Driver::load()?;
+    // SAFETY: CUDA exports this signature and Driver retains the library.
+    let version: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_int) -> c_int> = unsafe {
+        driver._library.get(b"cuDriverGetVersion\0")
+    }
+    .map_err(|_| Error::from("cannot resolve cuDriverGetVersion"))?;
+    let mut value = 0;
+    // SAFETY: value is a valid writable int.
+    driver.check("cuDriverGetVersion", unsafe { version(&mut value) })?;
+    Ok(value)
 }
 
 /// Page-locked registration of process memory, released on drop.
@@ -921,6 +951,55 @@ impl Stream {
         })
     }
 
+    /// Instantiate a borrowed `CUgraph` template and upload the resulting executable
+    /// onto this stream in stream order so a subsequent [`Self::launch`] waits for
+    /// upload automatically without synchronizing the context.
+    ///
+    /// # Safety
+    /// `template` must be a valid `CUgraph` created in `self.context` whose referenced
+    /// modules, events, and allocations outlive the returned executable.
+    pub(crate) unsafe fn instantiate_and_upload_graph(
+        &self,
+        template: usize,
+        flags: u64,
+    ) -> Result<usize> {
+        // SAFETY: `self.context` and `self.handle` remain valid for the stream's lifetime.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))?;
+            let mut executable: Handle = std::ptr::null_mut();
+            self.driver.check(
+                "cuGraphInstantiateWithFlags",
+                (self.driver.graph_instantiate)(&mut executable, template as Handle, flags),
+            )?;
+            let status = (self.driver.graph_upload)(executable, self.handle as Handle);
+            if status != 0 {
+                let _ = (self.driver.graph_exec_destroy)(executable);
+                self.driver.check("cuGraphUpload", status)?;
+            }
+            Ok(executable as usize)
+        }
+    }
+
+    /// Destroy a `CUgraphExec` previously created by [`Self::instantiate_and_upload_graph`].
+    ///
+    /// # Safety
+    /// Every launch of `executable` must have completed before destruction.
+    pub(crate) unsafe fn destroy_graph_exec(&self, executable: usize) -> Result<()> {
+        if executable == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.context` is valid and the caller guarantees all launches completed.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))?;
+            self.driver.check(
+                "cuGraphExecDestroy",
+                (self.driver.graph_exec_destroy)(executable as Handle),
+            )
+        }
+    }
+
     pub(crate) fn host_buffer(&self, nbytes: usize) -> Result<PinnedHost> {
         self.allocate_host(nbytes, 0)
     }
@@ -1005,7 +1084,12 @@ impl Stream {
     /// The mapped flag remains allocated until this stream drains.
     pub(crate) unsafe fn wait_value(&self, flag: usize, generation: u32) -> Result<()> {
         self.driver.check("cuStreamWaitValue32_v2", unsafe {
-            (self.driver.wait_value)(self.handle as Handle, flag as u64, generation, 1)
+            (self.driver.wait_value)(
+                self.handle as Handle,
+                flag as u64,
+                generation,
+                CU_STREAM_WAIT_VALUE_EQ,
+            )
         })
     }
 
@@ -1151,6 +1235,18 @@ impl Stream {
         self.driver.check("cuMemcpy2DAsync_v2", unsafe {
             (self.driver.download_2d)(&copy, self.handle as Handle)
         })
+    }
+
+    /// No queued or concurrent work may access the range until this stream passes the fill.
+    pub(crate) unsafe fn zero(&self, device: u64, nbytes: usize) -> Result<()> {
+        self.driver.check("cuMemsetD8Async", unsafe {
+            (self.driver.fill)(device, 0, nbytes, self.handle as Handle)
+        })
+    }
+
+    pub(crate) fn with_context<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.context` is the CUDA context bound when this stream was opened and outlives it.
+        unsafe { self.driver.with_context(self.context, operation) }
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {

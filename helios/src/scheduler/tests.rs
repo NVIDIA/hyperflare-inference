@@ -802,7 +802,7 @@ fn waiting_prefills_do_not_simulate_checkpoint_storage() {
     assert!(scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).all(|r| r.consumed_tokens >= 1024));
 }
 
-fn init(scheduler: &mut RequestScheduler, fence: u64) {
+pub(super) fn init(scheduler: &mut RequestScheduler, fence: u64) {
     let step = scheduler.plan().unwrap();
     assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
     scheduler.commit(&step, Fence(fence)).unwrap();
@@ -2558,6 +2558,7 @@ fn execution_plan_survives_unrelated_arrival_and_cost_observation() {
             ],
             wall_ns: 50,
             queued: false,
+            cold_graph_build: false,
         },
     );
     s.commit(&plan, Fence(1)).unwrap();
@@ -2739,6 +2740,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
                 ],
                 wall_ns: 100_000,
                 queued,
+                cold_graph_build: false,
             },
         );
     }
@@ -2756,6 +2758,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
             gpu_ns: [None; 16],
             wall_ns: 999_999,
             queued: false,
+            cold_graph_build: false,
         },
     );
     assert_eq!(s.estimated_duration_ns(&plan), Some(1800));
@@ -2772,7 +2775,7 @@ fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     gpu_ns[0] = Some(10_000);
     gpu_ns[1] = Some(9_000);
     let mut timing = ExecutionTiming { gpu_ns, readiness: Some(ReadinessIntervals::decode(&timestamps).unwrap()),
-        wall_ns: 12_000, queued: false };
+        wall_ns: 12_000, queued: false, cold_graph_build: false };
     costs.observe(&step, timing);
     assert_eq!(costs.get(&step), Some(8_000));
     assert_eq!(cost::observed_duration_ns(timing), Some(12_000));

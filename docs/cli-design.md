@@ -172,6 +172,15 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   deployment directly by signed `deployment_id` from a payload-format core
   (rejected on legacy cores or with a conflicting `--tensor-parallel` size),
   skipping automatic capability selection and cluster re-negotiation.
+- **CUDA per-thread stack limit (`--cuda-stack-limit BYTES`).** Advanced override
+  replacing the recorded `CU_LIMIT_STACK_SIZE` (normally 1,024 B/thread) across
+  the primary context and sibling Green Contexts (`1..=1,048,576` B/thread).
+  When omitted, Helios statically bounds every registered kernel (plus the GPU
+  KV-codec cubin when enabled) from ELF64 cubin metadata and lowers
+  `CU_LIMIT_STACK_SIZE` to `align_up(max(32, max_verified_stack), 32)`, failing
+  closed to the recorded limit whenever any kernel is unbounded or recursive.
+  An explicit `--cuda-stack-limit` below any verified kernel stack requirement
+  fails load before allocating KV caches.
 - **Scheduler controls.** `--scheduler-policy balanced|throughput` (default
   `balanced`) preserves fairness. `--scheduler-terminal-value` (default `256`
   prompt-token units) and `--scheduler-terminal-age-price` (default `1`

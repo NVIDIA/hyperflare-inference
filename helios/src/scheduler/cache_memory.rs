@@ -1244,10 +1244,25 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
+                    self.page_holds_row_bytes[page as usize] = true;
                     assert!(self.insert_free_page(PageId(page)));
+                    self.reclaimed_snapshot_pages.push(page);
                 }
             }
         }
+    }
+
+    /// Drain KV page IDs whose last aliased snapshot reference dropped to zero.
+    ///
+    /// Aliased snapshot rows share physical memory with KV pages; when snapshots store
+    /// non-FP8 state (for example BF16 draft rings or recurrent state), raw bytes
+    /// containing `0x7F`/`0xFF` act as FP8 E4M3FN NaN in unwritten KV page tails.
+    /// Callers must zero these pages on the GPU before any kernel or host-to-GPU
+    /// restore uses them.
+    pub fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
+        let mut pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
+        pages.retain(|&page| std::mem::take(&mut self.page_holds_row_bytes[page as usize]));
+        pages
     }
 }
 #[cfg(test)]
@@ -1256,6 +1271,55 @@ mod tests {
 
     fn capture_rank() -> crate::cache::RetentionRank {
         crate::cache::RetentionRank { use_epoch: 2, role: crate::cache::RetentionRole::Message, consumed_tokens: 2 }
+    }
+
+    #[test]
+    fn release_snapshot_records_only_reclaimed_pages_and_drains() {
+        let mut s = super::super::tests::scheduler(1, 4, 3);
+        s.share_snapshot_pages(&[0..3, 2..4, 0..0]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        s.reserve_snapshot_id(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(2));
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![2, 3]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1, 2]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+    }
+
+    #[test]
+    fn commit_removes_reused_snapshot_pages_from_take_reclaimed_snapshot_pages() {
+        let mut s = super::super::tests::scheduler(1, 2, 1);
+        s.share_snapshot_pages(&[0..2]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+
+        let handle = s.admit(super::super::tests::spec(1, 1)).unwrap();
+        super::super::tests::init(&mut s, 1);
+        let plan = s.plan().unwrap();
+        s.commit(&plan, Fence(2)).unwrap();
+        let cleared = s.cleared_pages(Fence(2)).unwrap();
+        assert_eq!(cleared.len(), 1);
+        let reused = cleared[0].0;
+        assert!(reused == 0 || reused == 1);
+
+        let remaining = s.take_reclaimed_snapshot_pages();
+        assert!(!remaining.contains(&reused), "commit() must remove reused page {reused} from reclaimed_snapshot_pages");
+        assert_eq!(remaining.len(), 1);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
+        let _ = handle;
     }
 
     #[test]

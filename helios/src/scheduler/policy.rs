@@ -569,6 +569,263 @@ impl RequestScheduler {
         base_ok && (anchor_split || age_priced_chunk)
     }
 
+    /// Predict the upcoming prefill/terminal-prefill remainder and post-anchor tail bucket(s)
+    /// for requests that currently have a `Prefill` or `TerminalPrefill` chunk executing on the
+    /// GPU, so the runtime can pre-instantiate and upload cold lazy executables behind the
+    /// in-flight chunk.
+    pub fn prefill_prewarm_hints(&self) -> Vec<super::PrefillPrewarmHint> {
+        let mut hints = Vec::new();
+        let mut push_hint = |kind: GraphKind,
+                             batch_capacity: usize,
+                             token_capacity: usize,
+                             packed_token_capacity: usize,
+                             start_position: usize| {
+            let hint = super::PrefillPrewarmHint {
+                kind,
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                start_position: start_position as u64,
+            };
+            if !hints.contains(&hint) {
+                hints.push(hint);
+            }
+            hints.len() >= 4
+        };
+        if !self.packed_prefill_catalog.is_empty() && !self.submissions.is_empty() {
+            let mut rems = [0usize; REQUEST_LANES];
+            let mut rem_count = 0usize;
+            for entry in &self.slots {
+                let Some(request) = entry.request.as_ref() else {
+                    continue;
+                };
+                if !matches!(
+                    request.phase,
+                    RequestPhase::Prefill | RequestPhase::Initialize | RequestPhase::Restore
+                ) || !Self::is_text_only_prefill_request(request)
+                {
+                    continue;
+                }
+                let cursor = Self::prefill_cursor(request);
+                let limit = request.prefill_limit().min(request.prompt_tokens);
+                let stop = self.checkpoint_cut(request).unwrap_or(limit).min(limit);
+                let rem = stop.saturating_sub(cursor);
+                if rem > 0 {
+                    rems[rem_count] = rem;
+                    rem_count += 1;
+                }
+            }
+            if rem_count >= 2 {
+                let mut best: Option<(usize, usize, usize, usize, usize, GraphKind)> = None;
+                for &(kind, batch, width, packed) in &self.packed_prefill_catalog {
+                    if kind != GraphKind::TerminalPrefill
+                        || self
+                            .costs
+                            .packed_prefill_duration(kind, batch, width, packed)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    let mut fit = [0usize; REQUEST_LANES];
+                    let mut fit_len = 0usize;
+                    for &rem in &rems[..rem_count] {
+                        if rem <= width {
+                            fit[fit_len] = rem;
+                            fit_len += 1;
+                        }
+                    }
+                    if fit_len < 2 {
+                        continue;
+                    }
+                    let mut shape_best: Option<(usize, usize)> = None;
+                    for descending in [false, true] {
+                        let slice = &mut fit[..fit_len];
+                        if descending {
+                            slice.sort_unstable_by(|a, b| b.cmp(a));
+                        } else {
+                            slice.sort_unstable();
+                        }
+                        let mut count = 0usize;
+                        let mut sum = 0usize;
+                        for &rem in slice.iter() {
+                            if count == batch {
+                                break;
+                            }
+                            if sum + rem <= packed {
+                                sum += rem;
+                                count += 1;
+                            }
+                        }
+                        if count >= 2
+                            && shape_best.is_none_or(|(bc, bs)| (count, sum) > (bc, bs))
+                        {
+                            shape_best = Some((count, sum));
+                        }
+                    }
+                    let Some((fitted_count, fitted_tokens)) = shape_best else {
+                        continue;
+                    };
+                    let better = best.is_none_or(|(bc, bt, bp, bb, bw, _)| {
+                        (fitted_count, fitted_tokens) > (bc, bt)
+                            || ((fitted_count, fitted_tokens) == (bc, bt)
+                                && (packed, batch, width) < (bp, bb, bw))
+                    });
+                    if better {
+                        best = Some((fitted_count, fitted_tokens, packed, batch, width, kind));
+                    }
+                }
+                if let Some((_, _, packed, batch, width, kind)) = best
+                    && push_hint(kind, batch, width, packed, 0)
+                {
+                    return hints;
+                }
+            }
+        }
+        let is_prewarm_source =
+            |kind: GraphKind| matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill);
+        if !self
+            .submissions
+            .values()
+            .any(|step| is_prewarm_source(step.kind))
+        {
+            return hints;
+        }
+        let pipeline_blocked = self.submissions.len() >= 2
+            || self.submissions.values().any(|step| step.requires_feedback);
+        let mut seen_slots = 0u64;
+        for submission in self.submissions.values() {
+            if !is_prewarm_source(submission.kind) {
+                continue;
+            }
+            for lane in &submission.lanes {
+                let slot = lane.request.slot as usize;
+                let bit = 1u64 << (slot & 63);
+                if (seen_slots & bit) != 0 {
+                    continue;
+                }
+                seen_slots |= bit;
+                let Some(request) = self
+                    .slots
+                    .get(slot)
+                    .and_then(|entry| entry.request.as_ref())
+                    .filter(|req| req.handle == lane.request && req.phase == RequestPhase::Prefill)
+                else {
+                    continue;
+                };
+                let cursor = Self::prefill_cursor(request);
+                let limit = request.prefill_limit().min(request.prompt_tokens);
+                if cursor >= limit {
+                    continue;
+                }
+                let base_catalog = self.prefill_catalog_for_terminal(request.prefill_kind(), false);
+                let term_catalog = if request.prefill_kind() == GraphKind::Prefill {
+                    self.terminal_prefill_catalog.as_slice()
+                } else {
+                    &[]
+                };
+                let advance_deferred =
+                    |deferred: bool, kind: GraphKind, cap: usize, work: usize| {
+                        if self.completes_deferred_prefill(kind, cap, work) {
+                            false
+                        } else if self.is_non_terminal_prefill(kind, cap) {
+                            true
+                        } else {
+                            deferred
+                        }
+                    };
+                let mut deferred_at_cursor = request.deferred_prefill;
+                for inflight in self.submissions.values() {
+                    if let Some(inflight_lane) =
+                        inflight.lanes.iter().find(|l| l.request == lane.request)
+                    {
+                        deferred_at_cursor = advance_deferred(
+                            deferred_at_cursor,
+                            inflight.kind,
+                            inflight.token_capacity,
+                            inflight_lane.tokens,
+                        );
+                    }
+                }
+                let first_cut = self
+                    .checkpoint_cut(request)
+                    .filter(|&c| c > cursor && c < limit);
+                let anchor_cut = self
+                    .request_anchor_endpoint(request)
+                    .filter(|&a| a > cursor && a < limit);
+                let best_at = |start: usize,
+                               step_cut: Option<usize>,
+                               deferred: bool|
+                 -> Option<(GraphKind, usize, usize)> {
+                    let mut best: Option<(GraphKind, usize, usize)> = None;
+                    for &capacity in base_catalog.iter().chain(term_catalog.iter()) {
+                        let work = self.prefill_work_from(request, start, capacity, step_cut);
+                        if work == 0 {
+                            continue;
+                        }
+                        let kind = self.resolve_prefill_kind_with_deferred(
+                            request, start, capacity, work, step_cut, deferred,
+                        );
+                        if self.costs.duration(kind, 1, capacity).is_none() {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, best_cap, best_work)| {
+                            work > best_work || (work == best_work && capacity < best_cap)
+                        }) {
+                            best = Some((kind, capacity, work));
+                        }
+                    }
+                    best
+                };
+                let Some((kind, token_capacity, first_work)) =
+                    best_at(cursor, first_cut, deferred_at_cursor)
+                else {
+                    continue;
+                };
+                if push_hint(kind, 1, token_capacity, 0, cursor) {
+                    return hints;
+                }
+                if pipeline_blocked && cursor + first_work < limit {
+                    let mut pos = cursor + first_work;
+                    let mut deferred =
+                        advance_deferred(deferred_at_cursor, kind, token_capacity, first_work);
+                    let mut first_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut anchor_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut post_cut_final: Option<(GraphKind, usize, usize)> = None;
+                    let mut steps = 0usize;
+                    while pos < limit && steps < 64 {
+                        let first_step_cut = first_cut.filter(|&c| pos < c);
+                        let anchor_step_cut = anchor_cut.filter(|&a| pos < a);
+                        let step_cut = first_step_cut.or(anchor_step_cut);
+                        let Some((tkind, tcap, twork)) = best_at(pos, step_cut, deferred) else {
+                            break;
+                        };
+                        if first_step_cut.is_some() {
+                            first_cut_final = Some((tkind, tcap, pos));
+                        } else if anchor_step_cut.is_some() {
+                            anchor_cut_final = Some((tkind, tcap, pos));
+                        } else {
+                            post_cut_final = Some((tkind, tcap, pos));
+                        }
+                        if twork == 0 || pos + twork >= limit {
+                            break;
+                        }
+                        deferred = advance_deferred(deferred, tkind, tcap, twork);
+                        pos += twork;
+                        steps += 1;
+                    }
+                    for candidate in [first_cut_final, anchor_cut_final, post_cut_final] {
+                        if let Some((ckind, ccap, cpos)) = candidate
+                            && push_hint(ckind, 1, ccap, 0, cpos)
+                        {
+                            return hints;
+                        }
+                    }
+                }
+            }
+        }
+        hints
+    }
+
     fn prefill_slot_state(&self, plan: &mut PrefillSlotPlan, request: &LiveRequest, age_price: f64) -> (Option<usize>, bool) {
         if !plan.ready {
             plan.cut = self.estimated_checkpoint_cut(request);

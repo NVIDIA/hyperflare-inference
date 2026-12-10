@@ -226,7 +226,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 9);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 10);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -239,7 +239,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                             buffer: "tokens", offset: 8 + index * 80 * 1024 * 1024 / parts, bytes,
                         }).collect();
                     let mut packets = 0;
-                    wire::prepare(&manifest, Fence(7), 0, true, &uploads, |tag, data| {
+                    wire::prepare(&manifest, Fence(7), 0, true, &uploads, &[], |tag, data| {
                         assert!(data.len() <= 64 * 1024 * 1024);
                         assert_eq!(tag, if packets == 0 { PREPARE_MORE } else { PREPARE });
                         packets += 1;
@@ -249,8 +249,9 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                     sender.send(DRAIN, &[]).unwrap();
                 });
                 let (tag, packet) = receiver.wait(false).unwrap();
-                let (fence, graph, grammar, owned) =
+                let (fence, graph, grammar, owned, cleared) =
                     receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+                assert!(cleared.is_empty());
                 assert_eq!((fence, graph, grammar), (Fence(7), 0, true));
                 assert_eq!(owned.len(), 1);
                 let mut offset = 8;
@@ -281,12 +282,13 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(sender).unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
-    wire::prepare(&manifest, Fence(3), 0, false, &input, |tag, data| {
+    wire::prepare(&manifest, Fence(3), 0, false, &input, &[], |tag, data| {
         assert_eq!(tag, PREPARE);
         sender.send(tag, data)
     }).unwrap();
     let (tag, packet) = receiver.wait(false).unwrap();
-    let (fence, graph, grammar, owned) = receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    let (fence, graph, grammar, owned, cleared) = receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    assert!(cleared.is_empty());
     assert_eq!((fence, graph, grammar), (Fence(3), 0, false));
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].offset, 8);
@@ -543,7 +545,7 @@ fn logprob_uploads_budget_count_and_prefix_wire_bytes_separately() {
     let manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let measure = |uploads: &[Upload<'_>]| {
         let mut size = 0;
-        wire::prepare(&manifest, Fence(1), 0, false, uploads, |_, bytes| {
+        wire::prepare(&manifest, Fence(1), 0, false, uploads, &[], |_, bytes| {
             size += bytes.len();
             Ok(())
         })
@@ -587,7 +589,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
     let frame = |sequence| Pending {
-        fence: Fence(sequence), graph: 0, grammar: false, uploads: Vec::new(),
+        fence: Fence(sequence), graph: 0, grammar: false, uploads: Vec::new(), cleared_pages: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
     };
@@ -769,7 +771,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
     });
     let mut packet_count = 0usize;
-    wire::prepare(&manifest, Fence(1), 0, false, &uploads, |tag, packet| {
+    wire::prepare(&manifest, Fence(1), 0, false, &uploads, &[], |tag, packet| {
         packet_count += 1;
         tx.send(tag, packet)
     })
@@ -779,7 +781,8 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         "test must split uploads across multiple prepare packets"
     );
 
-    let (fence, graph, grammar, received) = receiver.join().unwrap();
+    let (fence, graph, grammar, received, cleared) = receiver.join().unwrap();
+    assert!(cleared.is_empty());
     assert_eq!((fence, graph, grammar), (Fence(1), 0, false));
     let received_hashes: Vec<_> = received
         .iter()
@@ -966,6 +969,7 @@ mod coordinator_tests {
             &mut self,
             _graph: usize,
             _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
             grammar: bool,
         ) -> Result<Option<Fence>> {
             if !self.can_submit(grammar) {
@@ -977,6 +981,7 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
+            _cleared_pages: &[PageId],
             grammar: bool,
         ) -> Result<Option<Fence>> {
             if !self.can_submit(grammar) {
@@ -1084,17 +1089,19 @@ mod coordinator_tests {
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
+            cleared_pages: &[PageId],
             grammar: bool,
         ) -> Result<Option<Fence>> {
-            self.inner.validate_submission(graph, uploads, grammar)
+            self.inner.validate_submission(graph, uploads, cleared_pages, grammar)
         }
         fn submit(
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
+            cleared_pages: &[PageId],
             grammar: bool,
         ) -> Result<Option<Fence>> {
-            self.inner.submit(graph, uploads, grammar)
+            self.inner.submit(graph, uploads, cleared_pages, grammar)
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             self.inner.poll()
@@ -1221,7 +1228,7 @@ mod coordinator_tests {
         };
 
         // Submit frame 1, drive READY -> COMMIT -> barrier-synchronized submit on all 3 ranks.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1229,7 +1236,7 @@ mod coordinator_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         // Pipeline frame 2 while frame 1 is still in flight.
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(2)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[1].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1296,7 +1303,7 @@ mod coordinator_tests {
             timeout: Duration::from_secs(5),
         };
 
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let err = poll_until(&mut coord, Duration::from_secs(5))
             .expect_err("disagreeing rank 2 record must poison coordinator");
         assert!(err.to_string().contains("rank 2:"), "unexpected error: {err}");
@@ -1400,7 +1407,7 @@ mod coordinator_tests {
             timeout: Duration::from_secs(5),
         };
 
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -1518,7 +1525,7 @@ mod coordinator_tests {
         assert!(coord_wd_rx.try_recv().is_err(), "idle coordinator watchdog must not fire");
 
         // Submit frame 1 -> peer commits and wedges inside park().
-        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(0, &[], &[], false).unwrap(), Some(Fence(1)));
         let deadline = Instant::now() + Duration::from_secs(5);
         while !coord.pending[0].committed {
             assert!(coord.poll().unwrap().is_none());
@@ -2331,6 +2338,7 @@ mod coordinator_tests {
             (SLEEP, vec![SLEEP_OP_VALIDATE, 1], SLEPT),
             (WAKE, vec![], WOKEN),
             (MIGRATE_KV, encode_page_pairs(&[]), MIGRATED_KV),
+            (ZERO_KV_PAGES, wire::encode_page_ids(&[]).unwrap(), ZEROED_KV_PAGES),
         ] {
             let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
             let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
@@ -2343,5 +2351,27 @@ mod coordinator_tests {
             assert!(err.contains("RoCE collectives are paused"), "tag {bad_tag}: {err}");
             assert!(!handle.join().unwrap().drained);
         }
+    }
+
+    #[test]
+    fn page_id_wire_helpers_round_trip_and_reject_malformed_packets() {
+        assert_eq!(
+            wire::decode_page_ids(&wire::encode_page_ids(&[]).unwrap()).unwrap(),
+            Vec::<u32>::new()
+        );
+        let pages = [7u32, 6, 5, 4, u32::MAX];
+        let encoded = wire::encode_page_ids(&pages).unwrap();
+        assert_eq!(wire::decode_page_ids(&encoded).unwrap(), pages);
+        // Truncated packet fails.
+        assert!(wire::decode_page_ids(&encoded[..encoded.len() - 1]).is_err());
+        // Trailing bytes fail.
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(wire::decode_page_ids(&trailing).is_err());
+        // Out-of-u32-range value fails.
+        let mut overflow = Vec::new();
+        number(&mut overflow, 1);
+        overflow.extend_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
+        assert!(wire::decode_page_ids(&overflow).is_err());
     }
 }

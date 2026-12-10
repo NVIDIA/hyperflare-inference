@@ -23,7 +23,7 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs};
+pub use inputs::{InputStep, pack_inputs, pack_inputs_for_graph};
 pub use packing::Inputs;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
@@ -350,7 +350,12 @@ pub fn scheduler_capabilities_with_manifest(
         return Err("model completion capacity differs from its execution manifest".into());
     }
     let mut capabilities = scheduler_capabilities(config);
-    for graph in &manifest.graphs {
+    // A context variant shares its base's shape and input plan (catalog::validate).
+    for graph in manifest
+        .graphs
+        .iter()
+        .filter(|graph| !catalog::is_context_variant(&graph.name))
+    {
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)

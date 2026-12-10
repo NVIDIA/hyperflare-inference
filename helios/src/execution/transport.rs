@@ -8,7 +8,7 @@ use std::{marker::PhantomData, rc::Rc, time::Instant};
 
 use crate::{
     Error, ExecutionError, Failure, Result, Shutdown,
-    cache::Fence,
+    cache::{Fence, PageId},
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
@@ -28,15 +28,21 @@ use super::{
 /// switching to a low-latency landing wait right before predicted completion (hardware WFE on
 /// aarch64 `EVTSTRM` SoCs, or spin-yield otherwise). The event query in [`GraphExecutor::poll`]
 /// stays the only completion signal; the wake word can only end a wait early, best effort.
-#[cfg_attr(not(all(target_arch = "aarch64", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")),
+    allow(dead_code)
+)]
 struct CompletionWake {
     word: PinnedHost,
     device: usize,
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod host_wait {
-    use std::sync::OnceLock;
+pub(crate) mod host_wait {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
 
     const HWCAP_EVTSTRM: libc::c_ulong = 1 << 11;
     const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
@@ -113,6 +119,453 @@ mod host_wait {
             );
         }
     }
+
+    /// Wait up to `limit_us` microseconds for an `AtomicU64` to differ from `old`.
+    pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if !wfxt_available() {
+            std::hint::spin_loop();
+            return word.load(Ordering::Acquire) != old;
+        }
+        let deadline = ticks() + frequency() * limit_us / 1_000_000;
+        let ptr = word.as_ptr() as *const u64;
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 in coherent host memory and WFxT is available.
+        unsafe {
+            std::arch::asm!(
+                "sevl",
+                "wfe",
+                "ldxr {tmp}, [{word}]",
+                "eor {tmp}, {tmp}, {old}",
+                "cbnz {tmp}, 2f",
+                ".inst 0xd5031009", // wfet x9
+                "2:",
+                word = in(reg) ptr,
+                old = in(reg) old,
+                tmp = out(reg) _,
+                in("x9") deadline,
+                options(nostack),
+            );
+        }
+        word.load(Ordering::Acquire) != old
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod host_wait {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const WAITPKG_ECX_BIT: u32 = 1 << 5;
+    /// AMD CPUID extended leaf `0x80000001` ECX bit 29: `MONITORX`/`MWAITX` support.
+    const MWAITX_EXT_ECX_BIT: u32 = 1 << 29;
+    /// C0.1 state for UMWAIT: shallow power-saving state with sub-microsecond store wakeup.
+    const UMWAIT_C01: u32 = 1;
+    /// C0 hint for AMD MWAITX (`EAX[7:4] = 0xF`): disables deeper C-states for sub-microsecond
+    /// wakeup on a coherent cacheline write while eliminating memory-bus/IF spin traffic.
+    const MWAITX_HINT_C0: u32 = 0xf0;
+    /// AMD MWAITX ECX extension bit 1: enable bounded timer using `EBX` TSC cycles (bit 0 MUST
+    /// remain 0 in ring 3 to avoid `#GP`).
+    const MWAITX_TIMER_ENABLE: u32 = 1 << 1;
+    /// Iterations between monotonic clock checks inside the PAUSE spin loop.
+    const CLOCK_CHECK_STRIDE: u32 = 32;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum WaitMode {
+        Waitpkg,
+        Mwaitx,
+        Pause,
+    }
+
+    pub(super) fn available() -> bool {
+        true
+    }
+
+    pub(super) fn waitpkg_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            // SAFETY: CPUID is always available on x86_64.
+            #[allow(unused_unsafe)]
+            let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+            if max_leaf < 7 {
+                return false;
+            }
+            // SAFETY: Leaf 7 is supported (`max_leaf >= 7`).
+            #[allow(unused_unsafe)]
+            let leaf7 = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+            (leaf7.ecx & WAITPKG_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn is_amd_or_hygon_vendor(vendor: &[u8; 12]) -> bool {
+        vendor == b"AuthenticAMD" || vendor == b"HygonGenuine"
+    }
+
+    fn cpuid_vendor() -> [u8; 12] {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let leaf0 = unsafe { core::arch::x86_64::__cpuid(0) };
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        vendor
+    }
+
+    pub(crate) fn mwaitx_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if !is_amd_or_hygon_vendor(&cpuid_vendor()) {
+                return false;
+            }
+            // SAFETY: CPUID is always available on x86_64.
+            #[allow(unused_unsafe)]
+            let max_ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0000) }.eax;
+            if max_ext < 0x8000_0001 {
+                return false;
+            }
+            // SAFETY: Extended leaf 0x8000_0001 is supported (`max_ext >= 0x8000_0001`).
+            #[allow(unused_unsafe)]
+            let ext1 = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+            (ext1.ecx & MWAITX_EXT_ECX_BIT) != 0
+        })
+    }
+
+    pub(super) fn select_wait_mode(has_waitpkg: bool, has_mwaitx: bool) -> WaitMode {
+        if has_waitpkg {
+            WaitMode::Waitpkg
+        } else if has_mwaitx {
+            WaitMode::Mwaitx
+        } else {
+            WaitMode::Pause
+        }
+    }
+
+    pub(super) fn active_mode() -> WaitMode {
+        static MODE: OnceLock<WaitMode> = OnceLock::new();
+        *MODE.get_or_init(|| select_wait_mode(waitpkg_available(), mwaitx_available()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn mode_label() -> &'static str {
+        match active_mode() {
+            WaitMode::Waitpkg => "UMONITOR/UMWAIT",
+            WaitMode::Mwaitx => "MWAITX",
+            WaitMode::Pause => "PAUSE spin",
+        }
+    }
+
+    const MIN_TSC_TICKS_PER_US: u64 = 100;
+    const MAX_TSC_TICKS_PER_US: u64 = 10_000;
+    const MAX_SAMPLE_OVERHEAD_NS: u64 = 50_000;
+    const MAX_SAMPLE_ELAPSED_NS: u64 = 2_000_000;
+
+    #[inline]
+    fn rdtsc_serialized() -> u64 {
+        // SAFETY: LFENCE and RDTSC are baseline x86_64 instructions.
+        unsafe {
+            core::arch::x86_64::_mm_lfence();
+            let tsc = core::arch::x86_64::_rdtsc();
+            core::arch::x86_64::_mm_lfence();
+            tsc
+        }
+    }
+
+    fn cpuid_tsc_ticks_per_us() -> Option<u64> {
+        // SAFETY: CPUID leaf 0 is always available on x86_64.
+        #[allow(unused_unsafe)]
+        let max_leaf = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+        if max_leaf >= 0x15 {
+            // SAFETY: Leaf 0x15 is supported (`max_leaf >= 0x15`).
+            #[allow(unused_unsafe)]
+            let leaf15 = unsafe { core::arch::x86_64::__cpuid(0x15) };
+            if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+                let hz = (leaf15.ecx as u128 * leaf15.ebx as u128) / leaf15.eax as u128;
+                let ticks_per_us = (hz / 1_000_000) as u64;
+                if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&ticks_per_us) {
+                    return Some(ticks_per_us);
+                }
+            }
+        }
+        if max_leaf >= 0x16 {
+            // SAFETY: Leaf 0x16 is supported (`max_leaf >= 0x16`).
+            #[allow(unused_unsafe)]
+            let leaf16 = unsafe { core::arch::x86_64::__cpuid(0x16) };
+            let mhz = (leaf16.eax & 0xffff) as u64;
+            if (MIN_TSC_TICKS_PER_US..=MAX_TSC_TICKS_PER_US).contains(&mhz) {
+                return Some(mhz);
+            }
+        }
+        None
+    }
+
+    /// Compute calibrated TSC ticks/us from `(delta_tsc, elapsed_ns, bracket_overhead_ns)` samples,
+    /// keeping clean (non-preempted, low-overhead) samples and clamping the median to a sane range.
+    pub(super) fn calibrate_tsc_samples(samples: &[(u64, u64, u64)]) -> u64 {
+        let rate = |&(delta, elapsed_ns, _): &(u64, u64, u64)| -> u64 {
+            ((delta as u128 * 1_000) / elapsed_ns.max(1) as u128) as u64
+        };
+        let mut clean: Vec<u64> = samples
+            .iter()
+            .filter(|&&(delta, elapsed_ns, overhead_ns)| {
+                delta > 0
+                    && elapsed_ns > 0
+                    && elapsed_ns <= MAX_SAMPLE_ELAPSED_NS
+                    && overhead_ns <= MAX_SAMPLE_OVERHEAD_NS
+            })
+            .map(rate)
+            .collect();
+        if clean.is_empty() {
+            clean = samples.iter().map(rate).collect();
+        }
+        if clean.is_empty() {
+            return 2_000;
+        }
+        clean.sort_unstable();
+        clean[clean.len() / 2].clamp(MIN_TSC_TICKS_PER_US, MAX_TSC_TICKS_PER_US)
+    }
+
+    pub(super) fn tsc_ticks_per_us() -> u64 {
+        static TICKS_PER_US: OnceLock<u64> = OnceLock::new();
+        *TICKS_PER_US.get_or_init(|| {
+            if let Some(cpuid_rate) = cpuid_tsc_ticks_per_us() {
+                return cpuid_rate;
+            }
+            let target = Duration::from_micros(200);
+            let mut samples = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let start_tsc = rdtsc_serialized();
+                let t1 = Instant::now();
+                while t1.elapsed() < target {
+                    core::hint::spin_loop();
+                }
+                let t2 = Instant::now();
+                let end_tsc = rdtsc_serialized();
+                let t3 = Instant::now();
+                let overhead_ns = (t1.duration_since(t0) + t3.duration_since(t2))
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                let elapsed_ns = ((t2.duration_since(t0).as_nanos()
+                    + t3.duration_since(t1).as_nanos())
+                    / 2)
+                .clamp(1, u64::MAX as u128) as u64;
+                let delta = end_tsc.saturating_sub(start_tsc);
+                samples.push((delta, elapsed_ns, overhead_ns));
+            }
+            calibrate_tsc_samples(&samples)
+        })
+    }
+
+    fn mwaitx_cycles(limit_us: u64) -> u32 {
+        tsc_ticks_per_us()
+            .saturating_mul(limit_us)
+            .clamp(1, u32::MAX as u64) as u32
+    }
+
+    macro_rules! define_umwait {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm UMONITOR on `word`, re-check its value against `old`, and execute UMWAIT
+            /// in C0.1 until a store touches the cache line or TSC reaches `deadline`.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and WAITPKG must be available.
+            unsafe fn $name(word: *const $ty, old: $ty, deadline: u64) {
+                let lo = deadline as u32;
+                let hi = (deadline >> 32) as u32;
+                unsafe {
+                    std::arch::asm!(
+                        ".byte 0xf3, 0x0f, 0xae, 0xf0", // umonitor rax
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov eax, {lo:e}",
+                        ".byte 0xf2, 0x0f, 0xae, 0xf1", // umwait ecx
+                        "2:",
+                        inout("rax") word => _,
+                        in("ecx") UMWAIT_C01,
+                        in("edx") hi,
+                        lo = in(reg) lo,
+                        old = in(reg) old,
+                        tmp = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    macro_rules! define_mwaitx {
+        ($name:ident, $ty:ty, $mov:literal, $cmp:literal) => {
+            /// Arm AMD MONITORX on `word`, re-check its value against `old`, and execute ring-3
+            /// MWAITX in C0 with its hardware timer (`ebx` cycles, `ecx = 2`) until a store
+            /// invalidates the cache line or the timer expires.
+            ///
+            /// # Safety
+            /// `word` must point to a live, naturally aligned value and `mwaitx_available()` must
+            /// be true.
+            pub(super) unsafe fn $name(word: *const $ty, old: $ty, cycles: u32) {
+                let cycles = cycles.max(1);
+                // SAFETY: `rustc` reserves `rbx` for LLVM (forbidding `out("rbx")`) and never
+                // allocates `reg` operands to `rbx`, mirroring `core::arch::x86_64::__cpuid`.
+                unsafe {
+                    std::arch::asm!(
+                        "xor ecx, ecx",
+                        "xor edx, edx",
+                        ".byte 0x0f, 0x01, 0xfa", // monitorx (rax=addr, ecx=0, edx=0)
+                        $mov,
+                        $cmp,
+                        "jne 2f",
+                        "mov {saved}, rbx",
+                        "mov ebx, {cycles:e}",
+                        "mov eax, {hint}",
+                        "mov ecx, {ext}",
+                        ".byte 0x0f, 0x01, 0xfb", // mwaitx (eax=hint, ebx=cycles, ecx=timer)
+                        "mov rbx, {saved}",
+                        "2:",
+                        inout("rax") word => _,
+                        out("rcx") _,
+                        out("rdx") _,
+                        old = in(reg) old,
+                        cycles = in(reg) cycles,
+                        hint = const MWAITX_HINT_C0,
+                        ext = const MWAITX_TIMER_ENABLE,
+                        tmp = out(reg) _,
+                        saved = out(reg) _,
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    define_umwait!(umwait_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_umwait!(umwait_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+    define_mwaitx!(mwaitx_u32, u32, "mov {tmp:e}, dword ptr [rax]", "cmp {tmp:e}, {old:e}");
+    define_mwaitx!(mwaitx_u64, u64, "mov {tmp}, qword ptr [rax]", "cmp {tmp}, {old}");
+
+    fn wait_change<T: Copy + Eq>(
+        load: impl Fn() -> T,
+        old: T,
+        limit_us: u64,
+        umwait: impl FnOnce(u64),
+        mwaitx: impl FnOnce(u32),
+    ) -> bool {
+        if load() != old {
+            return true;
+        }
+        match active_mode() {
+            WaitMode::Waitpkg => {
+                // SAFETY: RDTSC is always available on x86_64; WAITPKG checked via active_mode.
+                let deadline = unsafe { core::arch::x86_64::_rdtsc() }
+                    .wrapping_add(tsc_ticks_per_us().saturating_mul(limit_us));
+                umwait(deadline);
+                return load() != old;
+            }
+            WaitMode::Mwaitx => {
+                mwaitx(mwaitx_cycles(limit_us));
+                return load() != old;
+            }
+            WaitMode::Pause => {}
+        }
+        let budget = Duration::from_micros(limit_us);
+        let started = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            if load() != old {
+                return true;
+            }
+            core::hint::spin_loop();
+            iter = iter.wrapping_add(1);
+            if iter % CLOCK_CHECK_STRIDE == 0 && started.elapsed() >= budget {
+                return load() != old;
+            }
+        }
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    ///
+    /// # Safety
+    /// `word` must point to a live, 4-byte aligned u32 in coherent memory.
+    pub(super) unsafe fn wait_u32_change(word: *const u32, old: u32, limit_us: u64) -> bool {
+        // SAFETY: Caller guarantees `word` is live, 4-byte aligned, and valid for atomic reads.
+        let atomic = unsafe { AtomicU32::from_ptr(word as *mut u32) };
+        wait_change(
+            || atomic.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u32(word, old, deadline) },
+            |cycles| unsafe { mwaitx_u32(word, old, cycles) },
+        )
+    }
+
+    /// Wait up to `limit_us` microseconds for `word` to differ from `old`.
+    /// Returns `true` if `word` changed, `false` on timeout.
+    pub(crate) fn wait_u64_change(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        wait_change(
+            || word.load(Ordering::Acquire),
+            old,
+            limit_us,
+            |deadline| unsafe { umwait_u64(word.as_ptr() as *const u64, old, deadline) },
+            |cycles| unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, cycles) },
+        )
+    }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU64` with a bounded timer (`limit_us`).
+    /// Returns `true` if `word` changed.
+    pub(crate) fn wait_u64_mwaitx(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 8-byte aligned AtomicU64 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
+
+    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU32` with a bounded timer (`limit_us`).
+    /// Used by Engram `wait_host_target_free` to wake in < 1 us on mapped-host release writes.
+    pub(crate) fn wait_u32_mwaitx(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
+        if word.load(Ordering::Acquire) != old {
+            return true;
+        }
+        if !mwaitx_available() {
+            return false;
+        }
+        // SAFETY: `word` is a live, 4-byte aligned AtomicU32 and `mwaitx_available()` was checked.
+        unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, mwaitx_cycles(limit_us)) };
+        word.load(Ordering::Acquire) != old
+    }
+}
+
+/// Longest intentional wait per park on x86_64 for `UMONITOR`/`UMWAIT` (WAITPKG) and the bounded
+/// `PAUSE` spin fallback.
+#[cfg(target_arch = "x86_64")]
+const PARK_LIMIT_US: u64 = 25;
+
+/// Longest intentional wait per park on x86_64 when AMD `MONITORX`/`MWAITX` is active.
+/// MWAITX wakes coherently in < 1 us on the GPU PCIe wake-word write, so a 250 us timer
+/// eliminates hundreds of `sched_yield` syscalls per decode step without adding wake latency.
+#[cfg(target_arch = "x86_64")]
+const MWAITX_PARK_LIMIT_US: u64 = 250;
+
+#[cfg(target_arch = "x86_64")]
+fn park_limit_us_for_mode(mode: host_wait::WaitMode) -> u64 {
+    match mode {
+        host_wait::WaitMode::Mwaitx => MWAITX_PARK_LIMIT_US,
+        host_wait::WaitMode::Waitpkg | host_wait::WaitMode::Pause => PARK_LIMIT_US,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn park_limit_us() -> u64 {
+    park_limit_us_for_mode(host_wait::active_mode())
 }
 
 /// Longest intentional wait per park in WFET on FEAT_WFxT cores (DGX Spark / GB10).
@@ -192,6 +645,8 @@ enum ParkMode {
     Spin,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     Wfet(CompletionWake),
+    #[cfg(target_arch = "x86_64")]
+    X86Wait(CompletionWake),
     #[cfg(target_os = "linux")]
     Predictive {
         #[cfg(target_arch = "aarch64")]
@@ -205,6 +660,8 @@ impl ParkMode {
             Self::Spin => None,
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             Self::Wfet(wake) => Some(wake),
+            #[cfg(target_arch = "x86_64")]
+            Self::X86Wait(wake) => Some(wake),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             Self::Predictive { wfe_wake } => wfe_wake.as_ref(),
             #[cfg(all(not(target_arch = "aarch64"), target_os = "linux"))]
@@ -423,11 +880,16 @@ pub struct ExecutionTiming {
     pub wall_ns: u64,
     /// Another frame was outstanding when this frame was dispatched.
     pub queued: bool,
+    /// At least one rank performed a cold lazy-graph instantiation/upload before launching this
+    /// frame. Cold graph builds inflate `wall_ns` and cross-rank GPU event skew and must not
+    /// poison steady-state cost models.
+    pub cold_graph_build: bool,
 }
 
 impl ExecutionTiming {
     pub(crate) fn merge_rank(&mut self, rank: usize, peer: Self) -> Result<()> {
         self.gpu_ns[rank] = peer.gpu_ns[0];
+        self.cold_graph_build |= peer.cold_graph_build;
         match (&mut self.readiness, peer.readiness) {
             (Some(local), Some(remote)) => local.merge(remote),
             (None, None) => Ok(()),
@@ -446,6 +908,7 @@ struct Pending {
     blocks_following: bool,
     dispatched: Instant,
     queued: bool,
+    cold_graph_build: bool,
 }
 
 struct Frame {
@@ -653,11 +1116,31 @@ impl InputCopyBatches {
 struct Resources {
     model: Stream,
     copy: Stream,
+    zero: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
+    lazy_graphs: super::LazyGraphCache<usize>,
+    lazy_spec_graphs: super::LazyGraphCache<usize>,
+}
+
+/// Cached result of `validate_submission_step` consumed immediately by `submit_prepared_step`
+/// on the same `(fence, graph_index, uploads, cleared_pages)`, eliminating redundant
+/// `validate_uploads()` and `validate_cleared_pages()` passes on Rank 0 and peers.
+struct PreparedValidation {
+    fence: Fence,
+    graph_index: usize,
+    uploads_ptr: usize,
+    uploads_len: usize,
+    cleared_ptr: usize,
+    cleared_len: usize,
+    frame_index: ResolvedUpload,
+    submission_sequence: ResolvedUpload,
+    logprobs: u64,
+    logprob_width: usize,
+    logprob_token_ids: Vec<Vec<u32>>,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
@@ -666,6 +1149,7 @@ pub struct GraphExecutor {
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
+    prepared_validation: Option<PreparedValidation>,
     startup_next: usize,
     startup_ready: bool,
     next_sequence: u64,
@@ -706,6 +1190,7 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        let zero = Stream::open(manifest.context, manifest.device)?;
         #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
@@ -805,10 +1290,38 @@ impl GraphExecutor {
                 ParkMode::Predictive {}
             }
         } else {
-            ParkMode::Spin
+            #[cfg(target_arch = "x86_64")]
+            {
+                if host_wait::available() {
+                    let word = copy.mapped_host_buffer(64)?;
+                    let device = copy.mapped_address(&word)?;
+                    ParkMode::X86Wait(CompletionWake { word, device })
+                } else {
+                    ParkMode::Spin
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                ParkMode::Spin
+            }
         };
         #[cfg(not(target_os = "linux"))]
-        let park_mode = ParkMode::Spin;
+        let park_mode = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if host_wait::available() {
+                    let word = copy.mapped_host_buffer(64)?;
+                    let device = copy.mapped_address(&word)?;
+                    ParkMode::X86Wait(CompletionWake { word, device })
+                } else {
+                    ParkMode::Spin
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                ParkMode::Spin
+            }
+        };
         #[cfg(target_os = "linux")]
         let graph_duration_ns = if matches!(park_mode, ParkMode::Predictive { .. }) {
             vec![0; graph_count]
@@ -825,19 +1338,44 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
+        let lazy_prefill_slots = if manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .any(|(g, lazy)| lazy.is_some() && g.kind != GraphKind::Speculative)
+        {
+            super::DEFAULT_LAZY_PREFILL_CACHE_SLOTS
+        } else {
+            0
+        };
+        let deferred_spec_count = manifest
+            .graphs
+            .iter()
+            .zip(&manifest.lazy_graphs)
+            .filter(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
+            .count();
+        let lazy_spec_slots = if deferred_spec_count > 0 {
+            super::lazy_spec_cache_slots_for(deferred_spec_count)
+        } else {
+            0
+        };
         Ok(Self {
             manifest,
             copy_logprobs: true,
             resources: Some(Resources {
                 model,
                 copy,
+                zero,
                 frames,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
+                lazy_graphs: super::LazyGraphCache::new(lazy_prefill_slots),
+                lazy_spec_graphs: super::LazyGraphCache::with_smart_evict(lazy_spec_slots, true),
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
+            prepared_validation: None,
             startup_next: 0,
             startup_ready: false,
             next_sequence: 1,
@@ -1085,7 +1623,7 @@ impl GraphExecutor {
     /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
     /// return `false` immediately to preserve minimum-latency spin-yield polling.
     pub fn park(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
         {
             let Some(resources) = self.resources.as_ref() else { return false };
             if matches!(resources.park_mode, ParkMode::Spin) {
@@ -1101,7 +1639,19 @@ impl GraphExecutor {
             };
             match &resources.park_mode {
                 ParkMode::Spin => false,
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(target_arch = "x86_64")]
+                ParkMode::X86Wait(wake) => {
+                    let word = wake.word.address() as *const u32;
+                    // SAFETY: The mapped word is live, aligned and written only by the copy stream.
+                    let seen = unsafe { std::sync::atomic::AtomicU32::from_ptr(word as *mut u32) }
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if (seen.wrapping_sub(pending.fence.0 as u32) as i32) >= 0 {
+                        return true;
+                    }
+                    // SAFETY: `X86Wait` is constructed only when `host_wait::available()` is true.
+                    unsafe { host_wait::wait_u32_change(word, seen, park_limit_us()) }
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
                 ParkMode::Wfet(wake) => {
                     let word = wake.word.address() as *const u32;
                     // SAFETY: The mapped word is live, aligned and written only by the copy stream.
@@ -1116,6 +1666,7 @@ impl GraphExecutor {
                     unsafe { host_wait::wait_change_wfet(word, seen, deadline) };
                     true
                 }
+                #[cfg(target_os = "linux")]
                 ParkMode::Predictive {
                     #[cfg(target_arch = "aarch64")]
                     wfe_wake,
@@ -1160,7 +1711,7 @@ impl GraphExecutor {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_arch = "x86_64")))]
         {
             let _ = &self.resources;
             false
@@ -1191,6 +1742,20 @@ impl GraphExecutor {
             })
     }
 
+    fn pending_all_non_feedback_pipelining(&self) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .all(|pending| {
+                !pending.blocks_following
+                    && self.manifest.graphs[pending.graph_index].kind.pipelines()
+            })
+    }
+
     fn submission_step_constraints(
         &self,
         graph_index: usize,
@@ -1201,12 +1766,20 @@ impl GraphExecutor {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
         let blocks_following = blocks_following || !graph.kind.pipelines();
-        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
-            graph.kind,
-            requires_empty_queue,
-            blocks_following,
-            self.pending_all_non_feedback_prefill(),
-        );
+        // Cold lazy-graph instantiation (`cuGraphInstantiateWithFlags` / `cuGraphUpload` /
+        // `cuGraphExecDestroy`) acquires the `CUcontext` internal rwlock write lock while
+        // synchronizing device resources. Draining any in-flight frame first prevents an AB-BA
+        // deadlock with concurrent host-fed GPU transfers (e.g. `AsyncTransfer` workers calling
+        // `cuMemcpyHtoDAsync` while an in-flight GPU kernel spins waiting for completion).
+        let cold_lazy_graph = !self.is_graph_resident(graph_index);
+        let must_be_empty = cold_lazy_graph
+            || super::threaded::protocol::step_requires_empty_queue(
+                graph.kind,
+                requires_empty_queue,
+                blocks_following,
+                self.pending_all_non_feedback_prefill(),
+                self.pending_all_non_feedback_pipelining(),
+            );
         Ok((must_be_empty, blocks_following))
     }
 
@@ -1233,6 +1806,7 @@ impl GraphExecutor {
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>> {
         let requires_empty_queue = grammar
@@ -1241,22 +1815,35 @@ impl GraphExecutor {
                 .graphs
                 .get(graph)
                 .is_some_and(|g| g.kind.pipelines());
-        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+        self.validate_submission_step(graph, uploads, cleared_pages, requires_empty_queue, grammar)
     }
 
     pub(super) fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.prepared_validation = None;
         let fence = self.next_fence()?;
         if let Err(error) = self.manifest.check_async_transfers() {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        let (frame_index, submission_sequence, logprobs, logprob_width, logprob_token_ids) = {
+            let resolved =
+                validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+            (
+                resolved.frame_index,
+                resolved.submission_sequence,
+                resolved.logprobs,
+                resolved.logprob_width,
+                resolved.logprob_token_ids,
+            )
+        };
+        validate_cleared_pages(&self.manifest, cleared_pages)?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
@@ -1268,6 +1855,19 @@ impl GraphExecutor {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
         }
+        self.prepared_validation = Some(PreparedValidation {
+            fence,
+            graph_index: graph,
+            uploads_ptr: uploads.as_ptr() as usize,
+            uploads_len: uploads.len(),
+            cleared_ptr: cleared_pages.as_ptr() as usize,
+            cleared_len: cleared_pages.len(),
+            frame_index,
+            submission_sequence,
+            logprobs,
+            logprob_width,
+            logprob_token_ids,
+        });
         Ok(Some(fence))
     }
 
@@ -1285,10 +1885,12 @@ impl GraphExecutor {
     }
 
     /// Returns None on frame or grammar backpressure without changing CUDA state.
+    /// Pages in `cleared_pages` are zeroed in every cache plane before the graph reads them.
     pub fn submit(
         &mut self,
         graph_index: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
         let requires_empty_queue = grammar_constrained
@@ -1297,7 +1899,13 @@ impl GraphExecutor {
                 .graphs
                 .get(graph_index)
                 .is_some_and(|g| g.kind.pipelines());
-        self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
+        self.submit_step(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            grammar_constrained,
+        )
     }
 
     /// Submit a graph separating whether it requires an empty queue ahead of it from
@@ -1306,8 +1914,71 @@ impl GraphExecutor {
         &mut self,
         graph_index: usize,
         uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
         requires_empty_queue: bool,
         blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+            true,
+        )
+    }
+
+    /// Submit a step that was already validated by [`Self::validate_submission`] on the same
+    /// sequence, skipping duplicate `engram.validate()` lock acquisition while keeping all other
+    /// executor checks and `engram.enqueue()` invariants intact.
+    pub(super) fn submit_prepared(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        grammar_constrained: bool,
+    ) -> Result<Option<Fence>> {
+        let requires_empty_queue = grammar_constrained
+            || !self
+                .manifest
+                .graphs
+                .get(graph_index)
+                .is_some_and(|g| g.kind.pipelines());
+        self.submit_prepared_step(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            grammar_constrained,
+        )
+    }
+
+    pub(super) fn submit_prepared_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_inner(
+            graph_index,
+            uploads,
+            cleared_pages,
+            requires_empty_queue,
+            blocks_following,
+            false,
+        )
+    }
+
+    fn submit_inner(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        cleared_pages: &[PageId],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        validate_engram: bool,
     ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
@@ -1326,6 +1997,7 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
+        let prepared = self.prepared_validation.take();
         let (must_be_empty, blocks_following) =
             self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
@@ -1333,12 +2005,38 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
-        let mut resolved = validate_uploads(
-            &self.manifest,
-            graph_index,
-            uploads,
-            &mut self.resolved_uploads,
-        )?;
+        let mut resolved = if !validate_engram
+            && let Some(p) = prepared
+            && p.fence == Fence(self.next_sequence)
+            && p.graph_index == graph_index
+            && p.uploads_ptr == uploads.as_ptr() as usize
+            && p.uploads_len == uploads.len()
+            && p.cleared_ptr == cleared_pages.as_ptr() as usize
+            && p.cleared_len == cleared_pages.len()
+            && self.resolved_uploads.len() == uploads.len()
+        {
+            // Load-bearing: `p.fence == Fence(self.next_sequence)` ensures the cached validation
+            // belongs to the current submission epoch because slot buffers are reused across epochs.
+            debug_assert_eq!(p.fence, Fence(self.next_sequence));
+            ResolvedUploads {
+                uploads,
+                bindings: &self.resolved_uploads,
+                frame_index: p.frame_index,
+                submission_sequence: p.submission_sequence,
+                logprobs: p.logprobs,
+                logprob_width: p.logprob_width,
+                logprob_token_ids: p.logprob_token_ids,
+            }
+        } else {
+            let resolved = validate_uploads(
+                &self.manifest,
+                graph_index,
+                uploads,
+                &mut self.resolved_uploads,
+            )?;
+            validate_cleared_pages(&self.manifest, cleared_pages)?;
+            resolved
+        };
         if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
@@ -1358,9 +2056,11 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        if crate::engram::consumes(graph.kind) {
-            if let Some(engram) = &resources.engram {
-                engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
+        if validate_engram {
+            if crate::engram::consumes(graph.kind) {
+                if let Some(engram) = &resources.engram {
+                    engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
+                }
             }
         }
         let fence = Fence(self.next_sequence);
@@ -1393,9 +2093,58 @@ impl GraphExecutor {
             blocks_following,
             dispatched,
             queued,
+            cold_graph_build: false,
         });
         self.next_sequence += 1;
+        let lazy_template = self
+            .manifest
+            .lazy_graphs
+            .get(graph_index)
+            .copied()
+            .flatten();
+        let completed_fence = self.completed;
+        let mut cold_graph_build = false;
         let mut operation = || -> Result<()> {
+            // Resolve any deferred prefill/vision/speculative executable before recording
+            // `started` so one-time cold upload stays outside GPU graph duration timing and any
+            // instantiation error aborts before mutating cache pages or engram state.
+            let graph_handle = if let Some(template) = lazy_template {
+                let model = &resources.model;
+                let cache = if graph.kind == GraphKind::Speculative {
+                    &mut resources.lazy_spec_graphs
+                } else {
+                    &mut resources.lazy_graphs
+                };
+                let priority = if graph.kind == GraphKind::Speculative {
+                    super::spec_evict_priority_for_batch(graph.batch_capacity)
+                } else {
+                    0
+                };
+                cache.resolve_with_priority(
+                    graph_index,
+                    fence,
+                    completed_fence,
+                    priority,
+                    // SAFETY: The template handle is validated by the manifest and owned by
+                    // `NativeResources` for the entire lifetime of `GraphExecutor`.
+                    || {
+                        cold_graph_build = true;
+                        unsafe {
+                            model.instantiate_and_upload_graph(template.template, template.flags)
+                        }
+                    },
+                    || model.synchronize(),
+                    // SAFETY: `LazyGraphCache::resolve_with_priority` guarantees the evicted
+                    // executable's last fence is `<= completed_fence` (or synchronized `model`
+                    // above).
+                    |exec| unsafe { model.destroy_graph_exec(exec) },
+                )?
+            } else {
+                graph.handle
+            };
+            if let Some(pending) = frame.pending.as_mut() {
+                pending.cold_graph_build = cold_graph_build;
+            }
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
@@ -1412,10 +2161,18 @@ impl GraphExecutor {
                     }
                 }
             } else {
+                // Validated destinations are disjoint, so copies within a batch do
+                // not depend on each other. Omitted input ranges remain untouched.
                 resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
                     // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
                     unsafe { resources.model.copy_batch(dst, src, sizes) }
                 })?;
+            }
+            if let Some(cache) = &self.manifest.cache {
+                // SAFETY: Validated pages lie inside every plane. The scheduler
+                // clears a page only when it enters a request at this fence, so no
+                // queued work or other stream references its bytes.
+                unsafe { clear_pages(&resources.model, cache, cleared_pages)? };
             }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
@@ -1423,7 +2180,7 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
-            resources.model.launch(graph.handle)?;
+            resources.model.launch(graph_handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
@@ -1686,6 +2443,7 @@ impl GraphExecutor {
                     .as_nanos()
                     .min(u64::MAX as u128) as u64,
                 queued: pending.queued,
+                cold_graph_build: pending.cold_graph_build,
             },
             records,
             logprobs,
@@ -1714,7 +2472,7 @@ impl GraphExecutor {
         }))
     }
 
-    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    /// Synchronize model, copy, and zero streams (plus any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
         if self.outstanding() != 0 {
             return Err(Error::execution(
@@ -1728,6 +2486,7 @@ impl GraphExecutor {
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         resources.model.synchronize().map_err(Error::drain)?;
         resources.copy.synchronize().map_err(Error::drain)?;
+        resources.zero.synchronize().map_err(Error::drain)?;
         if let Some(engram) = &resources.engram {
             engram.drain().map_err(Error::drain)?;
         }
@@ -1828,16 +2587,186 @@ impl GraphExecutor {
         Ok(())
     }
 
+    pub(super) fn enqueue_zero_kv_pages(&mut self, pages: &[u32]) -> Result<bool> {
+        if pages.is_empty() {
+            return Ok(false);
+        }
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        let Some(cache) = self.manifest.cache.as_ref() else {
+            return Ok(false);
+        };
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let runs = coalesce_page_runs(pages, cache.page_capacity)?;
+        enqueue_zero_cache_pages(cache, &resources.zero, &runs)?;
+        Ok(!cache.planes.is_empty())
+    }
+
+    pub(super) fn sync_zero_kv_pages(&self) -> Result<()> {
+        let Some(resources) = self.resources.as_ref() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        resources.zero.with_context(|| resources.zero.synchronize())
+    }
+
+    pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+        if self.enqueue_zero_kv_pages(pages)? {
+            self.sync_zero_kv_pages()?;
+        }
+        Ok(())
+    }
+
+    /// True when `graph_index` is either eagerly instantiated or currently cached in its
+    /// rank-local lazy executable cache (0 ms cold instantiation cost).
+    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return true;
+        };
+        if self.manifest.lazy_graphs.get(graph_index).copied().flatten().is_none() {
+            return true;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        if graph.kind == GraphKind::Speculative {
+            resources.lazy_spec_graphs.contains(graph_index)
+        } else {
+            resources.lazy_graphs.contains(graph_index)
+        }
+    }
+
+    /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
+    /// a free cache slot exists so prewarming never destroys a live graph in flight.
+    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, _safe_completed: Fence) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        // On cores with AsyncTransfer channels, never run `cuGraphInstantiateWithFlags` while a
+        // GPU graph is in flight: it acquires the CUcontext rwlock write lock while the in-flight
+        // GPU kernel can block waiting for the AsyncTransfer host worker's `cuMemcpyHtoDAsync`.
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        let Some(resources) = self.resources.as_ref() else {
+            return false;
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return false;
+        };
+        if self.manifest.lazy_graphs.get(graph_index).copied().flatten().is_none() {
+            return false;
+        }
+        let cache = if graph.kind == GraphKind::Speculative {
+            &resources.lazy_spec_graphs
+        } else {
+            &resources.lazy_graphs
+        };
+        cache.can_prewarm(graph_index)
+    }
+
+    /// Pre-instantiate and upload a deferred lazy graph on this rank's execution thread while
+    /// another frame is in flight on the GPU, avoiding cold instantiation stalls on the next chunk.
+    pub(crate) fn prewarm_lazy_graph(
+        &mut self,
+        graph_index: usize,
+        _safe_completed: Fence,
+    ) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return Ok(false);
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        let Some(graph) = self.manifest.graphs.get(graph_index) else {
+            return Ok(false);
+        };
+        let Some(template) = self.manifest.lazy_graphs.get(graph_index).copied().flatten() else {
+            return Ok(false);
+        };
+        let model = &resources.model;
+        let (cache, priority) = if graph.kind == GraphKind::Speculative {
+            (
+                &mut resources.lazy_spec_graphs,
+                super::spec_evict_priority_for_batch(graph.batch_capacity),
+            )
+        } else {
+            (&mut resources.lazy_graphs, 0)
+        };
+        let upload_fence = Fence(self.next_sequence);
+        let result = cache.prewarm(
+            graph_index,
+            upload_fence,
+            priority,
+            // SAFETY: The template handle is validated by the manifest and owned by
+            // `NativeResources` for the entire lifetime of `GraphExecutor`.
+            || unsafe { model.instantiate_and_upload_graph(template.template, template.flags) },
+        );
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
+    /// True when the GPU is completely idle (`outstanding() == 0`) and the lazy prefill cache is
+    /// full (`len >= max_slots`) so one victim should be proactively evicted (`max_slots -> max_slots - 1`)
+    /// to keep a free slot ready for the next in-flight `prewarm()` without `cuGraphExecDestroy`.
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() || self.outstanding() > 0 {
+            return false;
+        }
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.lazy_graphs.needs_idle_evict())
+    }
+
+    /// Proactively evict one LRU/aged-LFU lazy prefill victim while the GPU is idle
+    /// (`outstanding() == 0`). Returns `Ok(true)` if a victim was destroyed, `Ok(false)` otherwise.
+    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.outstanding() > 0 {
+            return Ok(false);
+        }
+        let Some(resources) = self.resources.as_mut() else {
+            return Err(Error::execution(ExecutionError::State, "executor is closed"));
+        };
+        if !resources.lazy_graphs.needs_idle_evict() {
+            return Ok(false);
+        }
+        let model = &resources.model;
+        let result = resources.lazy_graphs.evict_one_idle(|exec| {
+            // SAFETY: `outstanding() == 0` guarantees every prior frame on this rank has
+            // completed on the GPU, so destroying the victim cannot race with any execution.
+            unsafe { model.destroy_graph_exec(exec) }
+        });
+        if let Err(error) = &result {
+            self.poison = Some(error.clone());
+        }
+        result
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();
         }
-        let resources = self.resources.take().unwrap();
+        let mut resources = self.resources.take().unwrap();
         if let Some(engram) = &resources.engram {
             engram.cancel();
         }
         let compute = resources.model.synchronize().map_err(Error::drain);
         let copy = resources.copy.synchronize().map_err(Error::drain);
+        let zero = resources.zero.synchronize().map_err(Error::drain);
         let engram = resources
             .engram
             .as_ref()
@@ -1850,14 +2779,30 @@ impl GraphExecutor {
             .and_then(|worker| worker.control.as_ref())
             .map_or(Ok(()), |control| control.stop())
             .map_err(Error::drain);
-        let drained = compute.is_ok() && copy.is_ok() && engram.is_ok() && worker.is_ok();
+        let drained = compute.is_ok()
+            && copy.is_ok()
+            && zero.is_ok()
+            && engram.is_ok()
+            && worker.is_ok();
         let error = compute
             .err()
             .or(copy.err())
+            .or(zero.err())
             .or(engram.err())
             .or(worker.err())
             .or(self.poison.take());
         if drained {
+            let model = &resources.model;
+            resources.lazy_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
+            resources.lazy_spec_graphs.clear(|exec| {
+                // SAFETY: Both streams just synchronized (`drained == true`) and
+                // `NativeResources` outlives `GraphExecutor`.
+                let _ = unsafe { model.destroy_graph_exec(exec) };
+            });
             drop(resources);
         } else {
             std::mem::forget(resources);
@@ -1892,6 +2837,74 @@ impl Drop for GraphExecutor {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+pub(super) fn coalesce_page_runs(pages: &[u32], capacity: u64) -> Result<Vec<(u64, u64)>> {
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for page in sorted {
+        let page = u64::from(page);
+        if page >= capacity {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!("reclaimed KV page {page} exceeds cache page capacity {capacity}"),
+            ));
+        }
+        if let Some((start, count)) = runs.last_mut()
+            && *start + *count == page
+        {
+            *count += 1;
+        } else {
+            runs.push((page, 1));
+        }
+    }
+    Ok(runs)
+}
+
+pub(super) fn enqueue_zero_cache_pages(
+    cache: &flare_selene::CacheGeometry,
+    stream: &Stream,
+    runs: &[(u64, u64)],
+) -> Result<()> {
+    if runs.is_empty() || cache.planes.is_empty() {
+        return Ok(());
+    }
+    stream.with_context(|| {
+        for plane in &cache.planes {
+            if plane.unit_bytes == 0 {
+                continue;
+            }
+            for &(start, count) in runs {
+                let offset = start.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address offset overflow")
+                })?;
+                let dst = plane.address.checked_add(offset).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page address overflow")
+                })?;
+                let total_bytes = count.checked_mul(plane.unit_bytes).ok_or_else(|| {
+                    Error::execution(ExecutionError::State, "KV page zero byte length overflow")
+                })?;
+                let nbytes = usize::try_from(total_bytes).map_err(|_| {
+                    Error::execution(
+                        ExecutionError::State,
+                        "KV page zero byte length exceeds usize",
+                    )
+                })?;
+                // SAFETY: `start + count <= cache.page_capacity`, all reclaimed pages were retired
+                // past their last GPU fence before `release_snapshot` freed them, and no new kernel
+                // or host restore has been submitted against them yet.
+                unsafe {
+                    stream.memset_d8_async(dst, 0, nbytes)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1955,6 +2968,64 @@ impl ResolvedUploads<'_, '_, '_> {
             .copied()
             .chain([self.frame_index, self.submission_sequence])
     }
+}
+
+fn validate_cleared_pages(manifest: &ExecutionManifest, pages: &[PageId]) -> Result<()> {
+    if pages.is_empty() {
+        return Ok(());
+    }
+    let capacity = manifest.cache.as_ref().map_or(0, |cache| cache.page_capacity);
+    if pages.iter().any(|page| u64::from(page.0) >= capacity) {
+        return Err(Error::execution(
+            ExecutionError::Upload,
+            "cleared page id is outside the cache page capacity",
+        ));
+    }
+    Ok(())
+}
+
+/// Sort, deduplicate, and coalesce cleared page IDs into contiguous `(start, count)` runs.
+fn coalesce_cleared_page_runs(pages: &[PageId]) -> Vec<(u64, u64)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<u64> = pages.iter().map(|page| u64::from(page.0)).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs = Vec::new();
+    let mut iter = sorted.into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let mut end = first + 1;
+        while iter.next_if_eq(&end).is_some() {
+            end += 1;
+        }
+        runs.push((first, end - first));
+    }
+    runs
+}
+
+/// Zeroes every plane of each page, coalescing consecutive ids into one fill per plane.
+///
+/// # Safety
+/// Every page lies inside `cache`, and no queued or concurrent work may access
+/// those pages until `stream` passes the fills.
+pub(crate) unsafe fn clear_pages(
+    stream: &Stream,
+    cache: &flare_selene::CacheGeometry,
+    pages: &[PageId],
+) -> Result<()> {
+    for (first, count) in coalesce_cleared_page_runs(pages) {
+        for plane in &cache.planes {
+            // SAFETY: The caller keeps these pages inside every plane and unshared until the fill.
+            unsafe {
+                stream.zero(
+                    plane.unit_address(first),
+                    (count * plane.unit_bytes) as usize,
+                )?
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Resolve one command against an already validated, immutable manifest.
@@ -2456,6 +3527,171 @@ mod input_copy_tests {
         }
         assert_eq!(cursor, big);
     }
+
+    #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn host_wait_observes_immediate_cross_thread_and_bounded_timeout_transitions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        let word32 = Arc::new(AtomicU32::new(7));
+        assert!(unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 6, 50) });
+        let started = Instant::now();
+        assert!(!unsafe { host_wait::wait_u32_change(word32.as_ptr() as *const u32, 7, 25) });
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        let word64 = Arc::new(AtomicU64::new(1));
+        assert!(host_wait::wait_u64_change(&word64, 0, 50));
+        assert!(!host_wait::wait_u64_change(&word64, 1, 10));
+        let producer = word64.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(200));
+            producer.store(2, Ordering::Release);
+        });
+        let wait_start = Instant::now();
+        while !host_wait::wait_u64_change(&word64, 1, 50) {
+            assert!(wait_start.elapsed() < Duration::from_secs(1), "u64 wake timed out");
+        }
+        assert_eq!(word64.load(Ordering::Acquire), 2);
+        writer.join().unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn host_wait_mode_selection_prefers_waitpkg_then_mwaitx_then_pause() {
+        use host_wait::{WaitMode, select_wait_mode};
+        assert_eq!(select_wait_mode(true, true), WaitMode::Waitpkg);
+        assert_eq!(select_wait_mode(false, true), WaitMode::Mwaitx);
+        assert_eq!(select_wait_mode(false, false), WaitMode::Pause);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mwaitx_vendor_check_and_tsc_calibration_reject_outliers_and_clamp() {
+        assert!(host_wait::is_amd_or_hygon_vendor(b"AuthenticAMD"));
+        assert!(host_wait::is_amd_or_hygon_vendor(b"HygonGenuine"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"GenuineIntel"));
+        assert!(!host_wait::is_amd_or_hygon_vendor(b"CentaurHauls"));
+
+        let samples = [
+            (700_000, 200_000, 200),
+            (720_000, 200_000, 300),
+            (710_000, 200_000, 250),
+            (50_000, 5_000_000, 200),
+            (9_000_000, 200_000, 100_000),
+        ];
+        assert_eq!(host_wait::calibrate_tsc_samples(&samples), 3550);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(1, 200_000, 100)]), 100);
+        assert_eq!(host_wait::calibrate_tsc_samples(&[(50_000_000, 200_000, 100)]), 10_000);
+        let live = host_wait::tsc_ticks_per_us();
+        assert!((100..=10_000).contains(&live), "unexpected live tsc_ticks_per_us={live}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mwaitx_hardware_immediate_wake_and_bounded_timer_timeout() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        };
+        use std::time::Duration;
+
+        if !host_wait::mwaitx_available() {
+            return;
+        }
+        if !host_wait::waitpkg_available() {
+            assert_eq!(host_wait::mode_label(), "MWAITX");
+        }
+
+        #[repr(align(64))]
+        struct AlignedU64(AtomicU64);
+        #[repr(align(64))]
+        struct AlignedU32(AtomicU32);
+
+        // Per AMD APM Vol. 3, MWAITX may architecturally exit early on any interrupt,
+        // rescheduling IPI, cache eviction, or hypervisor exit; assert no spurious change
+        // report and a bounded timeout without asserting a racy minimum park duration.
+        let idle64 = Box::new(AlignedU64(AtomicU64::new(42)));
+        for _ in 0..4 {
+            let start = Instant::now();
+            assert!(!host_wait::wait_u64_mwaitx(&idle64.0, 42, 400));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "MWAITX u64 timer exceeded bound: {elapsed:?}"
+            );
+        }
+        assert_eq!(idle64.0.load(Ordering::Acquire), 42);
+
+        let idle32 = Box::new(AlignedU32(AtomicU32::new(99)));
+        let start32 = Instant::now();
+        unsafe { host_wait::mwaitx_u32(idle32.0.as_ptr() as *const u32, 99, 2_000_000) };
+        let elapsed_u32 = start32.elapsed();
+        assert!(elapsed_u32 < Duration::from_millis(50), "MWAITX u32 timer exceeded bound: {elapsed_u32:?}");
+        assert_eq!(idle32.0.load(Ordering::Acquire), 99);
+
+        let word64 = Arc::new(AlignedU64(AtomicU64::new(0)));
+        let mut min_latency = Duration::MAX;
+        for trial in 1u64..=8 {
+            let prev = trial - 1;
+            let barrier = Arc::new(Barrier::new(2));
+            let w = word64.clone();
+            let b = barrier.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                b.wait();
+                std::thread::sleep(Duration::from_micros(300));
+                let written_at = Instant::now();
+                w.0.store(trial, Ordering::Release);
+                tx.send(written_at).unwrap();
+            });
+            barrier.wait();
+            let mut changed = false;
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !changed {
+                changed = host_wait::wait_u64_mwaitx(&word64.0, prev, 20_000);
+                assert!(Instant::now() < deadline, "MWAITX u64 wake timed out on trial {trial}");
+            }
+            let woke_at = Instant::now();
+            let written_at = rx.recv().unwrap();
+            writer.join().unwrap();
+            assert_eq!(word64.0.load(Ordering::Acquire), trial);
+            let latency = woke_at.saturating_duration_since(written_at);
+            min_latency = min_latency.min(latency);
+            assert!(
+                latency < Duration::from_millis(50),
+                "MWAITX u64 wake latency too slow on trial {trial}: {latency:?}"
+            );
+        }
+        assert!(
+            min_latency < Duration::from_millis(5),
+            "MWAITX u64 never woke promptly on store across 8 trials: min={min_latency:?}"
+        );
+
+        let word32 = Arc::new(AlignedU32(AtomicU32::new(10)));
+        let w32 = word32.clone();
+        let writer32 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(300));
+            w32.0.store(11, Ordering::Release);
+        });
+        let start = Instant::now();
+        while !unsafe { host_wait::wait_u32_change(word32.0.as_ptr() as *const u32, 10, 20_000) } {
+            assert!(start.elapsed() < Duration::from_secs(1), "MWAITX u32 wake timed out");
+        }
+        assert_eq!(word32.0.load(Ordering::Acquire), 11);
+        writer32.join().unwrap();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn park_limit_us_uses_250_only_for_mwaitx() {
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Mwaitx), 250);
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Waitpkg), 25);
+        assert_eq!(park_limit_us_for_mode(host_wait::WaitMode::Pause), 25);
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -2711,5 +3947,36 @@ mod confidence_tests {
         assert!(err.contains("gpu control timeout"), "{err}");
         assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
         assert!(poison.is_some());
+    }
+
+    #[test]
+    fn coalesce_page_runs_sorts_dedups_merges_and_bounds_checks() {
+        assert_eq!(
+            coalesce_page_runs(&[], 16).unwrap(),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            coalesce_page_runs(&[5, 2, 3, 2, 7, 4, 8], 16).unwrap(),
+            vec![(2, 4), (7, 2)]
+        );
+        assert_eq!(
+            coalesce_page_runs(&[0, 15], 16).unwrap(),
+            vec![(0, 1), (15, 1)]
+        );
+        assert!(coalesce_page_runs(&[0, 16], 16).is_err());
+    }
+
+    #[test]
+    fn clear_pages_coalesces_descending_lifo_page_ids_into_single_run() {
+        assert_eq!(coalesce_cleared_page_runs(&[]), Vec::<(u64, u64)>::new());
+        // Scheduler pops LIFO descending IDs ([7, 6, 5, 4]); sorting merges them into 1 run.
+        assert_eq!(
+            coalesce_cleared_page_runs(&[PageId(7), PageId(6), PageId(5), PageId(4)]),
+            vec![(4, 4)]
+        );
+        assert_eq!(
+            coalesce_cleared_page_runs(&[PageId(10), PageId(3), PageId(4), PageId(3), PageId(9)]),
+            vec![(3, 2), (9, 2)]
+        );
     }
 }

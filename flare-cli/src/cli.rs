@@ -18,7 +18,9 @@ use flare_helios::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
         parse_pool_address, parse_size,
     },
-    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
+    runtime_core::{
+        KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit, parse_stack_limit,
+    },
 };
 
 /// The serving option that routes every peer over subnets every rank holds.
@@ -1136,6 +1138,14 @@ pub struct ServingOptions {
     )]
     pub memory_limit: Option<MemoryLimit>,
 
+    /// Advanced: CUDA per-thread stack limit in bytes, replacing the limit the core recorded
+    /// (1024 on exported cores). The driver reserves this much local memory for every thread the
+    /// GPU can hold resident, so a smaller limit leaves more memory for the KV cache. The load
+    /// refuses a value below the largest stack of any kernel the core registers
+    /// [default: automatic/recorded limit].
+    #[arg(long, value_name = "BYTES", value_parser = parse_stack_limit, help_heading = "Serving options")]
+    pub cuda_stack_limit: Option<usize>,
+
     /// Per-GPU byte pool budget for runtime-sized device pools: size (12G), zero (0),
     /// free reserve (-8G), or fraction of GPU memory (0.2).
     #[arg(
@@ -1384,6 +1394,9 @@ impl ServingOptions {
         if let Some(limit) = self.memory_limit {
             options.push(format!("--memory-limit={limit}"));
         }
+        if let Some(bytes) = self.cuda_stack_limit {
+            options.extend(["--cuda-stack-limit".into(), bytes.to_string()]);
+        }
         if let Some(limit) = self.pool_vram {
             options.push(format!("--pool-vram={limit}"));
         }
@@ -1522,6 +1535,7 @@ impl ServingOptions {
             embedding_table_workers: self.embedding_table_workers,
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
+            cuda_stack_limit: self.cuda_stack_limit,
             mtp_verification_token_budget: self
                 .mtp_verification_token_budget
                 .map(NonZeroUsize::get),

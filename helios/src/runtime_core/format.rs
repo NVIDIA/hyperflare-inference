@@ -241,7 +241,7 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
@@ -1294,5 +1294,91 @@ mod tests {
         value.strided_initializers[0].fields[0].inner_destination_stride = 64;
         value.strided_initializers[0].fields[0].inner_count = 1;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_core_without_new_optional_fields_validates_unchanged() {
+        use super::super::protobuf::wire::{
+            Buffer, Execution, ExecutionGraph, InputBinding, Reference as WireReference,
+        };
+        use crate::execution::{
+            DEFAULT_COMPLETION_TOKEN_CAPACITY, resolve_completion_token_capacity,
+        };
+
+        let mut value = core();
+        let completion_cols = 16 + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        let completion_bytes = (2 * completion_cols * 8) as u64;
+        value.allocations[0].nbytes = (64 + completion_bytes as usize).max(value.allocations[0].nbytes);
+        value.execution = Some(Execution {
+            abi_version: 5,
+            max_active: 1,
+            input_frame_bytes: 16,
+            completion_token_capacity: 0,
+            buffers: vec![
+                Buffer {
+                    name: "frame_index".into(),
+                    reference: Some(WireReference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    }),
+                    nbytes: 4,
+                    dtype: "int32".into(),
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                Buffer {
+                    name: "submission_sequence".into(),
+                    reference: Some(WireReference {
+                        allocation: "state".into(),
+                        offset: 8,
+                    }),
+                    nbytes: 8,
+                    dtype: "int64".into(),
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                Buffer {
+                    name: "completion_records".into(),
+                    reference: Some(WireReference {
+                        allocation: "state".into(),
+                        offset: 64,
+                    }),
+                    nbytes: completion_bytes,
+                    dtype: "int64".into(),
+                    shape: vec![2, 1, completion_cols as u64],
+                    strides: vec![completion_cols as u64, completion_cols as u64, 1],
+                },
+            ],
+            graphs: vec![ExecutionGraph {
+                name: "copy".into(),
+                kind: "prefill".into(),
+                batch_capacity: 1,
+                token_capacity: 64,
+                sampling_mode: "general".into(),
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            resolve_completion_token_capacity(
+                value.execution.as_ref().unwrap().completion_token_capacity
+            ),
+            DEFAULT_COMPLETION_TOKEN_CAPACITY
+        );
+        assert!(value.external_extents.is_empty());
+        assert!(value.strided_initializers.is_empty());
+        value.validate().unwrap();
     }
 }

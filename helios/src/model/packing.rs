@@ -161,8 +161,9 @@ impl Inputs {
                         }
                         if binding.source == PageTable
                             && width
-                                < config.prepared_sequence_tokens
-                                    / config.contract.cache.page_tokens
+                                < config
+                                    .prepared_sequence_tokens
+                                    .div_ceil(config.contract.cache.page_tokens)
                         {
                             return Err("page-table view cannot cover the prepared context".into());
                         }
@@ -397,7 +398,7 @@ impl Inputs {
     }
 
     pub fn pack(&mut self, frame: &InputStep<'_>) -> Result<()> {
-        let result = self.pack_step(frame);
+        let result = self.pack_step(frame, None);
         if result.is_err() {
             // A failed pack has not uploaded any of the staged mask bytes.
             self.unconstrained_masks.clear();
@@ -405,19 +406,30 @@ impl Inputs {
         result
     }
 
-    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
-        let graph = self
-            .contract
-            .graphs
-            .iter()
-            .find(|g| {
-                g.kind == frame.step.kind
-                    && g.drafts == frame.step.draft_tokens
-                    && g.batch == frame.step.batch_capacity
-                    && g.tokens == frame.step.token_capacity
-                    && g.packed_tokens == frame.step.packed_token_capacity
-                    && g.prefill == frame.step.prefill_capacity()
-            })
+    /// Direct `graph_index` fast path eliminating the linear scan over `self.contract.graphs`
+    /// (which aligns 1-to-1 with `manifest.graphs`).
+    pub fn pack_for_graph(&mut self, frame: &InputStep<'_>, graph_index: usize) -> Result<()> {
+        let result = self.pack_step(frame, Some(graph_index));
+        if result.is_err() {
+            // A failed pack has not uploaded any of the staged mask bytes.
+            self.unconstrained_masks.clear();
+        }
+        result
+    }
+
+    fn pack_step(&mut self, frame: &InputStep<'_>, graph_index: Option<usize>) -> Result<()> {
+        let matches_step = |g: &BoundGraph| {
+            g.kind == frame.step.kind
+                && g.drafts == frame.step.draft_tokens
+                && g.batch == frame.step.batch_capacity
+                && g.tokens == frame.step.token_capacity
+                && g.packed_tokens == frame.step.packed_token_capacity
+                && g.prefill == frame.step.prefill_capacity()
+        };
+        let graph = graph_index
+            .and_then(|idx| self.contract.graphs.get(idx))
+            .filter(|g| matches_step(g))
+            .or_else(|| self.contract.graphs.iter().find(|g| matches_step(g)))
             .ok_or("submission has no resolved packing plan")?;
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
