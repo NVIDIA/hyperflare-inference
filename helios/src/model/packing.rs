@@ -36,8 +36,46 @@ struct BoundGraph {
     prefill: usize,
 }
 
+impl BoundGraph {
+    fn matches_step(&self, step: &crate::scheduler::ScheduledStep) -> bool {
+        self.kind == step.kind
+            && self.drafts == step.draft_tokens
+            && self.batch == step.batch_capacity
+            && self.tokens == step.token_capacity
+            && self.packed_tokens == step.packed_token_capacity
+            && self.prefill == step.prefill_capacity()
+    }
+}
+
 pub struct BoundContract {
     graphs: Vec<BoundGraph>,
+}
+
+impl BoundContract {
+    fn resolve_graph(
+        &self,
+        graph_index: Option<usize>,
+        step: &crate::scheduler::ScheduledStep,
+        missing: &str,
+    ) -> Result<&BoundGraph> {
+        if let Some(index) = graph_index {
+            let graph = self.graphs.get(index).ok_or("graph index out of range")?;
+            if !graph.matches_step(step) {
+                return Err(format!(
+                    "graph index {index} ({}) does not match submitted step geometry",
+                    graph.semantics.graph
+                )
+                .into());
+            }
+            return Ok(graph);
+        }
+        let mut matches = self.graphs.iter().filter(|g| g.matches_step(step));
+        let graph = matches.next().ok_or(missing)?;
+        if matches.next().is_some() {
+            return Err("ambiguous equal-shape graph contract requires explicit graph_index".into());
+        }
+        Ok(graph)
+    }
 }
 
 pub struct Inputs {
@@ -313,18 +351,34 @@ impl Inputs {
         step: &crate::scheduler::ScheduledStep,
     ) -> Result<&GraphContract> {
         self.contract
+            .resolve_graph(None, step, "completion has no prepared graph contract")
+            .map(|g| &g.semantics)
+    }
+
+    pub fn completion_contract_for_graph(
+        &self,
+        graph_index: usize,
+        step: &crate::scheduler::ScheduledStep,
+    ) -> Result<&GraphContract> {
+        self.contract
+            .resolve_graph(
+                Some(graph_index),
+                step,
+                "completion has no prepared graph contract",
+            )
+            .map(|g| &g.semantics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unique_graph_index(&self, step: &crate::scheduler::ScheduledStep) -> Option<usize> {
+        let mut matches = self
+            .contract
             .graphs
             .iter()
-            .find(|g| {
-                g.kind == step.kind
-                    && g.drafts == step.draft_tokens
-                    && g.batch == step.batch_capacity
-                    && g.tokens == step.token_capacity
-                    && g.packed_tokens == step.packed_token_capacity
-                    && g.prefill == step.prefill_capacity()
-            })
-            .map(|g| &g.semantics)
-            .ok_or_else(|| "completion has no prepared graph contract".into())
+            .enumerate()
+            .filter(|(_, g)| g.matches_step(step));
+        let (idx, _) = matches.next()?;
+        matches.next().is_none().then_some(idx)
     }
 
     #[cfg(feature = "images")]
@@ -405,20 +459,88 @@ impl Inputs {
         result
     }
 
-    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+    /// Stage zero-live inputs (`live_rows = 0` and contract padding on submission-row
+    /// buffers) so an idle DP-EP rank can participate safely in a cross-rank collective
+    /// graph launch without mutating any active request state.
+    pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
+        let result = self.pack_zero_live_inner(graph_index, config);
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+        }
+        result
+    }
+
+    fn pack_zero_live_inner(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
         let graph = self
             .contract
             .graphs
-            .iter()
-            .find(|g| {
-                g.kind == frame.step.kind
-                    && g.drafts == frame.step.draft_tokens
-                    && g.batch == frame.step.batch_capacity
-                    && g.tokens == frame.step.token_capacity
-                    && g.packed_tokens == frame.step.packed_token_capacity
-                    && g.prefill == frame.step.prefill_capacity()
-            })
-            .ok_or("submission has no resolved packing plan")?;
+            .get(graph_index)
+            .ok_or("zero-live graph index out of range")?;
+        if graph.kind == GraphKind::ScoredPrefill {
+            return Err("zero-live staging does not support scored prefill graphs".into());
+        }
+        self.staging.clear();
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        for input in &graph.inputs {
+            let binding = &input.binding;
+            if matches!(
+                binding.source,
+                ValueSource::PageTable | ValueSource::ImageTensor
+            ) {
+                continue;
+            }
+            if binding.indexing == InputIndexing::Scalar {
+                self.integers.clear();
+                let value = match binding.source {
+                    ValueSource::Constant => 0,
+                    ValueSource::LiveRows => 0,
+                    ValueSource::ImageFeatureSlot | ValueSource::PrefillRow => -1,
+                    _ => return Err("zero-live input source does not have scalar indexing".into()),
+                };
+                self.integers.resize(input.width, value);
+                write_integers(&mut self.staging, input, 0, &self.integers)?;
+                continue;
+            }
+            if binding.indexing == InputIndexing::SubmissionRow {
+                let elements = config
+                    .limits
+                    .request_capacity()
+                    .checked_mul(input.width)
+                    .ok_or("zero-live submission-row input extent overflow")?;
+                if elements > input.elements {
+                    return Err("zero-live packed values exceed prepared input storage".into());
+                }
+                if binding.source == ValueSource::CoreParameter {
+                    self.core_parameters.clear();
+                    self.core_parameters.resize(elements, 0.0);
+                    write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                } else if binding.source != ValueSource::SamplingParameters {
+                    self.integers.clear();
+                    self.integers.resize(elements, binding.padding);
+                    write_raw(
+                        &mut self.staging,
+                        input,
+                        0,
+                        self.integers.len(),
+                        self.integers.iter().copied(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+        let graph = self.contract.resolve_graph(
+            frame.graph_index,
+            frame.step,
+            "submission has no resolved packing plan",
+        )?;
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
