@@ -91,7 +91,7 @@ impl Cuda {
     fn synchronize(&self) -> ExportResult<()> {
         cu!(self, "cuCtxSynchronize", ())
     }
-    fn is_device(&self, address: u64) -> ExportResult<bool> {
+    fn memory_type(&self, address: u64) -> ExportResult<i32> {
         let mut memory = 0i32;
         cu!(
             self,
@@ -101,7 +101,7 @@ impl Cuda {
             2,
             address
         )?;
-        Ok(memory == 2)
+        Ok(memory)
     }
 }
 
@@ -608,6 +608,100 @@ fn record_kernel(
     })
 }
 
+fn resolve_copy_node(
+    params: &CopyParams,
+    mut query_memory_type: impl FnMut(u64) -> ExportResult<i32>,
+) -> ExportResult<RecordedNode> {
+    const HOST: c_int = 1;
+    const DEVICE: c_int = 2;
+    const UNIFIED: c_int = 4;
+
+    if params.height != 1 || params.depth != 1 {
+        return Err(invalid(
+            "only contiguous device-to-device and host-to-device graph copies are supported",
+        ));
+    }
+    for endpoint in [&params.source, &params.destination] {
+        if endpoint.y != 0 || endpoint.z != 0 || endpoint.lod != 0 {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    }
+    let source = match params.source.memory {
+        HOST => {
+            if params.source.host.is_null() {
+                return Err(invalid("host-to-device graph copy source is null"));
+            }
+            let base = params.source.host as usize as u64;
+            if query_memory_type(base)? != HOST {
+                return Err(invalid(
+                    "host-to-device graph copy source must be registered mapped host memory",
+                ));
+            }
+            base.checked_add(params.source.x as u64)
+                .ok_or_else(|| invalid("copy source address overflow"))?
+        }
+        DEVICE => params
+            .source
+            .device
+            .checked_add(params.source.x as u64)
+            .ok_or_else(|| invalid("copy source address overflow"))?,
+        UNIFIED => {
+            if params.source.device == 0 {
+                return Err(invalid("unified graph copy source address is null"));
+            }
+            let kind = query_memory_type(params.source.device)?;
+            if kind != HOST && kind != DEVICE {
+                return Err(invalid(
+                    "only contiguous device-to-device and host-to-device graph copies are supported",
+                ));
+            }
+            params
+                .source
+                .device
+                .checked_add(params.source.x as u64)
+                .ok_or_else(|| invalid("copy source address overflow"))?
+        }
+        _ => {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    };
+    let destination = match params.destination.memory {
+        DEVICE => params
+            .destination
+            .device
+            .checked_add(params.destination.x as u64)
+            .ok_or_else(|| invalid("copy destination address overflow"))?,
+        UNIFIED => {
+            if params.destination.device == 0
+                || query_memory_type(params.destination.device)? != DEVICE
+            {
+                return Err(invalid(
+                    "only contiguous device-to-device and host-to-device graph copies are supported",
+                ));
+            }
+            params
+                .destination
+                .device
+                .checked_add(params.destination.x as u64)
+                .ok_or_else(|| invalid("copy destination address overflow"))?
+        }
+        _ => {
+            return Err(invalid(
+                "only contiguous device-to-device and host-to-device graph copies are supported",
+            ));
+        }
+    };
+    Ok(RecordedNode::Copy {
+        source,
+        destination,
+        nbytes: params.width as u64,
+    })
+}
+
 fn record_graph(
     cuda: &Cuda,
     graph: usize,
@@ -644,36 +738,7 @@ fn record_graph(
                     node,
                     &mut params
                 )?;
-                if params.height != 1 || params.depth != 1 {
-                    return Err(invalid(
-                        "only contiguous device-to-device graph copies are supported",
-                    ));
-                }
-                for endpoint in [&params.source, &params.destination] {
-                    if ![2, 4].contains(&endpoint.memory)
-                        || endpoint.y != 0
-                        || endpoint.z != 0
-                        || endpoint.lod != 0
-                        || (endpoint.memory == 4 && !cuda.is_device(endpoint.device)?)
-                    {
-                        return Err(invalid(
-                            "only contiguous device-to-device graph copies are supported",
-                        ));
-                    }
-                }
-                RecordedNode::Copy {
-                    source: params
-                        .source
-                        .device
-                        .checked_add(params.source.x as u64)
-                        .ok_or_else(|| invalid("copy source address overflow"))?,
-                    destination: params
-                        .destination
-                        .device
-                        .checked_add(params.destination.x as u64)
-                        .ok_or_else(|| invalid("copy destination address overflow"))?,
-                    nbytes: params.width as u64,
-                }
+                resolve_copy_node(&params, |addr| cuda.memory_type(addr))?
             }
             2 => {
                 let mut params = MemsetParams::default();
@@ -968,6 +1033,37 @@ fn encode_kernel(
     })
 }
 
+fn encode_copy_node(
+    allocations: &[Allocation],
+    source: u64,
+    destination: u64,
+    nbytes: u64,
+) -> ExportResult<wire::Copy> {
+    let src_ref = reference(allocations, source, nbytes)?;
+    let dst_ref = reference(allocations, destination, nbytes)?;
+    let src_mem = allocations
+        .iter()
+        .find(|a| a.name == src_ref.allocation)
+        .map(|a| a.memory.as_str());
+    let dst_mem = allocations
+        .iter()
+        .find(|a| a.name == dst_ref.allocation)
+        .map(|a| a.memory.as_str());
+    if dst_mem == Some("mapped_host") {
+        return Err(invalid(
+            "graph copy destination cannot be mapped host memory",
+        ));
+    }
+    if src_mem == Some("mapped_host") && dst_mem == Some("peer") {
+        return Err(invalid("host-to-peer graph copy is unsupported"));
+    }
+    Ok(wire::Copy {
+        source: Some(src_ref),
+        destination: Some(dst_ref),
+        nbytes,
+    })
+}
+
 fn capture_graph(
     cuda: &Cuda,
     name: &str,
@@ -1015,11 +1111,12 @@ fn capture_graph(
                     source,
                     destination,
                     nbytes,
-                } => Operation::Copy(wire::Copy {
-                    source: Some(reference(allocations, *source, *nbytes)?),
-                    destination: Some(reference(allocations, *destination, *nbytes)?),
-                    nbytes: *nbytes,
-                }),
+                } => Operation::Copy(encode_copy_node(
+                    allocations,
+                    *source,
+                    *destination,
+                    *nbytes,
+                )?),
                 RecordedNode::Memset {
                     destination,
                     pitch,
@@ -1422,12 +1519,25 @@ fn without_zero_ranges(allocation: &mut Allocation, zero: &[(u64, u64)]) {
     }
 }
 
-fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+#[cfg(test)]
+fn external_allocations(spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+    external_allocations_isolating(spans, granule, &[])
+}
+
+/// Groups recorded external allocations into granule-aligned export allocations. A span lying wholly inside one of
+/// `isolated` (sorted, merged ranges: the request's inactive ranges, e.g. cuBLAS's own pool)
+/// never joins a neighbour that is merely adjacent at a granule boundary, and no neighbour joins its group: otherwise a
+/// reached neighbour retains the whole group, scratch included. Spans sharing a granule still merge (one mapping per granule).
+fn external_allocations_isolating(
+    mut spans: Vec<(u64, u64)>,
+    granule: u64,
+    isolated: &[(u64, u64)],
+) -> ExportResult<Vec<Allocation>> {
     if !granule.is_power_of_two() {
         return Err(invalid("allocation granularity must be a power of two"));
     }
     spans.sort_unstable();
-    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>, bool)> = Vec::new();
     for (address, nbytes) in spans {
         if address == 0 || nbytes == 0 {
             return Err(invalid(
@@ -1440,17 +1550,25 @@ fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResul
             .and_then(|n| n.checked_add(granule - 1))
             .map(|n| n & !(granule - 1))
             .ok_or_else(|| invalid("external allocation address overflow"))?;
-        if let Some(group) = groups.last_mut().filter(|group| start <= group.1) {
+        let alone = {
+            let index = isolated.partition_point(|&(begin, _)| begin <= address);
+            index > 0 && address + nbytes <= isolated[index - 1].1
+        };
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|group| start < group.1 || start == group.1 && !alone && !group.3)
+        {
             group.1 = group.1.max(end);
             group.2.push((address, nbytes));
+            group.3 |= alone;
         } else {
-            groups.push((start, end, vec![(address, nbytes)]));
+            groups.push((start, end, vec![(address, nbytes)], alone));
         }
     }
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (start, end, spans))| {
+        .map(|(index, (start, end, spans, _))| {
             Ok(Allocation {
                 name: format!("external-{index}"),
                 address: start,
@@ -1591,8 +1709,12 @@ fn prepare_allocations(
             external.push((recorded.address, recorded.nbytes));
         }
     }
-    allocations.extend(external_allocations(external.clone(), request.granularity)?);
     let inactive = merge_ranges(request.inactive.clone());
+    allocations.extend(external_allocations_isolating(
+        external.clone(),
+        request.granularity,
+        &inactive,
+    )?);
     let peer: HashSet<_> = request.peer_addresses.iter().copied().collect();
     allocations = allocations
         .into_iter()
@@ -3298,6 +3420,96 @@ fn validate_external_extents(
     Ok(())
 }
 
+type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
+
+struct CanonicalStatelessModule {
+    name: String,
+    cubin: Vec<u8>,
+    symbols: HashMap<String, FunctionSignature>,
+}
+
+/// Deduplicate stateless (`globals.is_empty()`), kernel-referenced CUmodules whose
+/// exported cubins are byte-identical (SHA-256 + exact byte equality) and whose
+/// referenced functions agree on `(parameter_sizes, attributes)` for every shared symbol.
+/// Rewrites duplicate functions' `module` references to the canonical module name so Helios
+/// loads a single `CUmodule` handle instead of thousands of duplicate driver modules.
+#[derive(Default)]
+struct StatelessModuleDeduplicator {
+    by_sha256: HashMap<[u8; 32], Vec<CanonicalStatelessModule>>,
+    deduped_modules: usize,
+    deduped_bytes: u64,
+}
+
+impl StatelessModuleDeduplicator {
+    fn function_signature(function: &wire::Function) -> FunctionSignature {
+        let mut attrs: Vec<(i32, i32)> = function
+            .attributes
+            .iter()
+            .map(|attr| (attr.id, attr.value))
+            .collect();
+        attrs.sort_unstable();
+        (function.parameter_sizes.clone(), attrs)
+    }
+
+    fn try_deduplicate(
+        &mut self,
+        name: &str,
+        exported: &[u8],
+        functions: &mut [wire::Function],
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let mut incoming: HashMap<String, FunctionSignature> = HashMap::new();
+        for function in functions.iter().filter(|f| f.module == name) {
+            let sig = Self::function_signature(function);
+            if let Some(existing) = incoming.get(&function.symbol) {
+                if existing != &sig {
+                    return None;
+                }
+            } else {
+                incoming.insert(function.symbol.clone(), sig);
+            }
+        }
+        // Standalone modules (e.g. CodecLayout.gpu_module) have no captured functions and are
+        // looked up by exact module name; never collapse or rename them.
+        if incoming.is_empty() {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(exported).into();
+        let bucket = self.by_sha256.entry(digest).or_default();
+        for canonical in bucket.iter_mut() {
+            if canonical.cubin.as_slice() != exported {
+                continue;
+            }
+            let compatible = incoming.iter().all(|(symbol, sig)| {
+                canonical
+                    .symbols
+                    .get(symbol)
+                    .is_none_or(|existing| existing == sig)
+            });
+            if compatible {
+                for (symbol, sig) in incoming {
+                    canonical.symbols.entry(symbol).or_insert(sig);
+                }
+                for function in functions.iter_mut() {
+                    if function.module == name {
+                        function.module = canonical.name.clone();
+                    }
+                }
+                self.deduped_modules += 1;
+                self.deduped_bytes += exported.len() as u64;
+                return Some(canonical.name.clone());
+            }
+        }
+        bucket.push(CanonicalStatelessModule {
+            name: name.to_owned(),
+            cubin: exported.to_vec(),
+            symbols: incoming,
+        });
+        None
+    }
+}
+
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3906,6 +4118,7 @@ pub(crate) fn capture_rank(
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
+    let mut module_dedup = StatelessModuleDeduplicator::default();
     for (index, (name, image)) in modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let keep_functions: BTreeSet<&str> = output.index.ranks[0]
@@ -3915,16 +4128,17 @@ pub(crate) fn capture_rank(
             .map(|f| f.symbol.as_str())
             .collect();
         let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        module_bytes += exported.len() as u64;
-        module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), &exported)?;
+        let global_symbols = cubin::global_symbols(&exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&exported)?.is_empty() {
+            if !global_symbols.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
             }
+            module_bytes += exported.len() as u64;
+            module_phase.advance_bytes(exported.len() as u64);
+            fs::write(stage.path.join(&file), &exported)?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -3933,6 +4147,17 @@ pub(crate) fn capture_rank(
             other_resources.push((file.clone(), file_source(stage.path.join(file))?));
             continue;
         };
+        if global_symbols.is_empty()
+            && !cubin::has_module_state_sections(&exported)?
+            && module_dedup
+                .try_deduplicate(&name, &exported, &mut output.index.ranks[0].functions)
+                .is_some()
+        {
+            continue;
+        }
+        module_bytes += exported.len() as u64;
+        module_phase.advance_bytes(exported.len() as u64);
+        fs::write(stage.path.join(&file), &exported)?;
         let mut module = std::ptr::null_mut();
         cu!(
             &cuda,
@@ -3941,7 +4166,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&exported)? {
+        for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -4010,8 +4235,16 @@ pub(crate) fn capture_rank(
         });
         other_resources.push((file.clone(), file_source(stage.path.join(file))?));
     }
+    let dedup_note = if module_dedup.deduped_modules > 0 {
+        format!(
+            ", {} duplicate stateless modules collapsed ({} bytes saved)",
+            module_dedup.deduped_modules, module_dedup.deduped_bytes
+        )
+    } else {
+        String::new()
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -6620,6 +6853,207 @@ mod tests {
             allocation.snapshot_spans,
             Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
         );
+        Ok(())
+    }
+
+    const RANK0_GRANULE: u64 = 2 << 20;
+    const RANK0_SCRATCH: (u64, u64) = (0x7941_2c00_0000, 64 << 20);
+    fn rank0_external_spans() -> Vec<(u64, u64)> {
+        vec![
+            (0x7941_2a80_0000, 2 << 20),
+            (0x7941_2ac0_0000, 5 << 19),
+            (0x7941_2b00_0000, 5 << 19),
+            (0x7941_2b40_0000, 9 << 19),
+            (0x7941_2bc0_0000, 5 << 19),
+            RANK0_SCRATCH,
+        ]
+    }
+    fn scratch_group(allocations: &[Allocation]) -> &Allocation {
+        allocations
+            .iter()
+            .find(|a| a.address <= RANK0_SCRATCH.0 && RANK0_SCRATCH.0 < a.address + a.nbytes)
+            .unwrap()
+    }
+
+    #[test]
+    fn library_scratch_never_merges_into_an_adjacent_neighbour() {
+        let merged = external_allocations(rank0_external_spans(), RANK0_GRANULE).unwrap();
+        let group = scratch_group(&merged);
+        assert_eq!(
+            (group.address, group.nbytes),
+            (0x7941_2bc0_0000, (4 << 20) + (64 << 20))
+        );
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        let isolated =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &inactive)
+                .unwrap();
+        assert_eq!(isolated.len(), merged.len() + 1);
+        let group = scratch_group(&isolated);
+        assert_eq!((group.address, group.nbytes), RANK0_SCRATCH);
+        assert_eq!(group.snapshot_spans, Some(vec![(0, RANK0_SCRATCH.1)]));
+        let neighbour = isolated
+            .iter()
+            .find(|a| a.address == 0x7941_2bc0_0000)
+            .unwrap();
+        assert_eq!(neighbour.nbytes, 4 << 20);
+        assert_eq!(neighbour.snapshot_spans, Some(vec![(0, 5 << 19)]));
+    }
+
+    #[test]
+    fn reached_neighbour_no_longer_retains_library_scratch() -> ExportResult<()> {
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        for (isolate, retained) in [(false, true), (true, false)] {
+            let allocations = external_allocations_isolating(
+                rank0_external_spans(),
+                RANK0_GRANULE,
+                if isolate { &inactive } else { &[] },
+            )?;
+            let scratch = scratch_group(&allocations).name.clone();
+            let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
+            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
+            assert!(!reach.reached.contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010)?;
+            assert_eq!(reach.reached.contains(&scratch), retained);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_module_dedup_merges_identical_cubins_and_preserves_conflicts_and_standalones() {
+        let func = |module: &str, symbol: &str, params: &[u64], attrs: &[(i32, i32)]| wire::Function {
+            module: module.into(),
+            symbol: symbol.into(),
+            parameter_sizes: params.to_vec(),
+            attributes: attrs
+                .iter()
+                .map(|&(id, value)| wire::FunctionAttribute { id, value })
+                .collect(),
+        };
+        let mut functions = vec![
+            func("module-0", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
+            func("module-1", "kern_a", &[8, 4], &[(9, 50), (8, 65536)]),
+            func("module-2", "kern_b", &[8], &[(8, 0)]),
+            func("module-3", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
+            func("module-4", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
+            func("module-5", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
+        ];
+        let cubin_a = b"\x7fELF-cubin-A-payload";
+        let cubin_b = b"\x7fELF-cubin-B-payload";
+        let mut dedup = StatelessModuleDeduplicator::default();
+
+        assert_eq!(dedup.try_deduplicate("kv_codec_gpu", cubin_a, &mut functions), None);
+        assert_eq!(dedup.try_deduplicate("module-0", cubin_a, &mut functions), None);
+        assert_eq!(
+            dedup.try_deduplicate("module-1", cubin_a, &mut functions),
+            Some("module-0".into())
+        );
+        assert_eq!(
+            dedup.try_deduplicate("module-2", cubin_a, &mut functions),
+            Some("module-0".into())
+        );
+        assert_eq!(dedup.try_deduplicate("module-3", cubin_a, &mut functions), None);
+        assert_eq!(
+            dedup.try_deduplicate("module-4", cubin_a, &mut functions),
+            Some("module-3".into())
+        );
+        assert_eq!(dedup.try_deduplicate("module-5", cubin_b, &mut functions), None);
+
+        assert_eq!(functions[0].module, "module-0");
+        assert_eq!(functions[1].module, "module-0");
+        assert_eq!(functions[2].module, "module-0");
+        assert_eq!(functions[3].module, "module-3");
+        assert_eq!(functions[4].module, "module-3");
+        assert_eq!(functions[5].module, "module-5");
+        assert_eq!(dedup.deduped_modules, 3);
+        assert_eq!(dedup.deduped_bytes, (3 * cubin_a.len()) as u64);
+    }
+
+    #[test]
+    fn resolve_copy_node_accepts_d2d_and_h2d_and_rejects_invalid_directions() -> ExportResult<()> {
+        let host_base = 0xc000_0000_0000u64;
+        let dev_base = 0x8000_0000_0000u64;
+        let query = |addr: u64| -> ExportResult<i32> {
+            if addr == host_base {
+                Ok(1)
+            } else if addr == dev_base {
+                Ok(2)
+            } else {
+                Err(invalid("unregistered address"))
+            }
+        };
+
+        let mut h2d = CopyParams {
+            width: 4096,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        h2d.source.memory = 1;
+        h2d.source.host = host_base as usize as Handle;
+        h2d.source.x = 64;
+        h2d.destination.memory = 2;
+        h2d.destination.device = dev_base;
+        h2d.destination.x = 128;
+        match resolve_copy_node(&h2d, query)? {
+            RecordedNode::Copy {
+                source,
+                destination,
+                nbytes,
+            } => {
+                assert_eq!(source, host_base + 64);
+                assert_eq!(destination, dev_base + 128);
+                assert_eq!(nbytes, 4096);
+            }
+            _ => panic!("expected RecordedNode::Copy"),
+        }
+
+        let mut d2d = CopyParams {
+            width: 512,
+            height: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        d2d.source.memory = 2;
+        d2d.source.device = dev_base;
+        d2d.destination.memory = 2;
+        d2d.destination.device = dev_base + 512;
+        assert!(matches!(
+            resolve_copy_node(&d2d, query)?,
+            RecordedNode::Copy { nbytes: 512, .. }
+        ));
+
+        let mut d2h = d2d;
+        d2h.destination.memory = 1;
+        d2h.destination.host = host_base as usize as Handle;
+        assert!(resolve_copy_node(&d2h, query).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_copy_node_validates_mapped_host_and_peer_allocation_combinations() -> ExportResult<()> {
+        let alloc = |name: &str, address: u64, nbytes: u64, memory: &str| -> Allocation {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "address": address,
+                "nbytes": nbytes,
+                "memory": memory,
+                "initialize": "zero",
+                "preserve_address": true
+            }))
+            .unwrap()
+        };
+        let allocations = vec![
+            alloc("host_stage", 0xc000_0000_0000, 0x10_0000, "mapped_host"),
+            alloc("pool0", 0x8000_0000_0000, 0x10_0000, "device"),
+            alloc("peer1", 0x9000_0000_0000, 0x10_0000, "peer"),
+        ];
+
+        let copy = encode_copy_node(&allocations, 0xc000_0000_0000, 0x8000_0000_1000, 4096)?;
+        assert_eq!(copy.source.as_ref().unwrap().allocation, "host_stage");
+        assert_eq!(copy.destination.as_ref().unwrap().allocation, "pool0");
+        assert!(encode_copy_node(&allocations, 0x8000_0000_0000, 0xc000_0000_0000, 4096).is_err());
+        assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0xc000_0000_1000, 4096).is_err());
+        assert!(encode_copy_node(&allocations, 0xc000_0000_0000, 0x9000_0000_0000, 4096).is_err());
         Ok(())
     }
 }

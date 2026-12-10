@@ -323,10 +323,61 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
+    let host_embed = match value.get_item("host_embed") {
+        Ok(item) if !item.is_none() => {
+            let rank = field!(item, "rank", usize);
+            let world = field!(item, "world", usize);
+            let ready_event = field!(item, "ready_event", usize);
+            let raw_layouts = item.get_item("layouts")?;
+            let mut layouts = Vec::new();
+            for entry in raw_layouts.try_iter()? {
+                let entry = entry?;
+                if entry.is_none() {
+                    layouts.push(helios_core::host_embed::GraphLayout::None);
+                    continue;
+                }
+                let kind = field!(entry, "kind", String);
+                match kind.as_str() {
+                    "none" => layouts.push(helios_core::host_embed::GraphLayout::None),
+                    "full" => layouts.push(helios_core::host_embed::GraphLayout::Full {
+                        rows: field!(entry, "rows", usize),
+                    }),
+                    "sharded_half_pair" => {
+                        layouts.push(helios_core::host_embed::GraphLayout::ShardedHalfPair {
+                            token_capacity: field!(entry, "token_capacity", usize),
+                            shard_rows: field!(entry, "shard_rows", usize),
+                        });
+                    }
+                    "asym_sharded_half_pair" => {
+                        layouts.push(helios_core::host_embed::GraphLayout::AsymShardedHalfPair {
+                            token_capacity: field!(entry, "token_capacity", usize),
+                            shard_rows: field!(entry, "shard_rows", usize),
+                            shard_offset: field!(entry, "shard_offset", usize),
+                        });
+                    }
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "unsupported host_embed layout kind {kind:?}"
+                        )));
+                    }
+                }
+            }
+            Some(helios_core::host_embed::Binding {
+                rank,
+                world,
+                ready_event,
+                layouts,
+            })
+        }
+        Ok(_) => None,
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,
+        Err(error) => return Err(error),
+    };
     Ok(ExecutionManifest {
         collectives: None,
         async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
+        host_embed,
         cache: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
@@ -344,6 +395,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         async_transfer_channels: 0,
         queued_upload_module: None,
         peer_copy_graphs: Vec::new(),
+        lazy_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })

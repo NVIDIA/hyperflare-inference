@@ -256,6 +256,38 @@ pub(crate) fn global_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
     Ok(result.into_iter().collect())
 }
 
+/// Returns true if the cubin carries any module-level state section (`.nv.global*`,
+/// `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, or non-parameter `.nv.constant*`,
+/// i.e. anything other than kernel parameter bank `.nv.constant0.<func>`) or any object symbol
+/// in `.nv.global*`/`.nv.constant*` across both standard and CUDA-alternate symbol tables.
+pub(crate) fn has_module_state_sections(image: &[u8]) -> ExportResult<bool> {
+    let elf = Elf::parse(image)?;
+    for s in &elf.sections {
+        if s.size == 0 {
+            continue;
+        }
+        let name = elf.string(elf.names, s.name)?;
+        if name.starts_with(b".nv.global")
+            || name.starts_with(b".nv.texref")
+            || name.starts_with(b".nv.surfref")
+            || name.starts_with(b".nv.samplerref")
+            || (name.starts_with(b".nv.constant") && !name.starts_with(b".nv.constant0."))
+        {
+            return Ok(true);
+        }
+    }
+    for (_, _, _, kind, index, _, size) in elf.symbols(true)? {
+        if kind != 1 || size == 0 || index == 0 || index >= elf.sections.len() {
+            continue;
+        }
+        let section_name = elf.string(elf.names, elf.sections[index].name)?;
+        if section_name.starts_with(b".nv.global") || section_name.starts_with(b".nv.constant") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_debug_section(name: &[u8]) -> bool {
     [b".debug".as_slice(), b".zdebug", b".nv_debug"]
         .iter()
