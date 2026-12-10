@@ -1422,12 +1422,25 @@ fn without_zero_ranges(allocation: &mut Allocation, zero: &[(u64, u64)]) {
     }
 }
 
-fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+#[cfg(test)]
+fn external_allocations(spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+    external_allocations_isolating(spans, granule, &[])
+}
+
+/// Groups recorded external allocations into granule-aligned export allocations. A span lying wholly inside one of
+/// `isolated` (sorted, merged ranges: the request's inactive ranges, e.g. cuBLAS's own pool)
+/// never joins a neighbour that is merely adjacent at a granule boundary, and no neighbour joins its group: otherwise a
+/// reached neighbour retains the whole group, scratch included. Spans sharing a granule still merge (one mapping per granule).
+fn external_allocations_isolating(
+    mut spans: Vec<(u64, u64)>,
+    granule: u64,
+    isolated: &[(u64, u64)],
+) -> ExportResult<Vec<Allocation>> {
     if !granule.is_power_of_two() {
         return Err(invalid("allocation granularity must be a power of two"));
     }
     spans.sort_unstable();
-    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>, bool)> = Vec::new();
     for (address, nbytes) in spans {
         if address == 0 || nbytes == 0 {
             return Err(invalid(
@@ -1435,22 +1448,32 @@ fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResul
             ));
         }
         let start = address & !(granule - 1);
-        let end = address
+        let span_end = address
             .checked_add(nbytes)
-            .and_then(|n| n.checked_add(granule - 1))
+            .ok_or_else(|| invalid("external allocation address overflow"))?;
+        let end = span_end
+            .checked_add(granule - 1)
             .map(|n| n & !(granule - 1))
             .ok_or_else(|| invalid("external allocation address overflow"))?;
-        if let Some(group) = groups.last_mut().filter(|group| start <= group.1) {
+        let alone = {
+            let index = isolated.partition_point(|&(begin, _)| begin <= address);
+            index > 0 && span_end <= isolated[index - 1].1
+        };
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|group| start < group.1 || start == group.1 && !alone && !group.3)
+        {
             group.1 = group.1.max(end);
             group.2.push((address, nbytes));
+            group.3 |= alone;
         } else {
-            groups.push((start, end, vec![(address, nbytes)]));
+            groups.push((start, end, vec![(address, nbytes)], alone));
         }
     }
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (start, end, spans))| {
+        .map(|(index, (start, end, spans, _))| {
             Ok(Allocation {
                 name: format!("external-{index}"),
                 address: start,
@@ -1591,8 +1614,12 @@ fn prepare_allocations(
             external.push((recorded.address, recorded.nbytes));
         }
     }
-    allocations.extend(external_allocations(external.clone(), request.granularity)?);
     let inactive = merge_ranges(request.inactive.clone());
+    allocations.extend(external_allocations_isolating(
+        external.clone(),
+        request.granularity,
+        &inactive,
+    )?);
     let peer: HashSet<_> = request.peer_addresses.iter().copied().collect();
     allocations = allocations
         .into_iter()
@@ -3298,6 +3325,96 @@ fn validate_external_extents(
     Ok(())
 }
 
+type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
+
+struct CanonicalStatelessModule {
+    name: String,
+    cubin: Vec<u8>,
+    symbols: HashMap<String, FunctionSignature>,
+}
+
+/// Deduplicate stateless (`globals.is_empty()`), kernel-referenced CUmodules whose
+/// exported cubins are byte-identical (SHA-256 + exact byte equality) and whose
+/// referenced functions agree on `(parameter_sizes, attributes)` for every shared symbol.
+/// Rewrites duplicate functions' `module` references to the canonical module name so Helios
+/// loads a single `CUmodule` handle instead of thousands of duplicate driver modules.
+#[derive(Default)]
+struct StatelessModuleDeduplicator {
+    by_sha256: HashMap<[u8; 32], Vec<CanonicalStatelessModule>>,
+    deduped_modules: usize,
+    deduped_bytes: u64,
+}
+
+impl StatelessModuleDeduplicator {
+    fn function_signature(function: &wire::Function) -> FunctionSignature {
+        let mut attrs: Vec<(i32, i32)> = function
+            .attributes
+            .iter()
+            .map(|attr| (attr.id, attr.value))
+            .collect();
+        attrs.sort_unstable();
+        (function.parameter_sizes.clone(), attrs)
+    }
+
+    fn try_deduplicate(
+        &mut self,
+        name: &str,
+        exported: &[u8],
+        functions: &mut [wire::Function],
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let mut incoming: HashMap<String, FunctionSignature> = HashMap::new();
+        for function in functions.iter().filter(|f| f.module == name) {
+            let sig = Self::function_signature(function);
+            if let Some(existing) = incoming.get(&function.symbol) {
+                if existing != &sig {
+                    return None;
+                }
+            } else {
+                incoming.insert(function.symbol.clone(), sig);
+            }
+        }
+        // Standalone modules (e.g. CodecLayout.gpu_module) have no captured functions and are
+        // looked up by exact module name; never collapse or rename them.
+        if incoming.is_empty() {
+            return None;
+        }
+        let digest: [u8; 32] = Sha256::digest(exported).into();
+        let bucket = self.by_sha256.entry(digest).or_default();
+        for canonical in bucket.iter_mut() {
+            if canonical.cubin.as_slice() != exported {
+                continue;
+            }
+            let compatible = incoming.iter().all(|(symbol, sig)| {
+                canonical
+                    .symbols
+                    .get(symbol)
+                    .is_none_or(|existing| existing == sig)
+            });
+            if compatible {
+                for (symbol, sig) in incoming {
+                    canonical.symbols.entry(symbol).or_insert(sig);
+                }
+                for function in functions.iter_mut() {
+                    if function.module == name {
+                        function.module = canonical.name.clone();
+                    }
+                }
+                self.deduped_modules += 1;
+                self.deduped_bytes += exported.len() as u64;
+                return Some(canonical.name.clone());
+            }
+        }
+        bucket.push(CanonicalStatelessModule {
+            name: name.to_owned(),
+            cubin: exported.to_vec(),
+            symbols: incoming,
+        });
+        None
+    }
+}
+
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3906,6 +4023,7 @@ pub(crate) fn capture_rank(
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
+    let mut module_dedup = StatelessModuleDeduplicator::default();
     for (index, (name, image)) in modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
         let keep_functions: BTreeSet<&str> = output.index.ranks[0]
@@ -3915,16 +4033,17 @@ pub(crate) fn capture_rank(
             .map(|f| f.symbol.as_str())
             .collect();
         let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        module_bytes += exported.len() as u64;
-        module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), &exported)?;
+        let global_symbols = cubin::global_symbols(&exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&exported)?.is_empty() {
+            if !global_symbols.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
             }
+            module_bytes += exported.len() as u64;
+            module_phase.advance_bytes(exported.len() as u64);
+            fs::write(stage.path.join(&file), &exported)?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -3933,6 +4052,17 @@ pub(crate) fn capture_rank(
             other_resources.push((file.clone(), file_source(stage.path.join(file))?));
             continue;
         };
+        if global_symbols.is_empty()
+            && !cubin::has_module_state_sections(&exported)?
+            && module_dedup
+                .try_deduplicate(&name, &exported, &mut output.index.ranks[0].functions)
+                .is_some()
+        {
+            continue;
+        }
+        module_bytes += exported.len() as u64;
+        module_phase.advance_bytes(exported.len() as u64);
+        fs::write(stage.path.join(&file), &exported)?;
         let mut module = std::ptr::null_mut();
         cu!(
             &cuda,
@@ -3941,7 +4071,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&exported)? {
+        for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -4010,8 +4140,16 @@ pub(crate) fn capture_rank(
         });
         other_resources.push((file.clone(), file_source(stage.path.join(file))?));
     }
+    let dedup_note = if module_dedup.deduped_modules > 0 {
+        format!(
+            ", {} duplicate stateless modules collapsed ({} bytes saved)",
+            module_dedup.deduped_modules, module_dedup.deduped_bytes
+        )
+    } else {
+        String::new()
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -6621,5 +6759,117 @@ mod tests {
             Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
         );
         Ok(())
+    }
+
+    const RANK0_GRANULE: u64 = 2 << 20;
+    const RANK0_SCRATCH: (u64, u64) = (0x7941_2c00_0000, 64 << 20);
+    fn rank0_external_spans() -> Vec<(u64, u64)> {
+        vec![
+            (0x7941_2a80_0000, 2 << 20),
+            (0x7941_2ac0_0000, 5 << 19),
+            (0x7941_2b00_0000, 5 << 19),
+            (0x7941_2b40_0000, 9 << 19),
+            (0x7941_2bc0_0000, 5 << 19),
+            RANK0_SCRATCH,
+        ]
+    }
+    fn scratch_group(allocations: &[Allocation]) -> &Allocation {
+        allocations
+            .iter()
+            .find(|a| a.address <= RANK0_SCRATCH.0 && RANK0_SCRATCH.0 < a.address + a.nbytes)
+            .unwrap()
+    }
+
+    #[test]
+    fn library_scratch_never_merges_into_an_adjacent_neighbour() {
+        let merged = external_allocations(rank0_external_spans(), RANK0_GRANULE).unwrap();
+        let group = scratch_group(&merged);
+        assert_eq!(
+            (group.address, group.nbytes),
+            (0x7941_2bc0_0000, (4 << 20) + (64 << 20))
+        );
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        let isolated =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &inactive)
+                .unwrap();
+        assert_eq!(isolated.len(), merged.len() + 1);
+        let group = scratch_group(&isolated);
+        assert_eq!((group.address, group.nbytes), RANK0_SCRATCH);
+        assert_eq!(group.snapshot_spans, Some(vec![(0, RANK0_SCRATCH.1)]));
+        let neighbour = isolated
+            .iter()
+            .find(|a| a.address == 0x7941_2bc0_0000)
+            .unwrap();
+        assert_eq!(neighbour.nbytes, 4 << 20);
+        assert_eq!(neighbour.snapshot_spans, Some(vec![(0, 5 << 19)]));
+    }
+
+    #[test]
+    fn reached_neighbour_no_longer_retains_library_scratch() -> ExportResult<()> {
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        for (isolate, retained) in [(false, true), (true, false)] {
+            let allocations = external_allocations_isolating(
+                rank0_external_spans(),
+                RANK0_GRANULE,
+                if isolate { &inactive } else { &[] },
+            )?;
+            let scratch = scratch_group(&allocations).name.clone();
+            let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
+            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
+            assert!(!reach.reached.contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010)?;
+            assert_eq!(reach.reached.contains(&scratch), retained);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stateless_module_dedup_merges_identical_cubins_and_preserves_conflicts_and_standalones() {
+        let func = |module: &str, symbol: &str, params: &[u64], attrs: &[(i32, i32)]| wire::Function {
+            module: module.into(),
+            symbol: symbol.into(),
+            parameter_sizes: params.to_vec(),
+            attributes: attrs
+                .iter()
+                .map(|&(id, value)| wire::FunctionAttribute { id, value })
+                .collect(),
+        };
+        let mut functions = vec![
+            func("module-0", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
+            func("module-1", "kern_a", &[8, 4], &[(9, 50), (8, 65536)]),
+            func("module-2", "kern_b", &[8], &[(8, 0)]),
+            func("module-3", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
+            func("module-4", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
+            func("module-5", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
+        ];
+        let cubin_a = b"\x7fELF-cubin-A-payload";
+        let cubin_b = b"\x7fELF-cubin-B-payload";
+        let mut dedup = StatelessModuleDeduplicator::default();
+
+        assert_eq!(dedup.try_deduplicate("kv_codec_gpu", cubin_a, &mut functions), None);
+        assert_eq!(dedup.try_deduplicate("module-0", cubin_a, &mut functions), None);
+        assert_eq!(
+            dedup.try_deduplicate("module-1", cubin_a, &mut functions),
+            Some("module-0".into())
+        );
+        assert_eq!(
+            dedup.try_deduplicate("module-2", cubin_a, &mut functions),
+            Some("module-0".into())
+        );
+        assert_eq!(dedup.try_deduplicate("module-3", cubin_a, &mut functions), None);
+        assert_eq!(
+            dedup.try_deduplicate("module-4", cubin_a, &mut functions),
+            Some("module-3".into())
+        );
+        assert_eq!(dedup.try_deduplicate("module-5", cubin_b, &mut functions), None);
+
+        assert_eq!(functions[0].module, "module-0");
+        assert_eq!(functions[1].module, "module-0");
+        assert_eq!(functions[2].module, "module-0");
+        assert_eq!(functions[3].module, "module-3");
+        assert_eq!(functions[4].module, "module-3");
+        assert_eq!(functions[5].module, "module-5");
+        assert_eq!(dedup.deduped_modules, 3);
+        assert_eq!(dedup.deduped_bytes, (3 * cubin_a.len()) as u64);
     }
 }
