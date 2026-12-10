@@ -30,6 +30,10 @@ pub(super) const WAKE: u8 = 16;
 pub(super) const WOKEN: u8 = 17;
 pub(super) const MIGRATE_KV: u8 = 18;
 pub(super) const MIGRATED_KV: u8 = 19;
+pub(super) const PAUSE_ROCE: u8 = 20;
+pub(super) const PAUSED_ROCE: u8 = 21;
+pub(super) const RESET_ROCE: u8 = 22;
+pub(super) const RESUMED_ROCE: u8 = 23;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -238,7 +242,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        8,
+        9,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

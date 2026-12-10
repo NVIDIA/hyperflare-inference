@@ -95,6 +95,7 @@ const _: () = assert!(
 const _: () = assert!(
     RING2_MAX_OUTSTANDING * (RING2_SIGNAL_STRIDE as u32) * 2
         + ((RING2_SIGNAL_STRIDE as u32) - 1) * 2
+        + 1
         + ROCE_RELAY_OPS * 3
         + 4 * (RING_WINDOW as u32)
         <= ROCE_SEND_DEPTH

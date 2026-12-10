@@ -16,16 +16,16 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::abi::{
     CREDIT_AG, CREDIT_RS, CTRL_CREDIT, CTRL_ERROR, CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS,
     CTRL_READY_VL, CTRL_SEQ, CTRL_SLOT_CHUNK_PACKS, CTRL_SLOT_CHUNKS, CTRL_SLOT_KIND,
     CTRL_SLOT_NBYTES, HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_ONESHOT, KIND_RING2_STEP1,
     KIND_RING2_STEP2, KIND_VARLEN, PIPE_PHASE_AG, PIPE_PHASE_RS, RING_CHUNK_BYTES, RING_COMPLETION,
-    RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE, ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE,
-    ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS, ROCE_MAX_LANES, ROCE_MAX_PEERS,
-    ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS, ROCE_SEND_DEPTH, ROCE_SLOTS,
+    RING_WINDOW, RING2_MAX_OUTSTANDING, RING2_SIGNAL_STRIDE, ROCE_BLOB_BYTES, ROCE_CTRL_BYTES,
+    ROCE_FLAG_STRIDE, ROCE_IDLE_SPINS, ROCE_MAX_CHUNKS, ROCE_MAX_HCAS, ROCE_MAX_LANES,
+    ROCE_MAX_PEERS, ROCE_MAX_RAILS, ROCE_RELAY_OPS, ROCE_RESERVE_OPS, ROCE_SEND_DEPTH, ROCE_SLOTS,
     ROCE_VARLEN_MAX_CHUNKS, RingDescriptor, RingMailbox, RoceBlob, credit_phases, kind_1hop,
     kind_phases, rail_stripe_packs, ring_ack_offset, ring_bytes, ring_dir_shard_bounds,
     ring_inbox_offset, ring_outgoing_offset, ring_slot, roce_layout, shard_start,
@@ -33,6 +33,9 @@ use super::abi::{
 use super::verbs::{
     IBV_WC_SUCCESS, LiveVerbs, QpConnectParams, RdmaWriteOp, VerbsBackend, WorkCompletion,
 };
+
+/// Bounded deadline for draining in-flight RDMA completions and relay mailboxes during rollover pause.
+const PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct AlignedBuffer {
     ptr: *mut u8,
@@ -119,6 +122,7 @@ struct HcaState<B: VerbsBackend> {
     qp: [[Option<(B::QpHandle, u32)>; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
     outstanding: [[u32; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
     ring2_unsignaled: [u8; ROCE_MAX_PEERS],
+    ring2_needs_flush: [bool; ROCE_MAX_PEERS],
     lid: u16,
     mtu: u32,
     gid: [u8; 16],
@@ -151,7 +155,9 @@ struct ProxyCore<B: VerbsBackend> {
     varlen_bytes: u64,
     varlen_recv_off: u64,
     varlen_flag_off: u64,
+    layout_total_bytes: u64,
     started: bool,
+    paused_for_reset: bool,
     peer_addr: [u64; ROCE_MAX_PEERS],
     rail_hca: [[usize; ROCE_MAX_RAILS]; ROCE_MAX_PEERS],
     peer_rkey: [[u32; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
@@ -340,6 +346,35 @@ impl<B: VerbsBackend> ProxyCore<B> {
     fn drain_all(&mut self) -> Result<(), ()> {
         self.drain_cqs()?;
         self.ring_service()
+    }
+
+    fn any_outstanding(&self) -> bool {
+        for h in 0..self.n_hca {
+            for p in 0..self.world {
+                for l in 0..self.n_lane {
+                    if self.hcas[h].outstanding[p][l] != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn any_ring_pending(&self) -> bool {
+        if self.ring.is_none() {
+            return false;
+        }
+        for origin in 0..self.world {
+            for rail in 0..self.n_rail {
+                for slot in 0..RING_WINDOW {
+                    if self.ring_pending[origin][rail][slot] != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn reserve_limit(&mut self, h: usize, p: usize, lane: usize, limit: u32) -> Result<(), ()> {
@@ -642,6 +677,69 @@ impl<B: VerbsBackend> ProxyCore<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn ring_post_rail(
+        &mut self,
+        target: usize,
+        rail: usize,
+        send: *const u8,
+        offset: u64,
+        stripe_offset: u64,
+        bytes: u32,
+        flag_offset: u64,
+        value: u32,
+    ) -> Result<(), ()> {
+        let next = self.ring_next(target);
+        let mut posted = 0u32;
+        loop {
+            let length = (bytes - posted).min(RING_CHUNK_BYTES as u32);
+            let last = posted + length == bytes;
+            let h = self.rail_hca[next][rail];
+            self.ring_serial[rail] += 1;
+            let serial = self.ring_serial[rail];
+            let slot = ((serial - 1) % (RING_WINDOW as u64)) as usize;
+            let prior = if serial > RING_WINDOW as u64 {
+                serial - RING_WINDOW as u64
+            } else {
+                0
+            };
+            while self.ring_ack_atomic(self.rank, rail, slot).load(Ordering::Acquire) != prior {
+                self.drain_all()?;
+                if !self.status.running.load(Ordering::Relaxed)
+                    || self.ctrl_word(CTRL_ERROR).load(Ordering::Acquire) != 0
+                {
+                    self.status.set_error(format!(
+                        "ring stopped waiting for rank {target} via rank {next}"
+                    ));
+                    return Err(());
+                }
+            }
+            self.reserve(h, next, 0)?;
+            let desc = RingDescriptor {
+                serial,
+                target: target as u64,
+                offset: offset + stripe_offset + posted as u64,
+                flag_offset: if last {
+                    flag_offset + (rail as u64) * ROCE_FLAG_STRIDE
+                } else {
+                    u64::MAX
+                },
+                flag_value: value as u64,
+                nbytes: length as u64,
+                previous: 0,
+                padding: [0; 72],
+            };
+            let mr_lkey = self.hcas[h].mr_lkey;
+            let src_ptr = unsafe { send.add((stripe_offset + posted as u64) as usize) };
+            self.ring_submit(self.rank, rail, slot, next, src_ptr, mr_lkey, &desc)?;
+            posted += length;
+            if posted >= bytes {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ring_post(
         &mut self,
         target: usize,
@@ -651,59 +749,21 @@ impl<B: VerbsBackend> ProxyCore<B> {
         flag_offset: u64,
         value: u32,
     ) -> Result<(), ()> {
-        let next = self.ring_next(target);
         let mut pack_offset = 0u32;
         for rail in 0..self.n_rail {
             let count = rail_stripe_packs(packs, rail, self.n_rail);
             let bytes = count * 16;
             let stripe_offset = (pack_offset as u64) * 16;
-            let mut posted = 0u32;
-            loop {
-                let length = (bytes - posted).min(RING_CHUNK_BYTES as u32);
-                let last = posted + length == bytes;
-                let h = self.rail_hca[next][rail];
-                self.ring_serial[rail] += 1;
-                let serial = self.ring_serial[rail];
-                let slot = ((serial - 1) % (RING_WINDOW as u64)) as usize;
-                let prior = if serial > RING_WINDOW as u64 {
-                    serial - RING_WINDOW as u64
-                } else {
-                    0
-                };
-                while self.ring_ack_atomic(self.rank, rail, slot).load(Ordering::Acquire) != prior {
-                    self.drain_all()?;
-                    if !self.status.running.load(Ordering::Relaxed)
-                        || self.ctrl_word(CTRL_ERROR).load(Ordering::Acquire) != 0
-                    {
-                        self.status.set_error(format!(
-                            "ring stopped waiting for rank {target} via rank {next}"
-                        ));
-                        return Err(());
-                    }
-                }
-                self.reserve(h, next, 0)?;
-                let desc = RingDescriptor {
-                    serial,
-                    target: target as u64,
-                    offset: offset + stripe_offset + posted as u64,
-                    flag_offset: if last {
-                        flag_offset + (rail as u64) * ROCE_FLAG_STRIDE
-                    } else {
-                        u64::MAX
-                    },
-                    flag_value: value as u64,
-                    nbytes: length as u64,
-                    previous: 0,
-                    padding: [0; 72],
-                };
-                let mr_lkey = self.hcas[h].mr_lkey;
-                let src_ptr = unsafe { send.add((stripe_offset + posted as u64) as usize) };
-                self.ring_submit(self.rank, rail, slot, next, src_ptr, mr_lkey, &desc)?;
-                posted += length;
-                if posted >= bytes {
-                    break;
-                }
-            }
+            self.ring_post_rail(
+                target,
+                rail,
+                send,
+                offset,
+                stripe_offset,
+                bytes,
+                flag_offset,
+                value,
+            )?;
             pack_offset += count;
         }
         Ok(())
@@ -1010,6 +1070,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 signaled,
                 "ibv_post_send(ring2)",
             )?;
+            self.hcas[h].ring2_needs_flush[p] = !signaled;
             self.hcas[h].ring2_unsignaled[p] =
                 (self.hcas[h].ring2_unsignaled[p] + 1) & (RING2_SIGNAL_STRIDE - 1);
             pack_offset += stripe_packs;
@@ -1161,7 +1222,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
         for step in 1..self.world {
             let p = (self.rank + step) % self.world;
             if self.ring_relayed(p) {
-                self.ring_post(p, self.region, 0, 0, credit_off, seq)?;
+                self.ring_post_rail(p, 0, self.region, 0, 0, 0, credit_off, seq)?;
                 continue;
             }
             let h = self.rail_hca[p][0];
@@ -1766,7 +1827,7 @@ impl<B: VerbsBackend> ProxyCore<B> {
                 }
                 self.last_seq = s;
                 self.last_kind = kind;
-                self.status.last_seq.store(s as u64, Ordering::Relaxed);
+                self.status.last_seq.store(s as u64, Ordering::Release);
                 s += 1;
                 pending -= 1;
             }
@@ -1953,7 +2014,9 @@ impl<B: VerbsBackend> RoceProxy<B> {
             varlen_bytes: layout.varlen_bytes,
             varlen_recv_off: layout.varlen_recv_off,
             varlen_flag_off: layout.varlen_flag_off,
+            layout_total_bytes: layout.total_bytes,
             started: false,
+            paused_for_reset: false,
             peer_addr: [0; ROCE_MAX_PEERS],
             rail_hca: [[0; ROCE_MAX_RAILS]; ROCE_MAX_PEERS],
             peer_rkey: [[0; ROCE_MAX_PEERS]; ROCE_MAX_RAILS],
@@ -2006,6 +2069,7 @@ impl<B: VerbsBackend> RoceProxy<B> {
                 qp: [[None; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
                 outstanding: [[0; ROCE_MAX_LANES]; ROCE_MAX_PEERS],
                 ring2_unsignaled: [0; ROCE_MAX_PEERS],
+                ring2_needs_flush: [false; ROCE_MAX_PEERS],
                 lid: port.lid,
                 mtu: port.mtu,
                 gid: port.gid,
@@ -2353,9 +2417,10 @@ impl<B: VerbsBackend> RoceProxy<B> {
             core.last_seq = core.ctrl_word(CTRL_SEQ).load(Ordering::Acquire);
             core.status
                 .last_seq
-                .store(core.last_seq as u64, Ordering::Relaxed);
+                .store(core.last_seq as u64, Ordering::Release);
             core.started = true;
         }
+        core.paused_for_reset = false;
         self.status.failed.store(false, Ordering::Release);
         self.status.running.store(true, Ordering::Release);
         // Move `core` through a shared slot so if thread spawn fails we recover it cleanly.
@@ -2411,12 +2476,188 @@ impl<B: VerbsBackend> RoceProxy<B> {
         }
     }
 
+    /// Stop the proxy worker thread, flush any unsignaled batched `ring2` work requests, and
+    /// drain all in-flight RDMA completions and CPU ring relay mailboxes before sequence reset.
+    pub fn pause_and_drain(&self) -> Result<(), String> {
+        self.stop();
+        if self.failed() {
+            return Err(format!("RoCE proxy already failed: {}", self.error()));
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
+        let ProxyRunState::Idle(ref mut core) = *guard else {
+            return Err("RoCE proxy state unavailable".into());
+        };
+        if !core.started {
+            return Err("RoCE proxy has not started".into());
+        }
+        core.paused_for_reset = false;
+        if core.drain_all().is_err() {
+            self.status.failed.store(true, Ordering::Release);
+            return Err(self.error());
+        }
+        // Batched two-step ring writes only signal every RING2_SIGNAL_STRIDE operations.
+        // Post one 0-byte signaled write on lane 0 for every (HCA, peer) that may still have
+        // unsignaled ring2 work requests so all prior WQEs retire before rollover reset.
+        for p in 0..core.world {
+            if p == core.rank || core.ring_relayed(p) {
+                continue;
+            }
+            for k in 0..core.n_rail {
+                let h = core.rail_hca[p][k];
+                if core.hcas[h].ring2_unsignaled[p] == 0 && !core.hcas[h].ring2_needs_flush[p] {
+                    continue;
+                }
+                let op = RdmaWriteOp {
+                    wr_id: p as u64,
+                    local_addr: 0,
+                    length: 0,
+                    lkey: 0,
+                    remote_addr: core.peer_addr[p] + core.ctrl_off,
+                    rkey: core.peer_rkey[k][p],
+                    inline: false,
+                    signaled: true,
+                };
+                let qp = core.hcas[h].qp[p][0].expect("connected peer QP").0;
+                if let Err(rc) = core.backend.post_rdma_write_chain(qp, &[op]) {
+                    core.set_errno_err("ibv_post_send(ring2 flush)", rc);
+                    self.status.failed.store(true, Ordering::Release);
+                    return Err(self.error());
+                }
+                core.hcas[h].outstanding[p][0] += 1;
+                core.hcas[h].ring2_unsignaled[p] = 0;
+                core.hcas[h].ring2_needs_flush[p] = false;
+            }
+        }
+        let deadline = Instant::now() + PAUSE_DRAIN_TIMEOUT;
+        loop {
+            if core.drain_all().is_err() {
+                self.status.failed.store(true, Ordering::Release);
+                return Err(self.error());
+            }
+            let any_outstanding = core.any_outstanding();
+            let any_ring_pending = core.any_ring_pending();
+            if !any_outstanding && !any_ring_pending {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let msg = format!(
+                    "RoCE proxy pause_and_drain timed out (outstanding={any_outstanding}, ring_pending={any_ring_pending})"
+                );
+                self.status.set_error(msg.clone());
+                self.status.failed.store(true, Ordering::Release);
+                return Err(msg);
+            }
+            std::thread::yield_now();
+        }
+        if self.failed() {
+            return Err(format!("RoCE proxy failed during drain: {}", self.error()));
+        }
+        let err_seq = core.ctrl_word(CTRL_ERROR).load(Ordering::Acquire);
+        if err_seq != 0 {
+            let msg = format!("RoCE collective error latched at seq {err_seq} during pause");
+            self.status.set_error(msg.clone());
+            self.status.failed.store(true, Ordering::Release);
+            return Err(msg);
+        }
+        let observed_seq = core.ctrl_word(CTRL_SEQ).load(Ordering::Acquire);
+        if observed_seq != core.last_seq {
+            let msg = format!(
+                "RoCE proxy pause observed unprocessed doorbell seq {observed_seq} (last_seq {})",
+                core.last_seq
+            );
+            self.status.set_error(msg.clone());
+            self.status.failed.store(true, Ordering::Release);
+            return Err(msg);
+        }
+        core.paused_for_reset = true;
+        Ok(())
+    }
+
+    /// Zero host control and flag slices, reset sequence tracking to zero while preserving
+    /// connections and CPU ring mailbox state, and restart the proxy worker thread.
+    pub fn reset_and_resume(&self) -> Result<(), String> {
+        if self.failed() {
+            return Err(format!("RoCE proxy already failed: {}", self.error()));
+        }
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
+            let ProxyRunState::Idle(ref mut core) = *guard else {
+                return Err("RoCE proxy must be paused before reset_and_resume".into());
+            };
+            if !core.started {
+                return Err("RoCE proxy has not started".into());
+            }
+            if !core.paused_for_reset {
+                let msg =
+                    "RoCE proxy must complete pause_and_drain before reset_and_resume".to_string();
+                self.status.set_error(msg.clone());
+                self.status.failed.store(true, Ordering::Release);
+                return Err(msg);
+            }
+            if core.any_outstanding() || core.any_ring_pending() {
+                let msg = "RoCE proxy reset_and_resume called with undrained RDMA work".to_string();
+                self.status.set_error(msg.clone());
+                self.status.failed.store(true, Ordering::Release);
+                return Err(msg);
+            }
+            // SAFETY: Every slice lies within the validated live pinned region, the worker
+            // thread is stopped, and every rank is globally quiesced before reset.
+            unsafe {
+                std::ptr::write_bytes(
+                    core.region.add(core.ctrl_off as usize),
+                    0,
+                    ROCE_CTRL_BYTES as usize,
+                );
+                std::ptr::write_bytes(
+                    core.region.add(core.flag_off as usize),
+                    0,
+                    (core.send_off - core.flag_off) as usize,
+                );
+                if core.pipe_bytes > 0 {
+                    std::ptr::write_bytes(
+                        core.region.add(core.pipe_flag_off as usize),
+                        0,
+                        (core.varlen_recv_off - core.pipe_flag_off) as usize,
+                    );
+                }
+                if core.varlen_bytes > 0 {
+                    std::ptr::write_bytes(
+                        core.region.add(core.varlen_flag_off as usize),
+                        0,
+                        (core.layout_total_bytes - core.varlen_flag_off) as usize,
+                    );
+                }
+            }
+            std::sync::atomic::fence(Ordering::Release);
+            core.last_seq = 0;
+            core.last_kind = KIND_ONESHOT;
+            core.paused_for_reset = false;
+            core.status.last_seq.store(0, Ordering::Release);
+        }
+        self.start().map_err(|err| {
+            self.status.failed.store(true, Ordering::Release);
+            err
+        })
+    }
+
     pub fn failed(&self) -> bool {
         self.status.failed.load(Ordering::Acquire)
     }
 
     pub fn error(&self) -> String {
         self.status.error_string()
+    }
+
+    /// Last collective sequence dispatched by the proxy worker thread (pure CPU atomic; safe to
+    /// read concurrently while GPU frames are in flight).
+    pub fn last_seq(&self) -> u64 {
+        self.status.last_seq.load(Ordering::Acquire)
     }
 
     pub fn stat(&self, which: i32) -> u64 {
