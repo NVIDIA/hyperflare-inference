@@ -8,7 +8,7 @@
 
 use crate::{
     Result,
-    execution::{GraphKind, OwnedUpload, REQUEST_LANES, Upload},
+    execution::{GraphKind, LaneMask, OwnedUpload, Upload},
     model::{Admission, ModelConfig},
     scheduler::{LiveRequest, RequestScheduler, ScheduledStep},
 };
@@ -17,11 +17,12 @@ pub struct InputStep<'a> {
     pub config: &'a ModelConfig,
     pub scheduler: &'a RequestScheduler,
     pub step: &'a ScheduledStep,
+    pub graph_index: Option<usize>,
     pub admissions: &'a [Option<Admission>],
-    pub slots: [i32; REQUEST_LANES],
-    pub generations: [i64; REQUEST_LANES],
-    pub lengths: [i32; REQUEST_LANES],
-    pub samples: [i32; REQUEST_LANES],
+    pub slots: Vec<i32>,
+    pub generations: Vec<i64>,
+    pub lengths: Vec<i32>,
+    pub samples: Vec<i32>,
 }
 
 /// Pack after the scheduler reserves every page referenced by the submission.
@@ -31,6 +32,32 @@ pub fn pack_inputs(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
+) -> Result<()> {
+    pack_inputs_inner(inputs, config, scheduler, step, admissions, None)
+}
+
+/// Pack inputs bound explicitly to `graph_index` in `manifest.graphs`.
+///
+/// Required whenever a manifest carries equal-shape wide and `narrow-*` graphs so input
+/// staging and mask-cache invalidation always follow the selected graph's own contract.
+pub fn pack_inputs_for_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+) -> Result<()> {
+    pack_inputs_inner(inputs, config, scheduler, step, admissions, Some(graph_index))
+}
+
+fn pack_inputs_inner(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: Option<usize>,
 ) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
@@ -46,25 +73,28 @@ pub fn pack_inputs(
     {
         return Err("invalid model lane count".into());
     }
+    let capacity = config.limits.request_capacity();
     let mut frame = InputStep {
         config,
         scheduler,
         step,
+        graph_index,
         admissions,
-        slots: [-1; REQUEST_LANES],
-        generations: [0; REQUEST_LANES],
-        lengths: [0; REQUEST_LANES],
-        samples: [0; REQUEST_LANES],
+        slots: vec![-1; capacity],
+        generations: vec![0; capacity],
+        lengths: vec![0; capacity],
+        samples: vec![0; capacity],
     };
-    let mut seen = [false; REQUEST_LANES];
+    let mut seen = LaneMask::EMPTY;
     for (row, lane) in step.lanes.iter().enumerate() {
         let slot = lane.request.slot as usize;
         if slot >= config.limits.max_active
             || slot >= admissions.len()
-            || std::mem::replace(&mut seen[slot], true)
+            || seen.contains(slot)
         {
             return Err("model rows require unique physical slots".into());
         }
+        seen.insert(slot);
         admissions[slot]
             .as_ref()
             .filter(|admission| admission.handle == lane.request)
