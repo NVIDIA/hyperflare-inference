@@ -285,15 +285,11 @@ impl ThreadedRankEngine for FakeRankEngine {
         let pending_all_non_feedback_prefill = self.in_flight.iter().all(|&(_, g, is_barrier)| {
             !is_barrier && self.manifest.graphs[g].kind == GraphKind::Prefill
         });
-        let pending_all_non_feedback_pipelining = self.in_flight.iter().all(|&(_, g, is_barrier)| {
-            !is_barrier && self.manifest.graphs[g].kind.pipelines()
-        });
         let must_be_empty = super::protocol::step_requires_empty_queue(
             kind,
             requires_empty_queue,
             blocks_following,
             pending_all_non_feedback_prefill,
-            pending_all_non_feedback_pipelining,
         );
         if !self.default_can_submit(must_be_empty) {
             return Ok(None);
@@ -380,6 +376,13 @@ impl ThreadedRankEngine for FakeRankEngine {
         }
         self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
+    }
+
+    fn can_prewarm_in_flight(&self) -> bool {
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return false;
+        }
+        self.can_prewarm
     }
 
     fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {

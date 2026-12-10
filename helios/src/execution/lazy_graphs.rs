@@ -117,10 +117,13 @@ impl DeferredSelection<'_> {
     }
 }
 
-/// Bounded per-rank LRU slot count for cached lazy speculative `CUgraphExec`s, selecting the
-/// compact default (`10`) when `deferred_spec_count <= 30` (`24` otherwise).
+/// Bounded per-rank LRU slot count for cached lazy speculative `CUgraphExec`s, returning `0`
+/// when no speculative graphs are deferred, `10` when `deferred_spec_count <= 30`, and `24`
+/// otherwise.
 pub(crate) fn lazy_spec_cache_slots_for(deferred_spec_count: usize) -> usize {
-    if deferred_spec_count > 0 && deferred_spec_count <= COMPACT_LAZY_SPEC_GRAPH_THRESHOLD {
+    if deferred_spec_count == 0 {
+        0
+    } else if deferred_spec_count <= COMPACT_LAZY_SPEC_GRAPH_THRESHOLD {
         COMPACT_LAZY_SPEC_CACHE_SLOTS
     } else {
         DEFAULT_LAZY_SPEC_CACHE_SLOTS
@@ -449,10 +452,15 @@ impl<H: Copy> LazyGraphCache<H> {
             .any(|entry| entry.graph_index == graph_index)
     }
 
+    /// True if the cache is active and has at least one free slot available for in-flight prewarm.
+    pub(crate) fn has_free_slot(&self) -> bool {
+        self.max_slots > 0 && self.entries.len() < self.max_slots
+    }
+
     /// True if `graph_index` is uncached and a free slot exists so prewarming will NEVER call
     /// synchronous `cuGraphExecDestroy` while a GPU graph is running.
     pub(crate) fn can_prewarm(&self, graph_index: usize) -> bool {
-        self.max_slots > 0 && self.entries.len() < self.max_slots && !self.contains(graph_index)
+        self.has_free_slot() && !self.contains(graph_index)
     }
 
     /// True if the cache is full (`len >= max_slots`) and should proactively evict one
@@ -484,9 +492,9 @@ impl<H: Copy> LazyGraphCache<H> {
         if self.entries[victim_pos].busy_fence() > completed {
             sync_stream()?;
         }
-        let victim = self.entries.swap_remove(victim_pos);
+        destroy(self.entries[victim_pos].handle)?;
+        self.entries.swap_remove(victim_pos);
         self.age_entries();
-        destroy(victim.handle)?;
         Ok(true)
     }
 
@@ -651,9 +659,9 @@ impl<H: Copy> LazyGraphCache<H> {
             if self.entries[victim_pos].busy_fence() > completed {
                 sync_stream()?;
             }
-            let victim = self.entries.swap_remove(victim_pos);
+            destroy(self.entries[victim_pos].handle)?;
+            self.entries.swap_remove(victim_pos);
             self.age_entries();
-            destroy(victim.handle)?;
         }
         let handle = instantiate()?;
         self.entries.push(CacheEntry {
@@ -772,7 +780,7 @@ mod tests {
     #[test]
     fn cache_slots_defaults_select_compact_spec_budget() {
         assert_eq!(DEFAULT_LAZY_PREFILL_CACHE_SLOTS, 16);
-        assert_eq!(lazy_spec_cache_slots_for(0), 24);
+        assert_eq!(lazy_spec_cache_slots_for(0), 0);
         assert_eq!(lazy_spec_cache_slots_for(28), 10);
         assert_eq!(lazy_spec_cache_slots_for(30), 10);
         assert_eq!(lazy_spec_cache_slots_for(54), 24);

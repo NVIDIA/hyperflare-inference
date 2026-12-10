@@ -101,10 +101,14 @@ impl GraphKind {
     pub fn submission_class(self) -> SubmissionClass {
         match self {
             Self::Decode | Self::Speculative | Self::Prefill => SubmissionClass::Pipelines,
-            Self::TerminalPrefill | Self::Init | Self::Resume => SubmissionClass::BlocksFollowing,
-            Self::Restore | Self::Snapshot | Self::ScoredPrefill | Self::Mixed | Self::Vision => {
-                SubmissionClass::RequiresEmptyQueue
-            }
+            Self::TerminalPrefill => SubmissionClass::BlocksFollowing,
+            Self::Init
+            | Self::Restore
+            | Self::Snapshot
+            | Self::ScoredPrefill
+            | Self::Mixed
+            | Self::Resume
+            | Self::Vision => SubmissionClass::RequiresEmptyQueue,
         }
     }
 
@@ -116,9 +120,9 @@ impl GraphKind {
     }
 
     /// Whether this graph requires the execution queue to drain empty before it is
-    /// submitted. `TerminalPrefill`, `Init`, and `Resume` block *following* frames once
-    /// queued, but can overlap H2D/IPC preparation behind a preceding non-feedback frame
-    /// (subject to scheduler-enforced slot disjointness and fresh-cost/grammar guards).
+    /// submitted. `TerminalPrefill` blocks *following* frames once queued, but can
+    /// overlap H2D/IPC preparation behind a preceding non-feedback `Prefill` frame
+    /// (subject to scheduler-enforced fresh-cost and grammar guards).
     pub fn requires_empty_queue(self) -> bool {
         self.submission_class() >= SubmissionClass::RequiresEmptyQueue
     }
@@ -577,9 +581,16 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
-/// Valid token capacity for single-request `Prefill`, `TerminalPrefill`, and `ScoredPrefill`.
+/// Valid token capacities for one-lane `Prefill`, `TerminalPrefill`, and `ScoredPrefill`
+/// production graphs: 64-aligned capacities (`>= 64`) plus sub-64 tail buckets (`16`, `32`).
+pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
+    matches!(tokens, 16 | 32) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
+/// Valid manifest token capacity for single-request `Prefill`, `TerminalPrefill`, and
+/// `ScoredPrefill` (adds `1` explicitly for minimal unit-test manifests).
 fn valid_single_prefill_capacity(tokens: usize) -> bool {
-    [1, 16, 32].contains(&tokens) || (tokens >= 64 && tokens.is_multiple_of(64))
+    tokens == 1 || is_aligned_prefill_capacity(tokens)
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -1015,6 +1026,11 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if let Some(cache) = &self.cache {
+            cache
+                .validate()
+                .map_err(|error| Error::execution(ExecutionError::Manifest, error.to_string()))?;
+        }
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::Manifest,

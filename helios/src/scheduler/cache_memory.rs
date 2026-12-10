@@ -1244,9 +1244,10 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
-                    self.page_holds_row_bytes[page as usize] = true;
                     assert!(self.insert_free_page(PageId(page)));
-                    self.reclaimed_snapshot_pages.push(page);
+                    if !std::mem::replace(&mut self.page_holds_row_bytes[page as usize], true) {
+                        self.reclaimed_snapshot_pages.push(page);
+                    }
                 }
             }
         }
@@ -1263,6 +1264,31 @@ impl RequestScheduler {
         let mut pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
         pages.retain(|&page| std::mem::take(&mut self.page_holds_row_bytes[page as usize]));
         pages
+    }
+
+    /// Drain only the subset of `pages` currently holding unzeroed aliased-snapshot row bytes,
+    /// clearing their dirty bits and removing them from `reclaimed_snapshot_pages`.
+    ///
+    /// Used before host-to-GPU restore (`HostStore::fetch`) so only the target pages of the
+    /// incoming DMA transfer pay synchronous zeroing on `resources.zero`, while unrelated
+    /// reclaimed pages stay dirty for zero-sync in-stream `cleared_pages` zeroing on `commit()`.
+    pub fn take_dirty_reclaimed_pages(&mut self, pages: &[PageId]) -> Vec<u32> {
+        let mut dirty = Vec::new();
+        for &page in pages {
+            if self
+                .page_holds_row_bytes
+                .get_mut(page.0 as usize)
+                .is_some_and(std::mem::take)
+            {
+                dirty.push(page.0);
+            }
+        }
+        if !dirty.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+            let dirty_flags = &self.page_holds_row_bytes;
+            self.reclaimed_snapshot_pages
+                .retain(|&page| dirty_flags[page as usize]);
+        }
+        dirty
     }
 }
 #[cfg(test)]
@@ -1320,6 +1346,32 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert!(s.take_reclaimed_snapshot_pages().is_empty());
         let _ = handle;
+    }
+
+    #[test]
+    fn release_snapshot_deduplicates_reclaimed_pages_and_take_dirty_preserves_unrelated_pages() {
+        let mut s = super::super::tests::scheduler(1, 4, 2);
+        s.share_snapshot_pages(&[0..2, 2..4]).unwrap();
+
+        // Releasing snapshot 0 twice across reserve/release cycles without draining must not
+        // duplicate pages in `reclaimed_snapshot_pages`.
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.release_snapshot(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+        s.release_snapshot(SnapshotId(1));
+        assert_eq!(s.reclaimed_snapshot_pages.len(), 4);
+
+        // Host restore targeting only pages [2, 3] zeroes only that dirty subset and leaves
+        // pages [0, 1] dirty for zero-sync `cleared_pages` on `commit()`.
+        assert_eq!(
+            s.take_dirty_reclaimed_pages(&[PageId(2), PageId(3)]),
+            vec![2, 3]
+        );
+        assert!(s.take_dirty_reclaimed_pages(&[PageId(2), PageId(3)]).is_empty());
+        assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
+        assert!(s.take_reclaimed_snapshot_pages().is_empty());
     }
 
     #[test]

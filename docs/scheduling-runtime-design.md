@@ -540,23 +540,31 @@ and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-
 ## Multi-rank wire compatibility & KV page zeroing
 
 The cross-rank control wire protocol (`helios/src/execution/parallel/wire.rs`)
-identifies its schema version in the `HELLO` `layout()` header (protocol
-version **8**; mixed-version ranks fail fast at handshake before any step
-preparation):
+identifies its schema version and per-rank execution layout in the `HELLO`
+`layout()` header (protocol version **8**; mixed-version or mismatched-layout
+ranks fail fast at handshake before any step preparation):
 
+- **Handshake layout equality (`HELLO` `layout()` & `threaded::same_layout`):**
+  Every rank must agree on per-graph lazy deferral masks (`is_lazy_graph(i)`)
+  and `has_async_transfers()` in addition to graph I/O schema and cache
+  ownership layout; heterogeneous ranks fail fast at handshake so lazy-cache
+  residency and `AsyncTransfer` drain rules stay lockstep across all ranks.
 - **In-stream cleared pages (`PREPARE`):** The terminal `PREPARE` packet appends
   the `cleared_pages` count and page IDs (`u64` entries) so every rank zeroes
   reused snapshot-aliased KV pages in-stream on `resources.model` immediately
-  before the graph launch that writes them.
+  before the graph launch that writes them. Normal GPU allocation flows through
+  this zero-sync path rather than synchronous `cuStreamSynchronize`.
 - **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
-  When host prefix restore requires reclaimed snapshot-aliased pages to be zeroed
-  before host-to-GPU copyout, rank 0 broadcasts `ZERO_KV_PAGES` (length-prefixed
+  When host prefix restore (`HostStore::fetch`) targets reclaimed
+  snapshot-aliased pages (`take_dirty_reclaimed_pages(&ticket.pages)`), rank 0
+  validates page bounds locally, broadcasts `ZERO_KV_PAGES` (length-prefixed
   `u64` page IDs encoded with the shared wire `number`/`Reader` helpers) to all
   peers, zeroes locally on `resources.zero`, and waits for all peers'
   `ZEROED_KV_PAGES` replies against a single shared `self.timeout` deadline.
-  `RequestScheduler::commit()` removes pages already claimed via `cleared_pages`
-  from `reclaimed_snapshot_pages` so every reclaimed page has a single zeroing
-  owner and live in-use KV pages are never zeroed asynchronously.
+  Unrelated reclaimed pages stay marked dirty for zero-sync in-stream
+  `cleared_pages` zeroing on `RequestScheduler::commit()`, so every reclaimed
+  page has a single zeroing owner and live in-use KV pages are never zeroed
+  asynchronously.
 - **Cold-miss draining & timing flags:** When a deferred lazy graph executable
   requires cold instantiation on a rank with `AsyncTransfer` channels, ranks
   drain outstanding work (`must_be_empty = true`) before `cuGraphInstantiateWithFlags`

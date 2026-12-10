@@ -241,8 +241,8 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
   `16`, `32`, or a positive multiple of `64` (32-token single-request `prefill`,
-  `terminal_prefill`, and `scored_prefill` graphs are accepted by Helios in
-  accordance with the producer contract in sibling PR #926; current in-repo
+  `terminal_prefill`, and `scored_prefill` graphs are accepted by Helios for
+  cores exported with sub-64 tail buckets; current in-repo
   `ignition/preparation/execution.py` still requires multiples of `64` when
   exporting `scored_prefill`).
 - A single-request `prefill` or `terminal_prefill` graph may optionally pair
@@ -253,8 +253,8 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   position (no leading sign or non-digit characters). Ordinary catalog selection
   ignores context variants; `select_context_variant` swaps in the matching
   variant with the largest `N <= start_position` for single-lane prefill chunks
-  starting at `start_position` (emitted by Ignition preparation under the
-  sibling context-split producer contract in PR #926).
+  starting at `start_position` (when exported by Ignition preparation's
+  context-split kernel planner).
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.
@@ -385,11 +385,16 @@ retaining owners until process exit if drain is unconfirmed.
 
 `ExecutionManifest` also carries an optional runtime field:
 
-- `lazy_graphs`: empty when every graph is eagerly instantiated, or a per-graph
-  `Option<LazyGraphTemplate>` vector of length `graphs.len()` where each `Some`
-  entry supplies a nonzero `CUgraph` `template` handle equal to `graph.handle`,
-  recorded instantiation `flags`, and `node_count` for on-demand instantiation
-  and VRAM reservation sizing inside `GraphExecutor`.
+- `lazy_graphs`: runtime-synthesized inside Helios during core loading (not
+  serialized in the core protobuf); empty when every graph is eagerly
+  instantiated (including manifests built by `heliopause`, which currently
+  passes `Vec::new()`), or a per-graph `Option<LazyGraphTemplate>` vector of
+  length `graphs.len()` where each `Some` entry supplies a nonzero `CUgraph`
+  `template` handle equal to `graph.handle`, recorded instantiation `flags`, and
+  `node_count` for on-demand instantiation and VRAM reservation sizing inside
+  `GraphExecutor`. All ranks in a TP deployment must agree on `is_lazy_graph(i)`
+  and `has_async_transfers()` at handshake (`HELLO` `layout()` /
+  `threaded::same_layout`).
 
 ## Native runtime core
 

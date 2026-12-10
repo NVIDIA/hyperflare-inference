@@ -164,9 +164,7 @@ trait ParallelRankEngine {
         cleared_pages: &[PageId],
         grammar: bool,
     ) -> Result<Option<Fence>>;
-    fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
-        Ok(())
-    }
+    fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()>;
     fn is_graph_resident(&self, _graph: usize) -> bool {
         true
     }
@@ -567,19 +565,6 @@ impl TensorParallelExecutor {
         self.0.local.is_graph_resident(graph_index)
     }
 
-    /// Multi-process TP does not perform lockstep in-flight lazy graph prewarming; deferred
-    /// graphs instantiate on cold queue drain instead.
-    #[cfg(feature = "server")]
-    pub(crate) fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Multi-process TP does not perform lockstep idle lazy prefill eviction.
-    #[cfg(feature = "server")]
-    pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
-        Ok(false)
-    }
-
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }
@@ -612,13 +597,29 @@ fn drain_peers_on_close(
         if !did_send {
             continue;
         }
-        match peer.channel.receive(DRAINED) {
-            Ok(bytes) if bytes.is_empty() => {}
-            Ok(_) => {
-                first_error.get_or_insert_with(|| invalid("unexpected rank drain payload"));
-            }
-            Err(error) => {
-                first_error.get_or_insert(error);
+        loop {
+            match peer.channel.wait(false) {
+                Ok((ZEROED_KV_PAGES, bytes)) if bytes.is_empty() => {
+                    if let Some(watchdog) = watchdog {
+                        watchdog.record_progress();
+                    }
+                    continue;
+                }
+                Ok((DRAINED, bytes)) if bytes.is_empty() => break,
+                Ok((DRAINED, _)) => {
+                    first_error.get_or_insert_with(|| invalid("unexpected rank drain payload"));
+                    break;
+                }
+                Ok((tag, _)) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!("expected rank message {DRAINED}, received {tag}"))
+                    });
+                    break;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    break;
+                }
             }
         }
         if let Some(watchdog) = watchdog {
@@ -676,9 +677,20 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         if self.shutdown.is_some() {
             return Err(invalid("tensor-parallel executor is closed"));
         }
+        struct RestoreBlocking<'a>(&'a mut [Peer]);
+        impl Drop for RestoreBlocking<'_> {
+            fn drop(&mut self) {
+                for peer in self.0.iter_mut() {
+                    let _ = peer.channel.nonblocking(false);
+                }
+            }
+        }
         let _wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         let result = (|| -> Result<()> {
+            if let Some(cache) = self.local.manifest().cache.as_ref() {
+                let _ = super::transport::coalesce_page_runs(pages, cache.page_capacity)?;
+            }
             let payload = wire::encode_page_ids(pages)?;
             for peer in &mut self.peers {
                 peer.channel.nonblocking(false)?;
@@ -689,47 +701,42 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let deadline = Instant::now() + self.timeout;
             let mut remaining = self.peers.len();
             let mut done = vec![false; self.peers.len()];
-            for peer in &mut self.peers {
+            let guard = RestoreBlocking(&mut self.peers);
+            for peer in guard.0.iter_mut() {
                 peer.channel.nonblocking(true)?;
             }
-            let wait_result = (|| -> Result<()> {
-                while remaining > 0 {
-                    let mut progressed = false;
-                    for (index, peer) in self.peers.iter_mut().enumerate() {
-                        if done[index] {
-                            continue;
-                        }
-                        while let Some((tag, bytes)) = peer.channel.poll()? {
-                            progressed = true;
-                            if tag == ZEROED_KV_PAGES {
-                                if !bytes.is_empty() {
-                                    return Err(invalid("unexpected zero_kv_pages reply payload"));
-                                }
-                                self.watchdog_state.record_progress();
-                                done[index] = true;
-                                remaining -= 1;
-                                break;
+            while remaining > 0 {
+                let mut progressed = false;
+                for (index, peer) in guard.0.iter_mut().enumerate() {
+                    if done[index] {
+                        continue;
+                    }
+                    while let Some((tag, bytes)) = peer.channel.poll()? {
+                        progressed = true;
+                        if tag == ZEROED_KV_PAGES {
+                            if !bytes.is_empty() {
+                                return Err(invalid("unexpected zero_kv_pages reply payload"));
                             }
-                            apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
                             self.watchdog_state.record_progress();
+                            done[index] = true;
+                            remaining -= 1;
+                            break;
                         }
-                    }
-                    if remaining == 0 {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(invalid("rank zero_kv_pages deadline expired"));
-                    }
-                    if !progressed {
-                        std::thread::sleep(Duration::from_micros(50));
+                        apply_peer_message(&mut self.pending, manifest, index, tag, bytes)?;
+                        self.watchdog_state.record_progress();
                     }
                 }
-                Ok(())
-            })();
-            for peer in &mut self.peers {
-                let _ = peer.channel.nonblocking(false);
+                if remaining == 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(invalid("rank zero_kv_pages deadline expired"));
+                }
+                if !progressed {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
             }
-            wait_result?;
+            drop(guard);
             Ok(())
         })();
         if let Err(error) = &result {

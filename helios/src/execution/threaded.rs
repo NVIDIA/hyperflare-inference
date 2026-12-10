@@ -1150,6 +1150,9 @@ trait ThreadedRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    fn can_prewarm_in_flight(&self) -> bool {
+        false
+    }
     fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {
         false
     }
@@ -1272,6 +1275,9 @@ impl ThreadedRankEngine for GraphExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn can_prewarm_in_flight(&self) -> bool {
+        GraphExecutor::can_prewarm_in_flight(self)
     }
     fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {
         GraphExecutor::can_prewarm_lazy_graph(self, graph_index, safe_completed)
@@ -1588,8 +1594,18 @@ impl ThreadedExecutor {
     }
     #[cfg(feature = "server")]
     #[inline]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        self.0.can_prewarm_in_flight()
+    }
+    #[cfg(feature = "server")]
+    #[inline]
     pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         self.0.prewarm_lazy_graph(graph_index)
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.0.can_evict_idle_prefill()
     }
     #[cfg(feature = "server")]
     #[inline]
@@ -2039,6 +2055,30 @@ impl ThreadedCoordinator<GraphExecutor> {
 }
 
 impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
+    /// Fast O(1) capability check for whether lockstep in-flight lazy prefill prewarming can
+    /// proceed across all local ranks. Returns `false` when poisoned/closed, on `AsyncTransfer`
+    /// cores while any coordinator-wide frame is outstanding, or when rank 0's lazy prefill
+    /// cache has no free slot.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        self.local.can_prewarm_in_flight()
+    }
+
+    /// Fast O(1) capability check for whether idle lockstep lazy prefill eviction is needed.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.poison.is_none()
+            && self.shutdown.is_none()
+            && self.outstanding() == 0
+            && self.local.can_evict_idle_prefill()
+    }
+
     /// Pre-instantiate and upload a deferred lazy graph in lockstep across all local ranks while
     /// another frame (e.g. a long `Prefill` chunk) is running on the GPUs.
     ///

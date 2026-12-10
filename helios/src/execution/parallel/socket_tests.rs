@@ -112,6 +112,8 @@ struct EngineState {
     validate_calls: usize,
     parked_after_validate: bool,
     fail_submit_on_call: Option<(usize, Result<Option<Fence>>)>,
+    fail_zero_kv_pages: Option<String>,
+    zero_kv_pages_calls: usize,
     commit_barrier: Option<Arc<TimedBarrier>>,
     submit_calls: usize,
     fail_close_drained: bool,
@@ -350,6 +352,15 @@ impl ParallelRankEngine for MockEngine {
         });
         self.control.changed.notify_all();
         Ok(Some(fence))
+    }
+
+    fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+        let mut state = self.control.state.lock().unwrap();
+        state.zero_kv_pages_calls += 1;
+        if let Some(msg) = state.fail_zero_kv_pages.clone() {
+            return Err(invalid(msg));
+        }
+        Ok(())
     }
 
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -2586,4 +2597,97 @@ fn submit_blocks_non_pipelining_graphs_when_peer_still_running_with_grammar_fals
         peer_shutdown.drained && peer_shutdown.error.is_none(),
         "{peer_shutdown:?}"
     );
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn zero_kv_pages_validates_bounds_before_broadcast_and_drains_stray_reply_on_local_error() {
+    let mut manifest = pipelined_manifest();
+    let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    cache.page_capacity = 8;
+    manifest.cache = Some(cache);
+    manifest.validate().unwrap();
+
+    // Case 1: out-of-bounds page fails locally before broadcasting ZERO_KV_PAGES to peers.
+    {
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest.clone(),
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+
+        let err = coord.zero_kv_pages(&[8]).unwrap_err().to_string();
+        assert!(err.contains("exceeds cache page capacity"), "{err}");
+        assert_eq!(peer_ctrl.state.lock().unwrap().zero_kv_pages_calls, 0);
+        let shutdown = coord.close();
+        assert!(!shutdown.drained && shutdown.error.is_some());
+        let peer_shutdown = peer_thread.join().unwrap();
+        // Poisoned close withholds RELEASE (FailureRetainsOwnership) after completing DRAIN/DRAINED.
+        assert!(!peer_shutdown.drained);
+        assert_eq!(peer_ctrl.state.lock().unwrap().close_calls, 1);
+    }
+
+    // Case 2: local CUDA failure after broadcast leaves a stray ZEROED_KV_PAGES reply from peer;
+    // drain_peers_on_close must discard it and complete DRAIN/DRAINED cleanly without protocol error.
+    {
+        let local_ctrl = MockControl::new();
+        local_ctrl.state.lock().unwrap().fail_zero_kv_pages =
+            Some("injected local zero_kv_pages failure".into());
+        let peer_ctrl = MockControl::new();
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let pm = manifest.clone();
+        let pc = peer_ctrl.clone();
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with(
+                peer_stream,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+            )
+        });
+        let lc = local_ctrl.clone();
+        let mut coord = ParallelCoordinator::new_with(
+            manifest,
+            vec![root_stream],
+            move |m| Ok(MockEngine::new(m, lc)),
+        )
+        .unwrap();
+
+        let err = coord.zero_kv_pages(&[0, 1]).unwrap_err().to_string();
+        assert!(err.contains("injected local zero_kv_pages failure"), "{err}");
+        // Wait until peer has processed ZERO_KV_PAGES and queued its stray ZEROED_KV_PAGES reply,
+        // then confirm drain_peers_on_close discards it and completes DRAIN/DRAINED with Ok(()).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while peer_ctrl.state.lock().unwrap().zero_kv_pages_calls == 0 {
+            assert!(Instant::now() < deadline, "peer never processed ZERO_KV_PAGES");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drain_peers_on_close(&mut coord.peers, None).unwrap();
+        assert_eq!(peer_ctrl.state.lock().unwrap().close_calls, 1);
+        for peer in &coord.peers {
+            let _ = peer.channel.stream.shutdown(std::net::Shutdown::Both);
+        }
+        coord.peers.clear();
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        let peer_shutdown = peer_thread.join().unwrap();
+        assert!(!peer_shutdown.drained);
+    }
 }

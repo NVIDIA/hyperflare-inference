@@ -493,6 +493,47 @@ fn rank_timing_rejects_truncation_and_preserves_zero_duration() {
 }
 
 #[test]
+fn wire_timing_rejects_unknown_flags_above_three() {
+    for valid_flags in 0usize..=3 {
+        let mut bytes = Vec::new();
+        for value in [1, 100, 200, valid_flags, 0] {
+            number(&mut bytes, value);
+        }
+        let parsed = timing(&mut Reader(&bytes)).unwrap();
+        assert_eq!(parsed.queued, (valid_flags & 1) != 0);
+        assert_eq!(parsed.cold_graph_build, (valid_flags & 2) != 0);
+    }
+    let mut bad = Vec::new();
+    for value in [1, 100, 200, 4, 0] {
+        number(&mut bad, value);
+    }
+    assert!(
+        timing(&mut Reader(&bad)).is_err(),
+        "wire timing must reject unknown flags > 3"
+    );
+}
+
+#[test]
+fn wire_prepare_rejects_cleared_page_outside_cache_capacity() {
+    let mut m = super::super::tests::manifest();
+    let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);
+    cache.page_capacity = 4;
+    m.cache = Some(cache);
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut sender = Channel::new(root_stream).unwrap();
+    let mut receiver = Channel::new(peer_stream).unwrap();
+    prepare(&m, Fence(1), 0, false, &[], &[PageId(4)], |tag, bytes| {
+        sender.send(tag, bytes)
+    })
+    .unwrap();
+    let (tag, bytes) = receiver.wait(false).unwrap();
+    assert!(
+        receive_prepare(&mut receiver, &m, tag, bytes).is_err(),
+        "receive_prepare must reject cleared page id >= cache page_capacity"
+    );
+}
+
+#[test]
 fn rank_completion_requires_every_record() {
     let root = completed(1);
     let mut peer = completed(1);
@@ -1029,6 +1070,9 @@ mod coordinator_tests {
             self.trace.submitted.lock().unwrap().push(fence);
             Ok(Some(fence))
         }
+        fn zero_kv_pages(&mut self, _pages: &[u32]) -> Result<()> {
+            Ok(())
+        }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             let Some(&(fence, graph)) = self.in_flight.front() else {
                 return Ok(None);
@@ -1135,6 +1179,9 @@ mod coordinator_tests {
             grammar: bool,
         ) -> Result<Option<Fence>> {
             self.inner.submit(graph, uploads, cleared_pages, grammar)
+        }
+        fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
+            self.inner.zero_kv_pages(pages)
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             self.inner.poll()

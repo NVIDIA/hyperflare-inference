@@ -1347,11 +1347,7 @@ impl GraphExecutor {
             .zip(&manifest.lazy_graphs)
             .filter(|(g, lazy)| lazy.is_some() && g.kind == GraphKind::Speculative)
             .count();
-        let lazy_spec_slots = if deferred_spec_count > 0 {
-            super::lazy_spec_cache_slots_for(deferred_spec_count)
-        } else {
-            0
-        };
+        let lazy_spec_slots = super::lazy_spec_cache_slots_for(deferred_spec_count);
         Ok(Self {
             manifest,
             copy_logprobs: true,
@@ -1736,20 +1732,6 @@ impl GraphExecutor {
             })
     }
 
-    fn pending_all_non_feedback_pipelining(&self) -> bool {
-        let Some(resources) = &self.resources else {
-            return false;
-        };
-        resources
-            .frames
-            .iter()
-            .filter_map(|frame| frame.pending.as_ref())
-            .all(|pending| {
-                !pending.blocks_following
-                    && self.manifest.graphs[pending.graph_index].kind.pipelines()
-            })
-    }
-
     fn submission_step_constraints(
         &self,
         graph_index: usize,
@@ -1772,7 +1754,6 @@ impl GraphExecutor {
                 requires_empty_queue,
                 blocks_following,
                 self.pending_all_non_feedback_prefill(),
-                self.pending_all_non_feedback_pipelining(),
             );
         Ok((must_be_empty, blocks_following))
     }
@@ -2634,6 +2615,21 @@ impl GraphExecutor {
         } else {
             resources.lazy_graphs.contains(graph_index)
         }
+    }
+
+    /// Fast O(1) capability check for whether in-flight lazy prefill prewarming can proceed on
+    /// this rank. Returns `false` if poisoned/closed, on `AsyncTransfer` cores while any frame
+    /// is outstanding, or when the lazy prefill cache has no free slot available.
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        if self.poison.is_some() || self.shutdown.is_some() {
+            return false;
+        }
+        if self.manifest.has_async_transfers() && self.outstanding() > 0 {
+            return false;
+        }
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| resources.lazy_graphs.has_free_slot())
     }
 
     /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
@@ -3945,7 +3941,10 @@ mod confidence_tests {
             coalesce_page_runs(&[0, 15], 16).unwrap(),
             vec![(0, 1), (15, 1)]
         );
-        assert!(coalesce_page_runs(&[0, 16], 16).is_err());
+        assert!(
+            coalesce_page_runs(&[0, 16], 16).is_err(),
+            "coalesce_page_runs must reject page >= capacity"
+        );
     }
 
     #[test]

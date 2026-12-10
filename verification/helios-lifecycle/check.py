@@ -365,9 +365,7 @@ def main():
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
-                 "          \\/ (prefill = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
@@ -400,9 +398,7 @@ def main():
                 ("RankProtocol",
                  "    /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
-                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph \\in {0, 1} /\\ before.queue[i].barrier = 0)",
+                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)",
                  "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
@@ -666,14 +662,10 @@ def main():
                 ("executor chains blocking prefill behind decode",
                  "    let can_chain = (kind.pipelines() && !blocks_following)\n"
                  "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
-                 "            && pending_all_non_feedback_prefill)\n"
-                 "        || (matches!(kind, GraphKind::Init | GraphKind::Resume)\n"
-                 "            && pending_all_non_feedback_pipelining);",
+                 "            && pending_all_non_feedback_prefill);",
                  "    let can_chain = kind.pipelines()\n"
                  "        || (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)\n"
-                 "            && pending_all_non_feedback_prefill)\n"
-                 "        || (matches!(kind, GraphKind::Init | GraphKind::Resume)\n"
-                 "            && pending_all_non_feedback_pipelining);",
+                 "            && pending_all_non_feedback_prefill);",
                  "Decode must not chain a blocking Prefill or TerminalPrefill step"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
@@ -1276,6 +1268,96 @@ def main():
                      "                    }",
                      "                    let _ = page;",
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel/wire.rs",
+                "execution::parallel::tests::wire_timing_rejects_unknown_flags_above_three",
+                [
+                    ("wire timing accepts unknown flags > 3",
+                     "    if present > 1 || flags > 3 || (present == 0 && gpu_ns != 0) {",
+                     "    if present > 1 || (present == 0 && gpu_ns != 0) {",
+                     "wire timing must reject unknown flags > 3"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel/wire.rs",
+                "execution::parallel::tests::wire_prepare_rejects_cleared_page_outside_cache_capacity",
+                [
+                    ("wire prepare accepts cleared page outside cache capacity",
+                     "                if page as u64 >= capacity {\n"
+                     "                    return Err(invalid(\"rank cleared page id is outside the cache\"));\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(invalid(\"rank cleared page id is outside the cache\"));\n"
+                     "                }",
+                     "receive_prepare must reject cleared page id >= cache page_capacity"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::transport::confidence_tests::coalesce_page_runs_sorts_dedups_merges_and_bounds_checks",
+                [
+                    ("coalesce_page_runs accepts page >= capacity",
+                     "        if page >= capacity {\n"
+                     "            return Err(Error::execution(",
+                     "        if false {\n"
+                     "            return Err(Error::execution(",
+                     "coalesce_page_runs must reject page >= capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::coordinator_tests::prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core",
+                [
+                    ("threaded prewarm ignores coordinator outstanding on AsyncTransfer core",
+                     "        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {\n"
+                     "            return Ok(false);\n"
+                     "        }",
+                     "        if false {\n"
+                     "            return Ok(false);\n"
+                     "        }",
+                     "rank lazy graph prewarm state differs"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/threaded.rs",
+                "execution::threaded::coordinator_tests::prewarm_and_idle_evict_fail_hard_when_peer_returns_false",
+                [
+                    ("rank_loop silently acks peer Ok(false) on lockstep lazy prewarm",
+                     "                            if warmed {\n"
+                     "                                Ok(())\n"
+                     "                            } else {\n"
+                     "                                Err(invalid(\"rank lazy graph prewarm state differs\"))\n"
+                     "                            }",
+                     "                            let _ = warmed;\n"
+                     "                            Ok(())",
+                     "peer Ok(false) on lockstep prewarm must fail hard"),
+                    ("rank_loop silently acks peer Ok(false) on lockstep idle evict",
+                     "                        if evicted {\n"
+                     "                            Ok(())\n"
+                     "                        } else {\n"
+                     "                            Err(invalid(\"rank idle lazy prefill eviction state differs\"))\n"
+                     "                        }",
+                     "                        let _ = evicted;\n"
+                     "                        Ok(())",
+                     "peer Ok(false) on lockstep idle eviction must fail hard"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::submit_blocks_non_pipelining_graphs_when_peer_still_running_with_grammar_false",
+                [
+                    ("ParallelCoordinator::submit weakens non-pipelining barrier check",
+                     "            .is_none_or(|g| !g.kind.pipelines());",
+                     "            .is_none_or(|g| g.kind.requires_empty_queue());",
+                     "must not submit with grammar=false while peer rank 1 is busy"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

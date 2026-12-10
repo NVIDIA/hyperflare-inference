@@ -205,14 +205,32 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
+    fn can_prewarm_in_flight(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_prewarm_in_flight(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_prewarm_in_flight(),
+        }
+    }
+
+    #[cfg(feature = "server")]
     fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         match self {
             Self::Local(executor) => {
                 let safe_completed = executor.completed_fence();
                 executor.prewarm_lazy_graph(graph_index, safe_completed)
             }
-            Self::Parallel(executor) => executor.prewarm_lazy_graph(graph_index),
+            Self::Parallel(_) => Ok(false),
             Self::Threaded(executor) => executor.prewarm_lazy_graph(graph_index),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    fn can_evict_idle_prefill(&self) -> bool {
+        match self {
+            Self::Local(executor) => executor.can_evict_idle_prefill(),
+            Self::Parallel(_) => false,
+            Self::Threaded(executor) => executor.can_evict_idle_prefill(),
         }
     }
 
@@ -220,7 +238,7 @@ impl RankExecutorInner {
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         match self {
             Self::Local(executor) => executor.evict_idle_prefill(),
-            Self::Parallel(executor) => executor.evict_idle_prefill(),
+            Self::Parallel(_) => Ok(false),
             Self::Threaded(executor) => executor.evict_idle_prefill(),
         }
     }
@@ -444,8 +462,18 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
+    pub(crate) fn can_prewarm_in_flight(&self) -> bool {
+        self.inner.can_prewarm_in_flight()
+    }
+
+    #[cfg(feature = "server")]
     pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         self.inner.prewarm_lazy_graph(graph_index)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn can_evict_idle_prefill(&self) -> bool {
+        self.inner.can_evict_idle_prefill()
     }
 
     #[cfg(feature = "server")]

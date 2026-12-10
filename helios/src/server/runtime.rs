@@ -1938,15 +1938,18 @@ impl<'a> Worker<'a> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         let mut idle_polls = 0u32;
+        let mut prewarm_checked_for_window = false;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
                     return Ok(());
                 }
+                prewarm_checked_for_window = false;
                 continue;
             }
             self.check_async_transfers()?;
             if self.poll_admin_command(executor)? {
+                prewarm_checked_for_window = false;
                 continue;
             }
             let std::ops::ControlFlow::Continue(mut progress) =
@@ -1957,15 +1960,11 @@ impl<'a> Worker<'a> {
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
                 self.complete(kind, completion)?;
-                self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
             progress |= self.publish()?;
-            self.zero_reclaimed_kv_pages(executor)?;
             progress |= self.service_store()?;
-            self.zero_reclaimed_kv_pages(executor)?;
             let (step, planned) = self.plan()?;
-            self.zero_reclaimed_kv_pages(executor)?;
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
@@ -1974,8 +1973,18 @@ impl<'a> Worker<'a> {
                 let submitted = self.submit(executor, &step)?;
                 progress |= submitted;
             }
-            if !progress && executor.outstanding() > 0 {
-                progress |= self.prewarm_next_prefill_graph(executor)?;
+            if progress {
+                prewarm_checked_for_window = false;
+            } else if executor.outstanding() > 0 && !prewarm_checked_for_window {
+                if executor.can_prewarm_in_flight() {
+                    if self.prewarm_next_prefill_graph(executor)? {
+                        progress = true;
+                    } else {
+                        prewarm_checked_for_window = true;
+                    }
+                } else {
+                    prewarm_checked_for_window = true;
+                }
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -2019,11 +2028,14 @@ impl<'a> Worker<'a> {
                 }
             } else {
                 idle_polls = 0;
+                prewarm_checked_for_window = false;
                 self.scheduler.assert_idle()?;
                 // Proactively evict one LRU prefill victim while idle (`outstanding == 0`) so
                 // the next in-flight prewarm has a free slot without calling `cuGraphExecDestroy`
                 // while a GPU graph executes.
-                let _ = executor.evict_idle_prefill()?;
+                if executor.can_evict_idle_prefill() {
+                    let _ = executor.evict_idle_prefill()?;
+                }
                 let wait = self.idle_wait();
                 match self.receiver.recv_timeout(wait) {
                     Ok(request) => self.enqueue(request),
@@ -2453,6 +2465,9 @@ impl<'a> Worker<'a> {
     /// `AsyncTransfer` cores and multi-process TP executors, `prewarm_lazy_graph` returns
     /// `Ok(false)` and deferred shapes instantiate on cold queue drain.
     fn prewarm_next_prefill_graph(&self, executor: &mut RankExecutor) -> Result<bool> {
+        if !executor.can_prewarm_in_flight() {
+            return Ok(false);
+        }
         let hints = self.scheduler.prefill_prewarm_hints();
         if hints.is_empty() {
             return Ok(false);
@@ -2598,14 +2613,6 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
-    fn zero_reclaimed_kv_pages(&mut self, executor: &mut RankExecutor) -> Result<()> {
-        let pages = self.scheduler.take_reclaimed_snapshot_pages();
-        if !pages.is_empty() {
-            executor.zero_kv_pages(&pages)?;
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
         self.admit_with_executor(None, false)
@@ -2667,9 +2674,6 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
-        }
-        if let Some(executor) = executor.as_deref_mut() {
-            self.zero_reclaimed_kv_pages(executor)?;
         }
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
@@ -2987,9 +2991,6 @@ impl<'a> Worker<'a> {
                 pending_grammar_park: None,
             });
             progress = true;
-        }
-        if let Some(executor) = executor.as_deref_mut() {
-            self.zero_reclaimed_kv_pages(executor)?;
         }
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
@@ -4424,7 +4425,6 @@ impl<'a> Worker<'a> {
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
         self.reserve_and_pack_for_graph(step, fence, Some(base_graph))?;
-        self.zero_reclaimed_kv_pages(executor)?;
         if let Some(tokens) = variant_tokens {
             self.scheduler.record_context_variant(tokens);
         }
@@ -5532,9 +5532,9 @@ fn admit_with_host_store(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
-        let reclaimed = scheduler.take_reclaimed_snapshot_pages();
-        if !reclaimed.is_empty() {
-            exec_ops.zero_kv_pages(&reclaimed)?;
+        let dirty_reclaimed = scheduler.take_dirty_reclaimed_pages(&ticket.pages);
+        if !dirty_reclaimed.is_empty() {
+            exec_ops.zero_kv_pages(&dirty_reclaimed)?;
         }
         if row_only {
             row_restore_latency.start(key, source);
