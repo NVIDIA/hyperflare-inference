@@ -16,6 +16,48 @@ use crate::{
     },
 };
 
+/// Conservative per-request query-length ceiling for packed prefill cores exported before
+/// separate per-request `token_capacity` declarations, which declare
+/// `token_capacity == packed_token_capacity` alongside neutral vision metadata bindings while
+/// compiling a device-side per-lane ceiling of at least `min(packed_token_capacity, 1024)`.
+pub(crate) const LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS: usize = 1024;
+
+pub(crate) fn is_vision_metadata_source(source: ValueSource) -> bool {
+    matches!(
+        source,
+        ValueSource::ImageFeatureSlot
+            | ValueSource::ImageFeatureIndex
+            | ValueSource::ImageLeftContext
+            | ValueSource::ImageRightContext
+    )
+}
+
+pub(crate) fn has_neutral_vision_metadata_bindings(semantics: &GraphContract) -> bool {
+    semantics
+        .inputs
+        .iter()
+        .any(|binding| is_vision_metadata_source(binding.source))
+}
+
+pub(crate) fn effective_packed_prefill_query_limit(
+    kind: GraphKind,
+    batch_capacity: usize,
+    token_capacity: usize,
+    packed_token_capacity: usize,
+    semantics: &GraphContract,
+) -> usize {
+    if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        && batch_capacity >= 2
+        && packed_token_capacity != 0
+        && token_capacity == packed_token_capacity
+        && has_neutral_vision_metadata_bindings(semantics)
+    {
+        token_capacity.min(LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS)
+    } else {
+        token_capacity
+    }
+}
+
 struct BoundInput {
     binding: ValueBinding,
     dtype: Dtype,
@@ -33,11 +75,50 @@ struct BoundGraph {
     batch: usize,
     tokens: usize,
     packed_tokens: usize,
+    packed_prefill_query_limit: usize,
     prefill: usize,
+}
+
+impl BoundGraph {
+    fn matches_step(&self, step: &crate::scheduler::ScheduledStep) -> bool {
+        self.kind == step.kind
+            && self.drafts == step.draft_tokens
+            && self.batch == step.batch_capacity
+            && self.tokens == step.token_capacity
+            && self.packed_tokens == step.packed_token_capacity
+            && self.prefill == step.prefill_capacity()
+    }
 }
 
 pub struct BoundContract {
     graphs: Vec<BoundGraph>,
+}
+
+impl BoundContract {
+    fn resolve_graph(
+        &self,
+        graph_index: Option<usize>,
+        step: &crate::scheduler::ScheduledStep,
+        missing: &str,
+    ) -> Result<&BoundGraph> {
+        if let Some(index) = graph_index {
+            let graph = self.graphs.get(index).ok_or("graph index out of range")?;
+            if !graph.matches_step(step) {
+                return Err(format!(
+                    "graph index {index} ({}) does not match submitted step geometry",
+                    graph.semantics.graph
+                )
+                .into());
+            }
+            return Ok(graph);
+        }
+        let mut matches = self.graphs.iter().filter(|g| g.matches_step(step));
+        let graph = matches.next().ok_or(missing)?;
+        if matches.next().is_some() {
+            return Err("ambiguous equal-shape graph contract requires explicit graph_index".into());
+        }
+        Ok(graph)
+    }
 }
 
 pub struct Inputs {
@@ -112,7 +193,7 @@ impl Inputs {
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
-                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
+                                    || graph.kind.is_prefill()),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
@@ -122,7 +203,7 @@ impl Inputs {
                             | ImageLeftContext
                             | ImageRightContext => {
                                 binding.indexing == PackedToken
-                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                                    && (graph.kind == GraphKind::Mixed || graph.kind.is_prefill())
                             }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
@@ -266,6 +347,13 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let packed_prefill_query_limit = effective_packed_prefill_query_limit(
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                    semantics,
+                );
                 Ok(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
@@ -274,6 +362,7 @@ impl Inputs {
                     batch: graph.batch_capacity,
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
+                    packed_prefill_query_limit,
                     prefill: graph.prefill_capacity,
                 })
             })
@@ -313,18 +402,34 @@ impl Inputs {
         step: &crate::scheduler::ScheduledStep,
     ) -> Result<&GraphContract> {
         self.contract
+            .resolve_graph(None, step, "completion has no prepared graph contract")
+            .map(|g| &g.semantics)
+    }
+
+    pub fn completion_contract_for_graph(
+        &self,
+        graph_index: usize,
+        step: &crate::scheduler::ScheduledStep,
+    ) -> Result<&GraphContract> {
+        self.contract
+            .resolve_graph(
+                Some(graph_index),
+                step,
+                "completion has no prepared graph contract",
+            )
+            .map(|g| &g.semantics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unique_graph_index(&self, step: &crate::scheduler::ScheduledStep) -> Option<usize> {
+        let mut matches = self
+            .contract
             .graphs
             .iter()
-            .find(|g| {
-                g.kind == step.kind
-                    && g.drafts == step.draft_tokens
-                    && g.batch == step.batch_capacity
-                    && g.tokens == step.token_capacity
-                    && g.packed_tokens == step.packed_token_capacity
-                    && g.prefill == step.prefill_capacity()
-            })
-            .map(|g| &g.semantics)
-            .ok_or_else(|| "completion has no prepared graph contract".into())
+            .enumerate()
+            .filter(|(_, g)| g.matches_step(step));
+        let (idx, _) = matches.next()?;
+        matches.next().is_none().then_some(idx)
     }
 
     #[cfg(feature = "images")]
@@ -405,28 +510,118 @@ impl Inputs {
         result
     }
 
-    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+    /// Stage zero-live inputs (`live_rows = 0` and contract padding on submission-row
+    /// buffers) so an idle DP-EP rank can participate safely in a cross-rank collective
+    /// graph launch without mutating any active request state.
+    pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
+        let result = self.pack_zero_live_inner(graph_index, config);
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+        }
+        result
+    }
+
+    fn pack_zero_live_inner(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
         let graph = self
             .contract
             .graphs
-            .iter()
-            .find(|g| {
-                g.kind == frame.step.kind
-                    && g.drafts == frame.step.draft_tokens
-                    && g.batch == frame.step.batch_capacity
-                    && g.tokens == frame.step.token_capacity
-                    && g.packed_tokens == frame.step.packed_token_capacity
-                    && g.prefill == frame.step.prefill_capacity()
-            })
-            .ok_or("submission has no resolved packing plan")?;
+            .get(graph_index)
+            .ok_or("zero-live graph index out of range")?;
+        if graph.kind == GraphKind::ScoredPrefill {
+            return Err("zero-live staging does not support scored prefill graphs".into());
+        }
+        self.staging.clear();
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        for input in &graph.inputs {
+            let binding = &input.binding;
+            if matches!(
+                binding.source,
+                ValueSource::PageTable | ValueSource::ImageTensor
+            ) {
+                continue;
+            }
+            if binding.indexing == InputIndexing::Scalar {
+                self.integers.clear();
+                let value = match binding.source {
+                    ValueSource::Constant => 0,
+                    ValueSource::LiveRows => 0,
+                    ValueSource::ImageFeatureSlot | ValueSource::PrefillRow => -1,
+                    _ => return Err("zero-live input source does not have scalar indexing".into()),
+                };
+                self.integers.resize(input.width, value);
+                write_integers(&mut self.staging, input, 0, &self.integers)?;
+                continue;
+            }
+            if binding.indexing == InputIndexing::SubmissionRow {
+                let elements = config
+                    .limits
+                    .request_capacity()
+                    .checked_mul(input.width)
+                    .ok_or("zero-live submission-row input extent overflow")?;
+                if elements > input.elements {
+                    return Err("zero-live packed values exceed prepared input storage".into());
+                }
+                if binding.source == ValueSource::CoreParameter {
+                    self.core_parameters.clear();
+                    self.core_parameters.resize(elements, 0.0);
+                    write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                } else if binding.source != ValueSource::SamplingParameters {
+                    self.integers.clear();
+                    self.integers.resize(elements, binding.padding);
+                    write_raw(
+                        &mut self.staging,
+                        input,
+                        0,
+                        self.integers.len(),
+                        self.integers.iter().copied(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+        let graph = self.contract.resolve_graph(
+            frame.graph_index,
+            frame.step,
+            "submission has no resolved packing plan",
+        )?;
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
-                if lane.tokens > graph.tokens {
+                if lane.tokens > graph.packed_prefill_query_limit {
                     return Err("packed prefill lane exceeds per-request token capacity".into());
                 }
                 let live = frame.scheduler.request(lane.request)?;
                 if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                let slot = lane.request.slot as usize;
+                let admission = frame.admissions[slot]
+                    .as_ref()
+                    .ok_or("missing packing admission")?;
+                let start = usize::try_from(lane.start_position)
+                    .map_err(|_| "prompt offset overflow")?;
+                let end = start
+                    .checked_add(lane.tokens)
+                    .ok_or("prompt extent overflow")?;
+                if admission
+                    .data
+                    .spans
+                    .iter()
+                    .any(|span| span.start < end && span.end > start)
+                    || admission
+                        .data
+                        .vision_token_indices
+                        .get(start..end)
+                        .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
+                {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
                 }
                 total_tokens = total_tokens
@@ -510,10 +705,14 @@ impl Inputs {
                         ValueSource::Constant => 0,
                         ValueSource::LiveRows => frame.step.lanes.len() as i64,
                         ValueSource::ImageFeatureSlot => {
-                            match frame.step.lanes.iter().enumerate().find(|(row, _)|
-                                frame.step.lane_kind(*row).is_prefill()) {
-                                Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
-                                None => -1,
+                            if graph.kind.is_prefill() && graph.batch >= 2 {
+                                -1
+                            } else {
+                                match frame.step.lanes.iter().enumerate().find(|(row, _)|
+                                    frame.step.lane_kind(*row).is_prefill()) {
+                                    Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
+                                    None => -1,
+                                }
                             }
                         }
                         ValueSource::PrefillRow => frame
@@ -732,6 +931,9 @@ impl Inputs {
                                     .iter()
                                     .flatten(),
                             ),
+                            ImageFeatureIndex if graph.kind.is_prefill() && graph.batch >= 2 => {
+                                values.resize(lane.tokens, -1);
+                            }
                             ImageFeatureIndex => values.extend(
                                 admission
                                     .data
@@ -748,6 +950,11 @@ impl Inputs {
                                     })
                                     .collect::<Result<Vec<_>>>()?,
                             ),
+                            ImageLeftContext | ImageRightContext
+                                if graph.kind.is_prefill() && graph.batch >= 2 =>
+                            {
+                                values.resize(lane.tokens, 0);
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission
