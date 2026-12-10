@@ -265,6 +265,8 @@ pub(super) struct Metrics {
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
     cached_pages: AtomicU64,
+    /// Packed `(request_pages << 32) | reserved_pages` so scrapes observe one consistent pair.
+    request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -524,6 +526,10 @@ impl Metrics {
         ] {
             target.store(value, Ordering::Relaxed);
         }
+        let packed = ((stats.request_pages as u64) << 32)
+            | (stats.reserved_pages as u64 & 0xffff_ffff);
+        self.request_and_reserved_pages
+            .store(packed, Ordering::Relaxed);
     }
 
     pub(super) fn host_lookup_outcome(&self, outcome: crate::offload::LookupOutcome) {
@@ -1443,6 +1449,23 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        let packed = self.request_and_reserved_pages.load(Ordering::Relaxed);
+        let request_pages = packed >> 32;
+        let reserved_pages = packed & 0xffff_ffff;
+        metric(
+            &mut text,
+            "request_kv_pages",
+            "gauge",
+            "Distinct KV pages referenced by requests owning a model slot: private pages plus pinned prefix-checkpoint pages, each counted once.",
+            request_pages,
+        );
+        metric(
+            &mut text,
+            "reserved_kv_pages",
+            "gauge",
+            "KV pages set aside for upcoming prefill, decode, and draft writes of requests owning a model slot: not yet held by a request and not counted in flare_cached_kv_pages.",
+            reserved_pages,
+        );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,
@@ -1930,6 +1953,8 @@ mod tests {
             reused_tokens: 192,
             free_pages: 10,
             cached_pages: 3,
+            request_pages: 4,
+            reserved_pages: 2,
             host_lookups: 4,
             host_hits: 1,
             host_reused_tokens: 640,
@@ -1977,6 +2002,8 @@ mod tests {
             ("free_kv_tokens", 1280),
             ("cached_kv_pages", 3),
             ("cached_kv_tokens", 384),
+            ("request_kv_pages", 4),
+            ("reserved_kv_pages", 2),
             ("host_cache_slots_in_use", 3),
             ("host_cache_slots_total", 8),
             ("host_cache_intake_slots", 2),

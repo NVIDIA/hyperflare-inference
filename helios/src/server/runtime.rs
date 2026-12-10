@@ -4584,7 +4584,12 @@ impl<'a> Worker<'a> {
         }
         let resources = CopyoutResources {
             completed: self.scheduler.completed(),
-            scheduler: self.scheduler.stats(),
+            // Decode moves the page counts without moving cache resources.
+            scheduler: crate::scheduler::SchedulerStats {
+                request_pages: 0,
+                reserved_pages: 0,
+                ..self.scheduler.stats()
+            },
             exports: self.exports.len(),
             next: next_admission(&self.scheduler, &self.parked, &self.pending)
                 .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),

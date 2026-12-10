@@ -159,6 +159,19 @@ See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
 
+- **Active-request KV pages.** `flare_request_kv_pages` counts the distinct KV
+  pages referenced by requests owning a model slot (their private pages plus the
+  tail pages of prefix checkpoints they pin, each counted once; pinned
+  checkpoints also remain in `flare_cached_kv_pages`). `flare_reserved_kv_pages`
+  counts pages set aside for those requests' upcoming prefill, decode, and draft
+  writes that are not yet held by a request or in `flare_cached_kv_pages`. Both
+  gauges are published and read atomically as one pair.
+  `(flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages` is
+  the live-slot KV share: it excludes idle cached prefixes, snapshot backing
+  pages, restore-ticket destination pages during host restore, and pages
+  awaiting GPU retirement (whereas vLLM's `kv_cache_usage_perc` includes
+  allocated asynchronous-load destinations).
+
 - **Histograms.** Four host prefix-cache histograms:
   `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
   `flare_host_cache_estimated_transfer_ns`, and

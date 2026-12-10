@@ -358,13 +358,22 @@ fn branching_pins_ancestors_and_prevents_direct_ancestor_unpin() {
     let right_id = created(&mut cache, &right, &proposal(Some(parent), 128, &[2], 2, 0));
     assert_eq!(cache.page_chain(left_id).unwrap(), [PageId(0), PageId(1)]);
     assert_eq!(cache.page_chain(right_id).unwrap(), [PageId(0), PageId(2)]);
-    cache.pin(left_id).unwrap();
-    cache.pin(right_id).unwrap();
+    cache.pin_request(left_id).unwrap();
+    cache.pin_request(right_id).unwrap();
+    // Both requests pin the shared parent, whose page counts once for both.
+    assert_eq!(cache.stats().request_pinned_pages, 3);
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 2);
     assert!(cache.unpin(parent).is_err());
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 2);
-    cache.unpin(left_id).unwrap();
+    assert!(cache.unpin_request(parent).is_err());
+    cache.unpin_request(left_id).unwrap();
     assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 1);
+    assert_eq!(cache.stats().request_pinned_pages, 2);
+    // A plain pin for host copy-out neither adds nor removes request-pinned pages.
+    cache.pin(right_id).unwrap();
+    assert_eq!(cache.stats().request_pinned_pages, 2);
+    cache.unpin(right_id).unwrap();
+    assert_eq!(cache.stats().request_pinned_pages, 2);
     let evicted = cache.evict(EvictionTarget {
         pages: 99,
         snapshots: 99,
@@ -376,7 +385,10 @@ fn branching_pins_ancestors_and_prevents_direct_ancestor_unpin() {
     assert_eq!(cache.checkpoint(right_id).unwrap().parent(), None);
     assert_eq!(cache.page_chain(right_id).unwrap(), [PageId(0), PageId(2)]);
     assert_eq!(cache.lookup(&right).unwrap().checkpoint, Some(right_id));
-    cache.unpin(right_id).unwrap();
+    // The shared parent's page moved into the pinned heir and stays counted once.
+    assert_eq!(cache.stats().request_pinned_pages, 2);
+    cache.unpin_request(right_id).unwrap();
+    assert_eq!(cache.stats().request_pinned_pages, 0);
     let evicted = cache.evict(EvictionTarget {
         pages: 2,
         snapshots: 2,
@@ -389,6 +401,37 @@ fn branching_pins_ancestors_and_prevents_direct_ancestor_unpin() {
             .collect::<Vec<_>>(),
         [right_id]
     );
+}
+
+#[test]
+fn cross_kind_unpins_are_rejected_without_changing_counts() {
+    let mut cache = cache();
+    let root = history(1, 0);
+    let mut child = root.clone();
+    child.append(&[888; 64], &[]).unwrap();
+    let parent = created(&mut cache, &root, &proposal(None, 64, &[0], 0, 0));
+    let child_id = created(&mut cache, &child, &proposal(Some(parent), 128, &[1], 1, 0));
+    // Request pins are direct pins, so a plain unpin must not release one.
+    cache.pin_request(child_id).unwrap();
+    let pinned = cache.stats();
+    assert!(cache.unpin(child_id).is_err());
+    assert_eq!(cache.stats(), pinned);
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 1);
+    assert_eq!(cache.stats().request_pinned_pages, 2);
+    // A request unpin cannot reach an ancestor that holds no direct request pin.
+    assert!(cache.unpin_request(parent).is_err());
+    assert_eq!(cache.stats(), pinned);
+    assert_eq!(cache.checkpoint(parent).unwrap().pin_count(), 1);
+    cache.unpin_request(child_id).unwrap();
+    assert_eq!(cache.stats().request_pinned_pages, 0);
+    // A request unpin cannot release a plain pin either.
+    cache.pin(child_id).unwrap();
+    let plain = cache.stats();
+    assert!(cache.unpin_request(child_id).is_err());
+    assert_eq!(cache.stats(), plain);
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 1);
+    cache.unpin(child_id).unwrap();
+    assert_eq!(cache.checkpoint(child_id).unwrap().pin_count(), 0);
 }
 
 #[test]
