@@ -25,8 +25,6 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
-    /// Per-table storage overrides, resolved ahead of the global setting.
-    pub embedding_table_storage_per_table: Option<EmbeddingTableStorageSpec>,
     /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
@@ -50,180 +48,11 @@ pub struct LoadOptions {
     pub cluster_rank: Option<usize>,
 }
 
-/// Which embedding tables one storage entry selects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TableSelector {
-    /// Every table of one table group (one Engram table set).
-    Group(usize),
-    /// One table ordinal within every group.
-    Table(usize),
-    /// One table of one group.
-    Cell(usize, usize),
-}
-
-/// Explicit per-table embedding storage, before resolution against the core's table geometry.
-///
-/// Spec grammar: comma-separated entries `G`, `G.T` or `*.T`, each optionally suffixed `=ram` or
-/// `=disk` (default `ram`). `G` is a table group index, `T` a table index within a group.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EmbeddingTableStorageSpec {
-    pub entries: Vec<(TableSelector, crate::engram::Storage)>,
-}
-
-/// Storage of every embedding table, indexed `[group][table]`.
-pub type EmbeddingTableStorage = Vec<Vec<crate::engram::Storage>>;
-
-impl EmbeddingTableStorageSpec {
-    pub fn parse(spec: &str) -> Result<Self> {
-        let mut entries = Vec::new();
-        for item in spec.split(',').map(str::trim).filter(|item| !item.is_empty()) {
-            let (selector, storage) = match item.split_once('=') {
-                Some((selector, storage)) => (selector.trim(), parse_storage(storage.trim())?),
-                None => (item, crate::engram::Storage::Ram),
-            };
-            let selector = match selector.split_once('.') {
-                None => TableSelector::Group(parse_index(selector)?),
-                Some(("*", table)) => TableSelector::Table(parse_index(table)?),
-                Some((group, table)) => TableSelector::Cell(parse_index(group)?, parse_index(table)?),
-            };
-            entries.push((selector, storage));
-        }
-        Ok(Self { entries })
-    }
-
-    pub fn resolve(
-        &self,
-        tables_per_group: &[usize],
-        default: crate::engram::Storage,
-    ) -> Result<EmbeddingTableStorage> {
-        let mut resolved: EmbeddingTableStorage = tables_per_group
-            .iter()
-            .map(|&tables| vec![default; tables])
-            .collect();
-        let groups = tables_per_group.len();
-        for &(selector, storage) in &self.entries {
-            match selector {
-                TableSelector::Group(group) => {
-                    let row = resolved.get_mut(group).ok_or_else(|| {
-                        invalid(format!(
-                            "embedding table group {group} does not exist ({groups} groups)"
-                        ))
-                    })?;
-                    row.fill(storage);
-                }
-                TableSelector::Table(table) => {
-                    for (group, row) in resolved.iter_mut().enumerate() {
-                        let count = row.len();
-                        *row.get_mut(table).ok_or_else(|| {
-                            invalid(format!(
-                                "embedding table {table} does not exist in group {group} ({count} tables)"
-                            ))
-                        })? = storage;
-                    }
-                }
-                TableSelector::Cell(group, table) => {
-                    let row = resolved.get_mut(group).ok_or_else(|| {
-                        invalid(format!(
-                            "embedding table group {group} does not exist ({groups} groups)"
-                        ))
-                    })?;
-                    let count = row.len();
-                    *row.get_mut(table).ok_or_else(|| {
-                        invalid(format!(
-                            "embedding table {table} does not exist in group {group} ({count} tables)"
-                        ))
-                    })? = storage;
-                }
-            }
-        }
-        Ok(resolved)
-    }
-}
-
-fn parse_index(text: &str) -> Result<usize> {
-    text.parse::<usize>()
-        .map_err(|_| invalid(format!("invalid embedding table index {text:?}")))
-}
-
-fn parse_storage(text: &str) -> Result<crate::engram::Storage> {
-    match text {
-        "ram" => Ok(crate::engram::Storage::Ram),
-        "disk" => Ok(crate::engram::Storage::Disk),
-        other => Err(invalid(format!(
-            "embedding table storage must be \"ram\" or \"disk\", got {other:?}"
-        ))),
-    }
-}
-
 impl LoadOptions {
     /// Resolve the disk-reader default without treating it as an explicit storage override.
     pub fn embedding_workers(&self) -> usize {
         self.embedding_table_workers
             .unwrap_or(if cfg!(windows) { 4 } else { 1 })
-    }
-
-    /// CPU threads one RAM-resident gather may fan out across.
-    pub fn embedding_gather_threads(&self) -> usize {
-        crate::engram::default_gather_threads()
-    }
-
-    /// The one resolution of embedding table storage, `[group][table]`: the per-table spec first,
-    /// then the global `embedding_table_storage`, then disk.
-    pub fn embedding_table_storage(
-        &self,
-        tables_per_group: &[usize],
-    ) -> Result<EmbeddingTableStorage> {
-        let default = self.embedding_table_storage.unwrap_or_default();
-        match &self.embedding_table_storage_per_table {
-            Some(spec) => spec.resolve(tables_per_group, default),
-            None => EmbeddingTableStorageSpec::default().resolve(tables_per_group, default),
-        }
-    }
-
-    /// Options that only make sense with at least one disk-backed table, checked against the
-    /// resolved layout (`has_disk_tables`), not the global flag alone.
-    pub(super) fn validate_embedding_storage(&self, has_disk_tables: bool) -> Result<()> {
-        if has_disk_tables {
-            return Ok(());
-        }
-        if self.embedding_table_workers.is_some() {
-            return Err(invalid("embedding table workers require disk storage"));
-        }
-        if self
-            .embedding_table_cache_bytes
-            .is_some_and(|bytes| bytes != 0)
-        {
-            return Err(invalid("embedding row cache requires disk table storage"));
-        }
-        if self.embedding_table_resident_scales == Some(true) {
-            return Err(invalid(
-                "resident embedding scales require disk table storage; RAM storage already retains all planes",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn embedding_resident_scales_for_disk(
-        &self,
-        has_disk_tables: bool,
-        has_scale_planes: bool,
-        integrated: bool,
-    ) -> bool {
-        has_disk_tables && has_scale_planes && self.embedding_table_resident_scales.unwrap_or(!integrated)
-    }
-
-    pub(super) fn embedding_prefetch_for_disk(&self, has_disk_tables: bool, cache_bytes: u64) -> bool {
-        cache_bytes != 0 && has_disk_tables && !self.no_embedding_table_prefetch
-    }
-
-    pub(super) fn embedding_cache_bytes_for_disk(&self, has_disk_tables: bool, integrated: bool) -> u64 {
-        self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_disk_tables {
-                if integrated { 1 << 30 } else { 4 << 30 }
-            } else {
-                0
-            }
-        })
     }
 
     pub(super) fn validate_embedding_resident_scales(
@@ -299,15 +128,27 @@ impl LoadOptions {
         if let Some(limit) = self.pool_ram_limit {
             limit.validate()?;
         }
-        if self.embedding_table_storage_per_table.is_none() {
-            self.validate_embedding_storage(
-                self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk,
-            )?;
-        }
         if let Some(workers) = self.embedding_table_workers {
             if !matches!(workers, 1 | 2 | 4 | 8) {
                 return Err(invalid("embedding table workers must be 1, 2, 4, or 8"));
             }
+            if self.embedding_table_storage == Some(crate::engram::Storage::Ram) {
+                return Err(invalid("embedding table workers require disk storage"));
+            }
+        }
+        if self
+            .embedding_table_cache_bytes
+            .is_some_and(|bytes| bytes != 0)
+            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+        {
+            return Err(invalid("embedding row cache requires disk table storage"));
+        }
+        if self.embedding_table_resident_scales == Some(true)
+            && self.embedding_table_storage == Some(crate::engram::Storage::Ram)
+        {
+            return Err(invalid(
+                "resident embedding scales require disk table storage; RAM storage already retains all planes",
+            ));
         }
         let execution = cores
             .first()

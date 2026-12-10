@@ -877,7 +877,8 @@ mod tests {
             decoded.tables[0].prefetch,
             Some(("engram_1_prefetch".into(), 768))
         );
-        assert_eq!(crate::engram::prefetch_queue_bytes(&decoded).unwrap(), 768 * 8);
+        assert_eq!(crate::engram::prefetch_queue_bytes(&decoded, 1).unwrap(), 768 * 8);
+        assert_eq!(crate::engram::prefetch_queue_bytes(&decoded, 4).unwrap(), 768 * 4 * 8);
 
         // Below minimum (3) and above workspace ceiling (max_staged_rows + 2 = 770) must reject.
         for bad_len in [2, 771] {

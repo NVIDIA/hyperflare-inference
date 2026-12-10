@@ -2051,4 +2051,75 @@ mod tests {
             assert_eq!(wait.alias, 0);
         }
     }
+
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn write_then_wait_value_round_trips_on_gpu() {
+        use crate::runtime_core::driver::Driver as Loader;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let mut write_slot = stream.mapped_host_buffer(4).unwrap();
+        let mut wait_slot = stream.mapped_host_buffer(4).unwrap();
+        write_slot.bytes_mut().fill(0);
+        wait_slot.bytes_mut().fill(0);
+        let write_gpu = stream.mapped_address(&write_slot).unwrap();
+        let wait_gpu = stream.mapped_address(&wait_slot).unwrap();
+
+        let write_ptr = write_slot.address();
+        let wait_ptr = wait_slot.address();
+        let handshaker = std::thread::spawn(move || {
+            let free_word = unsafe { &*(write_ptr as *const AtomicU32) };
+            let ready_word = unsafe { &*(wait_ptr as *const AtomicU32) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while free_word.load(Ordering::Acquire) != 7 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for GPU write_then_wait_value free_word"
+                );
+                std::hint::spin_loop();
+            }
+            ready_word.store(11, Ordering::Release);
+        });
+
+        unsafe {
+            stream
+                .write_then_wait_value(write_gpu, 7, wait_gpu, 11)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        handshaker.join().unwrap();
+
+        assert_eq!(
+            unsafe { &*(write_slot.address() as *const AtomicU32) }.load(Ordering::Acquire),
+            7
+        );
+        assert_eq!(
+            unsafe { &*(wait_slot.address() as *const AtomicU32) }.load(Ordering::Acquire),
+            11
+        );
+        drop(wait_slot);
+        drop(write_slot);
+        drop(stream);
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
+    }
 }

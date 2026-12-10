@@ -30,10 +30,74 @@ const CHUNK: usize = 64 << 10;
 const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 8 << 20;
 const LOAD_READERS: usize = 16;
+pub(crate) const MAX_LOAD_READERS: usize = LOAD_READERS;
+/// Upper bound on preallocated uncached coalesced disk gather scratch bytes per table.
+const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
 const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
+
+/// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
+/// planes so concurrent direct-I/O worker threads and multi-segment bounce buffers stay bounded
+/// at `<= max_active` (`MAX_LOAD_READERS`).
+pub(crate) struct LoaderBudget {
+    state: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+    max_active: usize,
+    #[cfg(test)]
+    peak_active: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct LoaderPermit<'a> {
+    budget: &'a LoaderBudget,
+}
+
+impl LoaderBudget {
+    pub(crate) fn new(max_active: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+            max_active: max_active.max(1),
+            #[cfg(test)]
+            peak_active: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> LoaderPermit<'_> {
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active >= self.max_active {
+            active = self
+                .ready
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *active += 1;
+        #[cfg(test)]
+        self.peak_active.fetch_max(*active, Ordering::Relaxed);
+        LoaderPermit { budget: self }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_active(&self) -> usize {
+        self.peak_active.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for LoaderPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.budget.ready.notify_one();
+    }
+}
 
 /// Default cap on CPU threads one RAM-resident gather fans out across.
 pub fn default_gather_threads() -> usize {
@@ -335,61 +399,6 @@ impl ResidentMapping {
         }
         Ok(mapping)
     }
-
-    /// Process-private anonymous memory of `nbytes` on 4 KiB pages (`MADV_NOHUGEPAGE`, zero THP).
-    fn anonymous(nbytes: usize) -> Result<Self> {
-        let nbytes = nbytes.next_multiple_of(crate::os::page_size());
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                nbytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(format!(
-                "map private embedding table: {}",
-                std::io::Error::last_os_error()
-            )
-            .into());
-        }
-        let mapping = Self {
-            address: address as usize,
-            nbytes,
-        };
-        #[cfg(target_os = "linux")]
-        if unsafe { libc::madvise(address, nbytes, libc::MADV_NOHUGEPAGE) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
-                return Err(format!(
-                    "disable huge pages for private embedding table: {error}"
-                )
-                .into());
-            }
-        }
-        Ok(mapping)
-    }
-
-    fn make_read_only(&self) -> Result<()> {
-        if unsafe {
-            libc::mprotect(
-                self.address as *mut libc::c_void,
-                self.nbytes,
-                libc::PROT_READ,
-            )
-        } != 0
-        {
-            return Err(format!(
-                "protect private embedding table: {}",
-                std::io::Error::last_os_error()
-            )
-            .into());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(unix)]
@@ -453,12 +462,13 @@ impl Resident {
         files: &[Arc<File>],
         plane: &Plane,
         thp: ThpAdvice,
-        private: bool,
+        readers: usize,
+        budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        let readers = LOAD_READERS;
+        let readers = readers.clamp(1, LOAD_READERS);
         let fill = |address: usize, extent: usize, required: usize| -> Result<()> {
             if let [seg] = plane.segments.as_slice() {
                 Self::read_single_segment(
@@ -468,6 +478,7 @@ impl Resident {
                     extent,
                     required,
                     readers,
+                    budget,
                     progress_phase,
                     progress_bytes,
                     cancel,
@@ -478,30 +489,13 @@ impl Resident {
                     plane,
                     address,
                     readers,
+                    budget,
                     progress_phase,
                     progress_bytes,
                     cancel,
                 )
             }
         };
-        #[cfg(unix)]
-        if private {
-            let skip = plane.resident_skip();
-            let required = skip
-                .checked_add(plane.nbytes)
-                .ok_or("resident Engram plane exceeds host range")?;
-            let extent = plane.resident_bytes()?;
-            let storage = ResidentMapping::anonymous(extent)?;
-            fill(storage.address, extent, required)?;
-            storage.make_read_only()?;
-            return Ok(Self {
-                storage,
-                file: None,
-                skip,
-                nbytes: plane.nbytes,
-            });
-        }
-        let _ = private;
         Self::initialize(plane, thp, fill)
     }
 
@@ -511,6 +505,7 @@ impl Resident {
         plane: &Plane,
         address: usize,
         readers: usize,
+        budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -526,94 +521,104 @@ impl Resident {
             let seg_offset = seg.offset;
             let seg_nbytes = seg.nbytes;
             let seg_dst = address + destination;
-            std::thread::scope(|scope| -> Result<()> {
-                let mut workers = Vec::new();
-                for reader in 0..readers.min(seg_nbytes.div_ceil(LOAD_CHUNK)).max(1) {
-                    workers.push(
-                        std::thread::Builder::new()
-                            .name(format!("flare-table-loader-{reader}"))
-                            .spawn_scoped(scope, move || -> Result<()> {
-                                // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
-                                let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
-                                for begin in
-                                    (reader * LOAD_CHUNK..seg_nbytes).step_by(readers * LOAD_CHUNK)
-                                {
-                                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                                        return Err("resident Engram load cancelled".into());
-                                    }
-                                    let needed = LOAD_CHUNK.min(seg_nbytes - begin);
-                                    let raw_start = seg_offset
-                                        .checked_add(begin as u64)
-                                        .ok_or("resident Engram file offset exceeds range")?;
-                                    let lead = (raw_start % BLOCK as u64) as usize;
-                                    let aligned_start = raw_start - lead as u64;
-                                    let aligned_len = (lead + needed).div_ceil(BLOCK) * BLOCK;
-                                    // SAFETY: `bounce` is BLOCK-aligned with length >= LOAD_CHUNK + 2 * BLOCK >= aligned_len.
-                                    let count = unsafe {
-                                        crate::os::read_at_raw(
-                                            file,
-                                            bounce.0 as *mut u8,
-                                            aligned_len,
-                                            aligned_start,
-                                        )
-                                    }
-                                    .map_err(|e| {
-                                        format!("resident Engram read at {aligned_start}: {e}")
-                                    })?;
-                                    let required_bytes = lead + needed;
-                                    if count < required_bytes {
-                                        return Err(format!(
-                                            "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
-                                        )
-                                        .into());
-                                    }
-                                    // SAFETY: Each worker writes a disjoint `[seg_dst + begin .. + needed]` range.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            (bounce.0 + lead) as *const u8,
-                                            (seg_dst + begin) as *mut u8,
-                                            needed,
-                                        );
-                                    }
-                                    if let Some(phase) = progress_phase {
-                                        phase.advance_bytes(needed as u64);
-                                    }
-                                    if let Some(bytes) = progress_bytes {
-                                        bytes.fetch_add(needed as u64, Ordering::Relaxed);
-                                    }
-                                }
-                                Ok(())
-                            })
-                            .map_err(|e| format!("start resident Engram loader: {e}"))?,
-                    );
+            let worker_count = readers.min(seg_nbytes.div_ceil(LOAD_CHUNK)).max(1);
+            let run_worker = |reader: usize| -> Result<()> {
+                let _permit = budget.map(LoaderBudget::acquire);
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("resident Engram load cancelled".into());
                 }
-                let mut first_err: Option<crate::Error> = None;
-                for worker in workers {
-                    match worker.join() {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            if let Some(c) = cancel {
-                                c.store(true, Ordering::Release);
+                // Direct I/O requires BLOCK-aligned buffers, offsets, and read lengths.
+                let bounce = Aligned::new(LOAD_CHUNK + 2 * BLOCK)?;
+                for begin in
+                    (reader * LOAD_CHUNK..seg_nbytes).step_by(worker_count * LOAD_CHUNK)
+                {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err("resident Engram load cancelled".into());
+                    }
+                    let needed = LOAD_CHUNK.min(seg_nbytes - begin);
+                    let raw_start = seg_offset
+                        .checked_add(begin as u64)
+                        .ok_or("resident Engram file offset exceeds range")?;
+                    let lead = (raw_start % BLOCK as u64) as usize;
+                    let aligned_start = raw_start - lead as u64;
+                    let aligned_len = (lead + needed).div_ceil(BLOCK) * BLOCK;
+                    // SAFETY: `bounce` is BLOCK-aligned with length >= LOAD_CHUNK + 2 * BLOCK >= aligned_len.
+                    let count = unsafe {
+                        crate::os::read_at_raw(
+                            file,
+                            bounce.0 as *mut u8,
+                            aligned_len,
+                            aligned_start,
+                        )
+                    }
+                    .map_err(|e| {
+                        format!("resident Engram read at {aligned_start}: {e}")
+                    })?;
+                    let required_bytes = lead + needed;
+                    if count < required_bytes {
+                        return Err(format!(
+                            "resident Engram read at {aligned_start} returned {count}, requires {required_bytes} bytes"
+                        )
+                        .into());
+                    }
+                    // SAFETY: Each worker writes a disjoint `[seg_dst + begin .. + needed]` range.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (bounce.0 + lead) as *const u8,
+                            (seg_dst + begin) as *mut u8,
+                            needed,
+                        );
+                    }
+                    if let Some(phase) = progress_phase {
+                        phase.advance_bytes(needed as u64);
+                    }
+                    if let Some(bytes) = progress_bytes {
+                        bytes.fetch_add(needed as u64, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            };
+            if worker_count == 1 {
+                run_worker(0)?;
+            } else {
+                std::thread::scope(|scope| -> Result<()> {
+                    let mut workers = Vec::with_capacity(worker_count);
+                    for reader in 0..worker_count {
+                        workers.push(
+                            std::thread::Builder::new()
+                                .name(format!("flare-table-loader-{reader}"))
+                                .spawn_scoped(scope, move || run_worker(reader))
+                                .map_err(|e| format!("start resident Engram loader: {e}"))?,
+                        );
+                    }
+                    let mut first_err: Option<crate::Error> = None;
+                    for worker in workers {
+                        match worker.join() {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                if let Some(c) = cancel {
+                                    c.store(true, Ordering::Release);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
                             }
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                        Err(_) => {
-                            if let Some(c) = cancel {
-                                c.store(true, Ordering::Release);
-                            }
-                            if first_err.is_none() {
-                                first_err = Some("resident Engram loader panicked".into());
+                            Err(_) => {
+                                if let Some(c) = cancel {
+                                    c.store(true, Ordering::Release);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some("resident Engram loader panicked".into());
+                                }
                             }
                         }
                     }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-                Ok(())
-            })?;
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    Ok(())
+                })?;
+            }
             destination = end;
         }
         if destination != plane.nbytes {
@@ -638,6 +643,7 @@ impl Resident {
                 None,
                 None,
                 None,
+                None,
             )
         })
     }
@@ -650,56 +656,58 @@ impl Resident {
         extent: usize,
         required: usize,
         readers: usize,
+        budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         let skip = (seg_offset % BLOCK as u64) as usize;
         let offset = seg_offset - skip as u64;
-        let readers = readers.clamp(1, LOAD_READERS);
+        let worker_count = readers
+            .clamp(1, LOAD_READERS)
+            .min(extent.div_ceil(LOAD_CHUNK))
+            .max(1);
+        let run_worker = |reader: usize| -> Result<()> {
+            let _permit = budget.map(LoaderBudget::acquire);
+            for begin in (reader * LOAD_CHUNK..extent).step_by(worker_count * LOAD_CHUNK) {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("resident Engram load cancelled".into());
+                }
+                let nbytes = LOAD_CHUNK.min(extent - begin);
+                let source = offset
+                    .checked_add(begin as u64)
+                    .ok_or("resident Engram file offset exceeds range")?;
+                // SAFETY: Each reader initializes a disjoint aligned allocation range.
+                let count = unsafe {
+                    crate::os::read_at_raw(file, (address + begin) as *mut u8, nbytes, source)
+                }
+                .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
+                let needed = nbytes.min(required - begin);
+                if count < needed {
+                    return Err(format!(
+                        "resident Engram read at {source} returned {count}, requires {needed} bytes"
+                    )
+                    .into());
+                }
+                if let Some(phase) = progress_phase {
+                    phase.advance_bytes(nbytes as u64);
+                }
+                if let Some(bytes) = progress_bytes {
+                    bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        };
+        if worker_count == 1 {
+            return run_worker(0);
+        }
         std::thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::new();
-            for reader in 0..readers.min(extent.div_ceil(LOAD_CHUNK)) {
+            let mut workers = Vec::with_capacity(worker_count);
+            for reader in 0..worker_count {
                 workers.push(
                     std::thread::Builder::new()
                         .name(format!("flare-table-loader-{reader}"))
-                        .spawn_scoped(scope, move || -> Result<()> {
-                            for begin in
-                                (reader * LOAD_CHUNK..extent).step_by(readers * LOAD_CHUNK)
-                            {
-                                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                                    return Err("resident Engram load cancelled".into());
-                                }
-                                let nbytes = LOAD_CHUNK.min(extent - begin);
-                                let source = offset
-                                    .checked_add(begin as u64)
-                                    .ok_or("resident Engram file offset exceeds range")?;
-                                // SAFETY: Each reader initializes a disjoint aligned allocation range.
-                                let count = unsafe {
-                                    crate::os::read_at_raw(
-                                        file,
-                                        (address + begin) as *mut u8,
-                                        nbytes,
-                                        source,
-                                    )
-                                }
-                                .map_err(|e| format!("resident Engram read at {source}: {e}"))?;
-                                let needed = nbytes.min(required - begin);
-                                if count < needed {
-                                    return Err(format!(
-                                        "resident Engram read at {source} returned {count}, requires {needed} bytes"
-                                    )
-                                    .into());
-                                }
-                                if let Some(phase) = progress_phase {
-                                    phase.advance_bytes(nbytes as u64);
-                                }
-                                if let Some(bytes) = progress_bytes {
-                                    bytes.fetch_add(nbytes as u64, Ordering::Relaxed);
-                                }
-                            }
-                            Ok(())
-                        })
+                        .spawn_scoped(scope, move || run_worker(reader))
                         .map_err(|e| format!("start resident Engram loader: {e}"))?,
                 );
             }
@@ -1173,6 +1181,13 @@ pub(crate) struct DiskReader {
     fragments: Vec<Fragment>,
     reads: Vec<Read>,
     resident_scales: Option<Resident>,
+    /// Bounded coalesced multi-lane batch capacity and reusable scratch buffers
+    /// (populated only for uncached `Data::Disk`; zero-sized when owned by `CachedReader`).
+    max_batch_rows: usize,
+    batch_reqs: Vec<(i64, usize)>,
+    batch_unique_ids: Vec<i64>,
+    batch_groups: Vec<(usize, usize)>,
+    batch_scratch: Vec<u8>,
     stats: Arc<Stats>,
 }
 
@@ -1230,8 +1245,41 @@ impl DiskReader {
             fragments: Vec::new(),
             reads: Vec::new(),
             resident_scales: None,
+            max_batch_rows: 0,
+            batch_reqs: Vec::new(),
+            batch_unique_ids: Vec::new(),
+            batch_groups: Vec::new(),
+            batch_scratch: Vec::new(),
             stats,
         })
+    }
+
+    /// Preallocate bounded scratch buffers for uncached coalesced multi-lane disk gathers
+    /// (`Data::Disk`) so hot-path batches perform zero heap allocations and stay memory-bounded.
+    fn enable_batch_scratch(&mut self, max_rows: usize, row_bytes: usize) -> Result<()> {
+        if max_rows == 0 || row_bytes == 0 {
+            self.max_batch_rows = 0;
+            return Ok(());
+        }
+        let capped = max_rows.min((DISK_BATCH_SCRATCH_MAX_BYTES / row_bytes).max(1));
+        let scratch_bytes = capped
+            .checked_mul(row_bytes)
+            .ok_or("uncached Engram batch scratch size overflow")?;
+        self.batch_reqs
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_unique_ids
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_groups
+            .try_reserve_exact(capped)
+            .map_err(|e| format!("uncached Engram batch workspace: {e}"))?;
+        self.batch_scratch
+            .try_reserve_exact(scratch_bytes)
+            .map_err(|e| format!("uncached Engram batch scratch: {e}"))?;
+        self.batch_scratch.resize(scratch_bytes, 0);
+        self.max_batch_rows = capped;
+        Ok(())
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -1245,7 +1293,14 @@ impl DiskReader {
         }
     }
 
-    pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
+    fn gather(
+        &mut self,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        priority: GatherPriority,
+        preemptible: bool,
+    ) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
             plan: 0,
@@ -1259,12 +1314,14 @@ impl DiskReader {
         for (ordinal, plane) in planes.iter().enumerate() {
             if ordinal == 1 {
                 if let Some(scales) = &self.resident_scales {
-                    gather_resident(
+                    gather_resident_with_priority(
                         scales,
                         plane.row_bytes,
                         ids,
                         &mut output[base..],
                         default_gather_threads(),
+                        priority,
+                        preemptible,
                     );
                     base += ids.len() * plane.row_bytes;
                     continue;
@@ -1568,6 +1625,8 @@ impl CachedReader {
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
+        priority: GatherPriority,
+        preemptible: bool,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len() > self.max_rows {
@@ -1626,6 +1685,8 @@ impl CachedReader {
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
+            priority,
+            preemptible,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -1655,6 +1716,8 @@ impl CachedReader {
         planes: &Planes,
         lane_ids: &[&[i64]],
         lane_outputs: &mut [LaneOutput<'_>],
+        priority: GatherPriority,
+        preemptible: bool,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if lane_ids.len() != lane_outputs.len()
@@ -1763,6 +1826,8 @@ impl CachedReader {
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
+            priority,
+            preemptible,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -1853,6 +1918,11 @@ impl CachedReader {
                 planes,
                 &self.miss_ids,
                 &mut self.miss_output[..count * (weights + scales)],
+                GatherPriority {
+                    sequence: u64::MAX,
+                    layer: u32::MAX,
+                },
+                true,
             ) {
                 self.miss_ids.clear();
                 return Err(error);
@@ -2477,24 +2547,6 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     copy_rows(data, row_bytes, ids, output);
 }
 
-fn gather_resident(
-    data: &Resident,
-    row_bytes: usize,
-    ids: &[i64],
-    output: &mut [u8],
-    max_threads: usize,
-) {
-    gather_resident_with_priority(
-        data,
-        row_bytes,
-        ids,
-        output,
-        max_threads,
-        GatherPriority::default(),
-        false,
-    );
-}
-
 fn gather_resident_with_priority(
     data: &Resident,
     row_bytes: usize,
@@ -2648,6 +2700,8 @@ impl Reader {
             resident_scales,
             DEPTH,
             ThpAdvice::Default,
+            LOAD_READERS,
+            None,
             None,
             None,
             None,
@@ -2678,6 +2732,8 @@ impl Reader {
             resident_scales,
             total_depth,
             ThpAdvice::Default,
+            LOAD_READERS,
+            None,
             None,
             None,
             None,
@@ -2695,6 +2751,8 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
         thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -2710,6 +2768,8 @@ impl Reader {
             resident_scales,
             DEPTH,
             thp,
+            load_readers,
+            budget,
             progress_phase,
             progress_bytes,
             cancel,
@@ -2728,6 +2788,8 @@ impl Reader {
         resident_scales: bool,
         total_depth: usize,
         thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&LoaderBudget>,
         progress_phase: Option<&Phase>,
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -2742,11 +2804,12 @@ impl Reader {
         {
             return Err("embedding plane references an unknown file".into());
         }
+        let load_readers = load_readers.clamp(1, LOAD_READERS);
         let data = if resident {
-            let private = false;
             if let Some(scale_plane) = &planes.scales {
-                // Load weights and scales planes concurrently on 4 KiB pages (`MADV_NOHUGEPAGE`
-                // when private) so both planes overlap cleanly on NVMe.
+                // Load weights and scales planes concurrently while respecting the shared
+                // aggregate loader concurrency budget.
+                let plane_readers = (load_readers / 2).max(1);
                 let (weights, scales) =
                     std::thread::scope(|scope| -> Result<(Resident, Resident)> {
                         let scale_handle = std::thread::Builder::new()
@@ -2756,7 +2819,8 @@ impl Reader {
                                     files,
                                     scale_plane,
                                     thp,
-                                    private,
+                                    plane_readers,
+                                    budget,
                                     progress_phase,
                                     progress_bytes,
                                     cancel,
@@ -2767,7 +2831,8 @@ impl Reader {
                             files,
                             &planes.weights,
                             thp,
-                            private,
+                            plane_readers,
+                            budget,
                             progress_phase,
                             progress_bytes,
                             cancel,
@@ -2783,7 +2848,8 @@ impl Reader {
                     files,
                     &planes.weights,
                     thp,
-                    private,
+                    load_readers,
+                    budget,
                     progress_phase,
                     progress_bytes,
                     cancel,
@@ -2799,7 +2865,8 @@ impl Reader {
                         files,
                         scale_plane,
                         thp,
-                        false,
+                        load_readers,
+                        budget,
                         progress_phase,
                         progress_bytes,
                         cancel,
@@ -2818,6 +2885,7 @@ impl Reader {
                     max_rows,
                 )?))
             } else {
+                disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
                 Data::Disk(disk)
             }
         };
@@ -2883,7 +2951,11 @@ impl Reader {
 
     /// Maximum total rows across all lanes in one coalesced multi-rank gather batch.
     pub(super) fn max_batch_rows(&self) -> usize {
-        self.max_warm_rows()
+        match &self.data {
+            Data::Cached(reader) => reader.max_rows,
+            Data::Disk(reader) => reader.max_batch_rows,
+            Data::Ram(_, _) => usize::MAX,
+        }
     }
 
     #[cfg(test)]
@@ -2927,8 +2999,12 @@ impl Reader {
             layer: self.priority_layer,
         };
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
-            Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
+            Data::Disk(reader) => reader
+                .gather(planes, ids, output, priority, self.preemptible)
+                .map(|()| false),
+            Data::Cached(reader) => {
+                reader.gather_into_output(planes, ids, output, priority, self.preemptible)
+            }
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
@@ -3065,7 +3141,13 @@ impl Reader {
             layer: self.priority_layer,
         };
         let result = match &mut self.data {
-            Data::Cached(reader) => reader.gather_batch_into_lanes(planes, lane_ids, lane_outputs),
+            Data::Cached(reader) => reader.gather_batch_into_lanes(
+                planes,
+                lane_ids,
+                lane_outputs,
+                priority,
+                self.preemptible,
+            ),
             Data::Disk(disk) => {
                 let weights = planes.weights.row_bytes;
                 let scales = planes.scale_row_bytes();
@@ -3098,8 +3180,13 @@ impl Reader {
                         .ok_or("Engram coalesced batch row count overflow")?;
                     offsets[lane + 1] = total_rows;
                 }
+                if total_rows > disk.max_batch_rows {
+                    return Err(
+                        "Engram coalesced batch exceeds bounded disk scratch capacity".into(),
+                    );
+                }
                 let lane_offsets = &offsets[..=lane_ids.len()];
-                let mut reqs: Vec<(i64, usize)> = Vec::with_capacity(total_rows);
+                disk.batch_reqs.clear();
                 for (lane, (ids, out)) in lane_ids.iter().zip(lane_outputs.iter_mut()).enumerate()
                 {
                     let base = lane_offsets[lane];
@@ -3110,40 +3197,57 @@ impl Reader {
                                 out_s[row * scales..(row + 1) * scales].fill(0);
                             }
                         } else {
-                            reqs.push((id, base + row));
+                            disk.batch_reqs.push((id, base + row));
                         }
                     }
                 }
-                if !reqs.is_empty() {
-                    reqs.sort_unstable_by_key(|&(id, _)| id);
-                    let mut unique_ids = Vec::with_capacity(reqs.len());
-                    let mut groups = Vec::with_capacity(reqs.len());
+                if !disk.batch_reqs.is_empty() {
+                    disk.batch_reqs.sort_unstable_by_key(|&(id, _)| id);
+                    disk.batch_unique_ids.clear();
+                    disk.batch_groups.clear();
                     let mut start = 0;
-                    while start < reqs.len() {
-                        let id = reqs[start].0;
-                        let end = start + reqs[start..].partition_point(|&(next, _)| next == id);
-                        unique_ids.push(id);
-                        groups.push((start, end));
+                    while start < disk.batch_reqs.len() {
+                        let id = disk.batch_reqs[start].0;
+                        let end = start
+                            + disk.batch_reqs[start..]
+                                .partition_point(|&(next, _)| next == id);
+                        disk.batch_unique_ids.push(id);
+                        disk.batch_groups.push((start, end));
                         start = end;
                     }
-                    let count = unique_ids.len();
-                    let mut scratch = vec![0u8; count * (weights + scales)];
-                    disk.gather(planes, &unique_ids, &mut scratch)?;
-                    for (index, &(g_start, g_end)) in groups.iter().enumerate() {
-                        let w = &scratch[index * weights..(index + 1) * weights];
-                        let s = &scratch[count * weights + index * scales
-                            ..count * weights + (index + 1) * scales];
-                        for &(_, flat_row) in &reqs[g_start..g_end] {
-                            let (lane, row) = locate_lane_row(lane_offsets, flat_row);
-                            lane_outputs[lane].weights[row * weights..(row + 1) * weights]
-                                .copy_from_slice(w);
-                            if scales > 0
-                                && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
-                            {
-                                dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+                    let count = disk.batch_unique_ids.len();
+                    let needed = count * (weights + scales);
+                    // Take scratch buffers out temporarily so `disk.gather` can borrow `&mut DiskReader`,
+                    // then restore them before returning so their preallocated capacity is preserved.
+                    let unique_ids = std::mem::take(&mut disk.batch_unique_ids);
+                    let mut scratch = std::mem::take(&mut disk.batch_scratch);
+                    let gather_res = disk.gather(
+                        planes,
+                        &unique_ids,
+                        &mut scratch[..needed],
+                        priority,
+                        self.preemptible,
+                    );
+                    disk.batch_unique_ids = unique_ids;
+                    let res = gather_res.map(|()| {
+                        for (index, &(g_start, g_end)) in disk.batch_groups.iter().enumerate() {
+                            let w = &scratch[index * weights..(index + 1) * weights];
+                            let s = &scratch[count * weights + index * scales
+                                ..count * weights + (index + 1) * scales];
+                            for &(_, flat_row) in &disk.batch_reqs[g_start..g_end] {
+                                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
+                                lane_outputs[lane].weights[row * weights..(row + 1) * weights]
+                                    .copy_from_slice(w);
+                                if scales > 0
+                                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
+                                {
+                                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
+                                }
                             }
                         }
-                    }
+                    });
+                    disk.batch_scratch = scratch;
+                    res?;
                 }
                 Ok(false)
             }
