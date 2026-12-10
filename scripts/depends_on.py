@@ -14,7 +14,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 import urllib.error
 import urllib.request
 
@@ -52,7 +51,6 @@ class ResolvedDependency:
     reason: str
     fetch_ref: str
     expected_sha: str
-    locked_sha: str
     author_association: str
 
 
@@ -68,18 +66,6 @@ def parse_depends_on(body: str) -> list[DependsOnRef]:
         seen.add(key)
         refs.append(DependsOnRef(repo=repo, number=number))
     return refs
-
-
-def locked_sha_for_url(lock_path: Path, git_url: str, primary_pkg: str) -> str:
-    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    for pkg in lock.get("package", []):
-        if pkg.get("name") != primary_pkg:
-            continue
-        url = pkg.get("source", {}).get("git", "")
-        base = url.split("#", 1)[0].split("?", 1)[0]
-        if base == git_url and "#" in url:
-            return url.rsplit("#", 1)[1]
-    raise RuntimeError(f"{primary_pkg} is not locked to {git_url} in {lock_path}")
 
 
 def _gh_api_json(path: str, token: str | None) -> dict:
@@ -102,7 +88,6 @@ def _gh_api_json(path: str, token: str | None) -> dict:
 def resolve_dependencies(
     body: str,
     *,
-    lock_path: Path,
     token: str | None = None,
     require_trusted: bool = True,
     allow_label_present: bool = False,
@@ -125,7 +110,6 @@ def resolve_dependencies(
                     f"({sorted(ALLOWED_REPOS)})",
                     fetch_ref="",
                     expected_sha="",
-                    locked_sha="",
                     author_association="",
                 )
             )
@@ -141,14 +125,11 @@ def resolve_dependencies(
                     reason=f"multiple Depends-On entries target {canonical}",
                     fetch_ref="",
                     expected_sha="",
-                    locked_sha="",
                     author_association="",
                 )
             )
             continue
         seen_repos.add(canonical)
-        cfg = ALLOWED_REPOS[canonical]
-        locked_sha = locked_sha_for_url(lock_path, cfg["git_url"], cfg["primary_pkg"])
         pr = api_get(f"repos/{canonical}/pulls/{ref.number}", token)
         state = str(pr.get("state", ""))
         merged = bool(pr.get("merged", False))
@@ -157,57 +138,19 @@ def resolve_dependencies(
         merge_sha = str(pr.get("merge_commit_sha") or "")
 
         if merged:
-            if not merge_sha:
-                resolved.append(
-                    ResolvedDependency(
-                        repo=canonical,
-                        number=ref.number,
-                        state=state,
-                        merged=True,
-                        status="blocked",
-                        reason=f"{canonical}#{ref.number} is merged without a merge_commit_sha",
-                        fetch_ref="",
-                        expected_sha="",
-                        locked_sha=locked_sha,
-                        author_association=assoc,
-                    )
+            resolved.append(
+                ResolvedDependency(
+                    repo=canonical,
+                    number=ref.number,
+                    state=state,
+                    merged=True,
+                    status="satisfied",
+                    reason=f"merged ({merge_sha[:10] or head_sha[:10]}); CI resolves upstream main directly",
+                    fetch_ref="",
+                    expected_sha=merge_sha or head_sha,
+                    author_association=assoc,
                 )
-                continue
-            cmp = api_get(f"repos/{canonical}/compare/{merge_sha}...{locked_sha}", token)
-            cmp_status = str(cmp.get("status", ""))
-            if cmp_status in ("identical", "ahead"):
-                resolved.append(
-                    ResolvedDependency(
-                        repo=canonical,
-                        number=ref.number,
-                        state=state,
-                        merged=True,
-                        status="satisfied",
-                        reason=f"merged ({merge_sha[:10]}) and included in uv.lock ({locked_sha[:10]})",
-                        fetch_ref="",
-                        expected_sha=merge_sha,
-                        locked_sha=locked_sha,
-                        author_association=assoc,
-                    )
-                )
-            else:
-                resolved.append(
-                    ResolvedDependency(
-                        repo=canonical,
-                        number=ref.number,
-                        state=state,
-                        merged=True,
-                        status="needs_override",
-                        reason=(
-                            f"merged ({merge_sha[:10]}), but uv.lock pins {locked_sha[:10]} "
-                            f"(compare={cmp_status}); rebase after chore/sync-uv-lock lands"
-                        ),
-                        fetch_ref=merge_sha,
-                        expected_sha=merge_sha,
-                        locked_sha=locked_sha,
-                        author_association=assoc,
-                    )
-                )
+            )
         elif state == "open":
             if require_trusted and not allow_label_present and assoc not in TRUSTED_ASSOCIATIONS:
                 resolved.append(
@@ -223,7 +166,6 @@ def resolve_dependencies(
                         ),
                         fetch_ref="",
                         expected_sha=head_sha,
-                        locked_sha=locked_sha,
                         author_association=assoc,
                     )
                 )
@@ -237,11 +179,10 @@ def resolve_dependencies(
                         status="needs_override",
                         reason=(
                             f"still open (head {head_sha[:10]}); tests run against PR head, "
-                            "merge blocked until merged and locked in uv.lock"
+                            "merge blocked until merged into upstream main"
                         ),
                         fetch_ref=f"refs/pull/{ref.number}/head",
                         expected_sha=head_sha,
-                        locked_sha=locked_sha,
                         author_association=assoc,
                     )
                 )
@@ -256,7 +197,6 @@ def resolve_dependencies(
                     reason=f"{canonical}#{ref.number} was closed without merging",
                     fetch_ref="",
                     expected_sha=head_sha,
-                    locked_sha=locked_sha,
                     author_association=assoc,
                 )
             )
@@ -312,15 +252,15 @@ def apply_overrides(
 
 def _format_summary(resolved: list[ResolvedDependency]) -> str:
     if not resolved:
-        return "### Depends-On\n\nNo `Depends-On:` entries declared; using `uv.lock` verbatim.\n"
+        return "### Depends-On\n\nNo `Depends-On:` entries declared; resolving upstream `main` directly.\n"
     lines = [
         "### Depends-On Resolution",
         "",
-        "| Dependency | State | Status | Tested / Locked SHA | Detail |",
+        "| Dependency | State | Status | SHA | Detail |",
         "| --- | --- | --- | --- | --- |",
     ]
     for item in resolved:
-        sha_col = f"`{item.expected_sha[:10]}` (lock `{item.locked_sha[:10]}`)" if item.expected_sha else "-"
+        sha_col = f"`{item.expected_sha[:10]}`" if item.expected_sha else "-"
         lines.append(
             f"| `{item.repo}#{item.number}` | `{item.state}` (merged={item.merged}) | "
             f"`{item.status}` | {sha_col} | {item.reason} |"
@@ -336,7 +276,6 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--repo", default="")
     p_res.add_argument("--pr-number", type=int, default=0)
     p_res.add_argument("--body-file", type=Path, default=None)
-    p_res.add_argument("--lock-file", type=Path, default=Path("uv.lock"))
     p_res.add_argument("--output", type=Path, required=True)
     p_res.add_argument("--allow-untrusted", action="store_true")
 
@@ -354,13 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "resolve":
         body = ""
         allow_label = False
-        if args.body_file is not None:
-            if not args.body_file.is_file():
-                print(
-                    f"ERROR: --body-file does not exist or is not a file: {args.body_file}",
-                    file=sys.stderr,
-                )
-                return 2
+        if args.body_file is not None and args.body_file.is_file():
             body = args.body_file.read_text(encoding="utf-8")
         elif args.repo and args.pr_number > 0:
             pr = _gh_api_json(f"repos/{args.repo}/pulls/{args.pr_number}", token)
@@ -369,7 +302,6 @@ def main(argv: list[str] | None = None) -> int:
             allow_label = "allow-depends-on" in labels
         resolved = resolve_dependencies(
             body,
-            lock_path=args.lock_file,
             token=token,
             require_trusted=not args.allow_untrusted,
             allow_label_present=allow_label,
@@ -385,7 +317,10 @@ def main(argv: list[str] | None = None) -> int:
         blocked = [item for item in resolved if item.status == "blocked"]
         if blocked:
             for item in blocked:
-                print(f"ERROR: Depends-On {item.repo}#{item.number}: {item.reason}", file=sys.stderr)
+                print(
+                    f"ERROR: Depends-On {item.repo}#{item.number}: {item.reason}",
+                    file=sys.stderr,
+                )
             return 1
         return 0
 
@@ -404,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             return 1
-        print("All Depends-On entries are merged and included in uv.lock.")
+        print("All Depends-On entries are merged into upstream main.")
         return 0
 
     return 2

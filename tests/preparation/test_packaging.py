@@ -25,6 +25,35 @@ def test_pyproject_declares_preparation_entrypoint_and_cores():
     assert pyproject["project"]["scripts"] == {"ignition-core": "ignition.__main__:main"}
 
 
+def test_pyproject_tracks_flashinfer_main_and_exact_pins_main_deps():
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    fi = pyproject["tool"]["uv"]["sources"]["flashinfer-python"]
+    assert fi == {
+        "git": "https://github.com/local-inference-lab/flashinfer.git",
+        "branch": "main",
+    }
+    prepare = pyproject["project"]["optional-dependencies"]["prepare"]
+    for prefix in (
+        "torch==",
+        "torchvision==",
+        "transformers[torch,vision,chat_template]==",
+        "nvidia-cutlass-dsl[cu13]==",
+        "cuda-python==",
+        "cuda-tile[tileiras]==",
+        "safetensors==",
+        "tokenizers==",
+        "huggingface-hub==",
+        "accelerate==",
+        "Pillow==",
+    ):
+        assert any(dep.startswith(prefix) for dep in prepare), f"missing exact pin {prefix} in prepare extra"
+    overrides = pyproject["tool"]["uv"]["override-dependencies"]
+    assert any(
+        "nvidia-cublas==" in item and "sys_platform == 'linux'" in item
+        for item in overrides
+    )
+
+
 def test_core_import_has_no_runtime_or_cuda_side_effects():
     result = subprocess.run(
         [sys.executable, "-c", "import sys, ignition; "
@@ -50,33 +79,8 @@ def test_server_cli_help_does_not_prepare_model():
         assert f"\n    {command} " not in result.stdout
 
 
-def test_lockfile_and_pyproject_invariants_pass_offline():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("check_lockfile", ROOT / "scripts/check_lockfile.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    assert mod.validate_repo(ROOT, check_uv=False) == []
-
-
-def test_lockfile_checker_rejects_transitive_rev_pin(tmp_path):
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("check_lockfile", ROOT / "scripts/check_lockfile.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-
-    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    bad = pyproject.replace('branch = "main"', 'rev = "31f0caf37e088a6dd9d99342b4923188ed1c949a"')
-    (tmp_path / "pyproject.toml").write_text(bad, encoding="utf-8")
-    (tmp_path / "uv.lock").write_bytes((ROOT / "uv.lock").read_bytes())
-    errors = mod.validate_repo(tmp_path, check_uv=False)
-    assert any("must not set 'rev'" in e for e in errors)
-
-
 def test_depends_on_parser_and_gate_logic():
     import importlib.util
-    import sys
 
     spec = importlib.util.spec_from_file_location("depends_on", ROOT / "scripts/depends_on.py")
     mod = importlib.util.module_from_spec(spec)
@@ -103,7 +107,6 @@ def test_depends_on_parser_and_gate_logic():
 
     res_open = mod.resolve_dependencies(
         "Depends-On: local-inference-lab/flashinfer#324",
-        lock_path=ROOT / "uv.lock",
         api_get=fake_api_open,
     )
     assert len(res_open) == 1
@@ -122,28 +125,24 @@ def test_depends_on_parser_and_gate_logic():
 
     res_untrusted = mod.resolve_dependencies(
         "Depends-On: local-inference-lab/flashinfer#324",
-        lock_path=ROOT / "uv.lock",
         require_trusted=True,
         allow_label_present=False,
         api_get=fake_api_untrusted,
     )
     assert res_untrusted[0].status == "blocked"
 
-    # Merged PR whose merge commit is already an ancestor of uv.lock is satisfied.
+    # Merged PR is immediately satisfied because CI resolves upstream main directly.
     def fake_api_merged(path, _token):
-        if "/pulls/" in path:
-            return {
-                "state": "closed",
-                "merged": True,
-                "author_association": "MEMBER",
-                "head": {"sha": "c" * 40},
-                "merge_commit_sha": "d" * 40,
-            }
-        return {"status": "ahead"}
+        return {
+            "state": "closed",
+            "merged": True,
+            "author_association": "MEMBER",
+            "head": {"sha": "c" * 40},
+            "merge_commit_sha": "d" * 40,
+        }
 
     res_merged = mod.resolve_dependencies(
         "Depends-On: local-inference-lab/flashinfer#324",
-        lock_path=ROOT / "uv.lock",
         api_get=fake_api_merged,
     )
     assert res_merged[0].status == "satisfied"

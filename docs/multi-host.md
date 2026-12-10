@@ -339,7 +339,7 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
 FlashInfer retains the historical formal RoCEnante protocol models under
 `tests/experimental/b12x/comm/formal` in
 [`local-inference-lab/flashinfer`](https://github.com/local-inference-lab/flashinfer)
-(at the revision locked in `uv.lock`). They check GPU staging, proxy
+(`main`). They check GPU staging, proxy
 posting, NIC reads, completions, and relay acknowledgments under finite configurations and
 explicit progress assumptions; they do not establish CPU/GPU/NIC coherence, unbounded
 sequences, fault recovery, or full-model serving correctness.
