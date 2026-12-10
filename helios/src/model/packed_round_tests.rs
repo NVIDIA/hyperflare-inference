@@ -244,3 +244,406 @@ fn loaded_round_row_budget_can_be_smaller_than_verification_width() {
         assert!(catalog::validate(&config, &manifest).is_err());
     }
 }
+
+#[test]
+fn pack_zero_live_stages_zero_live_rows_and_contract_padding() {
+    let config = config();
+    let manifest = testing::manifest(&config);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let uploads = inputs.uploads();
+    assert!(!uploads.is_empty());
+    let live_upload = uploads
+        .iter()
+        .find(|u| u.buffer == "live_rows")
+        .expect("zero-live graph stages live_rows");
+    assert_eq!(live_upload.offset, 0);
+    assert_eq!(
+        i32::from_le_bytes(live_upload.bytes[..4].try_into().unwrap()),
+        0
+    );
+    assert!(inputs.pack_zero_live(manifest.graphs.len(), &config).is_err());
+}
+
+#[test]
+fn pack_zero_live_applies_constant_value_offset_once() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    let graph_name = manifest.graphs[decode_idx].name.clone();
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "const_scalar".into(),
+        address,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.graphs[decode_idx]
+        .input_bindings
+        .push(InputBinding {
+            buffer_name: "const_scalar".into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes: 4,
+        });
+    manifest.input_frame_bytes += 4;
+    let semantics = config
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == graph_name)
+        .unwrap();
+    semantics.inputs.push(ValueBinding {
+        buffer: "const_scalar".into(),
+        source: ValueSource::Constant,
+        indexing: InputIndexing::Scalar,
+        value_offset: 7,
+        padding: 0,
+        tensor: "const_scalar".into(),
+        parameter: String::new(),
+    });
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "const_scalar")
+        .expect("zero-live graph stages scalar constant");
+    assert_eq!(
+        i32::from_le_bytes(upload.bytes[..4].try_into().unwrap()),
+        7,
+        "scalar ValueSource::Constant must apply value_offset exactly once"
+    );
+}
+
+#[test]
+fn pack_zero_live_rejects_scored_prefill_graph() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let prefill_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .expect("manifest has a single-lane prefill graph");
+    let mut scored_desc = manifest.graphs[prefill_idx].clone();
+    let base_name = scored_desc.name.clone();
+    scored_desc.name = "scored_prefill_zero_live_test".into();
+    scored_desc.kind = GraphKind::ScoredPrefill;
+    scored_desc.handle = manifest.graphs.len() + 1;
+    let token_cap = scored_desc.token_capacity;
+    let target_bytes = token_cap * 4;
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_target_tokens".into(),
+        address,
+        nbytes: target_bytes,
+        dtype: Dtype::Int32,
+        shape: vec![token_cap],
+        strides: vec![1],
+    });
+    let output_fields = crate::execution::PROMPT_FIELDS;
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_logprobs".into(),
+        address: address + target_bytes,
+        nbytes: 2 * token_cap * output_fields * 4,
+        dtype: Dtype::Int32,
+        shape: vec![2, token_cap, output_fields],
+        strides: vec![token_cap * output_fields, output_fields, 1],
+    });
+    scored_desc.input_bindings.push(InputBinding {
+        buffer_name: "prompt_target_tokens".into(),
+        host_offset: manifest.input_frame_bytes,
+        nbytes: target_bytes,
+    });
+    manifest.input_frame_bytes += target_bytes;
+    let scored_idx = manifest.graphs.len();
+    manifest.graphs.push(scored_desc);
+
+    let mut scored_sem = config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_name)
+        .unwrap()
+        .clone();
+    scored_sem.graph = "scored_prefill_zero_live_test".into();
+    scored_sem.kind = GraphOperation::ScoredPrefill;
+    scored_sem.inputs.push(ValueBinding {
+        buffer: "prompt_target_tokens".into(),
+        source: ValueSource::PromptTargetToken,
+        indexing: InputIndexing::PackedToken,
+        value_offset: 0,
+        padding: -1,
+        tensor: "prompt_target_tokens".into(),
+        parameter: String::new(),
+    });
+    config.contract.graphs.push(scored_sem);
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let err = inputs
+        .pack_zero_live(scored_idx, &config)
+        .expect_err("zero-live staging must explicitly reject ScoredPrefill graphs");
+    assert!(
+        err.to_string().contains("scored prefill"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dual_catalog_completion_contract_does_not_depend_on_manifest_order() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    for narrow_first in [false, true] {
+        let mut config = config();
+        config.parallelism = crate::model::ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 2,
+        };
+        let mut manifest = testing::manifest(&config);
+        let base_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(8);
+        manifest.buffers.push(BufferDescriptor {
+            name: "wide_only_const".into(),
+            address: base_addr,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "narrow_only_const".into(),
+            address: base_addr + 8,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        let prefill_pos = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .unwrap();
+        let wide_desc = manifest.graphs[prefill_pos].clone();
+        let mut narrow_desc = wide_desc.clone();
+        narrow_desc.name = format!("narrow-{}", wide_desc.name);
+        let wide_host_off = manifest.input_frame_bytes;
+        manifest.input_frame_bytes += 4;
+        let narrow_host_off = manifest.input_frame_bytes;
+        manifest.input_frame_bytes += 4;
+        manifest.graphs[prefill_pos]
+            .input_bindings
+            .push(InputBinding {
+                buffer_name: "wide_only_const".into(),
+                host_offset: wide_host_off,
+                nbytes: 4,
+            });
+        narrow_desc.input_bindings.push(InputBinding {
+            buffer_name: "narrow_only_const".into(),
+            host_offset: narrow_host_off,
+            nbytes: 4,
+        });
+        let wide_sem = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == wide_desc.name)
+            .unwrap();
+        let mut narrow_sem = wide_sem.clone();
+        wide_sem.inputs.push(ValueBinding {
+            buffer: "wide_only_const".into(),
+            source: ValueSource::Constant,
+            indexing: InputIndexing::Scalar,
+            value_offset: 11,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        narrow_sem.graph = narrow_desc.name.clone();
+        narrow_sem.inputs.push(ValueBinding {
+            buffer: "narrow_only_const".into(),
+            source: ValueSource::Constant,
+            indexing: InputIndexing::Scalar,
+            value_offset: 22,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        config.contract.graphs.push(narrow_sem);
+        if narrow_first {
+            manifest.graphs.insert(0, narrow_desc.clone());
+        } else {
+            manifest.graphs.push(narrow_desc.clone());
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let wide_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == wide_desc.name)
+            .unwrap();
+        let narrow_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == narrow_desc.name)
+            .unwrap();
+        let other_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Init && g.batch_capacity == 1)
+            .unwrap();
+
+        let caps = crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap();
+        let mut scheduler =
+            crate::scheduler::RequestScheduler::new(config.identity, config.limits, caps).unwrap();
+        let tokens = vec![10u32; 8];
+        let handle = scheduler
+            .admit(RequestSpec {
+                prompt_logprobs: false,
+                message_boundaries: Vec::new(),
+                prompt: tokens.clone(),
+                conditioning: Vec::new(),
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut admissions: Vec<Option<Admission>> =
+            (0..config.limits.max_active).map(|_| None).collect();
+        admissions[handle.slot as usize] = Some(Admission {
+            prompt_logprobs: false,
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt: tokens,
+            data: PromptData {
+                positions: (0..8).map(|i| [i; 3]).collect(),
+                vision_token_indices: vec![-1; 8],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: true,
+        });
+        let step = crate::scheduler::ScheduledStep {
+            draft_tokens: wide_desc.draft_tokens,
+            kind: wide_desc.kind,
+            batch_capacity: wide_desc.batch_capacity,
+            token_capacity: wide_desc.token_capacity,
+            packed_token_capacity: wide_desc.packed_token_capacity,
+            mixed: None,
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: handle,
+                start_position: 0,
+                tokens: 8,
+            }],
+            requires_feedback: true,
+        };
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        // Unindexed lookup rejects ambiguous equal-shape wide/narrow contracts.
+        assert!(inputs.completion_contract(&step).is_err());
+        assert!(pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).is_err());
+        // Indexed lookup resolves the exact target family regardless of manifest order.
+        assert_eq!(
+            inputs
+                .completion_contract_for_graph(wide_idx, &step)
+                .unwrap()
+                .graph,
+            wide_desc.name
+        );
+        assert_eq!(
+            inputs
+                .completion_contract_for_graph(narrow_idx, &step)
+                .unwrap()
+                .graph,
+            narrow_desc.name
+        );
+        assert!(inputs.completion_contract_for_graph(other_idx, &step).is_err());
+
+        crate::model::pack_inputs_for_graph(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &step,
+            &admissions,
+            wide_idx,
+        )
+        .unwrap();
+        let wide_val = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "wide_only_const")
+            .map(|u| i32::from_le_bytes(u.bytes[..4].try_into().unwrap()));
+        assert_eq!(wide_val, Some(11));
+        assert!(
+            inputs
+                .uploads()
+                .into_iter()
+                .all(|u| u.buffer != "narrow_only_const")
+        );
+
+        crate::model::pack_inputs_for_graph(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &step,
+            &admissions,
+            narrow_idx,
+        )
+        .unwrap();
+        let narrow_val = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "narrow_only_const")
+            .map(|u| i32::from_le_bytes(u.bytes[..4].try_into().unwrap()));
+        assert_eq!(narrow_val, Some(22));
+        assert!(
+            inputs
+                .uploads()
+                .into_iter()
+                .all(|u| u.buffer != "wide_only_const")
+        );
+        assert!(
+            crate::model::pack_inputs_for_graph(
+                &mut inputs,
+                &config,
+                &scheduler,
+                &step,
+                &admissions,
+                other_idx,
+            )
+            .is_err()
+        );
+    }
+}

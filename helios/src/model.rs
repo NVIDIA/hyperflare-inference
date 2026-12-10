@@ -23,7 +23,7 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs};
+pub use inputs::{InputStep, pack_inputs, pack_inputs_for_graph};
 pub use packing::Inputs;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
@@ -89,6 +89,102 @@ impl VisionCapabilities {
     }
 }
 
+#[cfg(any(feature = "frontend", feature = "runtime-core", feature = "server"))]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Cross-rank execution topology declared by a prepared model core.
+///
+/// Tensor-parallel cores broadcast one shared batch across all ranks; data-parallel /
+/// expert-parallel cores assign independent request cohorts and KV pools to each rank
+/// while synchronizing cross-rank collective graphs. Dual-catalog DP-EP cores additionally
+/// declare `dp_ep_narrow_max_fleet_concurrency > 0` (also decoded from the compatibility
+/// `dp_ep_narrow_lanes` alias) and carry a `narrow-*` graph catalog for low-concurrency
+/// replicated serving alongside the wide catalog.
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core", feature = "server"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelismContract {
+    #[default]
+    Tp,
+    DpEp {
+        world_size: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(default)
+        )]
+        ep_hetero_recv_tokens: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(default, skip_serializing_if = "is_zero")
+        )]
+        ep_max_local_tokens: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(
+                default,
+                alias = "dp_ep_narrow_lanes",
+                skip_serializing_if = "is_zero"
+            )
+        )]
+        dp_ep_narrow_max_fleet_concurrency: usize,
+    },
+}
+
+impl ParallelismContract {
+    pub fn is_dp_ep(self) -> bool {
+        matches!(self, Self::DpEp { .. })
+    }
+
+    pub fn world_size(self) -> usize {
+        match self {
+            Self::Tp => 1,
+            Self::DpEp { world_size, .. } => world_size,
+        }
+    }
+
+    pub fn dp_ep_narrow_max_fleet_concurrency(self) -> usize {
+        match self {
+            Self::Tp => 0,
+            Self::DpEp {
+                dp_ep_narrow_max_fleet_concurrency,
+                ..
+            } => dp_ep_narrow_max_fleet_concurrency,
+        }
+    }
+
+    pub fn is_dual_catalog(self) -> bool {
+        self.dp_ep_narrow_max_fleet_concurrency() > 0
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if let Self::DpEp {
+            world_size,
+            dp_ep_narrow_max_fleet_concurrency,
+            ..
+        } = self
+        {
+            if world_size < 2 {
+                return Err(
+                    "data-parallel expert-parallel topology requires at least two ranks".into(),
+                );
+            }
+            if dp_ep_narrow_max_fleet_concurrency > crate::execution::REQUEST_LANES {
+                return Err(format!(
+                    "dp_ep_narrow_max_fleet_concurrency ({dp_ep_narrow_max_fleet_concurrency}) exceeds maximum request lanes ({})",
+                    crate::execution::REQUEST_LANES
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelConfig {
     pub completion_token_capacity: usize,
@@ -115,6 +211,7 @@ pub struct ModelConfig {
     /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
     /// `None` means all pages reside in device memory.
     pub device_pages: Option<u32>,
+    pub parallelism: ParallelismContract,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -345,12 +442,27 @@ pub fn scheduler_capabilities_with_manifest(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
 ) -> Result<SchedulerCapabilities> {
+    scheduler_capabilities_for_graphs(
+        config,
+        manifest,
+        manifest.graphs.iter().filter(|graph| !graph.is_narrow()),
+    )
+}
+
+pub fn scheduler_capabilities_for_graphs<'a>(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: impl IntoIterator<Item = &'a crate::execution::GraphDescriptor>,
+) -> Result<SchedulerCapabilities> {
     use contract::ValueSource;
     if config.completion_token_capacity != manifest.completion_token_capacity {
         return Err("model completion capacity differs from its execution manifest".into());
     }
     let mut capabilities = scheduler_capabilities(config);
-    for graph in &manifest.graphs {
+    for graph in graphs {
+        if manifest.is_split_proposal(graph) {
+            continue;
+        }
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)
@@ -358,9 +470,12 @@ pub fn scheduler_capabilities_with_manifest(
                     && matches!(binding.source, ValueSource::ConsumedTokens | ValueSource::SnapshotConsumedTokens))
             .map(|binding| binding.buffer.clone()).collect();
         if !inputs.is_empty() {
-            capabilities.completion_inputs.push(((graph.kind, graph.batch_capacity,
+            let key = (graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
-                graph.prefill_capacity), inputs));
+                graph.prefill_capacity);
+            if !capabilities.completion_inputs.iter().any(|(existing, _)| *existing == key) {
+                capabilities.completion_inputs.push((key, inputs));
+            }
         }
         if graph.kind == GraphKind::Speculative {
             let allocation = if semantics.inputs.iter().any(|binding|
@@ -369,8 +484,11 @@ pub fn scheduler_capabilities_with_manifest(
             } else {
                 crate::execution::PrefixAllocation::Host
             };
-            capabilities.speculative_allocations.push((graph.batch_capacity,
-                graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation));
+            let entry = (graph.batch_capacity,
+                graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation);
+            if !capabilities.speculative_allocations.contains(&entry) {
+                capabilities.speculative_allocations.push(entry);
+            }
         }
     }
     Ok(capabilities)
