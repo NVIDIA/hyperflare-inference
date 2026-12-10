@@ -846,11 +846,6 @@ impl VerbsBackend for LiveVerbs {
         let n = ops.len();
         for i in 0..n {
             let op = &ops[i];
-            sges[i] = IbvSge {
-                addr: op.local_addr,
-                length: op.length,
-                lkey: op.lkey,
-            };
             let mut flags = 0u32;
             if op.inline {
                 flags |= IBV_SEND_INLINE;
@@ -859,8 +854,18 @@ impl VerbsBackend for LiveVerbs {
                 flags |= IBV_SEND_SIGNALED;
             }
             wrs[i].wr_id = op.wr_id;
-            wrs[i].sg_list = &mut sges[i];
-            wrs[i].num_sge = 1;
+            if op.length == 0 {
+                wrs[i].sg_list = std::ptr::null_mut();
+                wrs[i].num_sge = 0;
+            } else {
+                sges[i] = IbvSge {
+                    addr: op.local_addr,
+                    length: op.length,
+                    lkey: op.lkey,
+                };
+                wrs[i].sg_list = &mut sges[i];
+                wrs[i].num_sge = 1;
+            }
             wrs[i].opcode = IBV_WR_RDMA_WRITE;
             wrs[i].send_flags = flags;
             wrs[i].rdma = IbvRdmaWr {

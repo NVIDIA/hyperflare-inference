@@ -226,7 +226,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 8);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 9);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -857,6 +857,7 @@ mod coordinator_tests {
     type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
     type MigrateHook =
         Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
+    type RolloverHook = Box<dyn FnMut() -> Result<()> + Send>;
 
     struct FakeParallelEngine {
         manifest: ExecutionManifest,
@@ -868,6 +869,9 @@ mod coordinator_tests {
         on_complete: Option<CompleteHook>,
         on_close: Option<CloseHook>,
         on_migrate: Option<MigrateHook>,
+        needs_rollover: Arc<AtomicBool>,
+        on_pause: Option<RolloverHook>,
+        on_reset: Option<RolloverHook>,
         closed: bool,
     }
 
@@ -885,6 +889,9 @@ mod coordinator_tests {
                     on_complete: None,
                     on_close: None,
                     on_migrate: None,
+                    needs_rollover: Arc::new(AtomicBool::new(false)),
+                    on_pause: None,
+                    on_reset: None,
                     closed: false,
                 },
                 trace,
@@ -1016,6 +1023,24 @@ mod coordinator_tests {
                 hook(pairs)?;
             }
             self.trace.migrated.lock().unwrap().push(pairs.to_vec());
+            Ok(())
+        }
+        fn needs_collective_rollover(&self) -> bool {
+            self.needs_rollover.load(Ordering::Acquire)
+        }
+        fn pause_collectives(&mut self) -> Result<()> {
+            assert_eq!(self.in_flight.len(), 0, "pause_collectives must run while idle");
+            if let Some(hook) = &mut self.on_pause {
+                hook()?;
+            }
+            Ok(())
+        }
+        fn reset_collectives(&mut self) -> Result<()> {
+            assert_eq!(self.in_flight.len(), 0, "reset_collectives must run while idle");
+            if let Some(hook) = &mut self.on_reset {
+                hook()?;
+            }
+            self.needs_rollover.store(false, Ordering::Release);
             Ok(())
         }
         fn abandon(&mut self, error: Error) -> Shutdown {
@@ -1189,6 +1214,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state,
             watchdog: Some(watchdog),
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1264,6 +1290,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1326,6 +1353,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: Some(invalid("prior agreement failure")),
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1366,6 +1394,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1477,6 +1506,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: coord_wd_state,
             watchdog: Some(coord_wd),
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1567,6 +1597,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1598,6 +1629,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1678,6 +1710,7 @@ mod coordinator_tests {
             pending: VecDeque::with_capacity(2),
             watchdog_state: Arc::new(WatchdogState::new()),
             watchdog: None,
+            reset_pending: false,
             poison: None,
             shutdown: None,
             timeout: Duration::from_secs(5),
@@ -1689,5 +1722,626 @@ mod coordinator_tests {
         assert_eq!(*peer1_trace.migrated.lock().unwrap(), vec![batch.clone()]);
         assert!(coord.close().drained);
         assert!(peer1_handle.join().unwrap().drained);
+    }
+
+    #[test]
+    fn roce_rollover_drains_inflight_frames_with_backpressure_and_enforces_two_phase_barrier() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let events: Arc<Mutex<Vec<(usize, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+        // Blocking 3-rank barriers inside pause_collectives and reset_collectives prove all ranks
+        // execute each phase concurrently and strictly complete Barrier 1 before Barrier 2 begins.
+        let pause_barrier = Arc::new(Barrier::new(3));
+        let reset_barrier = Arc::new(Barrier::new(3));
+
+        let make_engine = |rank: usize| {
+            let (mut engine, trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let ev_p = Arc::clone(&events);
+            let pb = Arc::clone(&pause_barrier);
+            engine.on_pause = Some(Box::new(move || {
+                ev_p.lock().unwrap().push((rank, "pause"));
+                pb.wait();
+                Ok(())
+            }));
+            let ev_r = Arc::clone(&events);
+            let rb = Arc::clone(&reset_barrier);
+            engine.on_reset = Some(Box::new(move || {
+                ev_r.lock().unwrap().push((rank, "reset"));
+                rb.wait();
+                Ok(())
+            }));
+            (engine, trace)
+        };
+
+        let (local, local_trace) = make_engine(0);
+        let rollover_flag = Arc::clone(&local.needs_rollover);
+        let (peer1, peer1_trace) = make_engine(1);
+        let (peer2, peer2_trace) = make_engine(2);
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // Pipeline 2 frames so both slots are in flight.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[0].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[1].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(coord.outstanding(), 2);
+
+        // Threshold crossed while 2 frames are in flight.
+        rollover_flag.store(true, Ordering::Release);
+        release.store(1, Ordering::Release);
+        let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c1.fence, Fence(1));
+        assert_eq!(coord.outstanding(), 1);
+        // Backpressure holds new submissions until frame 2 drains; no rollover yet.
+        assert!(coord.reset_pending);
+        assert!(!coord.can_submit(false));
+        assert_eq!(coord.submit(0, &[], false).unwrap(), None);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Frame 2 finishes and returns its completion before rollover runs so a rollover
+        // failure can never discard an already-completed frame.
+        release.store(2, Ordering::Release);
+        let c2 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c2.fence, Fence(2));
+        assert_eq!(coord.outstanding(), 0);
+        assert!(coord.reset_pending);
+        assert!(events.lock().unwrap().is_empty());
+
+        // Next idle poll executes the two-phase PAUSE_ROCE -> RESET_ROCE barrier cleanly.
+        assert!(coord.poll().unwrap().is_none());
+        assert!(!coord.reset_pending);
+        assert!(coord.can_submit(false));
+
+        {
+            let log = events.lock().unwrap();
+            assert_eq!(log.len(), 6, "expected 3 pause + 3 reset events: {log:?}");
+            assert!(
+                log[..3].iter().all(|(_, phase)| *phase == "pause"),
+                "all ranks must finish PAUSE_ROCE before any rank enters RESET_ROCE: {log:?}"
+            );
+            assert!(
+                log[3..].iter().all(|(_, phase)| *phase == "reset"),
+                "second barrier must run RESET_ROCE on all ranks: {log:?}"
+            );
+            let mut pause_ranks: Vec<_> = log[..3].iter().map(|(r, _)| *r).collect();
+            pause_ranks.sort();
+            assert_eq!(pause_ranks, vec![0, 1, 2]);
+            let mut reset_ranks: Vec<_> = log[3..].iter().map(|(r, _)| *r).collect();
+            reset_ranks.sort();
+            assert_eq!(reset_ranks, vec![0, 1, 2]);
+        }
+
+        // Normal submissions resume cleanly after rollover.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(3)));
+        release.store(3, Ordering::Release);
+        let c3 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c3.fence, Fence(3));
+
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none());
+        assert!(peer1_handle.join().unwrap().drained);
+        assert!(peer2_handle.join().unwrap().drained);
+        assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2), Fence(3)]);
+        assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2), Fence(3)]);
+        assert_eq!(*peer2_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2), Fence(3)]);
+    }
+
+    #[test]
+    fn roce_rollover_triggers_on_submit_when_idle_and_threshold_already_reached() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let events: Arc<Mutex<Vec<(usize, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let make_engine = |rank: usize| {
+            let (mut engine, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let ev_p = Arc::clone(&events);
+            engine.on_pause = Some(Box::new(move || {
+                ev_p.lock().unwrap().push((rank, "pause"));
+                Ok(())
+            }));
+            let ev_r = Arc::clone(&events);
+            engine.on_reset = Some(Box::new(move || {
+                ev_r.lock().unwrap().push((rank, "reset"));
+                Ok(())
+            }));
+            let ev_s = Arc::clone(&events);
+            engine.on_submit = Some(Box::new(move |_fence, _graph| {
+                ev_s.lock().unwrap().push((rank, "submit"));
+                Ok(())
+            }));
+            engine
+        };
+
+        let local = make_engine(0);
+        local.needs_rollover.store(true, Ordering::Release);
+        let peer1 = make_engine(1);
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        assert!(coord.can_submit(false));
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c1.fence, Fence(1));
+
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 6, "{log:?}");
+        assert!(log[..2].iter().all(|(_, p)| *p == "pause"), "{log:?}");
+        assert!(log[2..4].iter().all(|(_, p)| *p == "reset"), "{log:?}");
+        assert!(log[4..].iter().all(|(_, p)| *p == "submit"), "{log:?}");
+
+        assert!(coord.close().drained);
+        assert!(peer1_handle.join().unwrap().drained);
+    }
+
+    #[test]
+    fn roce_rollover_pause_failure_skips_reset_and_poisons_coordinator() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let reset_count = Arc::new(AtomicU64::new(0));
+
+        let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let rc0 = Arc::clone(&reset_count);
+        local.on_reset = Some(Box::new(move || {
+            rc0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        local.needs_rollover.store(true, Ordering::Release);
+
+        let (mut peer1, _peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        peer1.on_pause = Some(Box::new(|| Err(invalid("injected peer 1 pause drain failure"))));
+        let rc1 = Arc::clone(&reset_count);
+        peer1.on_reset = Some(Box::new(move || {
+            rc1.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (mut peer2, _peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let rc2 = Arc::clone(&reset_count);
+        peer2.on_reset = Some(Box::new(move || {
+            rc2.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        let err = coord
+            .submit(0, &[], false)
+            .expect_err("peer 1 pause failure must fail and poison coordinator");
+        assert!(
+            err.to_string().contains("injected peer 1 pause drain failure"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.poison.is_some());
+        assert_eq!(
+            reset_count.load(Ordering::Relaxed),
+            0,
+            "RESET_ROCE must never run when PAUSE_ROCE fails"
+        );
+        assert!(coord.submit(0, &[], false).is_err());
+        assert!(coord.poll().is_err());
+
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(!peer1_handle.join().unwrap().drained);
+        assert!(!peer2_handle.join().unwrap().drained);
+    }
+
+    #[test]
+    fn roce_rollover_reset_failure_poisons_coordinator_and_abandons_safely() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let pause_count = Arc::new(AtomicU64::new(0));
+
+        let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let pc0 = Arc::clone(&pause_count);
+        local.on_pause = Some(Box::new(move || {
+            pc0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        local.needs_rollover.store(true, Ordering::Release);
+
+        let (mut peer1, _peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let pc1 = Arc::clone(&pause_count);
+        peer1.on_pause = Some(Box::new(move || {
+            pc1.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (mut peer2, _peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let pc2 = Arc::clone(&pause_count);
+        peer2.on_pause = Some(Box::new(move || {
+            pc2.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        peer2.on_reset = Some(Box::new(|| Err(invalid("injected peer 2 counters memset failure"))));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        let err = coord
+            .submit(0, &[], false)
+            .expect_err("peer 2 reset failure must fail and poison coordinator");
+        assert!(
+            err.to_string().contains("injected peer 2 counters memset failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(pause_count.load(Ordering::Relaxed), 3);
+        assert!(coord.poison.is_some());
+
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(!peer1_handle.join().unwrap().drained);
+        assert!(!peer2_handle.join().unwrap().drained);
+    }
+
+    #[test]
+    fn close_with_reset_pending_drains_inflight_frames_without_running_rollover() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let pause_count = Arc::new(AtomicU64::new(0));
+        let reset_count = Arc::new(AtomicU64::new(0));
+
+        let make_engine = || {
+            let (mut engine, trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let pc = Arc::clone(&pause_count);
+            engine.on_pause = Some(Box::new(move || {
+                pc.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+            let rc = Arc::clone(&reset_count);
+            engine.on_reset = Some(Box::new(move || {
+                rc.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+            (engine, trace)
+        };
+
+        let (local, _local_trace) = make_engine();
+        let rollover_flag = Arc::clone(&local.needs_rollover);
+        let (peer1, _peer1_trace) = make_engine();
+        let (peer2, _peer2_trace) = make_engine();
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // Pipeline 2 frames, trip rollover on frame 1 so `reset_pending` is armed with frame 2
+        // still in flight, then close().
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[0].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[1].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        rollover_flag.store(true, Ordering::Release);
+        release.store(1, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+        assert!(coord.reset_pending);
+        assert_eq!(coord.outstanding(), 1);
+
+        // Close must drain frame 2 and shut down peers without executing a rollover barrier.
+        release.store(2, Ordering::Release);
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none());
+        assert!(peer1_handle.join().unwrap().drained);
+        assert!(peer2_handle.join().unwrap().drained);
+        assert_eq!(pause_count.load(Ordering::Relaxed), 0);
+        assert_eq!(reset_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn roce_rollover_failure_during_poll_returns_error_poisons_and_abandons() {
+        for fail_on_reset in [false, true] {
+            let manifest = crate::execution::tests::manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let reset_count = Arc::new(AtomicU64::new(0));
+
+            let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let rollover_flag = Arc::clone(&local.needs_rollover);
+            let rc0 = Arc::clone(&reset_count);
+            local.on_reset = Some(Box::new(move || {
+                rc0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+
+            let (mut peer1, _peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            if !fail_on_reset {
+                peer1.on_pause = Some(Box::new(|| Err(invalid("poll-time peer 1 pause failure"))));
+            }
+            let rc1 = Arc::clone(&reset_count);
+            peer1.on_reset = Some(Box::new(move || {
+                rc1.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+
+            let (mut peer2, _peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            if fail_on_reset {
+                peer2.on_reset = Some(Box::new(|| Err(invalid("poll-time peer 2 reset failure"))));
+            }
+
+            let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+            let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+            let mut coord = ParallelCoordinator {
+                local,
+                peers: vec![
+                    Peer { channel: Channel::new(root1).unwrap() },
+                    Peer { channel: Channel::new(root2).unwrap() },
+                ],
+                pending: VecDeque::with_capacity(2),
+                watchdog_state: Arc::new(WatchdogState::new()),
+                watchdog: None,
+                reset_pending: false,
+                poison: None,
+                shutdown: None,
+                timeout: Duration::from_secs(5),
+            };
+
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            rollover_flag.store(true, Ordering::Release);
+            release.store(1, Ordering::Release);
+
+            // Frame 1's already-completed result is returned first so a rollover failure never
+            // discards a valid completed frame; the next idle poll runs the deferred rollover,
+            // fails closed, and poisons the coordinator.
+            let c1 = poll_until(&mut coord, Duration::from_secs(5))
+                .expect("completed frame must be delivered before deferred rollover runs");
+            assert_eq!(c1.fence, Fence(1));
+            assert!(coord.reset_pending);
+            let err = coord
+                .poll()
+                .expect_err("deferred rollover failure inside idle poll() must fail closed");
+            let expected = if fail_on_reset {
+                "poll-time peer 2 reset failure"
+            } else {
+                "poll-time peer 1 pause failure"
+            };
+            assert!(err.to_string().contains(expected), "unexpected error: {err}");
+            assert!(coord.poison.is_some());
+            if !fail_on_reset {
+                assert_eq!(reset_count.load(Ordering::Relaxed), 0);
+            }
+            assert!(coord.poll().is_err());
+            assert!(coord.submit(0, &[], false).is_err());
+
+            let shutdown = coord.close();
+            assert!(!shutdown.drained);
+            assert!(local_trace.abandoned.lock().unwrap().is_some());
+            assert!(!peer1_handle.join().unwrap().drained);
+            assert!(!peer2_handle.join().unwrap().drained);
+        }
+    }
+
+    #[test]
+    fn roce_rollover_local_rank_zero_pause_failure_tears_down_without_hanging() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let reset_count = Arc::new(AtomicU64::new(0));
+
+        let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        local.needs_rollover.store(true, Ordering::Release);
+        local.on_pause = Some(Box::new(|| Err(invalid("local rank 0 pause failed"))));
+        let rc0 = Arc::clone(&reset_count);
+        local.on_reset = Some(Box::new(move || {
+            rc0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (mut peer1, peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let rc1 = Arc::clone(&reset_count);
+        peer1.on_reset = Some(Box::new(move || {
+            rc1.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (mut peer2, peer2_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let rc2 = Arc::clone(&reset_count);
+        peer2.on_reset = Some(Box::new(move || {
+            rc2.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            reset_pending: false,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // Rank 0 broadcasts PAUSE_ROCE, then fails locally; peers have replied PAUSED_ROCE and
+        // are waiting in serve_rank_loop with roce_paused == true.
+        let err = coord
+            .submit(0, &[], false)
+            .expect_err("local rank 0 pause failure must fail closed");
+        assert!(err.to_string().contains("local rank 0 pause failed"), "{err}");
+        assert!(coord.poison.is_some());
+        assert_eq!(reset_count.load(Ordering::Relaxed), 0);
+
+        // close() must tear down promptly without hanging and preserve the original pause error.
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("local rank 0 pause failed")),
+            "unexpected shutdown error: {shutdown:?}"
+        );
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(!peer1_handle.join().unwrap().drained);
+        assert!(!peer2_handle.join().unwrap().drained);
+        // Both peers accepted DRAIN even while `roce_paused == true`.
+        assert!(peer1_trace.closed.load(Ordering::Acquire));
+        assert!(peer2_trace.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn peer_loop_enforces_roce_pause_reset_state_machine() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+
+        // 1. RESET_ROCE without prior PAUSE_ROCE is rejected.
+        {
+            let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
+            let handle = spawn_peer(peer, sock, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+            let mut ch = Channel::new(root).unwrap();
+            ch.send(RESET_ROCE, &[]).unwrap();
+            let err = ch.receive(RESUMED_ROCE).unwrap_err().to_string();
+            assert!(err.contains("without prior pause"), "{err}");
+            assert!(!handle.join().unwrap().drained);
+        }
+
+        // 2. Duplicate PAUSE_ROCE is rejected.
+        {
+            let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
+            let handle = spawn_peer(peer, sock, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+            let mut ch = Channel::new(root).unwrap();
+            ch.send(PAUSE_ROCE, &[]).unwrap();
+            assert!(ch.receive(PAUSED_ROCE).unwrap().is_empty());
+            ch.send(PAUSE_ROCE, &[]).unwrap();
+            let err = ch.receive(PAUSED_ROCE).unwrap_err().to_string();
+            assert!(err.contains("duplicate rank RoCE pause"), "{err}");
+            assert!(!handle.join().unwrap().drained);
+        }
+
+        // 3. PREPARE / SLEEP / WAKE while paused for rollover are rejected.
+        for (bad_tag, payload, reply_tag) in [
+            (PREPARE, vec![0u8; 32], READY),
+            (SLEEP, vec![SLEEP_OP_VALIDATE, 1], SLEPT),
+            (WAKE, vec![], WOKEN),
+            (MIGRATE_KV, encode_page_pairs(&[]), MIGRATED_KV),
+        ] {
+            let (peer, _trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (root, sock) = crate::execution::rank_stream::test_pair().unwrap();
+            let handle = spawn_peer(peer, sock, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+            let mut ch = Channel::new(root).unwrap();
+            ch.send(PAUSE_ROCE, &[]).unwrap();
+            assert!(ch.receive(PAUSED_ROCE).unwrap().is_empty());
+            ch.send(bad_tag, &payload).unwrap();
+            let err = ch.receive(reply_tag).unwrap_err().to_string();
+            assert!(err.contains("RoCE collectives are paused"), "tag {bad_tag}: {err}");
+            assert!(!handle.join().unwrap().drained);
+        }
     }
 }

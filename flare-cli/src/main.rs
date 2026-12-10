@@ -664,7 +664,7 @@ fn serve_peer(
     let mut manifest = owner.manifests()?.remove(0);
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
     let records = joined.records.take();
-    manifest.collectives = Some(cluster::health(&joined.transport));
+    manifest.collectives = Some(cluster::collectives(&joined.transport));
     progress.complete();
     progress.finish_animation();
     eprintln!(
@@ -736,7 +736,7 @@ fn serve(
     let peers = match cluster {
         Some((_, streams)) => {
             let joined = cluster::rank_zero(&owner, streams, &progress, routing)?;
-            manifest.collectives = Some(cluster::health(&joined.transport));
+            manifest.collectives = Some(cluster::collectives(&joined.transport));
             transport = Some(joined.transport);
             Some(flare_helios::execution::RankPeers::Processes(
                 joined.streams,

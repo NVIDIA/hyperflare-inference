@@ -19,11 +19,15 @@ Graph input uploads use rank-control packets of at most 64 MiB. Larger input set
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
 replay begins only after every rank is ready. Ranks must match the rank-control protocol
-version (`7`); packet-framing changes do not require core re-export. When idle (no
-outstanding frames on any rank), rank zero may also coordinate GPU VMM sleep and wake over
-protocol-7 frames `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`),
-synchronizing local and peer CUDA streams before any rank unmaps physical VMM backing and
-re-creating mappings and peer permissions across all ranks before resuming graph execution.
+version (`9`); packet-framing changes do not require core re-export. When idle (no
+outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
+`SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
+peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
+peer permissions across all ranks before resuming graph execution. When idle, rank zero also
+coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
+(`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
+11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
+`RESUMED_ROCE` (`23`).
 
 ## Requirements
 
@@ -339,19 +343,36 @@ Helios enforces three runtime safety boundaries around the proxy:
 
 1. **Pre-replay validation:** Validates proxy ABI, collective region layout, and routing
    tables; rank zero waits until all ranks connect.
-2. **Post-frame health and poisoning:** Checks transport health after CUDA frame completion
+2. **Running and post-frame health and poisoning:** Polls CPU proxy liveness while a frame
+   is in flight so proxy failure poisons the executor immediately without waiting for GPU kernel
+   timeouts, and checks full transport and GPU control-page health after CUDA frame completion
    before publishing completion records; proxy or GPU control errors poison the executor, and
    kernel timeouts fail the step.
 3. **Shutdown ordering:** Drains replay streams while retaining transport and core, stops the
    proxy and destroys queue pairs before releasing memory registrations and core storage, and
    retains those owners until process exit when drain is unconfirmed.
 
-Collective generations span `1..=2,147,483,647` across mesh, ring, and chain modes (zero is
-reserved for uninitialized ready words and the healthy error sentinel). Sequence wrap is
-unsupported: exhaustion fails before posting with `RoCE sequence space exhausted` and
-requires restarting every rank. Run native ABI, relay, hairpin-pacing,
-preflight, and control-error tests without an RDMA device, CUDA context, or C
-compiler:
+On cores with 32-bit collective sequence numbers (proxy ABIs 9, 10, 11, and 14), each collective
+generation runs within `1..=2,147,483,647` across mesh, ring, and chain modes (zero is reserved
+for uninitialized ready words and the healthy error sentinel). To prevent sequence exhaustion
+during long-running serving, Helios triggers an automatic coordinated between-frame rollover once
+rank zero's control sequence reaches `2^30` (`1,073,741,824`, leaving over one billion
+collectives of headroom):
+
+- Rank zero stops submitting additional frames until the 1–2 in-flight frames complete.
+- Once all ranks are idle, rank zero broadcasts `PAUSE_ROCE` (`20`); every rank synchronizes its
+  model CUDA stream, stops its RoCE proxy thread, posts 0-byte signaled flushes for any
+  unsignaled batched two-step ring writes, drains all RDMA completions and CPU ring relay
+  mailboxes, verifies no errors or unprocessed doorbells remain, and replies `PAUSED_ROCE` (`21`).
+- After global quiesce, rank zero broadcasts `RESET_ROCE` (`22`); every rank zeroes its device
+  counters buffer (`epoch`, `poison`, and arrival counters), zeroes host control and flag slices
+  while preserving queue pairs, memory registrations, routes, and CPU ring mailbox state, resets
+  proxy sequence tracking to zero, restarts the proxy thread, and replies `RESUMED_ROCE` (`23`).
+- Rollover failures fail closed and poison the coordinator; sequence exhaustion past
+  `2,147,483,647` fails before posting with `RoCE sequence space exhausted`.
+
+Run native ABI, relay, hairpin-pacing, rollover, preflight, and control-error tests without an
+RDMA device, CUDA context, or C compiler:
 
 ```sh
 cargo test --locked --release --manifest-path helios/Cargo.toml --features roce,runtime-core --lib execution::roce
@@ -393,14 +414,24 @@ verification, and coordinated shutdown), and Qwen3.8-27B-NVFP4 /
 DeepSeek-V4.1-Flash TP4 (default `--roce-ring` ConnectX-7 hardware hairpin
 with `128 KiB` multi-hop pacing in `mode legacy` using an out-of-band
 multi-hop TX Ethertype tagger and Global Pause, zero intermediate
-`rx_out_of_buffer` or RDMA errors). Not qualified: other recipes, other rank
-counts, live physical `--roce-chain` (`Shape::HairpinChain` is covered by
-route-planning unit tests), 3+/4-node hardware runs of per-egress-HCA
-multi-peer pacing and over-budget `KIND_ONESHOT` hairpin pacing (covered by
-the Rust mock-fabric unit suite in `helios/src/execution/roce_proxy/tests.rs`;
-2-host TP2 runs have zero hairpin transit hops), ConnectX-7 `mode legacy`
-hardware-hairpin runs and GLM-5.3 Flash TP4 runs on the pure-Rust
-`roce_proxy`, and x86_64 RDMA hardware. Neighbor-failure recovery is
+`rx_out_of_buffer` or RDMA errors); and on two DGX Sparks (GB10 + ConnectX-7
+RoCEv2): coordinated between-frame RoCE sequence rollover (`PAUSE_ROCE` ->
+`LiveVerbs` drain -> device counters zero -> `RESET_ROCE` -> resume) across
+eight consecutive rollovers on an exported ABI 14 TP2 collective core using a
+temporary threshold-10 qualification build (and 105 collectives with zero
+spurious rollovers on the unmodified `1 << 30` threshold; the `2^30` count
+itself was not crossed on live hardware; one-shot BF16, 4 MiB pipelined
+two-shot BF16, and one-shot FP32 bit-exact across every frame and rollover)
+plus `ignition.components.roce` ABI 14 over `flare_heliopause.RoceProxy` across
+all collective kinds in mesh and ring modes. Not qualified: other recipes, other rank counts, live physical
+`--roce-chain` (`Shape::HairpinChain` is covered by route-planning unit tests),
+3+/4-node hardware runs of per-egress-HCA multi-peer pacing, over-budget
+`KIND_ONESHOT` hairpin pacing, and multi-hop ring/relay sequence rollover
+(covered by the Rust mock-fabric and coordinator unit suites in
+`helios/src/execution/roce_proxy/tests.rs` and
+`helios/src/execution/parallel/tests.rs`; 2-host TP2 runs have zero hairpin
+transit hops), ConnectX-7 `mode legacy` hardware-hairpin runs and GLM-5.3 Flash
+TP4 runs on the pure-Rust `roce_proxy`, and x86_64 RDMA hardware. Neighbor-failure recovery is
 unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
@@ -412,4 +443,4 @@ unsupported; stop and restart all ranks together.
 | `RoCE rails have a link to rank ...` or missing GID | Check active ports, IPv4 RoCEv2 GIDs, rank order, and neighbor subnets (link-local needs LLDP; switches need configured subnets). |
 | `rank R selected RoCE transport shape ...` or `rank zero did not select --roce-ring` | Pass `--roce-ring` or `--roce-chain` on rank zero with matching builds. |
 | Preparation auth failed or source changed | Use identical `checkpoint_token_file` contents (mode `0600`) and keep source files immutable during load. |
-| Proxy error, timeout, or `RoCE sequence space exhausted` | Stop all ranks, inspect the originating rank's log, and restart cleanly. |
+| Proxy error, timeout, rollover failure, or `RoCE sequence space exhausted` | Stop all ranks, inspect the originating rank's log, and restart cleanly. |

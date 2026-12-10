@@ -12,12 +12,13 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use super::abi::{
-    CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS, CTRL_READY_VL, CTRL_SEQ, CTRL_SLOT_CHUNK_PACKS,
-    CTRL_SLOT_CHUNKS, CTRL_SLOT_KIND, CTRL_SLOT_NBYTES, HAIRPIN_MAX_INFLIGHT_SEGS,
-    HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS, KIND_ONESHOT, KIND_REDUCE_SCATTER, KIND_RING_AG,
-    KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1, KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN,
-    ROCE_ABI_VERSION, ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS,
-    ROCE_VARLEN_MAX_CHUNKS, RoceBlob, RoceLayout, credit_phases, roce_layout,
+    CTRL_ERROR, CTRL_PIPE_DONE, CTRL_READY_AG, CTRL_READY_RS, CTRL_READY_VL, CTRL_SEQ,
+    CTRL_SLOT_CHUNK_PACKS, CTRL_SLOT_CHUNKS, CTRL_SLOT_KIND, CTRL_SLOT_NBYTES,
+    HAIRPIN_MAX_INFLIGHT_SEGS, HAIRPIN_SEG_BYTES, KIND_GATHER_SHARDS, KIND_ONESHOT,
+    KIND_REDUCE_SCATTER, KIND_RING_AG, KIND_RING_RS, KIND_RING_RSAG, KIND_RING2_STEP1,
+    KIND_RING2_STEP2, KIND_TWOSHOT, KIND_VARLEN, RING2_SIGNAL_STRIDE, ROCE_ABI_VERSION,
+    ROCE_BLOB_BYTES, ROCE_FLAG_STRIDE, ROCE_MAX_CHUNKS, ROCE_SLOTS, ROCE_VARLEN_MAX_CHUNKS,
+    RoceBlob, RoceLayout, credit_phases, roce_layout,
 };
 use super::engine::RoceProxy;
 use super::verbs::{
@@ -66,6 +67,7 @@ struct MockFabricInner {
     peak_hairpin_inflight_bytes: HashMap<usize, usize>,
     max_hairpin_seg_bytes: usize,
     total_posted_ops: usize,
+    zero_byte_signaled_writes: usize,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,7 @@ impl MockVerbs {
                 peak_hairpin_inflight_bytes: HashMap::new(),
                 max_hairpin_seg_bytes: 0,
                 total_posted_ops: 0,
+                zero_byte_signaled_writes: 0,
             })),
         }
     }
@@ -168,6 +171,10 @@ impl MockVerbs {
 
     fn total_posted_ops(&self) -> usize {
         self.inner.lock().unwrap().total_posted_ops
+    }
+
+    fn zero_byte_signaled_writes(&self) -> usize {
+        self.inner.lock().unwrap().zero_byte_signaled_writes
     }
 }
 
@@ -327,6 +334,9 @@ impl VerbsBackend for MockVerbs {
                 }
             }
             if op.signaled {
+                if len == 0 {
+                    g.zero_byte_signaled_writes += 1;
+                }
                 let entry = g.inflight_per_hca.entry(hca_id).or_insert(0);
                 *entry += 1;
                 let cur = *entry;
@@ -1060,4 +1070,391 @@ fn enable_ring_partial_reg_mr_failure_deregisters_before_free() {
     drop(proxy);
     assert_eq!(fabric.active_mr_count(), 0);
     assert_eq!(fabric.dereg_mr_calls(), 5);
+}
+
+#[test]
+fn pause_drain_reset_resume_supports_multiple_rollovers_across_mesh_ring_and_chain() {
+    for ring_mode in [None, Some(false), Some(true)] {
+        let cluster = MockCluster::new(4, 2, 4096, 8192, 4096, ring_mode, None, None, true);
+
+        for cycle in 0..3usize {
+            // Op 1: KIND_ONESHOT
+            let seq = 1u32;
+            let slot = (seq & 1) as usize;
+            let nbytes = 256u32;
+            for r in 0..4 {
+                let send_off = cluster.layout.send_off as usize + slot * 4096;
+                for i in 0..(nbytes as usize) {
+                    unsafe {
+                        *cluster.regions[r].as_ptr().add(send_off + i).cast_mut() =
+                            ((cycle * 73 + r * 41 + i) & 0xff) as u8;
+                    }
+                }
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(KIND_ONESHOT, Ordering::Relaxed);
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for dst in 0..4 {
+                for src in 0..4 {
+                    if src == dst {
+                        continue;
+                    }
+                    let flag_base = cluster.layout.flag_off
+                        + ((src * ROCE_SLOTS + slot) * cluster.n_rail) as u64 * ROCE_FLAG_STRIDE;
+                    for k in 0..cluster.n_rail {
+                        cluster.wait_u32(
+                            cluster.flag_word(dst, flag_base + k as u64 * ROCE_FLAG_STRIDE),
+                            seq,
+                            &format!("rollover oneshot mode={ring_mode:?} cycle={cycle} dst={dst} src={src} rail={k}"),
+                        );
+                    }
+                    let recv_off = cluster.layout.recv_off as usize + (src * ROCE_SLOTS + slot) * 4096;
+                    for i in 0..(nbytes as usize) {
+                        assert_eq!(
+                            cluster.regions[dst][recv_off + i],
+                            ((cycle * 73 + src * 41 + i) & 0xff) as u8
+                        );
+                    }
+                }
+            }
+
+            // Op 2: KIND_TWOSHOT (exercises pipe_flag_off zeroing across rollovers)
+            let seq = 2u32;
+            let slot = (seq & 1) as usize;
+            let pipe_nbytes = 4096u32;
+            let chunk_packs = 32u32;
+            let chunks = 2u32;
+            for r in 0..4 {
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(pipe_nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(KIND_TWOSHOT, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNK_PACKS + slot)
+                    .store(chunk_packs, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNKS + slot)
+                    .store(chunks, Ordering::Relaxed);
+                for c in 0..chunks as usize {
+                    cluster
+                        .ctrl_word(r, CTRL_READY_RS + c)
+                        .store(seq, Ordering::Release);
+                    cluster
+                        .ctrl_word(r, CTRL_READY_AG + c)
+                        .store(seq, Ordering::Release);
+                }
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for r in 0..4 {
+                cluster.wait_u32(
+                    cluster.ctrl_word(r, CTRL_PIPE_DONE),
+                    seq,
+                    &format!("rollover twoshot mode={ring_mode:?} cycle={cycle} rank={r}"),
+                );
+            }
+
+            // Op 3: KIND_VARLEN (exercises varlen_flag_off zeroing across rollovers)
+            let seq = 3u32;
+            let slot = (seq & 1) as usize;
+            let vl_nbytes = 256u32;
+            let vl_chunk_packs = 16u32;
+            let vl_chunks = 1u32;
+            for r in 0..4 {
+                let row_off =
+                    cluster.layout.varlen_recv_off as usize + (slot * 4 + r) * 4096;
+                for i in 0..(vl_nbytes as usize) {
+                    unsafe {
+                        *cluster.regions[r].as_ptr().add(row_off + i).cast_mut() =
+                            ((cycle * 29 + r * 53 + i) & 0xff) as u8;
+                    }
+                }
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(vl_nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(KIND_VARLEN, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNK_PACKS + slot)
+                    .store(vl_chunk_packs, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNKS + slot)
+                    .store(vl_chunks, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_READY_VL)
+                    .store(seq, Ordering::Release);
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for dst in 0..4 {
+                for src in 0..4 {
+                    if src == dst {
+                        continue;
+                    }
+                    let flag_off = cluster.layout.varlen_flag_off
+                        + ((((slot * 4 + src) * ROCE_VARLEN_MAX_CHUNKS) * cluster.n_rail) as u64)
+                            * ROCE_FLAG_STRIDE;
+                    for k in 0..cluster.n_rail {
+                        cluster.wait_u32(
+                            cluster.flag_word(dst, flag_off + k as u64 * ROCE_FLAG_STRIDE),
+                            seq,
+                            &format!("rollover varlen mode={ring_mode:?} cycle={cycle} dst={dst} src={src} rail={k}"),
+                        );
+                    }
+                }
+            }
+
+            // Barrier 1: pause and drain all ranks concurrently so multi-hop ring ACKs complete.
+            std::thread::scope(|s| {
+                for p in &cluster.proxies {
+                    s.spawn(move || p.pause_and_drain().unwrap());
+                }
+            });
+            for p in &cluster.proxies {
+                assert!(!p.failed());
+                assert_eq!(p.stat(2), 3);
+            }
+
+            // Barrier 2: reset control/flag slices and resume all proxies.
+            for p in &cluster.proxies {
+                p.reset_and_resume().unwrap();
+            }
+            for r in 0..4 {
+                assert_eq!(cluster.proxies[r].stat(2), 0);
+                assert_eq!(cluster.ctrl_word(r, CTRL_SEQ).load(Ordering::Acquire), 0);
+                assert_eq!(cluster.ctrl_word(r, CTRL_PIPE_DONE).load(Ordering::Acquire), 0);
+                let flag_base = cluster.layout.flag_off;
+                assert_eq!(cluster.flag_word(r, flag_base).load(Ordering::Acquire), 0);
+                assert_eq!(
+                    cluster.flag_word(r, cluster.layout.pipe_flag_off).load(Ordering::Acquire),
+                    0
+                );
+                assert_eq!(
+                    cluster.flag_word(r, cluster.layout.varlen_flag_off).load(Ordering::Acquire),
+                    0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pause_and_drain_flushes_unsignaled_ring2_wrs_mid_and_full_stride() {
+    let cluster = MockCluster::new(4, 2, 4096, 8192, 0, Some(false), None, None, true);
+
+    let run_ring2_ops = |count: u32, tag: u8| {
+        for seq in 1..=count {
+            let kind = if (seq & 1) == 1 {
+                KIND_RING2_STEP1
+            } else {
+                KIND_RING2_STEP2
+            };
+            let slot = (seq & 1) as usize;
+            let nbytes = 512u32;
+            for r in 0..4 {
+                let send_off = cluster.layout.send_off as usize + slot * 4096;
+                for i in 0..(nbytes as usize) {
+                    unsafe {
+                        *cluster.regions[r].as_ptr().add(send_off + i).cast_mut() =
+                            ((tag as usize + seq as usize + r * 7 + i) & 0xff) as u8;
+                    }
+                }
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(kind, Ordering::Relaxed);
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for dst in 0..4 {
+                for nb in [(dst + 1) & 3, (dst + 3) & 3] {
+                    let flag_base = cluster.layout.flag_off
+                        + ((nb * ROCE_SLOTS + slot) * cluster.n_rail) as u64 * ROCE_FLAG_STRIDE;
+                    for k in 0..cluster.n_rail {
+                        cluster.wait_u32(
+                            cluster.flag_word(dst, flag_base + k as u64 * ROCE_FLAG_STRIDE),
+                            seq,
+                            &format!("ring2 flush tag={tag} seq={seq} dst={dst} nb={nb} rail={k}"),
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    // Case A: mid-stride (2 ops -> 1 unsignaled WR on every neighbor/rail).
+    run_ring2_ops(2, 1);
+    assert_eq!(cluster.fabric.zero_byte_signaled_writes(), 0);
+    std::thread::scope(|s| {
+        for p in &cluster.proxies {
+            s.spawn(move || p.pause_and_drain().unwrap());
+        }
+    });
+    // 4 ranks * 2 neighbors * 2 rails = 16 zero-byte signaled flush writes.
+    assert_eq!(cluster.fabric.zero_byte_signaled_writes(), 4 * 2 * 2);
+    for p in &cluster.proxies {
+        p.reset_and_resume().unwrap();
+    }
+
+    // Case B: exact RING2_SIGNAL_STRIDE (16 ops -> ring2_unsignaled wraps back to 0 while
+    // 15 unsignaled WRs remain unretired on every neighbor/rail).
+    run_ring2_ops(RING2_SIGNAL_STRIDE as u32, 2);
+    let before = cluster.fabric.zero_byte_signaled_writes();
+    std::thread::scope(|s| {
+        for p in &cluster.proxies {
+            s.spawn(move || p.pause_and_drain().unwrap());
+        }
+    });
+    assert_eq!(cluster.fabric.zero_byte_signaled_writes() - before, 4 * 2 * 2);
+    for p in &cluster.proxies {
+        p.reset_and_resume().unwrap();
+    }
+
+    // Post-rollover ring2 op at seq = 1 delivers exact bytes.
+    run_ring2_ops(1, 3);
+    let recv_off = cluster.layout.recv_off as usize + (1 * ROCE_SLOTS + 1) * 4096;
+    // Rank 1's low half goes to its CCW neighbor (rank 0) on step 1 (odd rank -> pick_cw=false).
+    assert_eq!(cluster.regions[0][recv_off], ((3 + 1 + 7) & 0xff) as u8);
+}
+
+#[test]
+fn pause_and_drain_rejects_ctrl_error_unprocessed_doorbell_and_failed_proxy() {
+    // 1. Latched CTRL_ERROR fails pause_and_drain and poisons subsequent reset_and_resume.
+    {
+        let cluster = MockCluster::new(2, 1, 4096, 0, 0, None, None, None, false);
+        cluster.ctrl_word(0, CTRL_ERROR).store(7, Ordering::Release);
+        let err = cluster.proxies[0].pause_and_drain().unwrap_err();
+        assert!(err.contains("seq 7"), "{err}");
+        assert!(cluster.proxies[0].failed());
+        assert!(cluster.proxies[0].reset_and_resume().is_err());
+    }
+
+    // 2. Unprocessed doorbell (CTRL_SEQ != last_seq) fails pause_and_drain.
+    {
+        let cluster = MockCluster::new(2, 1, 4096, 0, 0, None, None, None, false);
+        cluster.proxies[0].stop();
+        cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+        let err = cluster.proxies[0].pause_and_drain().unwrap_err();
+        assert!(err.contains("unprocessed doorbell"), "{err}");
+        assert!(cluster.proxies[0].failed());
+    }
+
+    // 3. Already-failed proxy fails pause_and_drain immediately.
+    {
+        let cluster = MockCluster::new(2, 1, 4096, 0, 0, None, None, None, false);
+        cluster.ctrl_word(0, CTRL_SLOT_NBYTES + 1).store(1, Ordering::Relaxed);
+        cluster.ctrl_word(0, CTRL_SLOT_KIND + 1).store(KIND_ONESHOT, Ordering::Relaxed);
+        cluster.ctrl_word(0, CTRL_SEQ).store(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cluster.proxies[0].failed() {
+            assert!(Instant::now() < deadline, "proxy did not fail on unaligned payload");
+            std::thread::yield_now();
+        }
+        let err = cluster.proxies[0].pause_and_drain().unwrap_err();
+        assert!(err.contains("already failed"), "{err}");
+    }
+
+    // 4. Calling reset_and_resume after stop() without pause_and_drain() fails closed.
+    {
+        let cluster = MockCluster::new(2, 1, 4096, 0, 0, None, None, None, false);
+        cluster.proxies[0].stop();
+        let err = cluster.proxies[0].reset_and_resume().unwrap_err();
+        assert!(err.contains("pause_and_drain"), "{err}");
+        assert!(cluster.proxies[0].failed());
+    }
+}
+
+#[test]
+fn credit_transitions_on_four_rank_open_chain_pause_and_roll_over_without_deadlock() {
+    // 4-rank open chain (3 hops between ranks 0 and 3) with 2 rails and held completions.
+    // Credit-requiring pipelined ops must only send relayed credits on rail 0 so no unawaited
+    // rail-1 credit packet remains in transit when PAUSE_ROCE drains the chain.
+    let cluster = MockCluster::new(4, 2, 4096, 8192, 0, Some(true), None, None, true);
+    let nbytes = 4096u32;
+    let chunk_packs = 32u32;
+    let chunks = 2u32;
+
+    for cycle in 0..2usize {
+        let ops: &[(u32, u32)] = if cycle == 0 {
+            &[
+                (1, KIND_REDUCE_SCATTER),
+                (2, KIND_REDUCE_SCATTER), // triggers CREDIT_RS over 3-hop chain
+                (3, KIND_TWOSHOT),
+                (4, KIND_GATHER_SHARDS), // triggers CREDIT_AG over 3-hop chain
+            ]
+        } else {
+            &[
+                (1, KIND_REDUCE_SCATTER),
+                (2, KIND_REDUCE_SCATTER),
+            ]
+        };
+
+        for &(seq, kind) in ops {
+            let slot = (seq & 1) as usize;
+            for r in 0..4 {
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_NBYTES + slot)
+                    .store(nbytes, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_KIND + slot)
+                    .store(kind, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNK_PACKS + slot)
+                    .store(chunk_packs, Ordering::Relaxed);
+                cluster
+                    .ctrl_word(r, CTRL_SLOT_CHUNKS + slot)
+                    .store(chunks, Ordering::Relaxed);
+                for c in 0..chunks as usize {
+                    if kind == KIND_REDUCE_SCATTER || kind == KIND_TWOSHOT {
+                        cluster
+                            .ctrl_word(r, CTRL_READY_RS + c)
+                            .store(seq, Ordering::Release);
+                    }
+                    if kind == KIND_GATHER_SHARDS || kind == KIND_TWOSHOT {
+                        cluster
+                            .ctrl_word(r, CTRL_READY_AG + c)
+                            .store(seq, Ordering::Release);
+                    }
+                }
+                cluster.ctrl_word(r, CTRL_SEQ).store(seq, Ordering::Release);
+            }
+            for r in 0..4 {
+                cluster.wait_u32(
+                    cluster.ctrl_word(r, CTRL_PIPE_DONE),
+                    seq,
+                    &format!("chain credit cycle={cycle} rank={r} seq={seq} kind={kind}"),
+                );
+            }
+        }
+
+        // Verify rail-1 credit slots were never written on any rank.
+        for r in 0..4 {
+            for peer in 0..4 {
+                let rail1_credit_off = cluster.layout.ctrl_off
+                    + 4 * ((super::abi::CTRL_CREDIT + peer) as u64)
+                    + ROCE_FLAG_STRIDE;
+                assert_eq!(
+                    cluster.flag_word(r, rail1_credit_off).load(Ordering::Acquire),
+                    0,
+                    "unexpected rail-1 credit write on rank {r} for peer {peer}"
+                );
+            }
+        }
+
+        std::thread::scope(|s| {
+            for p in &cluster.proxies {
+                s.spawn(move || p.pause_and_drain().unwrap());
+            }
+        });
+        for p in &cluster.proxies {
+            assert!(!p.failed());
+            p.reset_and_resume().unwrap();
+        }
+    }
 }

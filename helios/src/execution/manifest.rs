@@ -228,14 +228,53 @@ impl GraphDescriptor {
     }
 }
 
-/// A check every completed frame passes before its results are published: a transport for
-/// collectives between hosts that failed leaves the frame's results untrustworthy.
-#[derive(Clone)]
-pub struct CollectiveHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+/// Runtime interface for a rank's cross-host collective transport.
+pub trait CollectiveTransport: Send + Sync {
+    /// Fast, data-race-free check safe while a GPU frame is still running
+    /// (checks CPU proxy failure state without reading GPU-written control words).
+    fn check_running(&self) -> crate::Result<()>;
+    /// Full post-frame check after the frame transfer event completes.
+    fn health(&self) -> crate::Result<()>;
+    /// True when a legacy 32-bit sequence transport has reached its between-frame rollover
+    /// threshold.
+    fn needs_rollover(&self) -> bool {
+        false
+    }
+    /// Device address and byte length of the collective counters buffer zeroed during rollover.
+    fn counters_region(&self) -> Option<(u64, usize)> {
+        None
+    }
+    /// Stop the proxy worker and drain all in-flight RDMA writes and relay mailboxes.
+    fn pause_and_drain(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// Zero host control and flag regions, reset sequence tracking, and restart the proxy worker.
+    fn reset_and_resume(&self) -> crate::Result<()> {
+        Ok(())
+    }
+}
 
-impl std::fmt::Debug for CollectiveHealth {
+/// Shared handle to a rank's cross-host collective transport.
+#[derive(Clone)]
+pub struct CollectiveHandle(pub std::sync::Arc<dyn CollectiveTransport>);
+
+impl CollectiveHandle {
+    pub fn new(transport: std::sync::Arc<dyn CollectiveTransport>) -> Self {
+        Self(transport)
+    }
+}
+
+impl std::ops::Deref for CollectiveHandle {
+    type Target = dyn CollectiveTransport;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for CollectiveHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CollectiveHealth")
+        f.write_str("CollectiveHandle")
     }
 }
 
@@ -467,7 +506,7 @@ impl PersistentWorkerDescriptor {
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
-    pub collectives: Option<CollectiveHealth>,
+    pub collectives: Option<CollectiveHandle>,
     /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
     /// startup tuning, graph submission, and frame completions.
     pub async_transfers: Option<AsyncTransferHealth>,

@@ -23,6 +23,9 @@ use crate::{ExecutionError, Failure, Result};
 
 /// The proxy ABI compiled into this runtime; cores record the one their kernels use.
 pub const PROXY_ABI: u32 = ROCE_ABI_VERSION;
+/// Default between-frame sequence rollover threshold for legacy 32-bit sequence transports
+/// (proxy ABIs 9–14): half of `i32::MAX`, leaving over one billion collectives of headroom.
+pub const LEGACY_ROLLOVER_THRESHOLD: u32 = 1 << 30;
 /// Reliable queue pairs per rail; cores record no lane count so every rank uses the same count.
 const PROXY_LANES: usize = ROCE_DEFAULT_LANES;
 /// Control word 7 after a variable-length all-gather met a byte count it cannot send.
@@ -57,8 +60,8 @@ pub struct RoceTransport {
     proxy: RoceProxy<LiveVerbs>,
     spec: RoceSpec,
     topology: Topology,
-    // The control record: words 2, 3 and 6 name a failed wait's sequence, peer and rail; word 7
-    // why a kernel stopped without a timeout.
+    // The control record: word 0 is the doorbell sequence; words 2, 3 and 6 name a failed wait's
+    // sequence, peer and rail; word 7 why a kernel stopped without a timeout.
     control: *const AtomicU32,
 }
 
@@ -247,20 +250,74 @@ impl RoceTransport {
             .map_err(|err| failure(format!("RoCE proxy thread failed to start: {err}")))?;
         Ok(())
     }
+}
 
-    /// Fail when the proxy stopped or a kernel's peer wait timed out; a frame that completed after
-    /// either carries no trustworthy collective result.
-    pub fn health(&self) -> Result<()> {
+impl super::manifest::CollectiveTransport for RoceTransport {
+    /// Fast, data-race-free check safe while a GPU frame is still running: inspects only the CPU
+    /// proxy failure flag without reading GPU-written control words.
+    fn check_running(&self) -> Result<()> {
         if self.proxy.failed() {
             return Err(failure(format!(
                 "RoCE proxy failed: {}",
                 self.proxy.error()
             )));
         }
+        Ok(())
+    }
+
+    /// Fail when the proxy stopped or a kernel's peer wait timed out; a frame that completed after
+    /// either carries no trustworthy collective result.
+    fn health(&self) -> Result<()> {
+        self.check_running()?;
         // SAFETY: The control record lies inside the region the transport was opened over.
         let words = unsafe { std::slice::from_raw_parts(self.control, 8) };
         check_control(self.spec.rank, words)
     }
+
+    /// True when this legacy 32-bit sequence transport (proxy ABI <= 14) has a nonzero device
+    /// counters region and its CPU-tracked proxy sequence has reached the between-frame rollover
+    /// threshold. Reads only CPU proxy state (never GPU-written control words).
+    fn needs_rollover(&self) -> bool {
+        if self.spec.proxy_abi > 14 || self.counters_region().is_none() {
+            return false;
+        }
+        let seq = u32::try_from(self.proxy.last_seq()).unwrap_or(u32::MAX);
+        legacy_needs_rollover(self.spec.proxy_abi, seq, LEGACY_ROLLOVER_THRESHOLD)
+    }
+
+    /// Device address and byte length of the collective counters buffer reset during rollover.
+    fn counters_region(&self) -> Option<(u64, usize)> {
+        counters_region_for(&self.spec)
+    }
+
+    /// Stop the proxy worker thread and drain all in-flight RDMA writes and relay mailboxes.
+    fn pause_and_drain(&self) -> Result<()> {
+        self.proxy
+            .pause_and_drain()
+            .map_err(|err| failure(format!("RoCE proxy pause failed: {err}")))
+    }
+
+    /// Zero host control and flag regions, reset sequence tracking, and restart the proxy thread.
+    fn reset_and_resume(&self) -> Result<()> {
+        self.proxy
+            .reset_and_resume()
+            .map_err(|err| failure(format!("RoCE proxy reset failed: {err}")))
+    }
+}
+
+#[inline]
+fn legacy_needs_rollover(proxy_abi: u32, seq: u32, threshold: u32) -> bool {
+    proxy_abi <= 14 && threshold > 0 && seq >= threshold
+}
+
+#[inline]
+fn counters_region_for(spec: &RoceSpec) -> Option<(u64, usize)> {
+    if spec.counters_address == 0 || spec.counters_bytes == 0 {
+        return None;
+    }
+    usize::try_from(spec.counters_bytes)
+        .ok()
+        .map(|bytes| (spec.counters_address, bytes))
 }
 
 fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
@@ -752,5 +809,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_rollover_threshold_and_counters_region_follow_abi_contract() {
+        assert_eq!(LEGACY_ROLLOVER_THRESHOLD, 1 << 30);
+        for abi in [9, 10, 11, 14] {
+            assert!(!legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD - 1, LEGACY_ROLLOVER_THRESHOLD));
+            assert!(legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD, LEGACY_ROLLOVER_THRESHOLD));
+            assert!(legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD + 5, LEGACY_ROLLOVER_THRESHOLD));
+            assert!(!legacy_needs_rollover(abi, 10, 0));
+        }
+        for abi in [15, 16] {
+            assert!(!legacy_needs_rollover(abi, u32::MAX, 1));
+            assert!(!legacy_needs_rollover(abi, LEGACY_ROLLOVER_THRESHOLD, LEGACY_ROLLOVER_THRESHOLD));
+        }
+
+        let (_region, mut spec, _topology) = specification();
+        assert_eq!(counters_region_for(&spec), None);
+        spec.counters_address = 0x7f00_0000;
+        assert_eq!(counters_region_for(&spec), None);
+        spec.counters_bytes = 4096;
+        assert_eq!(counters_region_for(&spec), Some((0x7f00_0000, 4096)));
+        spec.counters_address = 0;
+        assert_eq!(counters_region_for(&spec), None);
     }
 }
