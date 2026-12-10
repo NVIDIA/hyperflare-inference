@@ -528,22 +528,164 @@ fn split_speculative_packed_grammar_width_swap_prepare_pages_and_retarget() {
     // Plan for max verifier (packed=8), promote pages ahead of SplitProposal, then retarget to packed=2.
     let mut plan = wide.plan_speculative_shape(1, 8, 7, 8).unwrap();
     assert_eq!(plan.lanes[0].tokens, 8);
-    let pages_before = wide.request(handle).unwrap().private_pages.len();
-    wide.prepare_step_pages(&mut plan).unwrap();
+    let reserved_before = wide.request(handle).unwrap().reserved_pages.clone();
+    let private_before = wide.request(handle).unwrap().private_pages.clone();
+    let pages_before = private_before.len();
+    let prepared = wide.prepare_step_pages(&mut plan).unwrap();
     let pages_after = wide.request(handle).unwrap().private_pages.len();
     assert!(pages_after > pages_before, "prepare_step_pages must promote page for 8-token horizon");
 
-    let verify_plan = wide.retarget_split_verify(&plan, 1, 7, 2).unwrap();
+    // Rolling back prior to commit restores reserved_pages and private_pages identically
+    // and advances request epochs so the rolled-back plan cannot be committed stale.
+    wide.rollback_step_pages(prepared);
+    assert_eq!(wide.request(handle).unwrap().reserved_pages, reserved_before);
+    assert_eq!(wide.request(handle).unwrap().private_pages, private_before);
+    assert!(wide.commit(&plan, Fence(next_fence)).is_err());
+
+    // Re-planning, preparing, and committing succeeds without double-allocating pages.
+    let mut plan = wide.plan_speculative_shape(1, 8, 7, 8).unwrap();
+    let _prepared = wide.prepare_step_pages(&mut plan).unwrap();
+    let verify_plan = wide.retarget_split_verify(&plan, 1, 7, 2, None).unwrap();
     assert_eq!(verify_plan.packed_token_capacity, 2);
     assert!(verify_plan.requires_feedback);
     assert!(wide.speculative_duration_ns(1, 8, 7, 2).is_some());
-    assert!(wide.retarget_split_verify(&plan, 1, 7, 99).is_err());
+    assert!(wide.retarget_split_verify(&plan, 1, 7, 99, None).is_err());
 
     wide.commit(&verify_plan, Fence(next_fence)).unwrap();
     assert_eq!(
         wide.request(handle).unwrap().private_pages.len(),
         pages_after,
         "commit after prepare_step_pages must not double-allocate pages"
+    );
+}
+
+#[test]
+fn mixed_binding_grammar_pricing_and_fixed_width_summary_do_not_mix_unbound_shapes() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: d,
+            confidence_width: conf,
+            estimated_duration_ns: 0,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 1, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 1, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative1x1", GraphKind::Speculative, 1, 1, 1, 0, 0),
+        make_graph("packed-proposal1x8-drafts7", GraphKind::Speculative, 1, 8, 1, 7, 7),
+        // Unbound P=2 (fast) vs bound P=8 (slower): pricing must never pair P=2's duration with P=8's grammar width.
+        make_graph("packed-verify1x8-drafts7-tokens2", GraphKind::Speculative, 1, 8, 2, 7, 0),
+        make_graph("packed-verify1x8-drafts7-tokens8", GraphKind::Speculative, 1, 8, 8, 7, 0),
+        // Separate W=4 bound shape used to check speculative_fixed_width filtering in dp_ep_ready_summary.
+        make_graph("packed-proposal1x4-drafts3", GraphKind::Speculative, 1, 4, 1, 3, 3),
+        make_graph("packed-verify1x4-drafts3-tokens4", GraphKind::Speculative, 1, 4, 4, 3, 0),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 2,
+        max_active: 2,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 16,
+        snapshots: 2,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = vec![
+        (1, 7, 8, 2, crate::execution::PrefixAllocation::Gpu),
+        (1, 7, 8, 8, crate::execution::PrefixAllocation::Gpu),
+        (1, 3, 4, 4, crate::execution::PrefixAllocation::Gpu),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    // 1. Mixed-binding service_rates: fast unbound P=2 (100us) + slow bound P=8 (1_000us)
+    //    must never produce the hybrid (8 tokens / 100us = 80 tok/ms).
+    let mut sched = RequestScheduler::new([1u8; 32], limits, caps.clone()).unwrap();
+    sched.graph_durations(&graphs[..7]).unwrap();
+    sched.enable_speculation(&[1, 8]).unwrap();
+    sched.prefill_graphs(&[64]).unwrap();
+    sched.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    sched.set_packed_grammar_shapes(&[(1, 7, 8, 8, 8)]).unwrap();
+
+    let mut gspec = spec(8, 32);
+    gspec.grammar_constrained = true;
+    let h = sched.admit(gspec.clone()).unwrap();
+    init(&mut sched, 1);
+    let pf = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    sched.commit(&pf, Fence(2)).unwrap();
+    sched.complete(Fence(2), &records(h, 2, 8, 1, 7, 1), Default::default()).unwrap();
+    while let Some(local) = sched.plan_rank_local() {
+        let f = sched.submitted.0 + 1;
+        sched.commit(&local, Fence(f)).unwrap();
+        let recs = state_records(&sched, &local, f);
+        sched.complete(Fence(f), &recs, Default::default()).unwrap();
+    }
+    let step_p2 = ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 8,
+        packed_token_capacity: 2,
+        mixed: None,
+        lanes: vec![],
+        requires_feedback: true,
+    };
+    let step_p8 = ScheduledStep {
+        packed_token_capacity: 8,
+        ..step_p2.clone()
+    };
+    sched.costs.set_measured(&step_p2, 100_000);
+    sched.costs.set_measured(&step_p8, 1_000_000);
+    let req = sched.request(h).unwrap();
+    let (token_rate, _) = sched.service_rates(req);
+    let token_rate = token_rate.expect("measured speculative service rate");
+    // Unbound P=2 yields 1 tok / 0.1ms = 10 tok/ms; bound P=8 yields <= 8 tok / 1.0ms = 8 tok/ms.
+    // Mixing P=2's 0.1ms duration with P=8's grammar_width=8 would falsely yield > 10 tok/ms.
+    assert!(
+        token_rate <= 10.01,
+        "mixed-binding grammar service rate falsely combined unbound duration with bound grammar width: {token_rate}"
+    );
+
+    // 2. dp_ep_ready_summary must respect speculative_fixed_width when computing grammar_width.
+    let mut fixed = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
+    fixed.graph_durations(&graphs).unwrap();
+    fixed.enable_speculation(&[1, 4, 8]).unwrap();
+    fixed.fixed_speculative_width(Some(8)).unwrap();
+    fixed.prefill_graphs(&[64]).unwrap();
+    fixed.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    // Only W=4 is bound; fixed width W=8 is unbound.
+    fixed.set_packed_grammar_shapes(&[(1, 3, 4, 4, 4)]).unwrap();
+    let hf = fixed.admit(gspec).unwrap();
+    init(&mut fixed, 1);
+    let pf = fixed.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    fixed.commit(&pf, Fence(2)).unwrap();
+    fixed.complete(Fence(2), &records(hf, 2, 8, 1, 7, 1), Default::default()).unwrap();
+    while let Some(local) = fixed.plan_rank_local() {
+        let f = fixed.submitted.0 + 1;
+        fixed.commit(&local, Fence(f)).unwrap();
+        let recs = state_records(&fixed, &local, f);
+        fixed.complete(Fence(f), &recs, Default::default()).unwrap();
+    }
+    assert_eq!(
+        fixed.dp_ep_ready_summary().max_decode_width,
+        1,
+        "dp_ep_ready_summary must not leak bound W=4 grammar width when fixed width W=8 is unbound"
     );
 }
 
@@ -631,20 +773,20 @@ fn retarget_split_verify_locked_enforces_agreed_lengths_and_host_budget() {
 
     // Host allocation: exact agreed lengths within packed capacity succeed without recomputing.
     let locked_host = sched
-        .retarget_split_verify_locked(&plan, 2, 7, 4, &[1, 3])
+        .retarget_split_verify(&plan, 2, 7, 4, Some(&[1, 3]))
         .unwrap();
     assert_eq!(locked_host.lanes[0].tokens, 1);
     assert_eq!(locked_host.lanes[1].tokens, 3);
 
     // Reject mismatched lane count, zero length, > ceiling, and Host sum > packed_token_capacity.
-    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[2]).is_err());
-    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[0, 4]).is_err());
-    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 16, &[9, 1]).is_err());
-    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[3, 2]).is_err());
+    assert!(sched.retarget_split_verify(&plan, 2, 7, 4, Some(&[2])).is_err());
+    assert!(sched.retarget_split_verify(&plan, 2, 7, 4, Some(&[0, 4])).is_err());
+    assert!(sched.retarget_split_verify(&plan, 2, 7, 16, Some(&[9, 1])).is_err());
+    assert!(sched.retarget_split_verify(&plan, 2, 7, 4, Some(&[3, 2])).is_err());
 
     // Gpu allocation: per-lane ceilings summing up to 2 * 8 succeed.
     let locked_gpu = sched
-        .retarget_split_verify_locked(&plan, 2, 7, 16, &[8, 8])
+        .retarget_split_verify(&plan, 2, 7, 16, Some(&[8, 8]))
         .unwrap();
     assert_eq!(locked_gpu.lanes[0].tokens, 8);
     assert_eq!(locked_gpu.lanes[1].tokens, 8);

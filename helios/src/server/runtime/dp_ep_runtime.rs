@@ -1212,7 +1212,7 @@ fn run_dp_ep_rank_thread(
                 queue_capacity,
             );
             worker.inputs = Some(inputs);
-            worker.split_catalog = SplitCatalog::from_manifest(executor.manifest());
+            worker.split_catalog = SplitCatalog::from_manifest(executor.manifest(), None);
             worker.dual_catalog = dual_catalog_state;
             if worker.config.contract.vision.enabled() {
                 worker.image_preparation = Some(ImagePreparation::new(None));
@@ -1316,7 +1316,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
     fleet_metrics: &DpEpFleetMetrics,
     dual_ingress: Option<&DualModeIngress>,
 ) -> Result<()> {
-    worker.split_catalog = SplitCatalog::from_manifest(backend.manifest());
+    worker.split_catalog = SplitCatalog::from_manifest(backend.manifest(), None);
     let mut prefill_wait_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
@@ -2546,6 +2546,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
     let max_packed = ladder.max_packed_token_capacity();
 
     // Phase 1: Wide SplitProposal across all W ranks in lockstep.
+    let mut prepared_pages: Option<crate::scheduler::PreparedStepPages> = None;
     let phase1 =
         (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
             if active {
@@ -2559,7 +2560,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     max_packed,
                 ) {
                     validate_sampling_admissions(&plan, &worker.admissions)?;
-                    worker.scheduler.prepare_step_pages(&mut plan)?;
+                    prepared_pages = Some(worker.scheduler.prepare_step_pages(&mut plan)?);
                     let fence = backend.next_fence()?;
                     {
                         let inputs = worker
@@ -2614,7 +2615,6 @@ fn execute_split_speculative_wave<B: RankBackend>(
                             split_ladder,
                             &confidence,
                             &ceilings,
-                            usize::MAX,
                             |packed| {
                                 worker.scheduler.speculative_duration_ns(
                                     batch_capacity,
@@ -2642,6 +2642,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
     let active_phase1 = match phase1 {
         Ok(state) => state,
         Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
             coordinator.abort(err.clone());
             return Err(err);
         }
@@ -2650,7 +2653,15 @@ fn execute_split_speculative_wave<B: RankBackend>(
     // Midpoint agreement across all W ranks on per-rank Phase 2 verification actions
     // (heterogeneous when single-strip FullMainOnly within budget; homogeneous fail-closed otherwise).
     let my_choice = active_phase1.as_ref().map(|(_, _, _, chosen)| *chosen);
-    let action = coordinator.agree_split_verify(rank, ladder, my_choice)?;
+    let action = match coordinator.agree_split_verify(rank, ladder, my_choice) {
+        Ok(action) => action,
+        Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
+            return Err(err);
+        }
+    };
 
     // Phase 2: Wide SplitVerify (or zero-live FullMainOnly anchor) across all W ranks in lockstep.
     let phase2 = (|| -> Result<bool> {
@@ -2664,6 +2675,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     batch_capacity,
                     draft_tokens,
                     agreed.packed_token_capacity,
+                    None,
                 )?;
                 let packed_buffers = build_packed_grammar_for_verify(
                     worker,
@@ -2673,6 +2685,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 )?;
                 let verify_fence = backend.next_fence()?;
                 worker.scheduler.commit(&verify_plan, verify_fence)?;
+                prepared_pages = None;
                 {
                     let inputs = worker
                         .inputs
@@ -2736,6 +2749,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
     match phase2 {
         Ok(did) => Ok(did),
         Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
             coordinator.abort(err.clone());
             Err(err)
         }
@@ -2762,13 +2778,14 @@ fn execute_narrow_split_speculative<B: RankBackend>(
 
     // Phase 1: Lockstep narrow-packed-proposal* across all W ranks, gated by a pre-submit
     // staging barrier so local staging failure never strands a peer inside the collective.
+    let mut prepared_pages: Option<crate::scheduler::PreparedStepPages> = None;
     let phase1_staged = (|| -> Result<(ScheduledPlan, Fence)> {
         worker
             .scheduler
             .advance_to(super::super::observation::monotonic_ns())?;
         let mut plan = worker.scheduler.materialize_locked_plan(locked_plan)?;
         validate_sampling_admissions(&plan, &worker.admissions)?;
-        worker.scheduler.prepare_step_pages(&mut plan)?;
+        prepared_pages = Some(worker.scheduler.prepare_step_pages(&mut plan)?);
         let prop_fence = backend.next_fence()?;
         {
             let inputs = worker
@@ -2789,10 +2806,18 @@ fn execute_narrow_split_speculative<B: RankBackend>(
     })();
     let (plan, prop_fence) = match phase1_staged {
         Ok(pair) => {
-            coordinator.agree_narrow_prepare(rank, Ok(()))?;
+            if let Err(err) = coordinator.agree_narrow_prepare(rank, Ok(())) {
+                if let Some(prepared) = prepared_pages.take() {
+                    worker.scheduler.rollback_step_pages(prepared);
+                }
+                return Err(err);
+            }
             pair
         }
         Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
             return Err(coordinator
                 .agree_narrow_prepare(rank, Err(err.clone()))
                 .err()
@@ -2841,7 +2866,6 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                     split_ladder,
                     &confidence,
                     &ceilings,
-                    usize::MAX,
                     |packed| {
                         worker.scheduler.speculative_duration_ns(
                             batch_capacity,
@@ -2865,6 +2889,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 batch_capacity,
                 draft_tokens,
                 chosen.packed_token_capacity,
+                None,
             )?;
             let lane_tokens = rank0_verify_plan
                 .lanes
@@ -2885,6 +2910,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
     let (prop_timing, rank0_agreement) = match phase1 {
         Ok(state) => state,
         Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
             coordinator.abort(err.clone());
             return Err(err);
         }
@@ -2892,18 +2920,26 @@ fn execute_narrow_split_speculative<B: RankBackend>(
 
     // Midpoint broadcast: rank 0's verifier choice, per-lane token lengths, proposal confidence,
     // and optional packed_grammar_drafts are shared identically across all W ranks.
-    let agreed = coordinator.agree_narrow_split_verify(rank, ladder, rank0_agreement)?;
+    let agreed = match coordinator.agree_narrow_split_verify(rank, ladder, rank0_agreement) {
+        Ok(agreed) => agreed,
+        Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
+            return Err(err);
+        }
+    };
     debug_assert!(coordinator.catalog().graph(agreed.entry.graph_index).is_narrow);
 
     // Phase 2: Lockstep narrow-packed-verify* across all W ranks, gated by a pre-submit
     // staging barrier.
     let phase2_staged = (|| -> Result<(ScheduledPlan, Fence, bool, bool)> {
-        let verify_plan = worker.scheduler.retarget_split_verify_locked(
+        let verify_plan = worker.scheduler.retarget_split_verify(
             &plan,
             batch_capacity,
             draft_tokens,
             agreed.entry.packed_token_capacity,
-            &agreed.lane_tokens,
+            Some(&agreed.lane_tokens),
         )?;
         let packed_buffers = build_packed_grammar_for_verify(
             worker,
@@ -2913,6 +2949,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         )?;
         let verify_fence = backend.next_fence()?;
         worker.scheduler.commit(&verify_plan, verify_fence)?;
+        prepared_pages = None;
         {
             let inputs = worker
                 .inputs
@@ -2944,6 +2981,9 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             quad
         }
         Err(err) => {
+            if let Some(prepared) = prepared_pages.take() {
+                worker.scheduler.rollback_step_pages(prepared);
+            }
             return Err(coordinator
                 .agree_narrow_prepare(rank, Err(err.clone()))
                 .err()
@@ -3583,7 +3623,7 @@ mod tests {
                                 i32::from_le_bytes(chunk.try_into().unwrap());
                         }
                     }
-                } else if u.buffer == "packed_grammar_mask" {
+                } else if u.buffer == crate::execution::PACKED_GRAMMAR_MASK {
                     let start_word = u.offset / 4;
                     for (i, chunk) in u.bytes.chunks_exact(4).enumerate() {
                         assert!(
@@ -3909,10 +3949,7 @@ mod tests {
                             ),
                             "SplitVerify must match same-family SplitProposalStorage"
                         );
-                        let binds_packed_mask = graph
-                            .input_bindings
-                            .iter()
-                            .any(|b| b.buffer_name == "packed_grammar_mask");
+                        let binds_packed_mask = graph.binds_packed_grammar_mask();
                         if binds_packed_mask {
                             let layout = self
                                 .packed_grammar_layout

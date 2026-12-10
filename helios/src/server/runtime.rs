@@ -1311,7 +1311,7 @@ fn configure_scheduler_for_graphs(
 ) -> Result<RequestScheduler> {
     let capabilities = crate::model::scheduler_capabilities_for_graphs(config, manifest, graphs)?;
     let split_catalog =
-        super::split_speculative::SplitCatalog::from_manifest_family(manifest, narrow);
+        super::split_speculative::SplitCatalog::from_manifest(manifest, Some(narrow));
     let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
     if let Some(device_pages) = config.device_pages {
         scheduler.set_device_pages(device_pages);
@@ -1416,11 +1416,6 @@ impl ModelRuntime {
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
-        if manifest.has_split_speculative() || manifest.packed_grammar_layout().is_some() {
-            return Err(
-                "split-speculative cores require the split-speculative runtime".into(),
-            );
-        }
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
@@ -2245,7 +2240,7 @@ impl<'a> Worker<'a> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         self.split_catalog =
-            super::split_speculative::SplitCatalog::from_manifest(executor.manifest());
+            super::split_speculative::SplitCatalog::from_manifest(executor.manifest(), None);
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -5299,8 +5294,72 @@ impl<'a> Worker<'a> {
         }
         Ok(())
     }
+}
 
-    fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
+trait WorkerExecutor {
+    fn manifest(&self) -> &ExecutionManifest;
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool;
+    fn next_fence(&self) -> Result<crate::cache::Fence>;
+    fn outstanding(&self) -> usize;
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>>;
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>>;
+    fn park(&self) -> bool;
+}
+
+impl WorkerExecutor for RankExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        RankExecutor::manifest(self)
+    }
+
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+    }
+
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        RankExecutor::next_fence(self)
+    }
+
+    fn outstanding(&self) -> usize {
+        RankExecutor::outstanding(self)
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+    }
+
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        RankExecutor::poll(self)
+    }
+
+    fn park(&self) -> bool {
+        RankExecutor::park(self)
+    }
+}
+
+impl<'a> Worker<'a> {
+    fn submit<E: WorkerExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
@@ -5356,9 +5415,9 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
-    fn submit_split_round(
+    fn submit_split_round<E: WorkerExecutor>(
         &mut self,
-        executor: &mut RankExecutor,
+        executor: &mut E,
         step: &ScheduledPlan,
         ladder: &super::split_speculative::SplitLadder,
     ) -> Result<bool> {
@@ -5370,128 +5429,185 @@ impl<'a> Worker<'a> {
             return Ok(false);
         }
         validate_sampling_admissions(step, &self.admissions)?;
-        // Promote any reserved pages needed for the full draft/verify horizon before
-        // phase 1 packs its page tables.
-        let mut step = step.clone();
-        self.scheduler.prepare_step_pages(&mut step)?;
-        let proposal_fence = executor.next_fence()?;
-        {
-            let inputs = self
-                .inputs
-                .as_mut()
-                .expect("worker inputs initialized before submission");
-            crate::model::pack_inputs_for_graph_with_packed_grammar(
-                inputs,
-                self.config,
-                &self.scheduler,
-                &step,
-                &self.admissions,
-                ladder.proposal_graph,
-                &[],
-            )?;
-        }
-        self.submit_staged(
-            executor,
-            ladder.proposal_graph,
-            &step,
-            proposal_fence,
-            true,
-            true,
-            false,
-        )?;
-        let prop_completion = loop {
-            if let Some(completion) = executor.poll()? {
-                if completion.fence != proposal_fence {
-                    return Err("split proposal completion fence mismatch".into());
-                }
-                break completion;
-            }
-            self.check_async_transfers()?;
-            if !executor.park() {
-                std::hint::spin_loop();
-            }
-            thread::yield_now();
+        let probing = step.is_probing();
+        let mut proposal_step = if probing {
+            step.clone()
+        } else {
+            let max_packed = ladder.max_packed_token_capacity();
+            let max_grammar_width = ladder
+                .verifiers
+                .iter()
+                .map(|entry| {
+                    self.scheduler.packed_grammar_width_for_shape(
+                        ladder.batch_capacity,
+                        ladder.draft_tokens,
+                        ladder.token_capacity,
+                        entry.packed_token_capacity,
+                    )
+                })
+                .max()
+                .unwrap_or(0);
+            self.scheduler
+                .expand_split_proposal_plan(step, max_packed, max_grammar_width)?
         };
-        self.check_async_transfers()?;
-        for lane in &step.lanes {
-            let record = &prop_completion.records[lane.request.slot as usize];
-            if record.status == 3 {
-                return Err(ExecutionError::Device {
-                    code: record.error_code,
-                }
-                .into());
-            }
-        }
-        let confidence = prop_completion
-            .proposal_confidence
-            .ok_or("split proposal completion lacks proposal_confidence")?;
-        let lane_ceilings: Vec<usize> = step.lanes.iter().map(|lane| lane.tokens).collect();
-        let verify = super::split_speculative::select_verify_entry(
-            ladder,
-            &confidence,
-            &lane_ceilings,
-            usize::MAX,
-            |packed| {
-                self.scheduler.speculative_duration_ns(
-                    ladder.batch_capacity,
-                    ladder.token_capacity,
-                    ladder.draft_tokens,
-                    packed,
-                )
-            },
-        );
-        let verify_plan = self.scheduler.retarget_split_verify(
-            &step,
-            ladder.batch_capacity,
-            ladder.draft_tokens,
-            verify.packed_token_capacity,
-        )?;
-        let packed_buffers = if verify.binds_packed_grammar_mask {
-            let any_constrained = verify_plan.lanes.iter().any(|lane| {
-                self.admissions
-                    .get(lane.request.slot as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|admission| admission.grammar.mask().is_some())
-            });
-            if any_constrained {
-                let layout = self
-                    .split_catalog
-                    .packed_grammar_layout()
-                    .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
-                let drafts = prop_completion
-                    .packed_grammar_drafts
-                    .as_deref()
-                    .ok_or("split proposal completion lacks packed_grammar_drafts")?;
-                let active = &mut self.active;
-                super::split_speculative::build_packed_grammar_buffers(
-                    layout,
-                    &verify_plan,
-                    drafts,
+        // Promote any reserved pages needed for the full draft/verify horizon before
+        // phase 1 packs its page tables, rolling them back on any failure prior to commit.
+        let mut prepared_pages = Some(self.scheduler.prepare_step_pages(&mut proposal_step)?);
+        let stage_and_commit = (|| -> Result<(
+            ScheduledPlan,
+            &super::split_speculative::SplitVerifyEntry,
+            crate::cache::Fence,
+            Vec<Vec<f32>>,
+            crate::execution::ExecutionTiming,
+            Vec<(usize, Vec<i32>)>,
+        )> {
+            let proposal_fence = executor.next_fence()?;
+            {
+                let inputs = self
+                    .inputs
+                    .as_mut()
+                    .expect("worker inputs initialized before submission");
+                crate::model::pack_inputs_for_graph_with_packed_grammar(
+                    inputs,
+                    self.config,
+                    &self.scheduler,
+                    &proposal_step,
                     &self.admissions,
-                    |slot, draft_row, prefix_limit, out| {
-                        let grammar = active
-                            .get_mut(slot)
-                            .and_then(Option::as_mut)
-                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                            .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-                        grammar.fill_packed_masks(
-                            draft_row,
-                            prefix_limit,
-                            layout.width,
-                            layout.mask_words,
-                            out,
-                        )?;
-                        Ok(())
+                    ladder.proposal_graph,
+                    &[],
+                )?;
+            }
+            self.submit_staged(
+                executor,
+                ladder.proposal_graph,
+                &proposal_step,
+                proposal_fence,
+                true,
+                true,
+                false,
+            )?;
+            let prop_completion = loop {
+                if let Some(completion) = executor.poll()? {
+                    if completion.fence != proposal_fence {
+                        return Err("split proposal completion fence mismatch".into());
+                    }
+                    break completion;
+                }
+                self.check_async_transfers()?;
+                if !executor.park() {
+                    std::hint::spin_loop();
+                }
+                thread::yield_now();
+            };
+            self.check_async_transfers()?;
+            for lane in &proposal_step.lanes {
+                let record = &prop_completion.records[lane.request.slot as usize];
+                if record.status == 3 {
+                    return Err(ExecutionError::Device {
+                        code: record.error_code,
+                    }
+                    .into());
+                }
+            }
+            let confidence = prop_completion
+                .proposal_confidence
+                .ok_or("split proposal completion lacks proposal_confidence")?;
+            let verify = if probing {
+                ladder
+                    .verifiers
+                    .iter()
+                    .find(|entry| entry.packed_token_capacity == step.packed_token_capacity)
+                    .ok_or("probed split verifier is absent from active ladder")?
+            } else {
+                let lane_ceilings: Vec<usize> =
+                    proposal_step.lanes.iter().map(|lane| lane.tokens).collect();
+                super::split_speculative::select_verify_entry(
+                    ladder,
+                    &confidence,
+                    &lane_ceilings,
+                    |packed| {
+                        self.scheduler.speculative_duration_ns(
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            packed,
+                        )
                     },
-                )?
+                )
+            };
+            let verify_plan = self.scheduler.retarget_split_verify(
+                &proposal_step,
+                ladder.batch_capacity,
+                ladder.draft_tokens,
+                verify.packed_token_capacity,
+                None,
+            )?;
+            let packed_buffers = if verify.binds_packed_grammar_mask {
+                let any_constrained = verify_plan.lanes.iter().any(|lane| {
+                    self.admissions
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|admission| admission.grammar.mask().is_some())
+                });
+                if any_constrained {
+                    let layout = self
+                        .split_catalog
+                        .packed_grammar_layout()
+                        .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
+                    let drafts = prop_completion
+                        .packed_grammar_drafts
+                        .as_deref()
+                        .ok_or("split proposal completion lacks packed_grammar_drafts")?;
+                    let active = &mut self.active;
+                    super::split_speculative::build_packed_grammar_buffers(
+                        layout,
+                        &verify_plan,
+                        drafts,
+                        &self.admissions,
+                        |slot, draft_row, prefix_limit, out| {
+                            let grammar = active
+                                .get_mut(slot)
+                                .and_then(Option::as_mut)
+                                .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
+                                .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
+                            grammar.fill_packed_masks(
+                                draft_row,
+                                prefix_limit,
+                                layout.width,
+                                layout.mask_words,
+                                out,
+                            )?;
+                            Ok(())
+                        },
+                    )?
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        let verify_fence = executor.next_fence()?;
-        self.scheduler.commit(&verify_plan, verify_fence)?;
+            };
+            let verify_fence = executor.next_fence()?;
+            self.scheduler.commit(&verify_plan, verify_fence)?;
+            prepared_pages = None;
+            Ok((
+                verify_plan,
+                verify,
+                verify_fence,
+                confidence,
+                prop_completion.timing,
+                packed_buffers,
+            ))
+        })();
+        let (verify_plan, verify, verify_fence, confidence, proposal_timing, packed_buffers) =
+            match stage_and_commit {
+                Ok(committed) => committed,
+                Err(err) => {
+                    if let Some(prepared) = prepared_pages.take() {
+                        self.scheduler.rollback_step_pages(prepared);
+                    }
+                    return Err(err);
+                }
+            };
         {
             let inputs = self
                 .inputs
@@ -5522,7 +5638,7 @@ impl<'a> Worker<'a> {
         self.pending_split = Some(PendingSplitRound {
             fence: verify_fence,
             confidence,
-            proposal_timing: prop_completion.timing,
+            proposal_timing,
         });
         observe_submission(
             self.metrics,
@@ -5540,9 +5656,9 @@ impl<'a> Worker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_staged(
+    fn submit_staged<E: WorkerExecutor>(
         &mut self,
-        executor: &mut RankExecutor,
+        executor: &mut E,
         graph: usize,
         step: &ScheduledStep,
         fence: crate::cache::Fence,

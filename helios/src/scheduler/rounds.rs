@@ -897,6 +897,9 @@ impl RequestScheduler {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
         }).collect();
+        let any_grammar_constrained = available
+            .iter()
+            .any(|&slot| self.slots[slot].request.as_ref().unwrap().grammar_constrained);
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
@@ -905,12 +908,16 @@ impl RequestScheduler {
         for shape in self.costs.packed_round_shapes() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
-            let grammar_width = self.packed_grammar_width_for_shape(
-                shape.batch,
-                shape.drafts,
-                shape.width,
-                shape.tokens,
-            );
+            let grammar_width = if any_grammar_constrained {
+                self.packed_grammar_width_for_shape(
+                    shape.batch,
+                    shape.drafts,
+                    shape.width,
+                    shape.tokens,
+                )
+            } else {
+                0
+            };
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
                 let prefixes = fixed_prefixes.entry((shape.drafts, shape.width, grammar_width)).or_insert_with(|| {

@@ -609,6 +609,14 @@ struct SelectedCost {
     selected_at_ns: u64,
 }
 
+/// Token recording reserved pages promoted into `private_pages` by
+/// [`RequestScheduler::prepare_step_pages`] so any error prior to [`RequestScheduler::commit`]
+/// can restore exact page reservations via [`RequestScheduler::rollback_step_pages`].
+#[derive(Debug, Default)]
+pub struct PreparedStepPages {
+    promoted: Vec<(RequestHandle, usize)>,
+}
+
 /// An immutable selection with frozen estimates. Commit rechecks request state,
 /// feedback barriers, and refresh eligibility without rerunning selection.
 #[derive(Clone, Debug)]
@@ -669,6 +677,13 @@ pub(crate) struct SchedulerCatalog {
 impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
+    }
+
+    /// Returns true when the scheduler chose this plan specifically to probe an unmeasured,
+    /// stale, or acceptance-learning cost entry (`Discovery`, `RefreshStart`, or
+    /// `AcceptanceStart`) rather than as an `Ordinary` steady-state step.
+    pub fn is_probing(&self) -> bool {
+        !matches!(self.origin, PlanOrigin::Ordinary)
     }
     pub fn selection_value_rate(&self) -> f64 {
         self.selection_value_rate
@@ -1391,21 +1406,6 @@ impl RequestScheduler {
             .unwrap_or(0)
     }
 
-    pub(super) fn packed_grammar_width_for_batch_width(&self, batch: usize, width: usize) -> usize {
-        self.packed_grammar_shapes
-            .iter()
-            .filter_map(|&(b, _, w, _, gw)| (b == batch && w == width).then_some(gw))
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub(super) fn packed_grammar_width_for_batch(&self, batch: usize, max_width: usize) -> usize {
-        self.packed_grammar_shapes
-            .iter()
-            .filter_map(|&(b, _, w, _, gw)| (b == batch && w <= max_width).then_some(gw.min(w)))
-            .max()
-            .unwrap_or(0)
-    }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
         self.speculative_catalog
             .binary_search_by_key(&batch, |&(b, _)| b)
@@ -3673,7 +3673,11 @@ impl RequestScheduler {
         width: usize,
         packed: usize,
     ) -> usize {
-        let grammar_width = self.packed_grammar_width_for_shape(batch, drafts, width, packed);
+        let grammar_width = if request.grammar_constrained {
+            self.packed_grammar_width_for_shape(batch, drafts, width, packed)
+        } else {
+            0
+        };
         self.speculative_tokens_with_grammar(
             request,
             width.min(drafts.saturating_add(1)),
@@ -3697,12 +3701,69 @@ impl RequestScheduler {
         }
     }
 
+    /// Expands an `Ordinary` split-speculative plan's per-lane ceilings up to the ladder's
+    /// maximum packed verification capacity and bound grammar width before phase-1 proposal
+    /// staging so `Host` (`QueryLength`) pre-clamping or mixed-binding lower verifiers do not
+    /// block upward phase-2 verifier selection when round-`t` confidence is high.
+    pub fn expand_split_proposal_plan(
+        &self,
+        plan: &ScheduledPlan,
+        max_packed: usize,
+        max_grammar_width: usize,
+    ) -> Result<ScheduledPlan> {
+        if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
+            return Err("execution plan belongs to another scheduler".into());
+        }
+        if plan.step.kind != GraphKind::Speculative || plan.step.token_capacity <= 1 {
+            return Err("split proposal expansion requires a speculative step".into());
+        }
+        if plan.step.lanes.is_empty() || plan.step.lanes.len() != plan.epochs.len() {
+            return Err("split proposal expansion requires matching planned lanes and epochs".into());
+        }
+        let max_lane_tokens = plan
+            .step
+            .token_capacity
+            .min(plan.step.draft_tokens.saturating_add(1));
+        let per_lane_cap = max_lane_tokens.min(
+            max_packed
+                .saturating_sub(plan.step.lanes.len().saturating_sub(1))
+                .max(1),
+        );
+        let mut step = plan.step.clone();
+        let max_geometry_packed = step.batch_capacity.saturating_mul(step.token_capacity);
+        step.packed_token_capacity = step
+            .packed_token_capacity
+            .max(max_packed.min(max_geometry_packed));
+        for (lane, &epoch) in step.lanes.iter_mut().zip(&plan.epochs) {
+            let request = self.request(lane.request)?;
+            if request.epoch != epoch {
+                return Err("execution plan has stale request state".into());
+            }
+            let raw = self.speculative_tokens_with_grammar(request, per_lane_cap, max_grammar_width);
+            let mut ceiling = raw.max(lane.tokens);
+            while ceiling > lane.tokens {
+                let through = lane.start_position.saturating_add(ceiling as u64);
+                if through <= self.limits.max_sequence_tokens as u64
+                    && self.pages_through(request, through) <= request.reserved_pages.len()
+                {
+                    break;
+                }
+                ceiling -= 1;
+            }
+            lane.tokens = ceiling;
+        }
+        step.validate_mixed()?;
+        let mut expanded = plan.clone();
+        expanded.step = step;
+        Ok(expanded)
+    }
+
     /// Promotes any reserved KV pages required for `plan`'s token horizon into each
     /// active request's live page table before a non-committing split proposal phase runs.
-    /// Updates `plan`'s frozen epochs for lanes whose reservations were promoted so the
-    /// subsequent [`Self::commit`] for the paired verification phase succeeds with zero
-    /// remaining unpromoted pages.
-    pub fn prepare_step_pages(&mut self, plan: &mut ScheduledPlan) -> Result<()> {
+    /// Returns a rollback token that restores exact `reserved_pages` and `private_pages`
+    /// state via [`Self::rollback_step_pages`] if any fallible operation fails before
+    /// [`Self::commit`].
+    pub fn prepare_step_pages(&mut self, plan: &mut ScheduledPlan) -> Result<PreparedStepPages> {
         if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
             return Err("execution plan belongs to another scheduler".into());
         }
@@ -3727,6 +3788,7 @@ impl RequestScheduler {
                 needed.push((row, lane.request, pages));
             }
         }
+        let mut promoted = Vec::with_capacity(needed.len());
         for (row, handle, pages) in needed {
             let request = self.request_mut(handle)?;
             for _ in 0..pages {
@@ -3734,50 +3796,31 @@ impl RequestScheduler {
                 request.private_pages.push(page);
             }
             plan.epochs[row] = request.epoch;
+            promoted.push((handle, pages));
         }
-        Ok(())
+        Ok(PreparedStepPages { promoted })
+    }
+
+    /// Reverts pages promoted by [`Self::prepare_step_pages`] back to each request's
+    /// `reserved_pages` in reverse LIFO order if a split round fails prior to [`Self::commit`].
+    pub fn rollback_step_pages(&mut self, prepared: PreparedStepPages) {
+        for (handle, pages) in prepared.promoted.into_iter().rev() {
+            if let Ok(request) = self.request_mut(handle) {
+                let take = pages.min(request.private_pages.len());
+                for _ in 0..take {
+                    if let Some(page) = request.private_pages.pop() {
+                        request.reserved_pages.push(page);
+                    }
+                }
+            }
+        }
     }
 
     /// Retargets a planned speculative step to a phase-2 split verification graph shape
-    /// chosen after inspecting phase-1 proposal confidence.
+    /// chosen after inspecting phase-1 proposal confidence. When `agreed_lane_tokens` is
+    /// `Some`, validates and applies fleet-agreed per-lane token lengths broadcast across
+    /// lockstep Narrow DP-EP ranks instead of recomputing host prefix allocations locally.
     pub fn retarget_split_verify(
-        &self,
-        plan: &ScheduledPlan,
-        batch_capacity: usize,
-        draft_tokens: usize,
-        packed_token_capacity: usize,
-    ) -> Result<ScheduledPlan> {
-        self.retarget_split_verify_inner(
-            plan,
-            batch_capacity,
-            draft_tokens,
-            packed_token_capacity,
-            None,
-        )
-    }
-
-    /// Retargets a planned speculative step to a phase-2 split verification graph shape using
-    /// fleet-agreed per-lane token lengths broadcast across lockstep Narrow DP-EP ranks,
-    /// avoiding rank-local timing/cost recomputation under host prefix allocation.
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn retarget_split_verify_locked(
-        &self,
-        plan: &ScheduledPlan,
-        batch_capacity: usize,
-        draft_tokens: usize,
-        packed_token_capacity: usize,
-        agreed_lane_tokens: &[usize],
-    ) -> Result<ScheduledPlan> {
-        self.retarget_split_verify_inner(
-            plan,
-            batch_capacity,
-            draft_tokens,
-            packed_token_capacity,
-            Some(agreed_lane_tokens),
-        )
-    }
-
-    fn retarget_split_verify_inner(
         &self,
         plan: &ScheduledPlan,
         batch_capacity: usize,
@@ -3865,7 +3908,7 @@ impl RequestScheduler {
                     draft_tokens,
                     step.token_capacity,
                     packed_token_capacity,
-                    false,
+                    plan.origin.is_acceptance(),
                 );
                 for lane in &mut step.lanes {
                     let request = self.request(lane.request)?;

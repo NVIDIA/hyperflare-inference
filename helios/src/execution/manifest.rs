@@ -1407,7 +1407,7 @@ impl ExecutionManifest {
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
-                        "completion_speculative_survival", "packed_grammar_drafts"].contains(&binding.buffer_name.as_str())
+                        "completion_speculative_survival", PACKED_GRAMMAR_DRAFTS].contains(&binding.buffer_name.as_str())
                 {
                     return Err(Error::execution(
                         ExecutionError::Manifest,

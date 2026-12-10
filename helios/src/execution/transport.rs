@@ -810,7 +810,7 @@ impl GraphExecutor {
                 survival: manifest.buffers.iter().find(|buffer| buffer.name == "completion_speculative_survival")
                     .map(|buffer| Readback::new(&model, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
                     .transpose()?,
-                packed_grammar_drafts: manifest.buffers.iter().find(|buffer| buffer.name == "packed_grammar_drafts")
+                packed_grammar_drafts: manifest.buffers.iter().find(|buffer| buffer.name == super::PACKED_GRAMMAR_DRAFTS)
                     .map(|buffer| Readback::new(&model, buffer.address, buffer.nbytes))
                     .transpose()?,
                 readiness: manifest.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps")
@@ -1540,7 +1540,7 @@ impl GraphExecutor {
                 }
                 if is_split_proposal {
                     if let Some(readback) = &frame.packed_grammar_drafts {
-                        let buffer = self.manifest.buffer("packed_grammar_drafts")?;
+                        let buffer = self.manifest.buffer(super::PACKED_GRAMMAR_DRAFTS)?;
                         downloads.push_readback(
                             readback,
                             buffer.address,

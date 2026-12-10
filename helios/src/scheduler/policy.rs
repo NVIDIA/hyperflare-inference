@@ -1019,20 +1019,62 @@ impl RequestScheduler {
                         consider(ns, value.decode(1.0, ns as f64 / 1e6));
                     }
                 }
-            } else {
+            } else if !r.grammar_constrained {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &width in widths {
                         if let Some(ns) = self.speculative_duration(r, batch, width) {
-                            let grammar_width = self.packed_grammar_width_for_batch_width(batch, width);
                             let expected = self.cached_expected_tokens(
                                 r,
-                                self.speculative_tokens_with_grammar(r, width, grammar_width),
+                                self.speculative_tokens_with_grammar(r, width, 0),
                                 false,
                                 curves,
                             );
                             consider(ns, value.decode(expected, ns as f64 / 1e6));
                         }
                     }
+                }
+            } else {
+                let mut by_tokens: Vec<(usize, u64)> = Vec::new();
+                for shape in self.costs.packed_round_shapes() {
+                    if shape.batch > self.limits.request_slots
+                        || !self.speculative_widths_for(shape.batch).contains(&shape.width)
+                    {
+                        continue;
+                    }
+                    let grammar_width = self.packed_grammar_width_for_shape(
+                        shape.batch,
+                        shape.drafts,
+                        shape.width,
+                        shape.tokens,
+                    );
+                    let tokens = self
+                        .speculative_tokens_with_grammar(
+                            r,
+                            shape.width.min(shape.drafts.saturating_add(1)),
+                            grammar_width,
+                        )
+                        .min(shape.tokens);
+                    if tokens == 0 {
+                        continue;
+                    }
+                    if self.speculative_fixed_width.is_some()
+                        && !(shape.drafts + 1 >= tokens && shape.tokens >= tokens)
+                    {
+                        continue;
+                    }
+                    if let Some((_, existing)) =
+                        by_tokens.iter_mut().find(|(t, _)| *t == tokens)
+                    {
+                        if let Some(updated) = cost::min_measured_duration(Some(*existing), shape.nanos) {
+                            *existing = updated;
+                        }
+                    } else {
+                        by_tokens.push((tokens, shape.nanos));
+                    }
+                }
+                for (tokens, ns) in by_tokens {
+                    let expected = self.cached_expected_tokens(r, tokens, false, curves);
+                    consider(ns, value.decode(expected, ns as f64 / 1e6));
                 }
             }
         }
@@ -3285,7 +3327,15 @@ impl RequestScheduler {
                         .max()
                 });
             let grammar_width = covering_batch.map_or(0, |batch| {
-                self.packed_grammar_width_for_batch(batch, max_spec_width)
+                let allowed_widths = self.speculative_widths_for(batch);
+                self.packed_grammar_shapes
+                    .iter()
+                    .filter_map(|&(b, _, w, _, gw)| {
+                        (b == batch && w <= max_spec_width && allowed_widths.contains(&w))
+                            .then_some(gw.min(w))
+                    })
+                    .max()
+                    .unwrap_or(0)
             });
             for r in spec_requests {
                 let tokens = self.speculative_tokens_with_grammar(r, max_spec_width, grammar_width);

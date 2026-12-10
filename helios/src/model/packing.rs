@@ -624,7 +624,7 @@ impl Inputs {
             for row in 0..graph.batch.min(layout.batch_capacity) {
                 if !self.packed_grammar_neutral[row] {
                     self.staging.put(
-                        "packed_grammar_mask",
+                        crate::execution::PACKED_GRAMMAR_MASK,
                         row * row_bytes,
                         std::iter::repeat_n(0xff, row_bytes),
                     );
@@ -1135,7 +1135,7 @@ impl Inputs {
                     return Err("duplicate packed grammar row in submission".into());
                 }
                 self.staging.i32(
-                    "packed_grammar_mask",
+                    crate::execution::PACKED_GRAMMAR_MASK,
                     entry.row * row_bytes,
                     entry.mask.iter().copied(),
                 );
@@ -1144,7 +1144,7 @@ impl Inputs {
             for (row, &was_written) in written.iter().enumerate() {
                 if !was_written && !self.packed_grammar_neutral[row] {
                     self.staging.put(
-                        "packed_grammar_mask",
+                        crate::execution::PACKED_GRAMMAR_MASK,
                         row * row_bytes,
                         std::iter::repeat_n(0xff, row_bytes),
                     );

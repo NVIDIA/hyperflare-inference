@@ -1778,6 +1778,19 @@ impl DpEpCoordinator {
         Ok(())
     }
 
+    fn abort_midpoint_locked(&self, state: &mut CoordState, err: &crate::Error) {
+        state.aborted.get_or_insert_with(|| err.clone());
+        self.aborted.store(true, Ordering::Release);
+        state.midpoint_arrived_ranks.fill(false);
+        state.midpoint_arrived = 0;
+        state.midpoint_verify_choices.fill(None);
+        state.midpoint_wide_actions = None;
+        state.midpoint_narrow_choice = None;
+        state.midpoint_narrow_agreed = None;
+        state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
     /// Exchanges round-`t` Wide-mode phase-2 split verification choices across all `W` ranks
     /// after phase 1 (`SplitProposal`) completes and returns this rank's agreed action.
     ///
@@ -1793,14 +1806,21 @@ impl DpEpCoordinator {
         rank_choice: Option<DpEpVerifyEntry>,
     ) -> Result<DpEpSplitVerifyAction> {
         if rank >= self.catalog.world_size {
-            return Err("DP-EP rank index out of range".into());
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP rank index out of range",
+            );
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
         }
         if ladder.is_narrow || ladder.verifiers.is_empty() {
             let err = crate::Error::execution(
                 crate::ExecutionError::State,
                 "DP-EP wide split verify barrier requires a non-empty wide split ladder",
             );
-            self.abort(err.clone());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.abort_midpoint_locked(&mut state, &err);
             return Err(err);
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1808,7 +1828,12 @@ impl DpEpCoordinator {
             return Err(err.clone());
         }
         if state.midpoint_arrived_ranks[rank] {
-            return Err("DP-EP rank entered split verify barrier twice in one generation".into());
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP rank entered split verify barrier twice in one generation",
+            );
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
         }
         if let Some(choice) = rank_choice
             && !ladder.verifiers.contains(&choice)
@@ -1817,14 +1842,7 @@ impl DpEpCoordinator {
                 crate::ExecutionError::State,
                 "DP-EP wide split verify choice is not a member of the active wide ladder",
             );
-            state.aborted.get_or_insert_with(|| err.clone());
-            self.aborted.store(true, Ordering::Release);
-            state.midpoint_arrived_ranks.fill(false);
-            state.midpoint_arrived = 0;
-            state.midpoint_verify_choices.fill(None);
-            state.midpoint_wide_actions = None;
-            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
-            self.condvar.notify_all();
+            self.abort_midpoint_locked(&mut state, &err);
             return Err(err);
         }
         let generation = state.midpoint_generation;
@@ -1918,14 +1936,21 @@ impl DpEpCoordinator {
         rank0_agreement: Option<NarrowSplitVerifyAgreement>,
     ) -> Result<NarrowSplitVerifyAgreement> {
         if rank >= self.catalog.world_size {
-            return Err("DP-EP rank index out of range".into());
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP rank index out of range",
+            );
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
         }
         if !ladder.is_narrow || ladder.verifiers.is_empty() {
             let err = crate::Error::execution(
                 crate::ExecutionError::State,
                 "DP-EP narrow split verify barrier requires a non-empty narrow split ladder",
             );
-            self.abort(err.clone());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.abort_midpoint_locked(&mut state, &err);
             return Err(err);
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1933,9 +1958,12 @@ impl DpEpCoordinator {
             return Err(err.clone());
         }
         if state.midpoint_arrived_ranks[rank] {
-            return Err(
-                "DP-EP rank entered narrow split verify barrier twice in one generation".into(),
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP rank entered narrow split verify barrier twice in one generation",
             );
+            self.abort_midpoint_locked(&mut state, &err);
+            return Err(err);
         }
         if (rank == 0) != rank0_agreement.is_some() {
             let err = crate::Error::execution(
@@ -1944,14 +1972,7 @@ impl DpEpCoordinator {
                     "DP-EP narrow split verify choice polarity mismatch on rank {rank}"
                 ),
             );
-            state.aborted.get_or_insert_with(|| err.clone());
-            self.aborted.store(true, Ordering::Release);
-            state.midpoint_arrived_ranks.fill(false);
-            state.midpoint_arrived = 0;
-            state.midpoint_narrow_choice = None;
-            state.midpoint_narrow_agreed = None;
-            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
-            self.condvar.notify_all();
+            self.abort_midpoint_locked(&mut state, &err);
             return Err(err);
         }
         if let Some(agreement) = rank0_agreement {
@@ -1973,14 +1994,7 @@ impl DpEpCoordinator {
                         "DP-EP narrow split verify choice is not a member of the active narrow ladder"
                     },
                 );
-                state.aborted.get_or_insert_with(|| err.clone());
-                self.aborted.store(true, Ordering::Release);
-                state.midpoint_arrived_ranks.fill(false);
-                state.midpoint_arrived = 0;
-                state.midpoint_narrow_choice = None;
-                state.midpoint_narrow_agreed = None;
-                state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
-                self.condvar.notify_all();
+                self.abort_midpoint_locked(&mut state, &err);
                 return Err(err);
             }
             state.midpoint_narrow_choice = Some(agreement);
@@ -1996,13 +2010,7 @@ impl DpEpCoordinator {
                         crate::ExecutionError::State,
                         "DP-EP narrow split verify barrier completed without rank 0 choice",
                     );
-                    state.aborted.get_or_insert_with(|| err.clone());
-                    self.aborted.store(true, Ordering::Release);
-                    state.midpoint_arrived_ranks.fill(false);
-                    state.midpoint_arrived = 0;
-                    state.midpoint_narrow_agreed = None;
-                    state.midpoint_generation = generation.wrapping_add(1);
-                    self.condvar.notify_all();
+                    self.abort_midpoint_locked(&mut state, &err);
                     return Err(err);
                 }
             };
@@ -4211,7 +4219,8 @@ mod tests {
             assert_eq!(h.join().unwrap(), bundle);
         }
 
-        // 3. Duplicate rank arrival rejected on BOTH Wide and Narrow midpoint barriers.
+        // 3. Duplicate rank arrival and out-of-range rank abort waiting peers automatically
+        //    on BOTH Wide and Narrow midpoint barriers (no manual abort needed).
         {
             let c1 = Arc::new(DpEpCoordinator::new(catalog.clone()));
             let c1_bg = c1.clone();
@@ -4221,7 +4230,7 @@ mod tests {
                 std::thread::yield_now();
             }
             assert!(c1.agree_split_verify(0, &wide_ladder, Some(v2)).is_err());
-            c1.abort("cleanup".into());
+            assert!(c1.is_aborted().is_some());
             assert!(t0.join().unwrap().is_err());
         }
         {
@@ -4239,7 +4248,19 @@ mod tests {
                 c2.agree_narrow_split_verify(0, &narrow_ladder, Some(bundle.clone()))
                     .is_err()
             );
-            c2.abort("cleanup".into());
+            assert!(c2.is_aborted().is_some());
+            assert!(t0.join().unwrap().is_err());
+        }
+        {
+            let c_oob = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c_oob_bg = c_oob.clone();
+            let wl = wide_ladder.clone();
+            let t0 = std::thread::spawn(move || c_oob_bg.agree_split_verify(0, &wl, Some(v2)));
+            while c_oob.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(c_oob.agree_split_verify(4, &wide_ladder, Some(v2)).is_err());
+            assert!(c_oob.is_aborted().is_some());
             assert!(t0.join().unwrap().is_err());
         }
 
