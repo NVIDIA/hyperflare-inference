@@ -544,7 +544,7 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
-| `prefill_tail_balance` | `true` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
+| `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
 | `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 

@@ -1593,15 +1593,16 @@ impl RequestScheduler {
         // `refresh.active` gates duplicate probes; cold unmeasured `Discovery` probes drain
         // the pipeline (`requires_feedback = true`) so cold lazy graph instantiation never
         // overlaps a live in-flight collective graph on `resources.model`.
+        let step_duration = self.costs.duration_for_step(plan, key);
         let pipeline_spec_probe = plan.kind == GraphKind::Speculative
             && !matches!(plan.origin, PlanOrigin::Discovery)
-            && self.costs.duration_key(key).is_some_and(|ns| ns > 0);
+            && step_duration.is_some_and(|ns| ns > 0);
         let cost_requires_feedback = if pipeline_spec_probe {
             false
         } else {
             match plan.origin {
                 PlanOrigin::Ordinary if !kind_requires_feedback => {
-                    self.costs.duration_key(key).is_none_or(|ns| ns == 0)
+                    step_duration.is_none_or(|ns| ns == 0)
                 }
                 _ => !self.costs.is_fresh_for_step(plan, key),
             }
@@ -1623,11 +1624,8 @@ impl RequestScheduler {
     ///   so nothing can follow them until completion, but may overlap H2D/Engram preparation
     ///   behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
     ///   checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
-    /// - `Init`, `Resume`, and `Snapshot` likewise keep `requires_feedback = true` (blocking
-    ///   following frames until their state transition completes), but may chain behind an
-    ///   in-flight non-feedback `Decode`, `Speculative`, or `Prefill` frame when all lanes are
-    ///   strictly slot-disjoint from in-flight submissions and no grammar, checkpoint capture,
-    ///   logprob, completion input, probe, or stale-cost barrier is active.
+    /// - All other feedback-requiring steps (including `Init`, `Resume`, and `Snapshot`) drain the
+    ///   in-flight queue before submission, preserving `FeedbackIsExclusive`.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
         let geometry = (
             plan.kind,
@@ -1667,7 +1665,14 @@ impl RequestScheduler {
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
-        let (retained_ns, observed_at_ns, fresh) = self.costs.observation(key).unwrap_or((0, None, false));
+        self.selected_cost_for_spec_bin(key, 0)
+    }
+
+    fn selected_cost_for_spec_bin(&self, key: cost::Key, spec_bin: usize) -> SelectedCost {
+        let (retained_ns, observed_at_ns, fresh) = self
+            .costs
+            .observation_for_spec_bin(key, spec_bin)
+            .unwrap_or((0, None, false));
         SelectedCost { retained_ns, observed_at_ns, selected_at_ns: self.now_ns,
             freshness: if retained_ns == 0 { CostFreshness::Unknown }
                 else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
@@ -3797,7 +3802,9 @@ impl RequestScheduler {
         }
         let key = cost::Key::from_step(step);
         let origin = match plan.origin {
-            PlanOrigin::Ordinary if self.costs.duration_key(key).unwrap_or(0) == 0 => PlanOrigin::Discovery,
+            PlanOrigin::Ordinary if self.costs.duration_for_step(step, key).unwrap_or(0) == 0 => {
+                PlanOrigin::Discovery
+            }
             origin => origin,
         };
         self.refresh.validate(origin)?;
@@ -3807,7 +3814,7 @@ impl RequestScheduler {
             return Err("acceptance learning requires an adaptive speculative choice".into());
         }
         if let PlanOrigin::RefreshStart(target) = origin {
-            if self.costs.duration_key(target).is_none_or(|duration| duration == 0)
+            if self.costs.duration_for_step(step, target).is_none_or(|duration| duration == 0)
                 || self.costs.is_fresh_for_step(step, target)
             {
                 return Err("refresh target must have a stale measured cost".into());

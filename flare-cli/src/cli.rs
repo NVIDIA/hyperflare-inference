@@ -686,7 +686,6 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
-            no_scheduler_cost_cache: false,
             bypass_performance_check: false,
             scheduler: SchedulerOptions::default(),
             serving: self.serving.clone(),
@@ -902,7 +901,6 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
-            no_scheduler_cost_cache: false,
             bypass_performance_check: false,
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
@@ -1094,11 +1092,6 @@ pub struct Run {
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
-    /// Disable reading and writing the persistent Linux graph duration cache
-    /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
-    #[arg(long, help_heading = "Scheduler options")]
-    pub no_scheduler_cost_cache: bool,
-
     #[arg(long, help_heading = "Serving options")]
     pub bypass_performance_check: bool,
 
@@ -1170,7 +1163,7 @@ pub struct SchedulerOptions {
 
     /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
     /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
-    /// balanced page-aligned catalog chunks [default: enabled].
+    /// balanced page-aligned catalog chunks [default: disabled].
     #[serde(skip)]
     #[arg(
         long,
@@ -1187,6 +1180,12 @@ pub struct SchedulerOptions {
         help_heading = "Scheduler options"
     )]
     pub no_scheduler_prefill_tail_balance: bool,
+
+    /// Disable reading and writing the persistent Linux graph duration cache
+    /// (`~/.cache/flare/scheduler-costs`), for example during profiling runs.
+    #[serde(skip)]
+    #[arg(long, help_heading = "Scheduler options")]
+    pub no_scheduler_cost_cache: bool,
 
     /// Run a prefill piece shorter than ROWS tokens together with the pieces after it instead of
     /// as its own prefill graph, when the chunk starts at the request's own checkpoint (an agent
@@ -1239,6 +1238,9 @@ impl SchedulerOptions {
                 flags.push(format!("--{}", name.replace('_', "-")));
                 flags.push(value.as_str().map_or_else(|| value.to_string(), str::to_owned));
             }
+        }
+        if self.no_scheduler_cost_cache {
+            flags.push("--no-scheduler-cost-cache".into());
         }
         flags
     }
@@ -1896,8 +1898,9 @@ mod tests {
 
     #[test]
     fn scheduler_tail_merge_and_cost_cache_flags_validate_and_drop_dead_knobs() {
+        use clap::CommandFactory;
         let default_run = run(&["flare", "run", "model.safetensors"]);
-        assert!(!default_run.no_scheduler_cost_cache);
+        assert!(!default_run.scheduler.no_scheduler_cost_cache);
         assert_eq!(default_run.scheduler.scheduler_prefill_tail_merge, None);
 
         let enabled = run(&[
@@ -1908,8 +1911,45 @@ mod tests {
             "true",
             "--no-scheduler-cost-cache",
         ]);
-        assert!(enabled.no_scheduler_cost_cache);
+        assert!(enabled.scheduler.no_scheduler_cost_cache);
         assert_eq!(enabled.scheduler.scheduler_prefill_tail_merge, Some(true));
+
+        let Command::Orbit(orbit) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--no-scheduler-cost-cache",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected orbit command");
+        };
+        let OrbitCommand::Run(orbit) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        assert!(orbit.scheduler.no_scheduler_cost_cache);
+        assert!(
+            orbit
+                .rank_zero_options()
+                .contains(&"--no-scheduler-cost-cache".to_string())
+        );
+
+        let mut cmd = Cli::command();
+        let run_help = cmd
+            .find_subcommand_mut("run")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(
+            run_help.contains("--bypass-performance-check\n          Skip Linux PCIe TP>1 host performance checks"),
+            "bypass-performance-check docstring must remain attached to its flag:\n{run_help}"
+        );
+        assert!(
+            run_help.contains("--no-scheduler-cost-cache\n          Disable reading and writing the persistent Linux graph duration cache"),
+            "no-scheduler-cost-cache docstring must describe only the cost cache:\n{run_help}"
+        );
 
         assert!(
             Cli::try_parse_from([

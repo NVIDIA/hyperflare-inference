@@ -1158,20 +1158,20 @@ mod tests {
         );
         assert_eq!(cached_err, uncached_err);
 
-        // `scheduler_prefill_tail_balance` defaults true, accepts booleans, and rejects non-booleans.
+        // `scheduler_prefill_tail_balance` defaults false, accepts booleans, and rejects non-booleans.
         let mut balance_default = omitted.clone();
         balance_default.as_object_mut().unwrap().remove("scheduler_prefill_tail_balance");
         assert!(
-            Bootstrap::load(&balance_default.to_string(), &manifest)
+            !Bootstrap::load(&balance_default.to_string(), &manifest)
                 .unwrap()
                 .server
                 .scheduling_policy
                 .prefill_tail_balance
         );
-        let mut balance_off = balance_default.clone();
-        balance_off["scheduler_prefill_tail_balance"] = json!(false);
+        let mut balance_on = balance_default.clone();
+        balance_on["scheduler_prefill_tail_balance"] = json!(true);
         assert!(
-            !Bootstrap::load(&balance_off.to_string(), &manifest)
+            Bootstrap::load(&balance_on.to_string(), &manifest)
                 .unwrap()
                 .server
                 .scheduling_policy

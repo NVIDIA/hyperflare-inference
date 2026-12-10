@@ -214,7 +214,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
-    let cost_cache = !args.no_scheduler_cost_cache;
+    let cost_cache = !args.scheduler.no_scheduler_cost_cache;
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
@@ -920,9 +920,7 @@ fn serve_local(
     server.stop_dashboard();
     std::thread::sleep(Duration::from_millis(50));
     let phase = progress.phase("Shut down server", None);
-    let begin = std::time::Instant::now();
     let shutdown = session.close();
-    let drained_in = begin.elapsed().as_secs_f64();
     if !shutdown.drained {
         return Err(shutdown
             .error
@@ -935,12 +933,8 @@ fn serve_local(
     if !STOP.load(Ordering::Relaxed) {
         return Err("native server stopped unexpectedly".into());
     }
-    let release = std::time::Instant::now();
     drop(session);
-    phase.finish(format!(
-        "drain {drained_in:.1}s · release {:.1}s",
-        release.elapsed().as_secs_f64()
-    ));
+    phase.finish("");
     Ok(())
 }
 

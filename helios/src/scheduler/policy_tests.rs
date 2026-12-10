@@ -12659,3 +12659,354 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         "zero-age concurrent burst must preserve immediate full packed discovery"
     );
 }
+
+#[test]
+fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
+    use crate::execution::GraphDescriptor;
+    let make_graphs = || {
+        let mut graphs = super::tests::duration_graphs(4);
+        graphs.retain(|g| g.kind != GraphKind::Speculative);
+        graphs.push(GraphDescriptor {
+            name: "spec-b4-w2".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 1,
+            draft_tokens: 1,
+            handle: 101,
+            batch_capacity: 4,
+            token_capacity: 2,
+            packed_token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+        graphs.push(GraphDescriptor {
+            name: "spec-b4-w4".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 3,
+            draft_tokens: 3,
+            handle: 102,
+            batch_capacity: 4,
+            token_capacity: 4,
+            packed_token_capacity: 16,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+        graphs
+    };
+    let build = |graphs: &[GraphDescriptor]| {
+        let mut s = RequestScheduler::new(
+            [7; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 131_072,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 4,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.graph_durations(graphs).unwrap();
+        s.enable_speculation(&[1, 2, 4]).unwrap();
+        s
+    };
+
+    let graphs = make_graphs();
+    let mut records = super::cost::ActionCosts::prepared(&graphs, 4)
+        .unwrap()
+        .retained_durations();
+    // Restore:
+    // - spec-b4-w2 has BOTH shallow (10ms) and deep (12ms) priors.
+    // - spec-b4-w4 has ONLY a deep prior (nanos = 0, spec_deep_nanos = Some(40ms)).
+    // - Decode b4 has a 50ms prior so Speculative wins ordinary.
+    for rec in &mut records {
+        if rec.key == "Speculative:4:1:2:0:8" {
+            rec.nanos = 10 * MS;
+            rec.spec_deep_nanos = Some(12 * MS);
+        } else if rec.key == "Speculative:4:3:4:0:16" {
+            rec.nanos = 0;
+            rec.spec_deep_nanos = Some(40 * MS);
+        } else if rec.key.starts_with("Decode:4:") {
+            rec.nanos = 50 * MS;
+        }
+    }
+
+    // Case 1: Deep-context decoding (>= 64K) with refresh ready -> RefreshStart(spec-b4-w4) commits cleanly!
+    let mut deep = build(&graphs);
+    deep.costs.restore_durations(&records).unwrap();
+    deep.advance_to(1_000).unwrap();
+    let d0 = add(&mut deep, 1, 70_000, 128);
+    {
+        let r = deep.request_mut(d0).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 70_000;
+        r.scheduled_consumed = 70_000;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(1_000);
+    }
+    let w2_step = ScheduledStep {
+        draft_tokens: 1,
+        kind: GraphKind::Speculative,
+        batch_capacity: 4,
+        token_capacity: 2,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: d0,
+            start_position: 70_000,
+            tokens: 2,
+        }],
+        requires_feedback: false,
+    };
+    deep.costs.observe(&w2_step, gpu_time(12 * MS));
+    deep.costs.observe(&w2_step, gpu_time(12 * MS));
+    deep.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+
+    let plan = deep.plan().unwrap();
+    let w4_key = super::cost::Key {
+        drafts: 3,
+        kind: GraphKind::Speculative,
+        batch: 4,
+        tokens: 4,
+        prefill: 0,
+        packed: 16,
+    };
+    assert_eq!(
+        plan.origin,
+        PlanOrigin::RefreshStart(w4_key),
+        "deep-context refresh must select the restored deep-only speculative shape"
+    );
+    assert_eq!(plan.selected_cost.retained_ns, 40 * MS);
+    deep.commit(&plan, Fence(1))
+        .expect("committing RefreshStart for a restored deep-only speculative shape must not fail");
+
+    // Case 2: Shallow-context decoding (< 64K) with refresh ready -> must NOT emit RefreshStart(w4_key)
+    // because bin 0 is unmeasured (nanos == 0); Discovery handles shallow discovery instead.
+    let mut shallow = build(&graphs);
+    shallow.costs.restore_durations(&records).unwrap();
+    shallow.advance_to(1_000).unwrap();
+    let s0 = add(&mut shallow, 2, 1_024, 128);
+    {
+        let r = shallow.request_mut(s0).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 1_024;
+        r.scheduled_consumed = 1_024;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(1_000);
+    }
+    let w2_shallow = ScheduledStep {
+        draft_tokens: 1,
+        kind: GraphKind::Speculative,
+        batch_capacity: 4,
+        token_capacity: 2,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: s0,
+            start_position: 1_024,
+            tokens: 2,
+        }],
+        requires_feedback: false,
+    };
+    shallow.costs.observe(&w2_shallow, gpu_time(10 * MS));
+    shallow.costs.observe(&w2_shallow, gpu_time(10 * MS));
+    shallow.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+
+    let shallow_plan = shallow.plan().unwrap();
+    assert_ne!(
+        shallow_plan.origin,
+        PlanOrigin::RefreshStart(w4_key),
+        "shallow decoding must never emit RefreshStart for an unmeasured shallow bin"
+    );
+    shallow
+        .commit(&shallow_plan, Fence(1))
+        .expect("shallow plan must commit cleanly");
+}
+
+#[test]
+fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations() {
+    use crate::execution::GraphDescriptor;
+    let mut graphs = super::tests::duration_graphs(8);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    for (batch, drafts, width, packed) in [
+        (1usize, 3usize, 4usize, 4usize),
+        (4, 3, 4, 12),
+        (8, 3, 4, 24),
+        (8, 5, 6, 36),
+    ] {
+        graphs.push(GraphDescriptor {
+            name: format!("spec-b{batch}-w{width}-p{packed}"),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: batch * 100 + packed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    let mut policy = PolicyConfig::default();
+    policy.adaptive_verification_alpha = 0.7;
+    policy.adaptive_verification_alpha_by_batch = vec![(4, 0.85), (8, 0.55)];
+    let mut s = RequestScheduler::new(
+        [8; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 512,
+            pages: 1024,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 6,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.policy = policy;
+    s.graph_durations(&graphs).unwrap();
+    s.enable_speculation(&[1, 4, 6]).unwrap();
+    for (batch, drafts, width, packed, dur_ms) in [
+        (1usize, 3usize, 4usize, 4usize, 4u64),
+        (4, 3, 4, 12, 5),
+        (8, 3, 4, 24, 6),
+        (8, 5, 6, 36, 7),
+    ] {
+        s.costs.set_measured(
+            &ScheduledStep {
+                draft_tokens: drafts,
+                kind: GraphKind::Speculative,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            dur_ms * MS,
+        );
+    }
+
+    let decoders: Vec<_> = (0..3).map(|id| add(&mut s, id, 64, 64 + id as u32 * 8)).collect();
+    ready(&mut s, &decoders);
+    let prefillers: Vec<_> = (10..14).map(|id| add(&mut s, id, 512, 64)).collect();
+    for &p in &prefillers {
+        initialize(&mut s, p);
+    }
+
+    // Measure powered curve evaluations during a full select_plan() (which shares CurveCache across
+    // lane_values + candidates) and verify the coalescing bonus matches a direct reference calculation.
+    super::rounds::CURVE_EVALUATIONS.set(0);
+    super::rounds::POWERED_CURVE_EVALUATIONS.set(0);
+    let mut cache = super::policy::CurveCache::new(false);
+    let bonus = s.coalescing_prefill_log_bonus(&mut cache);
+    let powered_evals = super::rounds::POWERED_CURVE_EVALUATIONS.get();
+    let curve_evals = super::rounds::CURVE_EVALUATIONS.get();
+    // 3 decoders x 3 distinct alphas (0.7 default, 0.85, 0.55) = at most 9 powered curve evaluations!
+    assert_eq!(curve_evals, decoders.len());
+    assert!(
+        powered_evals <= decoders.len() * 3,
+        "expected O(D * A) powered evaluations, got {powered_evals}"
+    );
+    for &p in &prefillers {
+        let val = bonus[p.slot as usize];
+        assert!(val.is_finite(), "prefiller must receive a finite coalescing bonus");
+    }
+
+    // Reference check: recompute expected_at directly without prefix precomputation.
+    let raw_curves: Vec<Vec<f64>> = decoders
+        .iter()
+        .map(|&h| s.speculative_curve(s.request(h).unwrap(), false))
+        .collect();
+    let rems: Vec<usize> = decoders
+        .iter()
+        .map(|&h| {
+            let r = s.request(h).unwrap();
+            (r.max_new_tokens - r.generated_tokens) as usize
+        })
+        .collect();
+    let ref_expected = |batch: usize, eff_width: f64| -> f64 {
+        let alpha = s.policy.alpha_for_batch(batch);
+        let drafts = eff_width - 1.0;
+        let full = (drafts.floor() as usize).min(5);
+        let frac = (drafts - full as f64).clamp(0.0, 1.0);
+        let mut sum = 0.0;
+        for c in &raw_curves {
+            for &p in &c[..full.min(c.len())] {
+                sum += p.powf(alpha);
+            }
+            if full < c.len() && frac > 0.0 {
+                sum += frac * c[full].powf(alpha);
+            }
+        }
+        1.0 + sum / raw_curves.len() as f64
+    };
+    let ref_rate = |n: usize| -> f64 {
+        let mut best = 0.0f64;
+        for shape in s.costs.packed_round_shapes_for_bin(0) {
+            if shape.nanos == 0 {
+                continue;
+            }
+            let served = n.min(shape.batch);
+            let max_per_lane = (shape.drafts + 1).min(shape.width) as f64;
+            let eff_width = max_per_lane.min(shape.tokens as f64 / served as f64).max(1.0);
+            let mean_out = rems
+                .iter()
+                .map(|&rem| ref_expected(shape.batch, eff_width).min(rem as f64).max(1.0))
+                .sum::<f64>()
+                / rems.len() as f64;
+            best = best.max(served as f64 * mean_out / (shape.nanos as f64 / 1e6));
+        }
+        best
+    };
+    let base = ref_rate(decoders.len());
+    let mut best_surplus = 0.0f64;
+    for added in 1..=prefillers.len() {
+        let next = ref_rate(decoders.len() + added);
+        if next > base {
+            let mult = ((decoders.len() + added) as f64 / added as f64) * (1.0 - base / next);
+            best_surplus = best_surplus.max(s.policy.output_token_value * mult);
+        }
+    }
+    for &p in &prefillers {
+        let r = s.request(p).unwrap();
+        let ph = s.policy.coalescing_horizon_tokens.min((r.max_new_tokens as usize - 1) as f64);
+        let horizon = rems.iter().map(|&rem| (rem as f64).min(ph)).sum::<f64>() / rems.len() as f64;
+        let expected_log = ((best_surplus * horizon) / r.initial_prefill_tokens() as f64).ln();
+        assert!(
+            (bonus[p.slot as usize] - expected_log).abs() < 1e-12,
+            "bonus mismatch: got {} vs ref {}",
+            bonus[p.slot as usize],
+            expected_log
+        );
+    }
+}
