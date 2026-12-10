@@ -154,6 +154,8 @@ type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fenc
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
+type PrewarmHook = Box<dyn FnMut(usize, Fence, usize) -> Result<bool> + Send>;
+type EvictHook = Box<dyn FnMut(usize) -> Result<bool> + Send>;
 
 struct FakeRankEngine {
     manifest: ExecutionManifest,
@@ -167,6 +169,10 @@ struct FakeRankEngine {
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
     on_migrate: Option<MigrateHook>,
+    can_prewarm: bool,
+    on_prewarm: Option<PrewarmHook>,
+    can_evict_idle: bool,
+    on_evict_idle: Option<EvictHook>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -186,6 +192,10 @@ impl FakeRankEngine {
             on_complete: None,
             on_close: None,
             on_migrate: None,
+            can_prewarm: false,
+            on_prewarm: None,
+            can_evict_idle: false,
+            on_evict_idle: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -370,6 +380,37 @@ impl ThreadedRankEngine for FakeRankEngine {
         }
         self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
+    }
+
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return false;
+        }
+        self.can_prewarm
+    }
+
+    fn prewarm_lazy_graph(&mut self, graph_index: usize, safe_completed: Fence) -> Result<bool> {
+        if let Some(hook) = self.on_prewarm.as_mut() {
+            return hook(graph_index, safe_completed, self.in_flight.len());
+        }
+        if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.can_prewarm)
+    }
+
+    fn can_evict_idle_prefill(&self) -> bool {
+        self.in_flight.is_empty() && self.can_evict_idle
+    }
+
+    fn evict_idle_prefill(&mut self) -> Result<bool> {
+        if let Some(hook) = self.on_evict_idle.as_mut() {
+            return hook(self.in_flight.len());
+        }
+        if !self.in_flight.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.can_evict_idle)
     }
 
     fn close(&mut self) -> Shutdown {
@@ -1691,4 +1732,115 @@ fn threaded_coordinator_migrate_kv_pages_dispatches_peers_before_local_copy() {
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
     assert!(coord.close().drained);
+}
+
+#[test]
+fn prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core() {
+    let mut manifest = test_manifest();
+    manifest.async_transfer_channels = 1;
+
+    let local_release = Arc::new(AtomicU64::new(0));
+    let peer_release = Arc::new(AtomicU64::new(0));
+    let local_prewarms = Arc::new(AtomicUsize::new(0));
+    let peer_prewarms = Arc::new(AtomicUsize::new(0));
+
+    let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&local_release));
+    local.can_prewarm = true;
+    let lp = Arc::clone(&local_prewarms);
+    local.on_prewarm = Some(Box::new(move |_g, _safe, outstanding| {
+        assert_eq!(outstanding, 0);
+        lp.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }));
+
+    let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&peer_release));
+    peer.can_prewarm = true;
+    let pp = Arc::clone(&peer_prewarms);
+    peer.on_prewarm = Some(Box::new(move |_g, _safe, outstanding| {
+        if outstanding > 0 {
+            return Ok(false);
+        }
+        pp.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    assert_eq!(coord.submit_step(0, &[], &[], false, false).unwrap(), Some(Fence(1)));
+
+    // Complete fence 1 on rank 0 while peer rank 1 is still executing it:
+    // local.outstanding() == 0, but coordinator.outstanding() == 1.
+    local_release.store(1, Ordering::Release);
+    assert!(coord.poll().unwrap().is_none());
+    assert_eq!(coord.local.outstanding(), 0);
+    assert_eq!(coord.outstanding(), 1);
+
+    // Prewarm must return Ok(false) without broadcasting or poisoning either rank.
+    assert!(!coord.prewarm_lazy_graph(2).unwrap());
+    assert_eq!(local_prewarms.load(Ordering::Acquire), 0);
+    assert_eq!(peer_prewarms.load(Ordering::Acquire), 0);
+    assert!(!coord.is_poisoned());
+
+    // Once peer rank 1 also completes fence 1, coordinator.outstanding() == 0 and lockstep prewarm succeeds.
+    peer_release.store(1, Ordering::Release);
+    let started = Instant::now();
+    loop {
+        if coord.poll().unwrap().is_some() {
+            break;
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "timed out waiting for peer completion");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(coord.outstanding(), 0);
+    assert!(coord.prewarm_lazy_graph(2).unwrap());
+    assert_eq!(local_prewarms.load(Ordering::Acquire), 1);
+    assert_eq!(peer_prewarms.load(Ordering::Acquire), 1);
+
+    let shutdown = coord.close();
+    assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+}
+
+#[test]
+fn prewarm_and_idle_evict_fail_hard_when_peer_returns_false() {
+    // 1. Peer returning Ok(false) on lockstep prewarm must fail hard and poison coordinator.
+    {
+        let manifest = test_manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.can_prewarm = true;
+        let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+        peer.can_prewarm = false; // Peer disagrees with rank 0.
+
+        let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+        let err = coord
+            .prewarm_lazy_graph(2)
+            .expect_err("peer Ok(false) on lockstep prewarm must fail hard");
+        assert!(
+            err.to_string().contains("rank lazy graph prewarm state differs"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        let _ = coord.close();
+    }
+
+    // 2. Peer returning Ok(false) on lockstep idle eviction must fail hard and poison coordinator.
+    {
+        let manifest = test_manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.can_evict_idle = true;
+        let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+        peer.can_evict_idle = false; // Peer disagrees with rank 0.
+
+        let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+        let err = coord
+            .evict_idle_prefill()
+            .expect_err("peer Ok(false) on lockstep idle eviction must fail hard");
+        assert!(
+            err.to_string()
+                .contains("rank idle lazy prefill eviction state differs"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.is_poisoned());
+        let _ = coord.close();
+    }
 }

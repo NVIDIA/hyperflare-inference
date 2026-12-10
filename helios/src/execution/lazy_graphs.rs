@@ -463,19 +463,27 @@ impl<H: Copy> LazyGraphCache<H> {
     }
 
     /// Proactively evict one LRU/aged-LFU victim (`max_slots -> max_slots - 1`) while the GPU
-    /// is idle (`outstanding == 0`), destroying its handle synchronously. Returns `Ok(true)` if
-    /// a victim was evicted, or `Ok(false)` when a free slot already exists.
-    pub(crate) fn evict_one_idle<E, Destroy>(
+    /// is idle (`outstanding == 0`), synchronizing `model` whenever `victim.busy_fence() > completed`
+    /// (for example a freshly prewarmed `cuGraphUpload`) before destroying its handle synchronously.
+    /// Returns `Ok(true)` if a victim was evicted, or `Ok(false)` when a free slot already exists.
+    pub(crate) fn evict_one_idle<E, SyncFn, Destroy>(
         &mut self,
+        completed: Fence,
+        current_fence: Option<Fence>,
+        sync_stream: SyncFn,
         destroy: Destroy,
     ) -> std::result::Result<bool, E>
     where
+        SyncFn: FnOnce() -> std::result::Result<(), E>,
         Destroy: FnOnce(H) -> std::result::Result<(), E>,
     {
         if !self.needs_idle_evict() {
             return Ok(false);
         }
-        let victim_pos = self.select_victim_pos(None);
+        let victim_pos = self.select_victim_pos(current_fence);
+        if self.entries[victim_pos].busy_fence() > completed {
+            sync_stream()?;
+        }
         let victim = self.entries.swap_remove(victim_pos);
         self.age_entries();
         destroy(victim.handle)?;
@@ -927,7 +935,14 @@ mod tests {
         assert!(!cache.prewarm::<&str, _>(14, Fence(5), 0, || Ok(140)).unwrap());
         assert!(destroyed.is_empty());
 
-        assert!(cache.evict_one_idle::<&str, _>(|h| { destroyed.push(h); Ok(()) }).unwrap());
+        assert!(
+            cache
+                .evict_one_idle::<&str, _, _>(Fence(4), Some(Fence(5)), || Ok(()), |h| {
+                    destroyed.push(h);
+                    Ok(())
+                })
+                .unwrap()
+        );
         assert_eq!(destroyed, vec![100]);
         assert!(cache.can_prewarm(14));
         assert!(cache.prewarm::<&str, _>(14, Fence(5), 0, || { created.push(14); Ok(140) }).unwrap());
@@ -938,6 +953,69 @@ mod tests {
             .unwrap();
         assert_eq!(h, 140);
         assert_eq!(created.len(), before);
+    }
+
+    #[test]
+    fn evict_one_idle_deprioritizes_fresh_upload_and_syncs_when_busy_fence_exceeds_completed() {
+        // Case 1: With a completed older entry available, `evict_one_idle` must deprioritize
+        // a freshly prewarmed entry whose `upload_fence` is still within the pipeline window.
+        let mut cache = LazyGraphCache::<usize>::new(4);
+        cache.resolve::<&str, _, _, _>(1, Fence(1), Fence(0), || Ok(10), || Ok(()), |_| Ok(())).unwrap();
+        cache.resolve::<&str, _, _, _>(2, Fence(2), Fence(1), || Ok(20), || Ok(()), |_| Ok(())).unwrap();
+        cache.resolve::<&str, _, _, _>(3, Fence(3), Fence(2), || Ok(30), || Ok(()), |_| Ok(())).unwrap();
+        // Prewarm graph 4 while fence 3 is in flight (`upload_fence = Fence(4)`), filling the cache.
+        assert!(cache.prewarm::<&str, _>(4, Fence(4), 0, || Ok(40)).unwrap());
+        let mut synced = false;
+        let mut destroyed = Vec::new();
+        assert!(
+            cache
+                .evict_one_idle::<&str, _, _>(
+                    Fence(3),
+                    Some(Fence(4)),
+                    || {
+                        synced = true;
+                        Ok(())
+                    },
+                    |h| {
+                        destroyed.push(h);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(destroyed, vec![10], "older completed entry must be evicted before freshly prewarmed graph");
+        assert!(!synced, "completed victim must not trigger unnecessary stream sync");
+        assert!(cache.contains(4));
+
+        // Case 2: In a 3-slot cache where the only evictable entry is a freshly prewarmed graph
+        // with `upload_fence > completed`, `evict_one_idle` must synchronize before destroying it.
+        let mut tight = LazyGraphCache::<usize>::new(3);
+        tight.resolve::<&str, _, _, _>(1, Fence(1), Fence(0), || Ok(10), || Ok(()), |_| Ok(())).unwrap();
+        tight.resolve::<&str, _, _, _>(2, Fence(2), Fence(1), || Ok(20), || Ok(()), |_| Ok(())).unwrap();
+        assert!(tight.prewarm::<&str, _>(3, Fence(3), 0, || Ok(30)).unwrap());
+        let mut tight_synced = false;
+        let mut tight_destroyed = Vec::new();
+        assert!(
+            tight
+                .evict_one_idle::<&str, _, _>(
+                    Fence(2),
+                    Some(Fence(3)),
+                    || {
+                        tight_synced = true;
+                        Ok(())
+                    },
+                    |h| {
+                        tight_destroyed.push(h);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(tight_destroyed, vec![30]);
+        assert!(
+            tight_synced,
+            "evicting a victim with busy_fence > completed must synchronize the model stream first"
+        );
     }
 
     #[test]

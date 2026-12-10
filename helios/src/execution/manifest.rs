@@ -577,6 +577,11 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
+/// Valid token capacity for single-request `Prefill`, `TerminalPrefill`, and `ScoredPrefill`.
+fn valid_single_prefill_capacity(tokens: usize) -> bool {
+    [1, 16, 32].contains(&tokens) || (tokens >= 64 && tokens.is_multiple_of(64))
+}
+
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
 /// `batch >= 2`). Enforces `2 <= batch <= max_batch`, `1 <= width <= packed`, 64-aligned `packed`
 /// within `[max(64, batch), min(batch * width, i32::MAX)]`, and optional `packed <= max_chunk`.
@@ -599,6 +604,11 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// True when graph `index` is deferred for on-demand instantiation.
+    pub fn is_lazy_graph(&self, index: usize) -> bool {
+        self.lazy_graphs.get(index).is_some_and(Option::is_some)
+    }
+
     /// True when this core declares device/host `AsyncTransfer` channels whose host worker
     /// submits `cuMemcpy*Async` on the shared `CUcontext` while GPU kernels wait for completion.
     pub fn has_async_transfers(&self) -> bool {
@@ -1104,9 +1114,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::Prefill | GraphKind::TerminalPrefill => {
                     if graph.batch_capacity == 1 {
-                        [1, 16, 32].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64))
+                        valid_single_prefill_capacity(graph.token_capacity)
                     } else {
                         // `batch_capacity >= 2` packed prefill geometry was validated above.
                         graph.batch_capacity >= 2
@@ -1114,9 +1122,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
-                        && ([1, 16, 32].contains(&graph.token_capacity)
-                            || (graph.token_capacity >= 64
-                                && graph.token_capacity.is_multiple_of(64)))
+                        && valid_single_prefill_capacity(graph.token_capacity)
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
                 _ => {

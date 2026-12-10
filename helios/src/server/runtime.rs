@@ -1289,7 +1289,6 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
-                sync_cold_spec_shapes(&mut scheduler, &executor);
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -2448,8 +2447,11 @@ impl<'a> Worker<'a> {
     }
 
     /// While a `Prefill` chunk is executing on the GPU and no immediate step can be submitted,
-    /// pre-instantiate and upload the next predicted lazy prefill/tail graph across all ranks so
-    /// the CPU work overlaps behind the in-flight GPU chunk instead of stalling the next chunk.
+    /// pre-instantiate and upload the next predicted lazy prefill/tail graph across all ranks on
+    /// single-rank and same-process threaded TP non-`AsyncTransfer` cores so CPU instantiation
+    /// overlaps behind the in-flight GPU chunk instead of stalling the next chunk. On
+    /// `AsyncTransfer` cores and multi-process TP executors, `prewarm_lazy_graph` returns
+    /// `Ok(false)` and deferred shapes instantiate on cold queue drain.
     fn prewarm_next_prefill_graph(&self, executor: &mut RankExecutor) -> Result<bool> {
         let hints = self.scheduler.prefill_prewarm_hints();
         if hints.is_empty() {
@@ -4482,13 +4484,6 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        let was_cold_spec = step.kind == GraphKind::Speculative
-            && self.scheduler.is_cold_spec_shape(
-                step.batch_capacity,
-                step.draft_tokens,
-                step.token_capacity,
-                step.packed_token_capacity,
-            );
         if executor.submit_step(
             graph,
             &uploads,
@@ -4498,9 +4493,6 @@ impl<'a> Worker<'a> {
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
-        }
-        if was_cold_spec {
-            sync_cold_spec_shapes(&mut self.scheduler, executor);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
@@ -5633,32 +5625,6 @@ fn validate_sampling_admissions(
             .ok_or("sampling submission lacks its matching admission")?;
     }
     Ok(())
-}
-
-/// Synchronize the scheduler's cold (non-resident) lazy speculative shape set
-/// from the rank-0 executor's deterministic lazy speculative cache.
-fn sync_cold_spec_shapes(scheduler: &mut RequestScheduler, executor: &RankExecutor) {
-    let manifest = executor.manifest();
-    if manifest.lazy_graphs.is_empty() {
-        scheduler.set_cold_spec_shapes(std::iter::empty());
-        return;
-    }
-    let cold = manifest
-        .graphs
-        .iter()
-        .enumerate()
-        .filter(|&(index, graph)| {
-            graph.kind == GraphKind::Speculative && !executor.is_graph_resident(index)
-        })
-        .map(|(_, graph)| {
-            (
-                graph.batch_capacity,
-                graph.draft_tokens,
-                graph.token_capacity,
-                graph.packed_token_capacity,
-            )
-        });
-    scheduler.set_cold_spec_shapes(cold);
 }
 
 fn observe_submission(

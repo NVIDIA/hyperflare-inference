@@ -567,11 +567,14 @@ impl TensorParallelExecutor {
         self.0.local.is_graph_resident(graph_index)
     }
 
+    /// Multi-process TP does not perform lockstep in-flight lazy graph prewarming; deferred
+    /// graphs instantiate on cold queue drain instead.
     #[cfg(feature = "server")]
     pub(crate) fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
         Ok(false)
     }
 
+    /// Multi-process TP does not perform lockstep idle lazy prefill eviction.
     #[cfg(feature = "server")]
     pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
         Ok(false)
@@ -758,7 +761,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 .manifest()
                 .graphs
                 .get(graph)
-                .is_none_or(|g| g.kind.requires_empty_queue());
+                .is_none_or(|g| !g.kind.pipelines());
         if !self.can_submit(barrier) { return Ok(None); }
         if self.pending.is_empty()
             && (self.reset_pending || self.local.needs_collective_rollover())

@@ -17,17 +17,20 @@ use super::{
     ExecutionManifest, GraphKind, REQUEST_LANES, ReadinessIntervals,
 };
 
-/// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
-/// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
-/// aarch64 SoCs with FEAT_WFxT (HWCAP2_WFXT, e.g. GB10), the copy stream writes each frame's
-/// fence to a mapped host word right after the frame's `transferred` event, and
-/// [`GraphExecutor::park`] waits in WFET with the exclusive monitor armed on that word. On Linux
-/// integrated SoCs without FEAT_WFxT (e.g. Jetson Orin), [`GraphExecutor::park`] uses per-graph
-/// GPU execution duration to sleep in bounded OS `nanosleep` intervals during the body of a frame
-/// (so Linux `schedutil` can lower CPU frequency instead of starving the GPU on shared power),
-/// switching to a low-latency landing wait right before predicted completion (hardware WFE on
-/// aarch64 `EVTSTRM` SoCs, or spin-yield otherwise). The event query in [`GraphExecutor::poll`]
-/// stays the only completion signal; the wake word can only end a wait early, best effort.
+/// Frame-completion wake word written by the copy stream right after each frame's `transferred`
+/// event so [`GraphExecutor::park`] can wait coherently without calling `cuEventQuery` on every
+/// poll iteration.
+///
+/// On discrete x86_64 GPUs (both Linux and non-Linux hosts), [`GraphExecutor::park`] enters
+/// `ParkMode::X86Wait` and waits on this word using `UMONITOR`/`UMWAIT` (WAITPKG), AMD
+/// `MONITORX`/`MWAITX`, or a bounded `PAUSE` spin fallback. On Linux integrated aarch64 SoCs with
+/// FEAT_WFxT (HWCAP2_WFXT, e.g. GB10), it waits in `WFET` with the exclusive monitor armed on
+/// this word. On Linux integrated SoCs without FEAT_WFxT (e.g. Jetson Orin), `ParkMode::Predictive`
+/// sleeps in bounded OS `nanosleep` intervals during the body of a frame (so Linux `schedutil` can
+/// lower CPU frequency instead of starving the GPU on shared power), switching to a low-latency
+/// landing wait right before predicted completion (hardware `WFE` on aarch64 `EVTSTRM` SoCs, or
+/// spin-yield otherwise). The event query in [`GraphExecutor::poll`] stays the only completion
+/// signal; the wake word can only end a wait early, best effort.
 #[cfg_attr(
     not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")),
     allow(dead_code)
@@ -180,6 +183,9 @@ pub(crate) mod host_wait {
         Pause,
     }
 
+    /// Always enabled on x86_64: when neither WAITPKG nor MWAITX is present, `WaitMode::Pause`
+    /// still reads the coherent mapped wake word in a bounded `PAUSE` loop to avoid repeated
+    /// `cuEventQuery` driver overhead in the tight poll path.
     pub(super) fn available() -> bool {
         true
     }
@@ -517,6 +523,7 @@ pub(crate) mod host_wait {
 
     /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU64` with a bounded timer (`limit_us`).
     /// Returns `true` if `word` changed.
+    #[cfg(test)]
     pub(crate) fn wait_u64_mwaitx(word: &AtomicU64, old: u64, limit_us: u64) -> bool {
         if word.load(Ordering::Acquire) != old {
             return true;
@@ -526,20 +533,6 @@ pub(crate) mod host_wait {
         }
         // SAFETY: `word` is a live, 8-byte aligned AtomicU64 and `mwaitx_available()` was checked.
         unsafe { mwaitx_u64(word.as_ptr() as *const u64, old, mwaitx_cycles(limit_us)) };
-        word.load(Ordering::Acquire) != old
-    }
-
-    /// Direct AMD `MONITORX`/`MWAITX` wait on an `AtomicU32` with a bounded timer (`limit_us`).
-    /// Used by Engram `wait_host_target_free` to wake in < 1 us on mapped-host release writes.
-    pub(crate) fn wait_u32_mwaitx(word: &AtomicU32, old: u32, limit_us: u64) -> bool {
-        if word.load(Ordering::Acquire) != old {
-            return true;
-        }
-        if !mwaitx_available() {
-            return false;
-        }
-        // SAFETY: `word` is a live, 4-byte aligned AtomicU32 and `mwaitx_available()` was checked.
-        unsafe { mwaitx_u32(word.as_ptr() as *const u32, old, mwaitx_cycles(limit_us)) };
         word.load(Ordering::Acquire) != old
     }
 }
@@ -1619,9 +1612,10 @@ impl GraphExecutor {
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
-    /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
-    /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
-    /// return `false` immediately to preserve minimum-latency spin-yield polling.
+    /// Wait briefly for the oldest pending frame using the host's selected [`ParkMode`]:
+    /// `X86Wait` (`UMONITOR`/`UMWAIT`, AMD `MONITORX`/`MWAITX`, or bounded `PAUSE` on the mapped
+    /// wake word) on discrete x86_64 GPUs, and `Wfet` or `Predictive` on integrated Linux SoCs.
+    /// Non-x86_64 discrete GPUs use `ParkMode::Spin` and return `false` immediately.
     pub fn park(&self) -> bool {
         #[cfg(any(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -2644,6 +2638,10 @@ impl GraphExecutor {
 
     /// True when `graph_index` is a deferred lazy graph whose executable is not yet cached and
     /// a free cache slot exists so prewarming never destroys a live graph in flight.
+    ///
+    /// In-flight prewarming is limited to non-`AsyncTransfer` cores (single-rank and same-process
+    /// threaded TP). On `AsyncTransfer` cores, prewarming returns `false` while any frame is
+    /// outstanding and cold lazy graphs instead drain the queue before instantiation.
     pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, _safe_completed: Fence) -> bool {
         if self.poison.is_some() || self.shutdown.is_some() {
             return false;
@@ -2730,7 +2728,9 @@ impl GraphExecutor {
     }
 
     /// Proactively evict one LRU/aged-LFU lazy prefill victim while the GPU is idle
-    /// (`outstanding() == 0`). Returns `Ok(true)` if a victim was destroyed, `Ok(false)` otherwise.
+    /// (`outstanding() == 0`). Deprioritizes freshly prewarmed uploads within the pipeline window
+    /// and synchronizes `resources.model` if the chosen victim has `busy_fence() > self.completed`.
+    /// Returns `Ok(true)` if a victim was destroyed, `Ok(false)` otherwise.
     pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -2745,11 +2745,19 @@ impl GraphExecutor {
             return Ok(false);
         }
         let model = &resources.model;
-        let result = resources.lazy_graphs.evict_one_idle(|exec| {
-            // SAFETY: `outstanding() == 0` guarantees every prior frame on this rank has
-            // completed on the GPU, so destroying the victim cannot race with any execution.
-            unsafe { model.destroy_graph_exec(exec) }
-        });
+        let completed = self.completed;
+        let current_fence = Some(Fence(self.next_sequence));
+        let result = resources.lazy_graphs.evict_one_idle(
+            completed,
+            current_fence,
+            || model.synchronize(),
+            |exec| {
+                // SAFETY: `outstanding() == 0` guarantees every prior frame on this rank has
+                // completed on the GPU, and `evict_one_idle` synchronizes `model` whenever
+                // `victim.busy_fence() > completed` (e.g. an async `cuGraphUpload`).
+                unsafe { model.destroy_graph_exec(exec) }
+            },
+        );
         if let Err(error) = &result {
             self.poison = Some(error.clone());
         }
@@ -2984,26 +2992,6 @@ fn validate_cleared_pages(manifest: &ExecutionManifest, pages: &[PageId]) -> Res
     Ok(())
 }
 
-/// Sort, deduplicate, and coalesce cleared page IDs into contiguous `(start, count)` runs.
-fn coalesce_cleared_page_runs(pages: &[PageId]) -> Vec<(u64, u64)> {
-    if pages.is_empty() {
-        return Vec::new();
-    }
-    let mut sorted: Vec<u64> = pages.iter().map(|page| u64::from(page.0)).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut runs = Vec::new();
-    let mut iter = sorted.into_iter().peekable();
-    while let Some(first) = iter.next() {
-        let mut end = first + 1;
-        while iter.next_if_eq(&end).is_some() {
-            end += 1;
-        }
-        runs.push((first, end - first));
-    }
-    runs
-}
-
 /// Zeroes every plane of each page, coalescing consecutive ids into one fill per plane.
 ///
 /// # Safety
@@ -3014,18 +3002,12 @@ pub(crate) unsafe fn clear_pages(
     cache: &flare_selene::CacheGeometry,
     pages: &[PageId],
 ) -> Result<()> {
-    for (first, count) in coalesce_cleared_page_runs(pages) {
-        for plane in &cache.planes {
-            // SAFETY: The caller keeps these pages inside every plane and unshared until the fill.
-            unsafe {
-                stream.zero(
-                    plane.unit_address(first),
-                    (count * plane.unit_bytes) as usize,
-                )?
-            };
-        }
+    if pages.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let page_ids: Vec<u32> = pages.iter().map(|page| page.0).collect();
+    let runs = coalesce_page_runs(&page_ids, cache.page_capacity)?;
+    enqueue_zero_cache_pages(cache, stream, &runs)
 }
 
 /// Resolve one command against an already validated, immutable manifest.
@@ -3967,15 +3949,12 @@ mod confidence_tests {
     }
 
     #[test]
-    fn clear_pages_coalesces_descending_lifo_page_ids_into_single_run() {
-        assert_eq!(coalesce_cleared_page_runs(&[]), Vec::<(u64, u64)>::new());
+    fn coalesce_page_runs_merges_descending_lifo_page_ids_into_single_run() {
+        assert_eq!(coalesce_page_runs(&[], 16).unwrap(), Vec::<(u64, u64)>::new());
         // Scheduler pops LIFO descending IDs ([7, 6, 5, 4]); sorting merges them into 1 run.
+        assert_eq!(coalesce_page_runs(&[7, 6, 5, 4], 16).unwrap(), vec![(4, 4)]);
         assert_eq!(
-            coalesce_cleared_page_runs(&[PageId(7), PageId(6), PageId(5), PageId(4)]),
-            vec![(4, 4)]
-        );
-        assert_eq!(
-            coalesce_cleared_page_runs(&[PageId(10), PageId(3), PageId(4), PageId(3), PageId(9)]),
+            coalesce_page_runs(&[10, 3, 4, 3, 9], 16).unwrap(),
             vec![(3, 2), (9, 2)]
         );
     }

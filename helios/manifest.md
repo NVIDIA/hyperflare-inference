@@ -240,7 +240,21 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   64-aligned `max(64, B) <= P <= B * W`, `P <= prefill_chunk_size`);
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
-  `16`, `32`, or a positive multiple of `64`.
+  `16`, `32`, or a positive multiple of `64` (32-token single-request `prefill`,
+  `terminal_prefill`, and `scored_prefill` graphs are accepted by Helios in
+  accordance with the producer contract in sibling PR #926; current in-repo
+  `ignition/preparation/execution.py` still requires multiples of `64` when
+  exporting `scored_prefill`).
+- A single-request `prefill` or `terminal_prefill` graph may optionally pair
+  with one or more long-context kernel-plan variants named
+  `<base>-split-ctx<N>`, where `<base>` is the name of an existing single-lane
+  `prefill` or `terminal_prefill` graph with identical kind, capacities, and
+  input bindings, and `<N>` is a positive decimal minimum starting token
+  position (no leading sign or non-digit characters). Ordinary catalog selection
+  ignores context variants; `select_context_variant` swaps in the matching
+  variant with the largest `N <= start_position` for single-lane prefill chunks
+  starting at `start_position` (emitted by Ignition preparation under the
+  sibling context-split producer contract in PR #926).
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.

@@ -205,11 +205,11 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
     Ok(())
 }
 
-/// Long-context variant marker: a prefill or encoder-only graph named
+/// Long-context variant marker: a single-request `Prefill` or `TerminalPrefill` graph named
 /// `<base>-split-ctx<tokens>` is a long-context variant of the graph named `<base>`: same kind,
-/// shape and uploads, a different kernel plan (e.g., indexer row split). Ordinary selection never
-/// returns it; [`select_context_variant`] swaps it in for a chunk that starts at `tokens` or later.
-/// Keep the mark in step with `index_row_split.CONTEXT_VARIANT_MARK` (ignition).
+/// shape, and uploads, with a different kernel plan (such as a row-split indexer). Ordinary
+/// selection never returns it; [`select_context_variant`] swaps it in for a single-lane chunk that
+/// starts at `tokens` or later (see `helios/manifest.md`).
 pub const CONTEXT_VARIANT_MARK: &str = "-split-ctx";
 
 /// `(base name, minimum start position)` of a context variant graph name, else `None`.

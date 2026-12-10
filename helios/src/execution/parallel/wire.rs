@@ -262,7 +262,7 @@ pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             number(&mut bytes, *value);
         }
     }
-    for graph in &manifest.graphs {
+    for (index, graph) in manifest.graphs.iter().enumerate() {
         string(&mut bytes, &graph.name);
         string(
             &mut bytes,
@@ -275,6 +275,7 @@ pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
             graph.packed_token_capacity,
             graph.prefill_capacity,
             graph.input_bindings.len(),
+            usize::from(manifest.is_lazy_graph(index)),
         ] {
             number(&mut bytes, value);
         }
@@ -305,6 +306,7 @@ pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
         string(&mut bytes, &worker.graph);
         number(&mut bytes, worker.metrics_count);
     }
+    number(&mut bytes, usize::from(manifest.has_async_transfers()));
     number(&mut bytes, usize::from(manifest.cache.is_some()));
     if let Some(cache) = &manifest.cache {
         for value in [cache.page_tokens, cache.page_capacity, cache.row_capacity] {

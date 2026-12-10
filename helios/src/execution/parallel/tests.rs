@@ -45,6 +45,39 @@ fn rank_layout_includes_resolved_completion_capacity() {
 }
 
 #[test]
+fn rank_layout_compares_lazy_graph_mask_and_async_transfers() {
+    let mut manifest = crate::execution::tests::manifest();
+    let mut peer = manifest.clone();
+    assert_eq!(layout(&manifest), layout(&peer));
+
+    let tpl_root = crate::execution::LazyGraphTemplate {
+        template: manifest.graphs[0].handle,
+        flags: 0,
+        node_count: 10,
+    };
+    let tpl_peer = crate::execution::LazyGraphTemplate {
+        template: peer.graphs[0].handle + 0x2000,
+        flags: 0,
+        node_count: 10,
+    };
+    manifest.lazy_graphs = vec![Some(tpl_root)];
+    peer.lazy_graphs = vec![Some(tpl_peer)];
+    assert_eq!(layout(&manifest), layout(&peer));
+
+    peer.lazy_graphs = vec![None];
+    assert_ne!(layout(&manifest), layout(&peer));
+    peer.lazy_graphs = Vec::new();
+    assert_ne!(layout(&manifest), layout(&peer));
+
+    peer.lazy_graphs = vec![Some(tpl_peer)];
+    assert_eq!(layout(&manifest), layout(&peer));
+    manifest.async_transfer_channels = 1;
+    assert_ne!(layout(&manifest), layout(&peer));
+    peer.async_transfer_channels = 1;
+    assert_eq!(layout(&manifest), layout(&peer));
+}
+
+#[test]
 fn rank_layout_requires_equal_cache_capacities_and_snapshot_exclusions() {
     let mut manifest = super::super::tests::manifest();
     let mut cache = flare_selene::testing::geometry(64, &[("kv", 4096)], 65536);

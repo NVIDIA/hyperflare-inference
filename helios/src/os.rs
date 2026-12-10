@@ -86,29 +86,6 @@ pub(crate) fn pin_current_thread(slot: usize) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn pin_current_thread(_cpu: usize) {}
 
-#[cfg(target_os = "linux")]
-pub(crate) fn unpin_current_thread() {
-    let allowed = allowed_cpus();
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &cpu in allowed {
-            if cpu < libc::CPU_SETSIZE as usize {
-                libc::CPU_SET(cpu, &mut set);
-            }
-        }
-        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-            eprintln!(
-                "warning: sched_setaffinity(unpin) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn unpin_current_thread() {}
-
 #[cfg(unix)]
 pub(crate) fn terminal_size() -> (usize, usize) {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };

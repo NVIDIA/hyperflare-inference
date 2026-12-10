@@ -527,8 +527,12 @@ impl DispatchRing {
         }
     }
 
-    fn poll_prewarm(&self, next_prewarm_epoch: u64) -> Option<(u64, usize, Fence)> {
-        let packed = self.prewarm_request.0.load(Ordering::Acquire);
+    fn poll_prewarm_with(
+        &self,
+        next_prewarm_epoch: u64,
+        ordering: Ordering,
+    ) -> Option<(u64, usize, Fence)> {
+        let packed = self.prewarm_request.0.load(ordering);
         let epoch = packed >> 16;
         if epoch >= next_prewarm_epoch {
             let graph = (packed & 0xFFFF) as usize;
@@ -537,6 +541,10 @@ impl DispatchRing {
         } else {
             None
         }
+    }
+
+    fn poll_prewarm(&self, next_prewarm_epoch: u64) -> Option<(u64, usize, Fence)> {
+        self.poll_prewarm_with(next_prewarm_epoch, Ordering::Acquire)
     }
 
     fn has_prewarm(&self, next_prewarm_epoch: u64) -> bool {
@@ -688,7 +696,9 @@ impl DispatchRing {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return RankEvent::MigrateKvPages;
             }
-            if let Some((epoch, graph, safe_completed)) = self.poll_prewarm(next_prewarm_epoch) {
+            if let Some((epoch, graph, safe_completed)) =
+                self.poll_prewarm_with(next_prewarm_epoch, Ordering::SeqCst)
+            {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return RankEvent::Prewarm(epoch, graph, safe_completed);
             }
@@ -1140,11 +1150,17 @@ trait ThreadedRankEngine {
     ) -> Result<()> {
         Ok(())
     }
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {
+        false
+    }
     fn prewarm_lazy_graph(&mut self, _graph_index: usize, _safe_completed: Fence) -> Result<bool> {
         Ok(false)
     }
     fn is_graph_resident(&self, _graph_index: usize) -> bool {
         true
+    }
+    fn can_evict_idle_prefill(&self) -> bool {
+        false
     }
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         Ok(false)
@@ -1257,11 +1273,17 @@ impl ThreadedRankEngine for GraphExecutor {
     ) -> Result<()> {
         GraphExecutor::migrate_kv_pages(self, pairs)
     }
+    fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {
+        GraphExecutor::can_prewarm_lazy_graph(self, graph_index, safe_completed)
+    }
     fn prewarm_lazy_graph(&mut self, graph_index: usize, safe_completed: Fence) -> Result<bool> {
         GraphExecutor::prewarm_lazy_graph(self, graph_index, safe_completed)
     }
     fn is_graph_resident(&self, graph_index: usize) -> bool {
         GraphExecutor::is_graph_resident(self, graph_index)
+    }
+    fn can_evict_idle_prefill(&self) -> bool {
+        GraphExecutor::can_evict_idle_prefill(self)
     }
     fn evict_idle_prefill(&mut self) -> Result<bool> {
         GraphExecutor::evict_idle_prefill(self)
@@ -1563,11 +1585,6 @@ impl ThreadedExecutor {
     #[inline]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         self.0.zero_kv_pages(pages)
-    }
-    #[cfg(feature = "server")]
-    #[inline]
-    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
-        self.0.is_graph_resident(graph_index)
     }
     #[cfg(feature = "server")]
     #[inline]
@@ -2019,15 +2036,18 @@ impl ThreadedCoordinator<GraphExecutor> {
             }
         }
     }
+}
 
-    #[cfg(feature = "server")]
-    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
-        self.local.is_graph_resident(graph_index)
-    }
-
+impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     /// Pre-instantiate and upload a deferred lazy graph in lockstep across all local ranks while
     /// another frame (e.g. a long `Prefill` chunk) is running on the GPUs.
-    #[cfg(feature = "server")]
+    ///
+    /// In-flight prewarming applies only to same-process threaded TP non-`AsyncTransfer` cores.
+    /// When `has_async_transfers()` is true and any rank still has an outstanding frame
+    /// (`self.outstanding() > 0`), this returns `Ok(false)` so ranks never desync their lazy
+    /// graph caches or deadlock on the `CUcontext` lock; deferred graphs instead instantiate on
+    /// cold queue drain.
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -2036,6 +2056,9 @@ impl ThreadedCoordinator<GraphExecutor> {
             return Err(invalid("rank executor is closed"));
         }
         if graph_index >= PREWARM_IDLE_EVICT_SENTINEL {
+            return Ok(false);
+        }
+        if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
             return Ok(false);
         }
         let safe_completed = self.all_ranks_completed;
@@ -2050,7 +2073,7 @@ impl ThreadedCoordinator<GraphExecutor> {
         let local_result = self.local.prewarm_lazy_graph(graph_index, safe_completed);
         let peer_result = match self
             .ring
-            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, TIMEOUT)
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, self.timeout)
         {
             Ok(()) => Ok(()),
             Err(WaitPeersError::PeerExited) => {
@@ -2069,7 +2092,8 @@ impl ThreadedCoordinator<GraphExecutor> {
             }
         };
         let combined = match (local_result, peer_result) {
-            (Ok(warmed), Ok(())) => Ok(warmed),
+            (Ok(true), Ok(())) => Ok(true),
+            (Ok(false), Ok(())) => Err(invalid("rank 0 lazy graph prewarm state differs")),
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         match combined {
@@ -2088,7 +2112,7 @@ impl ThreadedCoordinator<GraphExecutor> {
     /// When all ranks are completely idle (`outstanding == 0`) and the lazy prefill cache is full,
     /// proactively evict one deterministic LRU/aged-LFU victim across all local ranks in lockstep
     /// (`max_slots -> max_slots - 1`) so the next in-flight `prewarm()` has a free slot.
-    #[cfg(feature = "server")]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn evict_idle_prefill(&mut self) -> Result<bool> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
@@ -2108,7 +2132,7 @@ impl ThreadedCoordinator<GraphExecutor> {
         let local_result = self.local.evict_idle_prefill();
         let peer_result = match self
             .ring
-            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, TIMEOUT)
+            .wait_prewarm_acks(self.peers.len(), prewarm_epoch, self.timeout)
         {
             Ok(()) => Ok(()),
             Err(WaitPeersError::PeerExited) => {
@@ -2129,7 +2153,8 @@ impl ThreadedCoordinator<GraphExecutor> {
             }
         };
         let combined = match (local_result, peer_result) {
-            (Ok(evicted), Ok(())) => Ok(evicted),
+            (Ok(true), Ok(())) => Ok(true),
+            (Ok(false), Ok(())) => Err(invalid("rank 0 idle lazy prefill eviction state differs")),
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         match combined {
@@ -2459,9 +2484,23 @@ fn rank_loop<E: ThreadedRankEngine>(
         match event {
             Some(RankEvent::Prewarm(prewarm_epoch, graph, safe_completed)) => {
                 let outcome = if graph == PREWARM_IDLE_EVICT_SENTINEL {
-                    executor.evict_idle_prefill()
+                    executor.evict_idle_prefill().and_then(|evicted| {
+                        if evicted {
+                            Ok(())
+                        } else {
+                            Err(invalid("rank idle lazy prefill eviction state differs"))
+                        }
+                    })
                 } else {
-                    executor.prewarm_lazy_graph(graph, safe_completed)
+                    executor
+                        .prewarm_lazy_graph(graph, safe_completed)
+                        .and_then(|warmed| {
+                            if warmed {
+                                Ok(())
+                            } else {
+                                Err(invalid("rank lazy graph prewarm state differs"))
+                            }
+                        })
                 };
                 if let Err(error) = outcome {
                     let _ = replies.send(Err(error.clone()));
@@ -2632,12 +2671,14 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     a.completion_token_capacity == b.completion_token_capacity
         && a.max_active == b.max_active
         && a.input_frame_bytes == b.input_frame_bytes
+        && a.has_async_transfers() == b.has_async_transfers()
         && a.buffers.len() == b.buffers.len()
         && a.tuning_graphs.len() == b.tuning_graphs.len()
         && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
             a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
         })
         && a.graphs.len() == b.graphs.len()
+        && (0..a.graphs.len()).all(|index| a.is_lazy_graph(index) == b.is_lazy_graph(index))
         && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
                 && a.dtype == b.dtype
@@ -2681,6 +2722,42 @@ mod tests {
         assert!(same_layout(&a, &b));
         b.completion_token_capacity += 1;
         assert!(!same_layout(&a, &b));
+    }
+
+    #[test]
+    fn rank_layout_compares_lazy_graph_mask_and_async_transfers() {
+        let mut a = super::super::tests::manifest();
+        let mut b = a.clone();
+        assert!(same_layout(&a, &b));
+
+        // Deferring graph 0 on both ranks with distinct per-rank CUgraph handles matches.
+        let tpl_a = super::super::LazyGraphTemplate {
+            template: a.graphs[0].handle,
+            flags: 0,
+            node_count: 10,
+        };
+        let tpl_b = super::super::LazyGraphTemplate {
+            template: b.graphs[0].handle + 0x1000,
+            flags: 0,
+            node_count: 10,
+        };
+        a.lazy_graphs = vec![Some(tpl_a)];
+        b.lazy_graphs = vec![Some(tpl_b)];
+        assert!(same_layout(&a, &b));
+
+        // Mismatched lazy deferral mask between ranks must fail layout validation.
+        b.lazy_graphs = vec![None];
+        assert!(!same_layout(&a, &b));
+        b.lazy_graphs = Vec::new();
+        assert!(!same_layout(&a, &b));
+
+        // Mismatched async-transfer declaration between ranks must fail layout validation.
+        b.lazy_graphs = vec![Some(tpl_b)];
+        assert!(same_layout(&a, &b));
+        a.async_transfer_channels = 1;
+        assert!(!same_layout(&a, &b));
+        b.async_transfer_channels = 1;
+        assert!(same_layout(&a, &b));
     }
 
     #[test]

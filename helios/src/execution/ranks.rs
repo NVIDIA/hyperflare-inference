@@ -205,15 +205,6 @@ impl RankExecutorInner {
     }
 
     #[cfg(feature = "server")]
-    fn is_graph_resident(&self, graph_index: usize) -> bool {
-        match self {
-            Self::Local(executor) => executor.is_graph_resident(graph_index),
-            Self::Parallel(executor) => executor.is_graph_resident(graph_index),
-            Self::Threaded(executor) => executor.is_graph_resident(graph_index),
-        }
-    }
-
-    #[cfg(feature = "server")]
     fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         match self {
             Self::Local(executor) => {
@@ -450,11 +441,6 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn zero_kv_pages(&mut self, pages: &[u32]) -> Result<()> {
         self.inner.zero_kv_pages(pages)
-    }
-
-    #[cfg(feature = "server")]
-    pub(crate) fn is_graph_resident(&self, graph_index: usize) -> bool {
-        self.inner.is_graph_resident(graph_index)
     }
 
     #[cfg(feature = "server")]

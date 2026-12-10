@@ -71,12 +71,8 @@ pub(super) struct AutoStackLimit {
     pub(super) recorded: usize,
 }
 
-/// Parse an explicit override: a positive number of bytes per thread, at most 1 MiB.
-pub fn parse_stack_limit(value: &str) -> Result<usize, String> {
-    let bytes: usize = value
-        .trim()
-        .parse()
-        .map_err(|_| format!("CUDA stack limit must be a number of bytes per thread, got {value:?}"))?;
+/// Validate a per-thread CUDA stack limit in bytes: positive and at most 1 MiB.
+fn validate_stack_limit(bytes: usize) -> Result<usize, String> {
     if bytes == 0 || bytes > MAX_STACK_LIMIT {
         return Err(format!(
             "CUDA stack limit must be between 1 and {MAX_STACK_LIMIT} bytes per thread, got {bytes}"
@@ -85,10 +81,19 @@ pub fn parse_stack_limit(value: &str) -> Result<usize, String> {
     Ok(bytes)
 }
 
+/// Parse an explicit override: a positive number of bytes per thread, at most 1 MiB.
+pub fn parse_stack_limit(value: &str) -> Result<usize, String> {
+    let bytes: usize = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("CUDA stack limit must be a number of bytes per thread, got {value:?}"))?;
+    validate_stack_limit(bytes)
+}
+
 /// Validate an explicit `cuda_stack_limit` override when provided.
 pub(super) fn resolve_stack_limit(option: Option<usize>) -> crate::Result<Option<usize>> {
     option
-        .map(|bytes| parse_stack_limit(&bytes.to_string()).map_err(Into::into))
+        .map(|bytes| validate_stack_limit(bytes).map_err(Into::into))
         .transpose()
 }
 
@@ -794,9 +799,6 @@ pub(super) fn analyze_core_stack_limit_from_images(
     module_images: &HashMap<&str, &[u8]>,
     shared_codec_cubin: Option<&[u8]>,
 ) -> Option<AutoStackLimit> {
-    if core.functions.is_empty() || recorded_stack_limit(&core.context.limits).is_none() {
-        return None;
-    }
     let need = analyze_core_stack_need_from_images(core, module_images, shared_codec_cubin);
     automatic_stack_limit(&core.context.limits, &need)
 }

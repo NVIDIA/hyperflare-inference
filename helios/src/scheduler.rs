@@ -621,9 +621,6 @@ struct SelectedCost {
     selected_at_ns: u64,
 }
 
-/// Shape identity for a speculative execution graph: `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
-pub type SpecShapeKey = (usize, usize, usize, usize);
-
 /// An immutable selection with frozen estimates. Commit rechecks request state,
 /// feedback barriers, and refresh eligibility without rerunning selection.
 #[derive(Clone, Debug)]
@@ -813,8 +810,6 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
-    /// Speculative graph shapes currently deferred and not resident in the lazy spec LRU cache.
-    cold_spec_shapes: std::collections::HashSet<SpecShapeKey>,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -921,7 +916,6 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
-            cold_spec_shapes: std::collections::HashSet::new(),
         })
     }
 
@@ -1002,25 +996,6 @@ impl RequestScheduler {
                 .into_iter()
                 .collect::<Vec<_>>(),
         )
-    }
-
-    /// Update the set of currently non-resident (cold) lazy speculative graph shapes
-    /// `(batch, draft_tokens, token_capacity, packed_token_capacity)`.
-    pub fn set_cold_spec_shapes(&mut self, shapes: impl IntoIterator<Item = SpecShapeKey>) {
-        self.cold_spec_shapes.clear();
-        self.cold_spec_shapes.extend(shapes);
-    }
-
-    /// True if `(batch, drafts, width, packed)` is currently deferred and not resident on the GPU.
-    pub fn is_cold_spec_shape(
-        &self,
-        batch: usize,
-        drafts: usize,
-        width: usize,
-        packed: usize,
-    ) -> bool {
-        self.cold_spec_shapes
-            .contains(&(batch, drafts, width, packed))
     }
 
     /// The runtime ran a prefill chunk of `tokens` prompt tokens on a long-context variant.
