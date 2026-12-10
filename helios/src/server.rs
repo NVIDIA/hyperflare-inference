@@ -517,19 +517,31 @@ impl Server {
     }
     /// Rejects subsequent HTTP generation requests while admitted responses finish.
     pub fn pause_admission(&self) {
+        let mut accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
         self.state
             .sleep_paused_admission
             .store(false, Ordering::Release);
-        *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *accepting = false;
     }
     pub fn resume_admission(&self) {
+        let mut accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.healthy() || self.state.ingress_slots.is_closed() {
+            self.state
+                .sleep_paused_admission
+                .store(false, Ordering::Release);
+            return;
+        }
+        if self.model.sleep_or_transitioning() {
+            // Defer reopening HTTP admission until the sleep lifecycle returns to awake.
+            self.state
+                .sleep_paused_admission
+                .store(true, Ordering::Release);
+            return;
+        }
         self.state
             .sleep_paused_admission
             .store(false, Ordering::Release);
-        let mut accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.healthy() && !self.state.ingress_slots.is_closed() {
-            *accepting = true;
-        }
+        *accepting = true;
     }
     /// Waits for HTTP preparation and response owners after admission is paused.
     /// A timed-out wait leaves the server paused and permits resuming admission.
@@ -763,13 +775,15 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
 }
 
 fn restore_sleep_paused_admission(state: &HttpState) {
+    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
     if state
         .sleep_paused_admission
         .swap(false, Ordering::AcqRel)
         && state.model.healthy()
         && !state.ingress_slots.is_closed()
+        && !state.model.sleep_or_transitioning()
     {
-        *state.accepting.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *accepting = true;
     }
 }
 

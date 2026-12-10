@@ -1435,11 +1435,15 @@ impl ModelRuntime {
         self.input_store.as_ref()
     }
 
+    pub(super) fn sleep_or_transitioning(&self) -> bool {
+        self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire)
+    }
+
     pub fn healthy(&self) -> bool {
         if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             return false;
         }
-        if self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire) {
+        if self.sleep_or_transitioning() {
             return check_async_transfers_fatal_only(&self.metrics).is_ok();
         }
         check_async_transfers_health(&self.metrics).is_ok()
@@ -1978,7 +1982,9 @@ impl<'a> Worker<'a> {
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
-                self.sleep_step(executor)?;
+                if self.sleep_step(executor)?.is_break() {
+                    return Ok(());
+                }
                 continue;
             }
             self.check_async_transfers()?;
@@ -2421,7 +2427,14 @@ impl<'a> Worker<'a> {
         Ok(WakeReport { restored_bytes })
     }
 
-    fn sleep_step(&mut self, executor: &mut RankExecutor) -> Result<()> {
+    fn sleep_step(&mut self, executor: &mut RankExecutor) -> Result<std::ops::ControlFlow<()>> {
+        self.poll_sleep_channels(|worker, command| worker.handle_admin_command(executor, command))
+    }
+
+    fn poll_sleep_channels(
+        &mut self,
+        handle_admin: impl FnOnce(&mut Self, AdminCommand) -> Result<()>,
+    ) -> Result<std::ops::ControlFlow<()>> {
         // Reject any stray requests queued concurrently while sleeping.
         loop {
             match self.receiver.try_recv() {
@@ -2432,7 +2445,9 @@ impl<'a> Worker<'a> {
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
             }
         }
         if self.store.is_some() {
@@ -2442,10 +2457,12 @@ impl<'a> Worker<'a> {
             .admin_rx
             .recv_timeout(std::time::Duration::from_millis(10))
         {
-            Ok(command) => self.handle_admin_command(executor, command),
-            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Ok(())
+            Ok(command) => {
+                handle_admin(self, command)?;
+                Ok(std::ops::ControlFlow::Continue(()))
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(std::ops::ControlFlow::Continue(())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(std::ops::ControlFlow::Break(())),
         }
     }
 

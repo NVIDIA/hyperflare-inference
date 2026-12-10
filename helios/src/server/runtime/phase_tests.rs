@@ -14753,3 +14753,165 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     drop(state);
     worker_handle.join().unwrap();
 }
+
+#[test]
+fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
+    let fixture = Fixture::new();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let make_worker = |receiver: mpsc::Receiver<Vec<Incoming>>,
+                       admin_rx: mpsc::Receiver<AdminCommand>| {
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 1000;
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            reclaimed_bytes: 1 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 1 << 30,
+        }));
+        Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            sleep_state,
+            4,
+        )
+    };
+
+    // 1. Disconnected request channel rejects buffered stray requests and breaks the sleep loop.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![1, 2], 4);
+    sender.send(vec![incoming]).unwrap();
+    drop(sender);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run after request disconnect"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    let rejected = generation
+        .admission
+        .try_recv()
+        .expect("buffered request must be rejected before exit");
+    assert!(
+        matches!(rejected, Err(Error::Admission(AdmissionError::Unavailable(_)))),
+        "expected Unavailable sleeping rejection, got {rejected:?}"
+    );
+    drop(admin_tx);
+
+    // 2. Disconnected admin channel breaks the sleep loop immediately without spinning.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    drop(admin_tx);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run on disconnected admin_rx"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    drop(sender);
+
+    // 3. Connected channels with an admin command invoke the handler and keep looping.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    let mut worker = make_worker(receiver, admin_rx);
+    let mut handled = false;
+    let flow = worker
+        .poll_sleep_channels(|_, command| {
+            assert!(matches!(command, AdminCommand::Wake(_)));
+            handled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(handled);
+    assert_eq!(flow, ControlFlow::Continue(()));
+    drop(sender);
+    drop(admin_tx);
+}
+
+#[test]
+fn server_resume_admission_while_sleeping_defers_until_wake() {
+    use super::super::{HttpControl, IngressRejection, Server};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let server = Server {
+        address: "127.0.0.1:0".parse().unwrap(),
+        model: state.model.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Enter sleeping state with sleep-owned admission pause.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+
+    // Cancelled model switch calls pause_admission() then resume_admission() while sleeping.
+    server.pause_admission();
+    server.resume_admission();
+    let sleeping_snap = server.snapshot();
+    assert!(sleeping_snap.healthy);
+    assert!(!sleeping_snap.accepting);
+    assert!(!sleeping_snap.ready);
+    assert!(matches!(
+        super::super::acquire_ingress(&state.accepting, &state.ingress_slots),
+        Err(IngressRejection::Paused)
+    ));
+    assert!(
+        state.sleep_paused_admission.load(Ordering::Acquire),
+        "resume_admission while sleeping must defer admission restore until wake"
+    );
+
+    // Completing wake restores admission because resume_admission requested it.
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let awake_snap = server.snapshot();
+    assert!(awake_snap.healthy);
+    assert!(awake_snap.accepting);
+    assert!(awake_snap.ready);
+
+    // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+    server.pause_admission();
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let paused_snap = server.snapshot();
+    assert!(paused_snap.healthy);
+    assert!(!paused_snap.accepting);
+    assert!(!paused_snap.ready);
+}
