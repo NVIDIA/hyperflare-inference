@@ -154,7 +154,7 @@ type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fenc
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
-type PrewarmHook = Box<dyn FnMut(usize, Fence, usize) -> Result<bool> + Send>;
+type PrewarmHook = Box<dyn FnMut(usize, usize) -> Result<bool> + Send>;
 type EvictHook = Box<dyn FnMut(usize) -> Result<bool> + Send>;
 
 struct FakeRankEngine {
@@ -385,16 +385,16 @@ impl ThreadedRankEngine for FakeRankEngine {
         self.can_prewarm
     }
 
-    fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize) -> bool {
         if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
             return false;
         }
         self.can_prewarm
     }
 
-    fn prewarm_lazy_graph(&mut self, graph_index: usize, safe_completed: Fence) -> Result<bool> {
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         if let Some(hook) = self.on_prewarm.as_mut() {
-            return hook(graph_index, safe_completed, self.in_flight.len());
+            return hook(graph_index, self.in_flight.len());
         }
         if self.manifest.has_async_transfers() && !self.in_flight.is_empty() {
             return Ok(false);
@@ -486,7 +486,6 @@ fn spawn_coordinator(
         started: true,
         next_epoch: 1,
         next_prewarm_epoch: 1,
-        all_ranks_completed: Fence(0),
         pending: VecDeque::with_capacity(2),
         poison: None,
         shutdown: None,
@@ -982,7 +981,6 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             started: true,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1021,7 +1019,6 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             started: true,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1286,7 +1283,6 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1335,7 +1331,6 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1434,7 +1429,6 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::new(),
             poison: None,
             shutdown: None,
@@ -1750,7 +1744,7 @@ fn prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core() {
     let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&local_release));
     local.can_prewarm = true;
     let lp = Arc::clone(&local_prewarms);
-    local.on_prewarm = Some(Box::new(move |_g, _safe, outstanding| {
+    local.on_prewarm = Some(Box::new(move |_g, outstanding| {
         assert_eq!(outstanding, 0);
         lp.fetch_add(1, Ordering::AcqRel);
         Ok(true)
@@ -1759,7 +1753,7 @@ fn prewarm_lazy_graph_skips_while_peer_outstanding_on_async_transfer_core() {
     let (mut peer, _) = FakeRankEngine::new(manifest, Arc::clone(&peer_release));
     peer.can_prewarm = true;
     let pp = Arc::clone(&peer_prewarms);
-    peer.on_prewarm = Some(Box::new(move |_g, _safe, outstanding| {
+    peer.on_prewarm = Some(Box::new(move |_g, outstanding| {
         if outstanding > 0 {
             return Ok(false);
         }

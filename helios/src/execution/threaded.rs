@@ -75,6 +75,54 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
 }
 
+fn spin_wait_until_with_yield<'a, T>(
+    timeout: Duration,
+    mut poll: impl FnMut() -> Option<T>,
+    mut wait_target: impl FnMut() -> Option<(&'a AtomicU64, u64)>,
+    mut on_yield: impl FnMut(),
+) -> Option<T> {
+    // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
+    for _ in 0..32 {
+        if let Some(value) = poll() {
+            return Some(value);
+        }
+        std::hint::spin_loop();
+    }
+    let started = Instant::now();
+    loop {
+        if let Some(value) = poll() {
+            return Some(value);
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= timeout {
+            return None;
+        }
+        if elapsed >= HANDOFF_POLL {
+            on_yield();
+        } else {
+            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
+            {
+                if let Some((word, expected)) = wait_target() {
+                    let _ = super::transport::host_wait::wait_u64_change(word, expected, 25);
+                }
+            }
+            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
+            {
+                let _ = &mut wait_target;
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+fn spin_wait_until<'a, T>(
+    timeout: Duration,
+    poll: impl FnMut() -> Option<T>,
+    wait_target: impl FnMut() -> Option<(&'a AtomicU64, u64)>,
+) -> Option<T> {
+    spin_wait_until_with_yield(timeout, poll, wait_target, thread::yield_now)
+}
+
 #[derive(Clone, Copy)]
 struct SlotUpload {
     name_start: usize,
@@ -187,7 +235,7 @@ enum DispatchEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RankEvent {
     Step,
-    Prewarm(u64, usize, Fence),
+    Prewarm(u64, usize),
     MigrateKvPages,
     Drain,
 }
@@ -237,8 +285,6 @@ struct DispatchRing {
     /// Packed `(prewarm_epoch << 16) | (graph_index & 0xFFFF)` for lockstep in-flight lazy graph
     /// prewarming across all local ranks (or `PREWARM_IDLE_EVICT_SENTINEL` for idle eviction).
     prewarm_request: CacheAligned<AtomicU64>,
-    /// Highest fence completed on every rank when `prewarm_request` was published.
-    prewarm_safe_completed: CacheAligned<AtomicU64>,
     /// Per-peer completed `prewarm_epoch` acknowledgement.
     prewarm_ack: [CacheAligned<AtomicU64>; MAX_RANKS],
     drain: CacheAligned<AtomicBool>,
@@ -273,7 +319,6 @@ impl DispatchRing {
             peer_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             decision: CacheAligned(AtomicU64::new(0)),
             prewarm_request: CacheAligned(AtomicU64::new(0)),
-            prewarm_safe_completed: CacheAligned(AtomicU64::new(0)),
             prewarm_ack: std::array::from_fn(|_| CacheAligned(AtomicU64::new(0))),
             drain: CacheAligned(AtomicBool::new(false)),
             peer_exited: CacheAligned(AtomicBool::new(false)),
@@ -374,42 +419,18 @@ impl DispatchRing {
         target: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        let first_pending = || {
-            (0..peer_count).find(|&index| self.peer_ack[index].0.load(Ordering::Acquire) < target)
-        };
-        for _ in 0..32 {
-            if let Some(status) = self.poll_peer_acks(peer_count, target) {
-                return status;
-            }
-            std::hint::spin_loop();
-        }
-        let started = Instant::now();
-        loop {
-            if let Some(status) = self.poll_peer_acks(peer_count, target) {
-                return status;
-            }
-            if started.elapsed() > timeout {
-                return Err(WaitPeersError::Timeout);
-            }
-            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
-            {
-                if let Some(pending_peer) = first_pending() {
-                    let seen = self.peer_ack[pending_peer].0.load(Ordering::Acquire);
-                    if seen < target && !self.peer_exited() {
-                        let _ = super::transport::host_wait::wait_u64_change(
-                            &self.peer_ack[pending_peer].0,
-                            seen,
-                            25,
-                        );
-                    }
-                }
-            }
-            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
-            {
-                let _ = first_pending;
-                std::hint::spin_loop();
-            }
-        }
+        spin_wait_until(
+            timeout,
+            || self.poll_peer_acks(peer_count, target),
+            || {
+                let pending_peer = (0..peer_count)
+                    .find(|&index| self.peer_ack[index].0.load(Ordering::Acquire) < target)?;
+                let seen = self.peer_ack[pending_peer].0.load(Ordering::Acquire);
+                (seen < target && !self.peer_exited())
+                    .then_some((&self.peer_ack[pending_peer].0, seen))
+            },
+        )
+        .unwrap_or(Err(WaitPeersError::Timeout))
     }
 
     fn poll_decision(&self, epoch: u64) -> Option<DecisionEvent> {
@@ -441,32 +462,16 @@ impl DispatchRing {
     }
 
     fn wait_decision(&self, epoch: u64, timeout: Duration) -> Result<DecisionEvent> {
-        for _ in 0..32 {
-            if let Some(event) = self.poll_decision(epoch) {
-                return Ok(event);
-            }
-            std::hint::spin_loop();
-        }
-        let started = Instant::now();
-        loop {
-            if let Some(event) = self.poll_decision(epoch) {
-                return Ok(event);
-            }
-            if started.elapsed() > timeout {
-                return Err(invalid("rank step decision deadline expired"));
-            }
-            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
-            {
+        spin_wait_until(
+            timeout,
+            || self.poll_decision(epoch),
+            || {
                 let seen = self.decision.0.load(Ordering::Acquire);
-                if (seen >> 1) < epoch && !self.drain.0.load(Ordering::Acquire) {
-                    let _ = super::transport::host_wait::wait_u64_change(&self.decision.0, seen, 25);
-                }
-            }
-            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
-            {
-                std::hint::spin_loop();
-            }
-        }
+                ((seen >> 1) < epoch && !self.drain.0.load(Ordering::Acquire))
+                    .then_some((&self.decision.0, seen))
+            },
+        )
+        .ok_or_else(|| invalid("rank step decision deadline expired"))
     }
 
     fn request_drain(&self) {
@@ -514,11 +519,8 @@ impl DispatchRing {
             .clone()
     }
 
-    fn request_prewarm(&self, prewarm_epoch: u64, graph_index: usize, safe_completed: Fence) {
+    fn request_prewarm(&self, prewarm_epoch: u64, graph_index: usize) {
         debug_assert!(graph_index <= 0xFFFF);
-        self.prewarm_safe_completed
-            .0
-            .store(safe_completed.0, Ordering::Relaxed);
         let packed = (prewarm_epoch << 16) | ((graph_index as u64) & 0xFFFF);
         self.prewarm_request.0.store(packed, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
@@ -531,19 +533,18 @@ impl DispatchRing {
         &self,
         next_prewarm_epoch: u64,
         ordering: Ordering,
-    ) -> Option<(u64, usize, Fence)> {
+    ) -> Option<(u64, usize)> {
         let packed = self.prewarm_request.0.load(ordering);
         let epoch = packed >> 16;
         if epoch >= next_prewarm_epoch {
             let graph = (packed & 0xFFFF) as usize;
-            let safe_completed = Fence(self.prewarm_safe_completed.0.load(Ordering::Relaxed));
-            Some((epoch, graph, safe_completed))
+            Some((epoch, graph))
         } else {
             None
         }
     }
 
-    fn poll_prewarm(&self, next_prewarm_epoch: u64) -> Option<(u64, usize, Fence)> {
+    fn poll_prewarm(&self, next_prewarm_epoch: u64) -> Option<(u64, usize)> {
         self.poll_prewarm_with(next_prewarm_epoch, Ordering::Acquire)
     }
 
@@ -585,43 +586,19 @@ impl DispatchRing {
         target_epoch: u64,
         timeout: Duration,
     ) -> std::result::Result<(), WaitPeersError> {
-        let first_pending = || {
-            (0..peer_count)
-                .find(|&index| self.prewarm_ack[index].0.load(Ordering::Acquire) < target_epoch)
-        };
-        for _ in 0..32 {
-            if let Some(status) = self.poll_prewarm_acks(peer_count, target_epoch) {
-                return status;
-            }
-            std::hint::spin_loop();
-        }
-        let started = Instant::now();
-        loop {
-            if let Some(status) = self.poll_prewarm_acks(peer_count, target_epoch) {
-                return status;
-            }
-            if started.elapsed() > timeout {
-                return Err(WaitPeersError::Timeout);
-            }
-            #[cfg(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64"))]
-            {
-                if let Some(pending_peer) = first_pending() {
-                    let seen = self.prewarm_ack[pending_peer].0.load(Ordering::Acquire);
-                    if seen < target_epoch && !self.peer_exited() {
-                        let _ = super::transport::host_wait::wait_u64_change(
-                            &self.prewarm_ack[pending_peer].0,
-                            seen,
-                            25,
-                        );
-                    }
-                }
-            }
-            #[cfg(not(any(all(target_arch = "aarch64", target_os = "linux"), target_arch = "x86_64")))]
-            {
-                let _ = first_pending;
-                std::hint::spin_loop();
-            }
-        }
+        spin_wait_until(
+            timeout,
+            || self.poll_prewarm_acks(peer_count, target_epoch),
+            || {
+                let pending_peer = (0..peer_count).find(|&index| {
+                    self.prewarm_ack[index].0.load(Ordering::Acquire) < target_epoch
+                })?;
+                let seen = self.prewarm_ack[pending_peer].0.load(Ordering::Acquire);
+                (seen < target_epoch && !self.peer_exited())
+                    .then_some((&self.prewarm_ack[pending_peer].0, seen))
+            },
+        )
+        .unwrap_or(Err(WaitPeersError::Timeout))
     }
 
     fn poll_rank_event(
@@ -639,8 +616,8 @@ impl DispatchRing {
         if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
             return Some(RankEvent::MigrateKvPages);
         }
-        if let Some((epoch, graph, safe_completed)) = self.poll_prewarm(next_prewarm_epoch) {
-            return Some(RankEvent::Prewarm(epoch, graph, safe_completed));
+        if let Some((epoch, graph)) = self.poll_prewarm(next_prewarm_epoch) {
+            return Some(RankEvent::Prewarm(epoch, graph));
         }
         None
     }
@@ -696,11 +673,11 @@ impl DispatchRing {
                 self.parked.0.fetch_sub(1, Ordering::Release);
                 return RankEvent::MigrateKvPages;
             }
-            if let Some((epoch, graph, safe_completed)) =
+            if let Some((epoch, graph)) =
                 self.poll_prewarm_with(next_prewarm_epoch, Ordering::SeqCst)
             {
                 self.parked.0.fetch_sub(1, Ordering::Release);
-                return RankEvent::Prewarm(epoch, graph, safe_completed);
+                return RankEvent::Prewarm(epoch, graph);
             }
             guard = self
                 .idle_wake
@@ -1153,10 +1130,10 @@ trait ThreadedRankEngine {
     fn can_prewarm_in_flight(&self) -> bool {
         false
     }
-    fn can_prewarm_lazy_graph(&self, _graph_index: usize, _safe_completed: Fence) -> bool {
+    fn can_prewarm_lazy_graph(&self, _graph_index: usize) -> bool {
         false
     }
-    fn prewarm_lazy_graph(&mut self, _graph_index: usize, _safe_completed: Fence) -> Result<bool> {
+    fn prewarm_lazy_graph(&mut self, _graph_index: usize) -> Result<bool> {
         Ok(false)
     }
     fn is_graph_resident(&self, _graph_index: usize) -> bool {
@@ -1279,11 +1256,11 @@ impl ThreadedRankEngine for GraphExecutor {
     fn can_prewarm_in_flight(&self) -> bool {
         GraphExecutor::can_prewarm_in_flight(self)
     }
-    fn can_prewarm_lazy_graph(&self, graph_index: usize, safe_completed: Fence) -> bool {
-        GraphExecutor::can_prewarm_lazy_graph(self, graph_index, safe_completed)
+    fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
+        GraphExecutor::can_prewarm_lazy_graph(self, graph_index)
     }
-    fn prewarm_lazy_graph(&mut self, graph_index: usize, safe_completed: Fence) -> Result<bool> {
-        GraphExecutor::prewarm_lazy_graph(self, graph_index, safe_completed)
+    fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
+        GraphExecutor::prewarm_lazy_graph(self, graph_index)
     }
     fn is_graph_resident(&self, graph_index: usize) -> bool {
         GraphExecutor::is_graph_resident(self, graph_index)
@@ -1312,7 +1289,6 @@ struct ThreadedCoordinator<E: ThreadedRankEngine> {
     started: bool,
     next_epoch: u64,
     next_prewarm_epoch: u64,
-    all_ranks_completed: Fence,
     pending: VecDeque<InFlightFrame>,
     poison: Option<Error>,
     shutdown: Option<Shutdown>,
@@ -1370,7 +1346,6 @@ impl ThreadedExecutor {
             started: false,
             next_epoch: 1,
             next_prewarm_epoch: 1,
-            all_ranks_completed: Fence(0),
             pending: VecDeque::with_capacity(2),
             poison: None,
             shutdown: None,
@@ -1947,9 +1922,6 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         root.timing.queued = frame.queued;
         root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        if root.fence > self.all_ranks_completed {
-            self.all_ranks_completed = root.fence;
-        }
         Ok(Some(root))
     }
     fn close(&mut self) -> Shutdown {
@@ -2101,16 +2073,14 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         if self.local.manifest().has_async_transfers() && self.outstanding() > 0 {
             return Ok(false);
         }
-        let safe_completed = self.all_ranks_completed;
-        if !self.local.can_prewarm_lazy_graph(graph_index, safe_completed) {
+        if !self.local.can_prewarm_lazy_graph(graph_index) {
             return Ok(false);
         }
         let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         let prewarm_epoch = self.next_prewarm_epoch;
         self.next_prewarm_epoch += 1;
-        self.ring
-            .request_prewarm(prewarm_epoch, graph_index, safe_completed);
-        let local_result = self.local.prewarm_lazy_graph(graph_index, safe_completed);
+        self.ring.request_prewarm(prewarm_epoch, graph_index);
+        let local_result = self.local.prewarm_lazy_graph(graph_index);
         let peer_result = match self
             .ring
             .wait_prewarm_acks(self.peers.len(), prewarm_epoch, self.timeout)
@@ -2166,9 +2136,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
         let prewarm_epoch = self.next_prewarm_epoch;
         self.next_prewarm_epoch += 1;
-        let safe_completed = self.all_ranks_completed;
         self.ring
-            .request_prewarm(prewarm_epoch, PREWARM_IDLE_EVICT_SENTINEL, safe_completed);
+            .request_prewarm(prewarm_epoch, PREWARM_IDLE_EVICT_SENTINEL);
         let local_result = self.local.evict_idle_prefill();
         let peer_result = match self
             .ring
@@ -2522,7 +2491,7 @@ fn rank_loop<E: ThreadedRankEngine>(
             ring.poll_rank_event(next_epoch, next_prewarm_epoch, next_migration)
         };
         match event {
-            Some(RankEvent::Prewarm(prewarm_epoch, graph, safe_completed)) => {
+            Some(RankEvent::Prewarm(prewarm_epoch, graph)) => {
                 let outcome = if graph == PREWARM_IDLE_EVICT_SENTINEL {
                     executor.evict_idle_prefill().and_then(|evicted| {
                         if evicted {
@@ -2533,7 +2502,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                     })
                 } else {
                     executor
-                        .prewarm_lazy_graph(graph, safe_completed)
+                        .prewarm_lazy_graph(graph)
                         .and_then(|warmed| {
                             if warmed {
                                 Ok(())
@@ -5562,8 +5531,8 @@ mod tests {
                 let mut next_prewarm = 1u64;
                 loop {
                     match peer_ring.wait_next_or_prewarm(1, next_prewarm) {
-                        RankEvent::Prewarm(epoch, graph, safe_completed) => {
-                            seen.push((epoch, graph, safe_completed));
+                        RankEvent::Prewarm(epoch, graph) => {
+                            seen.push((epoch, graph));
                             peer_ring.mark_peer_prewarm_ack(peer_index, epoch);
                             next_prewarm = epoch + 1;
                         }
@@ -5576,13 +5545,13 @@ mod tests {
             }));
         }
 
-        ring.request_prewarm(1, 17, Fence(42));
+        ring.request_prewarm(1, 17);
         ring.wait_prewarm_acks(2, 1, Duration::from_secs(2))
             .unwrap();
-        ring.request_prewarm(2, PREWARM_IDLE_EVICT_SENTINEL, Fence(43));
+        ring.request_prewarm(2, PREWARM_IDLE_EVICT_SENTINEL);
         ring.wait_prewarm_acks(2, 2, Duration::from_secs(2))
             .unwrap();
-        ring.request_prewarm(3, 23, Fence(43));
+        ring.request_prewarm(3, 23);
         ring.wait_prewarm_acks(2, 3, Duration::from_secs(2))
             .unwrap();
         ring.request_drain();
@@ -5590,13 +5559,76 @@ mod tests {
         for handle in handles {
             assert_eq!(
                 handle.join().unwrap(),
-                vec![
-                    (1, 17, Fence(42)),
-                    (2, PREWARM_IDLE_EVICT_SENTINEL, Fence(43)),
-                    (3, 23, Fence(43)),
-                ]
+                vec![(1, 17), (2, PREWARM_IDLE_EVICT_SENTINEL), (3, 23)]
             );
         }
+    }
+
+    #[test]
+    fn spin_wait_until_uses_hot_wait_before_handoff_poll_and_yields_after() {
+        // 1. Immediate completion incurs zero yields and zero host waits.
+        let word = AtomicU64::new(1);
+        let mut yields = 0usize;
+        let mut host_waits = 0usize;
+        let got = spin_wait_until_with_yield(
+            Duration::from_secs(1),
+            || Some(7usize),
+            || {
+                host_waits += 1;
+                Some((&word, 0))
+            },
+            || yields += 1,
+        );
+        assert_eq!(got, Some(7));
+        assert_eq!(yields, 0);
+        assert_eq!(host_waits, 0);
+
+        // 2. Waiting past HANDOFF_POLL transitions to cooperative yielding and stops invoking
+        //    host_wait until the signal arrives.
+        let signal = Arc::new(AtomicU64::new(0));
+        let writer_signal = Arc::clone(&signal);
+        let writer = thread::spawn(move || {
+            thread::sleep(HANDOFF_POLL * 4);
+            writer_signal.store(1, Ordering::Release);
+        });
+        let yields = std::cell::Cell::new(0usize);
+        let mut host_waits_after_yield = 0usize;
+        let got = spin_wait_until_with_yield(
+            Duration::from_secs(2),
+            || (signal.load(Ordering::Acquire) != 0).then_some(()),
+            || {
+                if yields.get() > 0 {
+                    host_waits_after_yield += 1;
+                }
+                Some((&*signal, 0))
+            },
+            || {
+                yields.set(yields.get() + 1);
+                thread::yield_now();
+            },
+        );
+        writer.join().unwrap();
+        assert_eq!(got, Some(()));
+        assert!(yields.get() > 0, "must yield cooperatively after HANDOFF_POLL");
+        assert_eq!(
+            host_waits_after_yield, 0,
+            "must not fall back to unyielding wait_target after HANDOFF_POLL"
+        );
+
+        // 3. Unsatisfied wait expires cleanly at timeout after yielding.
+        let never = AtomicU64::new(0);
+        let mut timeout_yields = 0usize;
+        let expired: Option<()> = spin_wait_until_with_yield(
+            HANDOFF_POLL * 3,
+            || None,
+            || Some((&never, 0)),
+            || {
+                timeout_yields += 1;
+                thread::yield_now();
+            },
+        );
+        assert!(expired.is_none());
+        assert!(timeout_yields > 0);
     }
 }
 

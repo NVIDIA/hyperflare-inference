@@ -108,11 +108,8 @@ impl SchedulerLimits {
     }
 }
 
-/// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs —
-/// shared with `execution::is_aligned_prefill_capacity`.
-pub(crate) fn is_aligned_prefill_capacity(tokens: usize) -> bool {
-    crate::execution::is_aligned_prefill_capacity(tokens)
-}
+/// Valid token capacities for one-lane `Prefill` / `TerminalPrefill` / `ScoredPrefill` graphs.
+pub(crate) use crate::execution::is_aligned_prefill_capacity;
 
 /// Required token capacities for a validated, 64-aligned prefill chunk limit.
 /// Prepared prefill token capacities: starting at 256, doubling to a step of at least 512 tokens

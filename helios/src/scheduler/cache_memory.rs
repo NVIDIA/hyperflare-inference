@@ -1255,40 +1255,55 @@ impl RequestScheduler {
 
     /// Drain KV page IDs whose last aliased snapshot reference dropped to zero.
     ///
-    /// Aliased snapshot rows share physical memory with KV pages; when snapshots store
-    /// non-FP8 state (for example BF16 draft rings or recurrent state), raw bytes
-    /// containing `0x7F`/`0xFF` act as FP8 E4M3FN NaN in unwritten KV page tails.
-    /// Callers must zero these pages on the GPU before any kernel or host-to-GPU
-    /// restore uses them.
-    pub fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
+    /// Test-only helper verifying reclaimed-page accounting; production paths zero reused
+    /// pages either zero-sync via `commit()`'s `cleared_pages` or via `dirty_reclaimed_pages`
+    /// + `clear_dirty_reclaimed_pages` around host-store restores.
+    #[cfg(test)]
+    fn take_reclaimed_snapshot_pages(&mut self) -> Vec<u32> {
         let mut pages = std::mem::take(&mut self.reclaimed_snapshot_pages);
         pages.retain(|&page| std::mem::take(&mut self.page_holds_row_bytes[page as usize]));
         pages
     }
 
-    /// Drain only the subset of `pages` currently holding unzeroed aliased-snapshot row bytes,
-    /// clearing their dirty bits and removing them from `reclaimed_snapshot_pages`.
+    /// Return the deduplicated subset of `pages` currently holding unzeroed aliased-snapshot
+    /// row bytes without clearing their dirty bits.
     ///
-    /// Used before host-to-GPU restore (`HostStore::fetch`) so only the target pages of the
-    /// incoming DMA transfer pay synchronous zeroing on `resources.zero`, while unrelated
-    /// reclaimed pages stay dirty for zero-sync in-stream `cleared_pages` zeroing on `commit()`.
-    pub fn take_dirty_reclaimed_pages(&mut self, pages: &[PageId]) -> Vec<u32> {
+    /// Callers must call [`Self::clear_dirty_reclaimed_pages`] only after GPU zeroing succeeds
+    /// so a failed zeroing attempt leaves scheduler dirty state intact.
+    pub fn dirty_reclaimed_pages(&self, pages: &[PageId]) -> Vec<u32> {
         let mut dirty = Vec::new();
         for &page in pages {
             if self
                 .page_holds_row_bytes
-                .get_mut(page.0 as usize)
-                .is_some_and(std::mem::take)
+                .get(page.0 as usize)
+                .copied()
+                .unwrap_or(false)
             {
                 dirty.push(page.0);
             }
         }
-        if !dirty.is_empty() && !self.reclaimed_snapshot_pages.is_empty() {
+        dirty.sort_unstable();
+        dirty.dedup();
+        dirty
+    }
+
+    /// Clear dirty bits for `pages` after GPU zeroing succeeds, removing them from
+    /// `reclaimed_snapshot_pages` while leaving unrelated reclaimed pages dirty for zero-sync
+    /// in-stream `cleared_pages` zeroing on `commit()`.
+    pub fn clear_dirty_reclaimed_pages(&mut self, pages: &[u32]) {
+        let mut cleared_any = false;
+        for &page in pages {
+            if let Some(flag) = self.page_holds_row_bytes.get_mut(page as usize)
+                && std::mem::take(flag)
+            {
+                cleared_any = true;
+            }
+        }
+        if cleared_any && !self.reclaimed_snapshot_pages.is_empty() {
             let dirty_flags = &self.page_holds_row_bytes;
             self.reclaimed_snapshot_pages
                 .retain(|&page| dirty_flags[page as usize]);
         }
-        dirty
     }
 }
 #[cfg(test)]
@@ -1349,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn release_snapshot_deduplicates_reclaimed_pages_and_take_dirty_preserves_unrelated_pages() {
+    fn release_snapshot_deduplicates_reclaimed_pages_and_dirty_peek_clear_preserves_rollback() {
         let mut s = super::super::tests::scheduler(1, 4, 2);
         s.share_snapshot_pages(&[0..2, 2..4]).unwrap();
 
@@ -1363,13 +1378,16 @@ mod tests {
         s.release_snapshot(SnapshotId(1));
         assert_eq!(s.reclaimed_snapshot_pages.len(), 4);
 
-        // Host restore targeting only pages [2, 3] zeroes only that dirty subset and leaves
-        // pages [0, 1] dirty for zero-sync `cleared_pages` on `commit()`.
-        assert_eq!(
-            s.take_dirty_reclaimed_pages(&[PageId(2), PageId(3)]),
-            vec![2, 3]
-        );
-        assert!(s.take_dirty_reclaimed_pages(&[PageId(2), PageId(3)]).is_empty());
+        // Peeking dirty pages (including duplicate IDs) does not mutate dirty state so a failed
+        // GPU zeroing call preserves clean rollback semantics.
+        let dirty = s.dirty_reclaimed_pages(&[PageId(3), PageId(2), PageId(3)]);
+        assert_eq!(dirty, vec![2, 3]);
+        assert_eq!(s.dirty_reclaimed_pages(&[PageId(2), PageId(3)]), vec![2, 3]);
+
+        // Clearing only after zeroing succeeds clears pages [2, 3] and leaves pages [0, 1] dirty
+        // for zero-sync `cleared_pages` on `commit()`.
+        s.clear_dirty_reclaimed_pages(&dirty);
+        assert!(s.dirty_reclaimed_pages(&[PageId(2), PageId(3)]).is_empty());
         assert_eq!(s.take_reclaimed_snapshot_pages(), vec![0, 1]);
         assert!(s.take_reclaimed_snapshot_pages().is_empty());
     }

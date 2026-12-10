@@ -216,10 +216,7 @@ impl RankExecutorInner {
     #[cfg(feature = "server")]
     fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         match self {
-            Self::Local(executor) => {
-                let safe_completed = executor.completed_fence();
-                executor.prewarm_lazy_graph(graph_index, safe_completed)
-            }
+            Self::Local(executor) => executor.prewarm_lazy_graph(graph_index),
             Self::Parallel(_) => Ok(false),
             Self::Threaded(executor) => executor.prewarm_lazy_graph(graph_index),
         }

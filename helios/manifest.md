@@ -261,7 +261,12 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their
-captured strides and completion-frame extent. Continuation storage partitions
+captured strides and completion-frame extent. `prepared_sequence_tokens` and
+`SchedulerLimits.max_sequence_tokens` do not need to be multiples of
+`page_tokens` (the former `is_multiple_of(page_tokens)` catalog load check was
+removed so context-parallel page geometries such as 768 tokens across 3 ranks
+can serve a 2^20 context with a partial final page; all sizing, packing, and
+admission paths round up via `div_ceil(page_tokens)`). Continuation storage partitions
 row `0` (null), execution rows sized by selected concurrency and verification
 width, and prefix-cache snapshots independently of transport slot indices. Every
 graph uses `sampling_mode = "general"` (positive normal FP32 temperature);

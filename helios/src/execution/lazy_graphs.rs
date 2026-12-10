@@ -902,36 +902,58 @@ mod tests {
             0
         );
         assert_eq!(lazy_spec_reserve_bytes_with_cap(&[], 8, 4), 0);
+        // 16 slots * 24 MiB hits the 384 MiB global prefill ceiling.
         let huge16 = lazy_graph_reserve_bytes_with_cap(
             &[100_000; 20],
             DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
         assert_eq!(huge16, 384 << 20);
+        // < 16 active slots stays bound by per-slot cap (`slots * 24 MiB < 384 MiB`), both when
+        // `cache_slots < 16` and when fewer than 16 deferred graphs exist.
+        assert_eq!(
+            lazy_graph_reserve_bytes_with_cap(&[100_000; 20], 10, DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB),
+            240 << 20
+        );
+        assert_eq!(
+            lazy_graph_reserve_bytes_with_cap(
+                &[100_000; 8],
+                DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
+                DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
+            ),
+            192 << 20
+        );
+        // Speculative per-slot cap (`10 * 6 MiB = 60 MiB < 256 MiB`) vs global ceiling (`256 MiB`).
+        assert_eq!(
+            lazy_spec_reserve_bytes_with_cap(&[100_000; 20], 10, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB),
+            60 << 20
+        );
+        assert_eq!(
+            lazy_spec_reserve_bytes_with_cap(&[100_000; 60], 60, DEFAULT_LAZY_SPEC_SLOT_CAP_MIB),
+            256 << 20
+        );
         // Row-sharded DS41 TP3 prefill catalog (11 large 6.4K-7.0K-node graphs + smaller packed/vision)
+        let ds41_tp3_nodes = [
+            7048, 7006, 6930, 6924, 6890, 6844, 6696, 6536, 6364, 6354, 6354, 2475, 2459, 2026,
+            1869, 748,
+        ];
         let ds41_tp3_prefill = lazy_graph_reserve_bytes_with_cap(
-            &[
-                7048, 7006, 6930, 6924, 6890, 6844, 6696, 6536, 6364, 6354, 6354, 2475, 2459,
-                2026, 1869, 748,
-            ],
+            &ds41_tp3_nodes,
             DEFAULT_LAZY_PREFILL_CACHE_SLOTS,
             DEFAULT_LAZY_PREFILL_SLOT_CAP_MIB,
         );
-        let ds41_tp3_prefill_mib = ds41_tp3_prefill.div_ceil(1 << 20);
-        assert!(
-            (310..=320).contains(&ds41_tp3_prefill_mib),
-            "got {ds41_tp3_prefill_mib} MiB"
-        );
+        let expected_prefill = 83_523u64 * 3584 + (16 << 20) + (12 << 20);
+        assert_eq!(ds41_tp3_prefill, expected_prefill);
+        assert_eq!(ds41_tp3_prefill, 328_706_560);
         let spec24_ds41 = lazy_spec_reserve_bytes_with_cap(
             &[650; 63],
             DEFAULT_LAZY_SPEC_CACHE_SLOTS,
             DEFAULT_LAZY_SPEC_SLOT_CAP_MIB,
         );
-        let ds41_total_mib = (ds41_tp3_prefill + spec24_ds41).div_ceil(1 << 20);
-        assert!(
-            (405..=420).contains(&ds41_total_mib),
-            "got {ds41_total_mib} MiB"
-        );
+        let expected_spec = (24 * 650u64) * 3584 + 24 * (1536 << 10) + (8 << 20);
+        assert_eq!(spec24_ds41, expected_spec);
+        assert_eq!(spec24_ds41, 102_047_744);
+        assert_eq!(ds41_tp3_prefill + spec24_ds41, 430_754_304);
     }
 
     #[test]

@@ -5532,9 +5532,10 @@ fn admit_with_host_store(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
-        let dirty_reclaimed = scheduler.take_dirty_reclaimed_pages(&ticket.pages);
+        let dirty_reclaimed = scheduler.dirty_reclaimed_pages(&ticket.pages);
         if !dirty_reclaimed.is_empty() {
             exec_ops.zero_kv_pages(&dirty_reclaimed)?;
+            scheduler.clear_dirty_reclaimed_pages(&dirty_reclaimed);
         }
         if row_only {
             row_restore_latency.start(key, source);

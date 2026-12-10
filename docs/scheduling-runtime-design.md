@@ -556,12 +556,13 @@ ranks fail fast at handshake before any step preparation):
   this zero-sync path rather than synchronous `cuStreamSynchronize`.
 - **Explicit reclaimed-page zeroing (`ZERO_KV_PAGES = 18` / `ZEROED_KV_PAGES = 19`):**
   When host prefix restore (`HostStore::fetch`) targets reclaimed
-  snapshot-aliased pages (`take_dirty_reclaimed_pages(&ticket.pages)`), rank 0
+  snapshot-aliased pages (`dirty_reclaimed_pages(&ticket.pages)`), rank 0
   validates page bounds locally, broadcasts `ZERO_KV_PAGES` (length-prefixed
   `u64` page IDs encoded with the shared wire `number`/`Reader` helpers) to all
-  peers, zeroes locally on `resources.zero`, and waits for all peers'
-  `ZEROED_KV_PAGES` replies against a single shared `self.timeout` deadline.
-  Unrelated reclaimed pages stay marked dirty for zero-sync in-stream
+  peers, zeroes locally on `resources.zero`, waits for all peers'
+  `ZEROED_KV_PAGES` replies against a single shared `self.timeout` deadline,
+  and clears those pages' dirty bits (`clear_dirty_reclaimed_pages`) only on
+  `Ok(())`. Unrelated reclaimed pages stay marked dirty for zero-sync in-stream
   `cleared_pages` zeroing on `RequestScheduler::commit()`, so every reclaimed
   page has a single zeroing owner and live in-use KV pages are never zeroed
   asynchronously.

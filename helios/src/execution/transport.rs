@@ -2638,7 +2638,7 @@ impl GraphExecutor {
     /// In-flight prewarming is limited to non-`AsyncTransfer` cores (single-rank and same-process
     /// threaded TP). On `AsyncTransfer` cores, prewarming returns `false` while any frame is
     /// outstanding and cold lazy graphs instead drain the queue before instantiation.
-    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize, _safe_completed: Fence) -> bool {
+    pub(crate) fn can_prewarm_lazy_graph(&self, graph_index: usize) -> bool {
         if self.poison.is_some() || self.shutdown.is_some() {
             return false;
         }
@@ -2667,11 +2667,7 @@ impl GraphExecutor {
 
     /// Pre-instantiate and upload a deferred lazy graph on this rank's execution thread while
     /// another frame is in flight on the GPU, avoiding cold instantiation stalls on the next chunk.
-    pub(crate) fn prewarm_lazy_graph(
-        &mut self,
-        graph_index: usize,
-        _safe_completed: Fence,
-    ) -> Result<bool> {
+    pub(crate) fn prewarm_lazy_graph(&mut self, graph_index: usize) -> Result<bool> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }

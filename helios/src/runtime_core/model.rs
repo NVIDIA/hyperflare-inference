@@ -1446,31 +1446,6 @@ impl NativeModel {
                 .map(|_| super::PendingHostRegistration::default())
                 .collect();
             let mut preloaded_kernels: Option<Vec<super::PreloadedKernels>> = None;
-            let preload_all_kernels = |files_ref: &FilesRef, cores_ref: &[Core]| -> Result<Vec<super::PreloadedKernels>> {
-                let skip_module = codec_gpu_module.as_deref();
-                thread::scope(|inner| {
-                    let mut workers = Vec::with_capacity(cores_ref.len());
-                    for (rank_idx, core) in cores_ref.iter().enumerate() {
-                        workers.push(
-                            thread::Builder::new()
-                                .name(format!("flare-kernel-preload-{rank_idx}"))
-                                .spawn_scoped(inner, move || {
-                                    super::PreloadedKernels::load(files_ref, core, skip_module)
-                                })
-                                .map_err(|e| invalid(format!("start kernel preloader: {e}")))?,
-                        );
-                    }
-                    let mut out = Vec::with_capacity(workers.len());
-                    for worker in workers {
-                        out.push(
-                            worker
-                                .join()
-                                .map_err(|_| invalid("kernel preloader panicked"))??,
-                        );
-                    }
-                    Ok(out)
-                })
-            };
             if overlap_host_alloc {
                 let collected = std::sync::Mutex::new(
                     (0..devices.len())
@@ -1478,12 +1453,11 @@ impl NativeModel {
                         .collect::<Vec<_>>(),
                 );
                 let device_plans_ref = &device_plans;
-                let (load_res, preload_res) = thread::scope(|scope| {
-                    let cores_ref: &[Core] = &cores;
-                    let kernel_preloader = thread::Builder::new()
-                        .name("flare-kernel-preload".into())
-                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
-                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                preloaded_kernels = Some(model.parallel_with_kernel_preload(
+                    &cores,
+                    files,
+                    codec_gpu_module.as_deref(),
+                    |rank, core, path| {
                         let pending = rank.load_device_overlapping_mapped_host(
                             path.path(),
                             core,
@@ -1493,18 +1467,8 @@ impl NativeModel {
                         )?;
                         collected.lock().unwrap()[rank.rank] = Some(pending);
                         Ok(())
-                    });
-                    let preload_res = match kernel_preloader {
-                        Ok(handle) => handle
-                            .join()
-                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
-                            .and_then(|res| res),
-                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
-                    };
-                    (load_res, preload_res)
-                });
-                load_res?;
-                preloaded_kernels = Some(preload_res?);
+                    },
+                )?);
                 pending_registrations = collected
                     .into_inner()
                     .unwrap()
@@ -1514,12 +1478,11 @@ impl NativeModel {
                 drop(va_guard.take());
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
-                let (load_res, preload_res) = thread::scope(|scope| {
-                    let cores_ref: &[Core] = &cores;
-                    let kernel_preloader = thread::Builder::new()
-                        .name("flare-kernel-preload".into())
-                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
-                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                preloaded_kernels = Some(model.parallel_with_kernel_preload(
+                    &cores,
+                    files,
+                    codec_gpu_module.as_deref(),
+                    |rank, core, path| {
                         let peer_tables = rank.load_device_plan(
                             path.path(),
                             core,
@@ -1528,18 +1491,8 @@ impl NativeModel {
                         )?;
                         rank.record_peer_tables(peer_tables);
                         Ok(())
-                    });
-                    let preload_res = match kernel_preloader {
-                        Ok(handle) => handle
-                            .join()
-                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
-                            .and_then(|res| res),
-                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
-                    };
-                    (load_res, preload_res)
-                });
-                load_res?;
-                preloaded_kernels = Some(preload_res?);
+                    },
+                )?);
             }
             // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
             // registration can change the budget between catalogs. Those paths size a cold load.
@@ -2514,6 +2467,54 @@ impl NativeModel {
                 .collect();
             results.into_iter().collect()
         })
+    }
+
+    fn parallel_with_kernel_preload(
+        &mut self,
+        cores: &[Core],
+        files: &FilesRef,
+        skip_module: Option<&str>,
+        operation: impl Fn(&mut NativeResources, &Core, &FilesRef) -> Result<()> + Sync,
+    ) -> Result<Vec<super::PreloadedKernels>> {
+        let (load_res, preload_res) = thread::scope(|scope| {
+            let kernel_preloader = thread::Builder::new()
+                .name("flare-kernel-preload".into())
+                .spawn_scoped(scope, move || {
+                    thread::scope(|inner| {
+                        let mut workers = Vec::with_capacity(cores.len());
+                        for (rank_idx, core) in cores.iter().enumerate() {
+                            workers.push(
+                                thread::Builder::new()
+                                    .name(format!("flare-kernel-preload-{rank_idx}"))
+                                    .spawn_scoped(inner, move || {
+                                        super::PreloadedKernels::load(files, core, skip_module)
+                                    })
+                                    .map_err(|e| invalid(format!("start kernel preloader: {e}")))?,
+                            );
+                        }
+                        let mut out = Vec::with_capacity(workers.len());
+                        for worker in workers {
+                            out.push(
+                                worker
+                                    .join()
+                                    .map_err(|_| invalid("kernel preloader panicked"))??,
+                            );
+                        }
+                        Ok(out)
+                    })
+                });
+            let load_res = self.parallel(cores, files, operation);
+            let preload_res = match kernel_preloader {
+                Ok(handle) => handle
+                    .join()
+                    .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                    .and_then(|res| res),
+                Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+            };
+            (load_res, preload_res)
+        });
+        load_res?;
+        preload_res
     }
 
     pub fn manifests(&self) -> Result<Vec<ExecutionManifest>> {
