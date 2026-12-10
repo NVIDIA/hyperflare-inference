@@ -282,7 +282,7 @@ class Layout:
         terminal = set(self.capacities("terminal_prefill"))
         if not terminal:
             return 0
-        return max((capacity for capacity in self.capacities("prefill") if capacity not in terminal), default=0)
+        return min(128, max((capacity for capacity in self.capacities("prefill") if capacity not in terminal), default=0))
 
     def prefill_kind(self, consumed, tokens, prompt_length):
         """Select `terminal_prefill` for the terminal chunk (or penultimate SWA tail) when available."""

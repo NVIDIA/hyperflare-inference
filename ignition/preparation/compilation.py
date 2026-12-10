@@ -397,10 +397,23 @@ def _lower_storage(module):
     # FP32 rounding differences can cross a BF16 rounding boundary.
     for node in list(graph.nodes):
         if node.op == 'call_function' and node.target is torch.ops.aten.mean.dim:
-            node.target = torch.ops.flare.mean.default
+            value = node.meta['val']
+            with graph.inserting_before(node):
+                destination = graph.call_function(
+                    torch.ops.aten.empty.memory_format,
+                    (list(value.shape),),
+                    {'dtype': value.dtype, 'layout': value.layout, 'device': value.device},
+                )
+                destination.meta = node.meta.copy()
+            node.target = torch.ops.aten.mean.out
+            node.kwargs = {**node.kwargs, 'out': destination}
         elif (node.op == 'call_function' and node.target is torch.ops.aten.sigmoid.default
                 and node.meta['val'].dtype == torch.float32):
-            node.target = torch.ops.flare.sigmoid.default
+            with graph.inserting_before(node):
+                destination = graph.call_function(torch.ops.aten.empty_like.default, (node.args[0],))
+                destination.meta = node.meta.copy()
+            node.target = torch.ops.aten.sigmoid.out
+            node.kwargs = {**node.kwargs, 'out': destination}
         elif (node.op == 'call_function' and node.target is torch.ops.aten.gelu.default
                 and node.kwargs.get('approximate', 'none') == 'none'):
             with graph.inserting_before(node):

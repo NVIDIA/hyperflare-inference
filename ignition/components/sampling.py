@@ -11,6 +11,7 @@ Recipes own model history and supply vocabulary size and EOS token IDs.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -26,7 +27,7 @@ from .flashinfer_sampling import (
     probability_filter_workspace,
     sample_probabilities_out,
 )
-from ignition.preparation.persistent import persistent_copy, persistent_empty
+from ignition.preparation.persistent import active_core_storage, persistent_copy, persistent_empty
 from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -34,6 +35,20 @@ EOS_CAPACITY = 8
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 INVALID_DISTRIBUTION, UNCONSUMED_PENDING, INVALID_CONSUMPTION, DUPLICATE_SLOT = 1, 2, 3, 4
 INVALID_ADMISSION = 5
+
+ENV_HISTOGRAM_HOST = "FLARE_DS41_HISTOGRAM_HOST"
+
+
+def histogram_host_enabled(env=None) -> bool:
+    """Return True when ``DeviceRequestState.histogram`` opts into MappedHost memory.
+
+    Keeping ``int32`` counts in MappedHost preserves 100% lossless counts (>32K tokens) while
+    reclaiming ``capacity * vocab_size * 4`` bytes (~7.89 MiB on DS4.1 C=16) of device VRAM.
+    Opt-in via ``FLARE_DS41_HISTOGRAM_HOST=1`` (default off).
+    """
+    mapping = os.environ if env is None else env
+    raw = mapping.get(ENV_HISTOGRAM_HOST, "0").strip().lower()
+    return raw in ("1", "true", "on", "yes")
 
 
 @dataclass(frozen=True)
@@ -48,6 +63,7 @@ class RequestAdmission:
     repetition_penalty: float = 1.0
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
+    steering_scale: float = 0.0
     eos_token_ids: tuple[int, ...] = ()
 
     def validate(self, vocab_size: int) -> None:
@@ -56,16 +72,27 @@ class RequestAdmission:
             value = getattr(self, name)
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError(f"{name} must be an integer in [{lower}, {upper}]")
-        for name in ("temperature", "top_p", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty"):
+        for name in ("temperature", "top_p", "min_p", "repetition_penalty", "presence_penalty",
+                     "frequency_penalty", "steering_scale"):
             value = getattr(self, name)
             if not math.isfinite(value) or abs(value) > torch.finfo(torch.float32).max:
                 raise ValueError(f"{name} must be finite FP32")
             if name in ("temperature", "top_p", "repetition_penalty") and 0 < value < torch.finfo(torch.float32).tiny:
                 raise ValueError(f"{name} must be a positive normal FP32 value")
-        if self.temperature <= 0 or not 0 < self.top_p <= 1 or not 0 <= self.min_p <= 1 or self.repetition_penalty <= 0:
-            raise ValueError("require temperature > 0, 0 < top_p <= 1, 0 <= min_p <= 1 and repetition_penalty > 0")
+        if (self.temperature <= 0 or not 0 < self.top_p <= 1 or not 0 <= self.min_p <= 1
+                or self.repetition_penalty <= 0 or not 0 <= self.steering_scale <= 1):
+            raise ValueError("sampling and steering parameters are outside their valid ranges")
         if len(self.eos_token_ids) > EOS_CAPACITY or any(type(x) is not int or not 0 <= x < vocab_size for x in self.eos_token_ids):
             raise ValueError(f"EOS requires at most {EOS_CAPACITY} vocabulary token IDs")
+
+    def parameter_values(self, count: int) -> tuple[float, ...]:
+        if count not in (6, 7):
+            raise ValueError("request parameters require six sampling columns and optional steering")
+        if count == 6 and self.steering_scale != 0.0:
+            raise ValueError("nonzero steering requires steering-enabled request state")
+        values = (self.temperature, self.top_p, self.min_p, self.repetition_penalty,
+                  self.presence_penalty, self.frequency_penalty, self.steering_scale)
+        return values[:count]
 
 
 @dataclass
@@ -89,16 +116,26 @@ class DeviceRequestState:
 
     @classmethod
     def allocate(cls, device, *, vocab_size: int,
-                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4) -> DeviceRequestState:
+                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4,
+                 steering: bool = False, host_allocator=None) -> DeviceRequestState:
         """Allocate physical request slots for the supplied vocabulary.
 
         ``parameters`` columns are temperature, top-p, min-p, repetition,
-        presence and frequency. Grammar words are little-bit-order int32 words:
-        bit ``token % 32`` of word ``token // 32`` permits that token. Seeds and
+        presence and frequency. A steering-enabled core adds steering scale as
+        column seven. Grammar words are little-bit-order int32 words: bit
+        ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
+
+        When ``FLARE_DS41_HISTOGRAM_HOST=1`` and ``host_allocator`` is explicitly
+        provided, ``histogram`` is placed in zero-copy ``MappedHost`` memory as
+        ``int32`` (100% lossless >32K counts, reclaiming VRAM). Callers that pack
+        ``DeviceRequestState`` afterwards leave ``host_allocator=None`` so no
+        discarded host region is allocated.
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
+        if type(steering) is not bool:
+            raise TypeError("steering must be a boolean")
         def zeros(shape, dtype=torch.int64):
             return torch.zeros(shape, dtype=dtype, device=device)
         if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
@@ -108,11 +145,19 @@ class DeviceRequestState:
         _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
         if consumed.stride(0) <= 0:
             raise ValueError("consumed_tokens requires positive row stride")
+        parameter_count = 7 if steering else 6
+        histogram = None
+        if host_allocator is not None and histogram_host_enabled():
+            region = host_allocator("request_histogram", (capacity, vocab_size), torch.int32)
+            region.host_view.zero_()
+            histogram = region.device_view
+        if histogram is None:
+            histogram = zeros((capacity, vocab_size), torch.int32)
         return cls(zeros(capacity), consumed, zeros(capacity),
             torch.full((capacity,), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32), zeros(capacity, torch.int32),
             zeros(capacity, torch.uint64), zeros(capacity, torch.uint64),
-            zeros((capacity, vocab_size), torch.int32), zeros((capacity, 6), torch.float32),
+            histogram, zeros((capacity, parameter_count), torch.float32),
             zeros(capacity, torch.int32), zeros(capacity),
             torch.full((capacity, EOS_CAPACITY), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32),
@@ -157,8 +202,9 @@ class DeviceRequestState:
         self.seed[slot:slot + 1].copy_(torch.tensor([admission.seed], dtype=torch.uint64))
         self.rng_counter[slot] = 0
         self.histogram[slot].copy_(torch.bincount(ids, minlength=self.vocab_size).to(torch.int32))
-        self.parameters[slot].copy_(torch.tensor((admission.temperature, admission.top_p, admission.min_p,
-            admission.repetition_penalty, admission.presence_penalty, admission.frequency_penalty), dtype=torch.float32))
+        self.parameters[slot].copy_(
+            torch.tensor(admission.parameter_values(self.parameters.shape[1]), dtype=torch.float32)
+        )
         self.top_k[slot] = admission.top_k
         self.max_new_tokens[slot] = admission.max_new_tokens
         self.eos_token_ids[slot].fill_(-1)
@@ -193,15 +239,20 @@ class AdmissionBuffers:
     admission_grammar_enabled: torch.Tensor
 
     @classmethod
-    def allocate(cls, device, *, vocab_size: int, capacity: int = 4) -> AdmissionBuffers:
+    def allocate(cls, device, *, vocab_size: int, capacity: int = 4,
+                 steering: bool = False) -> AdmissionBuffers:
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
         if type(capacity) is not int or not 1 <= capacity <= MAX_CONCURRENCY:
             raise ValueError(f"admission capacity must be an integer in [1, {MAX_CONCURRENCY}]")
+        if type(steering) is not bool:
+            raise TypeError("steering must be a boolean")
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
+        parameter_count = 7 if steering else 6
         return cls(zeros(1), torch.full((capacity,), -1, dtype=torch.int32, device=device),
-            zeros(capacity, torch.int64), zeros(capacity, torch.int64), zeros((capacity, 6), torch.float32),
+            zeros(capacity, torch.int64), zeros(capacity, torch.int64),
+            zeros((capacity, parameter_count), torch.float32),
             zeros(capacity), zeros(capacity, torch.int64),
             torch.full((capacity, 8), -1, dtype=torch.int64, device=device), zeros(capacity),
             zeros((capacity, vocab_size)),
@@ -223,8 +274,9 @@ class AdmissionBuffers:
         self.admission_slots[row] = slot
         self.admission_generations[row] = admission.generation
         self.admission_seed_bits[row:row + 1].copy_(torch.tensor([admission.seed], dtype=torch.uint64).view(torch.int64))
-        self.admission_parameters[row].copy_(torch.tensor((admission.temperature, admission.top_p, admission.min_p,
-            admission.repetition_penalty, admission.presence_penalty, admission.frequency_penalty), dtype=torch.float32))
+        self.admission_parameters[row].copy_(
+            torch.tensor(admission.parameter_values(self.admission_parameters.shape[1]), dtype=torch.float32)
+        )
         self.admission_top_k[row] = admission.top_k
         self.admission_max_new_tokens[row] = admission.max_new_tokens
         self.admission_eos_token_ids[row].fill_(-1)
@@ -261,7 +313,8 @@ def _compile(kernel, args, grid):
 
 @triton.jit
 def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params, Grammar, GrammarEnabled,
-            V: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+            V: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr,
+            PARAMETERS: tl.constexpr, SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     token = block * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -269,10 +322,10 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
     valid &= tl.load(Generation + slot, valid, other=-1) == tl.load(Epochs + row)
     valid &= tl.load(Status + slot, valid, other=0) == 1
     x = tl.load(Logits + row * V + token, token < V, other=-float("inf")).to(tl.float32)
-    temperature = tl.load(Params + slot * 6, valid, other=1.)
-    repetition = tl.load(Params + slot * 6 + 3, valid, other=1.)
-    presence = tl.load(Params + slot * 6 + 4, valid, other=0.)
-    frequency = tl.load(Params + slot * 6 + 5, valid, other=0.)
+    temperature = tl.load(Params + slot * PARAMETERS, valid, other=1.)
+    repetition = tl.load(Params + slot * PARAMETERS + 3, valid, other=1.)
+    presence = tl.load(Params + slot * PARAMETERS + 4, valid, other=0.)
+    frequency = tl.load(Params + slot * PARAMETERS + 5, valid, other=0.)
     # Positive-zero penalties and nonnegative counts preserve signed logits when their arithmetic is omitted.
     neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
         & (frequency.to(tl.int32, bitcast=True) == 0))
@@ -290,7 +343,8 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
 
 @triton.jit
 def _sampling_metadata(Slots, Epochs, Live, Generation, Status, Params, TopK, Seed, Counter,
-                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr, SLOTS: tl.constexpr = 4):
+                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr,
+                       PARAMETERS: tl.constexpr, SLOTS: tl.constexpr = 4):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
     valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
@@ -298,8 +352,8 @@ def _sampling_metadata(Slots, Epochs, Live, Generation, Status, Params, TopK, Se
     valid &= tl.load(Status + slot, valid, other=0) == 1
     k = tl.load(TopK + slot, valid, other=0)
     tl.store(PackedK + row, tl.where(k > 0, tl.minimum(k, V), V))
-    tl.store(PackedP + row, tl.load(Params + slot * 6 + 1, valid, other=1.))
-    tl.store(PackedMinP + row, tl.load(Params + slot * 6 + 2, valid, other=0.))
+    tl.store(PackedP + row, tl.load(Params + slot * PARAMETERS + 1, valid, other=1.))
+    tl.store(PackedMinP + row, tl.load(Params + slot * PARAMETERS + 2, valid, other=0.))
     tl.store(PackedSeed + row, tl.load(Seed + slot, valid, other=0))
     tl.store(PackedOffset + row, tl.load(Counter + slot, valid, other=0) * 4)
 
@@ -509,14 +563,16 @@ class PreparedSampling:
             setattr(self, name, tensor)
         self._rows = rows
         self._grid = (rows, triton.cdiv(vocab, 1024), 1)
+        parameter_count = state.parameters.shape[1]
         self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
             state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-            vocab, state.grammar_mask.shape[1], 1024, state.capacity)
+            vocab, state.grammar_mask.shape[1], 1024, parameter_count, state.capacity)
         from flashinfer import sampling
         self._flashinfer = sampling
         self._metadata_args = (row_slot_ids, row_generations, live_rows, state.generation, state.status,
             state.parameters, state.top_k, state.seed, state.rng_counter, self.packed_top_k,
-            self.packed_top_p, self.packed_min_p, self.packed_seed, self.packed_offset, vocab, state.capacity)
+            self.packed_top_p, self.packed_min_p, self.packed_seed, self.packed_offset,
+            vocab, parameter_count, state.capacity)
         self._sanitize_args = (self.scores, self.maximum, vocab, 1024)
         self._normalize_args = (self.probabilities, self.probability_mass, vocab, 1024)
         # The top-p output address is graph-private and supplied during capture.
@@ -708,7 +764,8 @@ class PreparedSampling:
 
 @triton.jit
 def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCount, Histogram, GrammarEnabled,
-                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
+                        PARAMETERS: tl.constexpr, SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     count = tl.load(Count)
     if row < count:
@@ -718,14 +775,19 @@ def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCoun
         scalar_valid = slot_valid & (count <= CAPACITY) & (epoch > 0)
         scalar_valid &= epoch > tl.load(Generation + slot, slot_valid, other=0)
         pindex = tl.arange(0, 8)
-        params = tl.load(Params + row * 6 + pindex, pindex < 6, other=0.)
+        params = tl.load(Params + row * PARAMETERS + pindex, pindex < PARAMETERS, other=0.)
         finite = (params == params) & (tl.abs(params) != float("inf"))  # noqa: PLR0124
         scalar_valid &= tl.sum((~finite).to(tl.int32), 0) == 0
-        temperature, top_p, min_p = tl.load(Params + row * 6), tl.load(Params + row * 6 + 1), tl.load(Params + row * 6 + 2)
-        repetition = tl.load(Params + row * 6 + 3)
+        temperature = tl.load(Params + row * PARAMETERS)
+        top_p = tl.load(Params + row * PARAMETERS + 1)
+        min_p = tl.load(Params + row * PARAMETERS + 2)
+        repetition = tl.load(Params + row * PARAMETERS + 3)
         scalar_valid &= (temperature > 0.) & (top_p > 0.) & (top_p <= 1.) & (min_p >= 0.) & (min_p <= 1.) & (repetition > 0.)
         scalar_valid &= (temperature >= 1.1754943508222875e-38)
         scalar_valid &= (top_p >= 1.1754943508222875e-38) & (repetition >= 1.1754943508222875e-38)
+        if PARAMETERS == 7:
+            steering = tl.load(Params + row * PARAMETERS + 6)
+            scalar_valid &= (steering >= 0.) & (steering <= 1.)
         k, budget = tl.load(TopK + row), tl.load(Budget + row)
         scalar_valid &= (k >= -1) & (k <= V) & (budget >= 0) & (budget <= 2147483647)
         eos_count = tl.load(EosCount + row)
@@ -761,7 +823,8 @@ def _admission_copy(Count, Slots, Errors, InputHistogram, InputGrammar, Histogra
 def _admission_finish(Count, Slots, Epochs, InputSeed, InputParams, InputTopK, InputBudget, InputEos, InputEosCount,
                       InputGrammarEnabled, Errors, Generation, Seed, Counter, Params, TopK, Budget, Eos, EosCount,
                       GrammarEnabled, Generated, Pending, Status, Error, Consumed, Records, Frame, Sequence,
-                      CAPACITY: tl.constexpr, CS: tl.constexpr, RECORD_FIELDS: tl.constexpr, SLOTS: tl.constexpr = 4):
+                      CAPACITY: tl.constexpr, CS: tl.constexpr, RECORD_FIELDS: tl.constexpr,
+                      PARAMETERS: tl.constexpr, SLOTS: tl.constexpr = 4):
     slot = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     matches = (rows < tl.load(Count)) & (rows < CAPACITY) & (tl.load(Slots + rows) == slot)
@@ -775,8 +838,8 @@ def _admission_finish(Count, Slots, Epochs, InputSeed, InputParams, InputTopK, I
         consumed = tl.load(Consumed + slot * CS)
         if errors == 0:
             fields = tl.arange(0, 8)
-            parameters = tl.load(InputParams + row * 6 + fields, fields < 6, other=0.)
-            tl.store(Params + slot * 6 + fields, parameters, fields < 6)
+            parameters = tl.load(InputParams + row * PARAMETERS + fields, fields < PARAMETERS, other=0.)
+            tl.store(Params + slot * PARAMETERS + fields, parameters, fields < PARAMETERS)
             tl.store(Eos + slot * 8 + fields, tl.load(InputEos + row * 8 + fields))
             tl.store(EosCount + slot, tl.load(InputEosCount + row))
             tl.store(Generation + slot, epoch)
@@ -815,8 +878,11 @@ class PreparedAdmission:
         if device.type != "cuda":
             raise ValueError("prepared admission requires CUDA request state")
         slots = state.capacity
-        shapes = ((1,), (slots,), (slots,), (slots,), (slots, 6), (slots,), (slots,), (slots, 8), (slots,),
-                  (slots, vocab), (slots, triton.cdiv(vocab, 32)), (slots,))
+        parameter_count = state.parameters.shape[1]
+        if parameter_count not in (6, 7) or buffers.admission_parameters.shape[1] != parameter_count:
+            raise ValueError("admission and request state parameter widths must agree")
+        shapes = ((1,), (slots,), (slots,), (slots,), (slots, parameter_count), (slots,), (slots,),
+                  (slots, 8), (slots,), (slots, vocab), (slots, triton.cdiv(vocab, 32)), (slots,))
         dtypes = (torch.int32, torch.int32, torch.int64, torch.int64, torch.float32, torch.int32, torch.int64,
                   torch.int64, torch.int32, torch.int32, torch.int32, torch.int32)
         for field, shape, dtype in zip(buffers.__dataclass_fields__, shapes, dtypes, strict=True):
@@ -830,7 +896,8 @@ class PreparedAdmission:
         b = buffers
         self._validate_args = (b.admission_count, b.admission_slots, b.admission_generations, b.admission_parameters,
             b.admission_top_k, b.admission_max_new_tokens, b.admission_eos_token_ids, b.admission_eos_count,
-            b.admission_histogram, b.admission_grammar_enabled, state.generation, self.errors, vocab, capacity, 1024, slots)
+            b.admission_histogram, b.admission_grammar_enabled, state.generation, self.errors,
+            vocab, capacity, 1024, parameter_count, slots)
         self._copy_args = (b.admission_count, b.admission_slots, self.errors, b.admission_histogram, b.admission_grammar_mask,
             state.histogram, state.grammar_mask, vocab, state.grammar_mask.shape[1], 1024)
         self._finish_args = (b.admission_count, b.admission_slots, b.admission_generations, b.admission_seed_bits,
@@ -838,7 +905,8 @@ class PreparedAdmission:
             b.admission_eos_count, b.admission_grammar_enabled, self.errors, state.generation, state.seed, state.rng_counter,
             state.parameters, state.top_k, state.max_new_tokens, state.eos_token_ids, state.eos_count, state.grammar_enabled,
             state.generated_tokens, state.pending_token, state.status, state.error_code, state.consumed_tokens,
-            records, frame_index, submission_sequence, capacity, state.consumed_tokens.stride(0), record_fields, slots)
+            records, frame_index, submission_sequence, capacity, state.consumed_tokens.stride(0), record_fields,
+            parameter_count, slots)
         self._grid = (capacity, triton.cdiv(vocab, 1024), 1)
         self._prepared = False
         self.local_errors = False

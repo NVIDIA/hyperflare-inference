@@ -447,3 +447,26 @@ def test_runtime_patches_workers_guard_missing_b12x(monkeypatch):
         workers.register_hooks()
     with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
         workers.unregister_hooks()
+
+
+def test_device_request_state_vocab_ids_records_numeric_tensor():
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.preparation.tensor_metadata import NumericStorage
+
+    state = DeviceRequestState.allocate("cpu", vocab_size=32, capacity=2)
+    with NumericStorage() as numeric:
+        ids = state.vocab_ids
+    assert ids.dtype == torch.int64 and ids.shape == (32,)
+    assert numeric.ranges() == [(ids.data_ptr(), ids.data_ptr() + ids.numel() * ids.element_size())]
+
+
+def test_persistent_full_packs_and_fills_value(packed_storage):
+    from ignition.preparation.persistent import persistent_full
+
+    with packed_storage:
+        filled = persistent_full((8,), -1.0, torch.float32, "cuda:0")
+    assert filled.shape == (8,)
+    assert filled.dtype is torch.float32
+    assert filled.eq(-1.0).all()
+    assert packed_storage.memory.address <= filled.data_ptr() < packed_storage.memory.address + packed_storage._persistent_arena.used
+    packed_storage.close()

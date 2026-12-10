@@ -3,11 +3,14 @@
 
 """Preserve temporary lifetimes, flat 1D pool packing, and retain compiler pool sizes for capture."""
 
+import os
 import random
 import sympy
 
 from . import _replace
 
+FLAT_POOL_SWITCH = "FLARE_FLAT_MEMORY_POOL"
+FLAT_POOL_COMPACT_SWITCH = "FLARE_FLAT_MEMORY_POOL_COMPACT"
 # CUDA global-memory / tensor-core alignment requirement (256 B matches Inductor's alignment).
 _ALIGN_BYTES = 256
 # Below 64 MiB, greedy largest-first 1D packing is already within a few MiB of peak live bytes,
@@ -22,6 +25,22 @@ _STAGE1_MAX_ITERS = 80
 _STAGE2_MAX_ROUNDS = 16
 _STAGE2_MAX_ITERS_PER_COMP = 1200
 _STAGE2_MAX_TOTAL_ITERS = 18_000
+
+
+def flat_pool_enabled() -> bool:
+    """Enable flat 1D offset packing for combined Inductor memory pools (default on)."""
+    value = os.environ.get(FLAT_POOL_SWITCH, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{FLAT_POOL_SWITCH}={value!r}: expected 0 or 1")
+    return value != "0"
+
+
+def flat_pool_compact_enabled() -> bool:
+    """Enable deterministic strip-packing compaction inside flat pool packing (default on)."""
+    value = os.environ.get(FLAT_POOL_COMPACT_SWITCH, "").strip()
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{FLAT_POOL_COMPACT_SWITCH}={value!r}: expected 0 or 1")
+    return value != "0"
 
 
 class _FlatAllocationRoot:
@@ -632,7 +651,7 @@ def _int_bound(value):
 def _pack_flat_pool(
     blocks,
     *,
-    compact: bool = True,
+    compact: bool | None = None,
     compact_min_bytes: int = _DEFAULT_COMPACT_MIN_BYTES,
     stage1_max_iters: int = _STAGE1_MAX_ITERS,
     stage2_max_total_iters: int = _STAGE2_MAX_TOTAL_ITERS,
@@ -640,7 +659,7 @@ def _pack_flat_pool(
     """1D offset packing over exact half-open LiveRange [begin, end) intervals.
 
     Computes a fast greedy largest-first baseline and, for large pools (>= 64 MiB) when
-    ``compact`` is true, refines offsets with deterministic floor-pinning, priority promotion,
+    compaction is enabled, refines offsets with deterministic floor-pinning, priority promotion,
     and Balas-Taillard disjunctive-graph strip-packing compaction, keeping the strictly smaller
     layout. Returns ``(total_bytes, [(block, offset), ...])`` or ``None`` if any block has a
     symbolic/deferred size or a degenerate/non-finite live range (``begin >= end``).
@@ -677,11 +696,12 @@ def _pack_flat_pool(
     peak_al, max_active = _live_peak_and_max_active(range(n), nb, beg, end)
     gap_margin = max(_ALIGN_BYTES, min(256 << 10, peak_al // 256))
 
+    do_compact = flat_pool_compact_enabled() if compact is None else compact
     # Avoid materializing an O(N * |active|) adjacency list for small pools or dense graphs.
     can_build_adj = max_active <= _MAX_CONFLICT_ACTIVE
     nb_al = [_align_up(x) for x in nb]
     sum_nb = sum(nb)
-    if not can_build_adj or (n <= 64 and (not compact or sum_nb < compact_min_bytes)):
+    if not can_build_adj or (n <= 64 and (not do_compact or sum_nb < compact_min_bytes)):
         adj = None
         total, offs = _greedy_pack_order(list(range(n)), nb, nb_al, None, beg=beg, end=end)
     else:
@@ -689,7 +709,7 @@ def _pack_flat_pool(
         total, offs = _greedy_pack_order(list(range(n)), nb, nb_al, adj)
 
     if (
-        compact
+        do_compact
         and can_build_adj
         and n >= 4
         and total >= compact_min_bytes
@@ -715,7 +735,7 @@ def _flat_allocate_groups(planner, fallback):
     from torch._inductor import config
     from torch._inductor.codegen.memory_planning import AllocationPool
 
-    if config.memory_pool != "combined" or not planner.buffer_groups:
+    if not flat_pool_enabled() or config.memory_pool != "combined" or not planner.buffer_groups:
         return fallback(planner)
     for group in planner.buffer_groups:
         group.make_allocation()

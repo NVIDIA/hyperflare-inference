@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ignition.parameters import RecipeParameters, SpeculationParameters
+from ignition.preparation.host_memory import COMPILE_HEADROOM_BYTES
 from ignition.preparation.tuning_replicas import TuningReplica
 
 
@@ -49,6 +50,19 @@ class BasePreparationConfig:
     @property
     def compile_workers(self) -> int | None:
         return self.parameters.compile_workers
+
+    @property
+    def compile_headroom_bytes(self) -> int:
+        from ignition.cli.config import parse_size
+
+        raw = getattr(self.parameters, "compile_headroom", None)
+        if not raw:
+            return COMPILE_HEADROOM_BYTES
+        return parse_size(str(raw), "--compile-headroom")
+
+    @property
+    def steering_sidecar(self) -> Path | None:
+        return getattr(self.parameters, "steering_sidecar", None)
 
     @property
     def autotune_effort(self) -> str:

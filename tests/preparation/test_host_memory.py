@@ -218,9 +218,60 @@ def test_discrete_small_workloads_keep_a_positive_race_budget_without_workers(mo
     import torch
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (768 << 20, 24 << 30))
+    # Small positive usable headroom (2 bytes -> usable // 4 == 0) keeps race == 1 without workers.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: ((2 << 30) + 2, 24 << 30))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: pytest.fail("no compiler pool needs host RAM"))
     assert host_memory.tuning_limits("cuda:0", 0, headroom_bytes=1 << 30) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "free,headroom,growth",
+    [
+        (768 << 20, 1 << 30, 1 << 30),
+        (2 << 30, 1 << 30, 1 << 30),
+        (256 << 20, 0, 256 << 20),
+        (128 << 20, 0, 256 << 20),
+        (0, 0, 0),
+    ],
+)
+def test_discrete_tuning_rejects_nonpositive_usable_memory(monkeypatch, free, headroom, growth):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 24 << 30))
+    with pytest.raises(MemoryError, match="available device memory"):
+        host_memory.tuning_limits("cuda:0", 0, headroom_bytes=headroom, tuning_growth_bytes=growth)
+
+
+def test_tuning_margin_override_parses_nonnegative_mib(monkeypatch):
+    from ignition.preparation import export_speed
+
+    monkeypatch.delenv(export_speed.TUNING_MARGIN_MIB_ENV, raising=False)
+    assert export_speed.tuning_margin_bytes() is None
+
+    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "0")
+    assert export_speed.tuning_margin_bytes() == 0
+
+    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "256")
+    assert export_speed.tuning_margin_bytes() == 256 << 20
+
+    monkeypatch.setenv(export_speed.TUNING_MARGIN_MIB_ENV, "-1")
+    with pytest.raises(ValueError, match=export_speed.TUNING_MARGIN_MIB_ENV):
+        export_speed.tuning_margin_bytes()
+
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1459 << 20, 96 << 30))
+    assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=1 << 30) == 0
+    assert host_memory.candidate_scratch_limit(
+        "cuda:0", headroom_bytes=0, tuning_growth_bytes=256 << 20, pending_persistent_bytes=64 << 20
+    ) == (1459 - 256 - 64) << 20
+    workers, race = host_memory.tuning_limits(
+        "cuda:0", 0, headroom_bytes=0, tuning_growth_bytes=256 << 20
+    )
+    assert workers == 0
+    assert race == ((1459 - 256) << 20) // 4
 
 
 @pytest.mark.parametrize("race_budget,expected_race", [(None, 512 << 20), (1 << 20, 1 << 20)])

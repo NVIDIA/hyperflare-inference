@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import pickle
+import warnings
 from collections import Counter
 from collections.abc import Hashable
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -18,18 +21,44 @@ import torch
 from b12x.preparation import (
     AutotuneEffort, FrozenMapping, MemoryRequirements, PreparationDisplay, PreparationSession,
     autotune_effort as b12x_autotune_effort,
-    declaration_key, iter_plans,
+    declaration_key, is_composite_plan, iter_plans, plan_variants,
 )
 
+try:
+    from b12x.preparation.types import FixedMemoryRequirements
+except ImportError:
+    class _UnavailableFixedMemoryRequirements:
+        pass
+
+    FixedMemoryRequirements = _UnavailableFixedMemoryRequirements
+
 from .scratch import ScratchArena
+from .scratch_preference import from_environment as scratch_preference_from_environment
+from .export_speed import TUNE_ONLY_ENV, tune_only, tuning_margin_bytes
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
-from .host_memory import candidate_scratch_limit, cpu_workers, release_unused, tuning_limits
+from .host_memory import (
+    COMPILE_HEADROOM_BYTES, _TUNING_GROWTH_BYTES, candidate_scratch_limit, cpu_workers,
+    release_unused, tuning_limits,
+)
 
 
 # Requests per tuning job on an integrated GPU: collective declarations with a coordinator,
 # otherwise all requests. Each job's compiler processes then stay within about a gigabyte.
 _COLLECTIVES_PER_JOB = 96
 _REQUESTS_PER_JOB = 192
+
+
+class _Sha256Sink:
+    """File-like sink feeding pickle bytes directly into SHA-256 without buffering."""
+
+    __slots__ = ("digest",)
+
+    def __init__(self):
+        self.digest = hashlib.sha256()
+
+    def write(self, data):
+        self.digest.update(data)
+        return len(data)
 
 
 def _local_tuning_catalog(requests):
@@ -44,9 +73,86 @@ def _local_tuning_catalog(requests):
             continue
         needed.add(name)
         pending.extend(by_name[name].dependencies)
-    return tuple((r.name, portable_declaration(r.plan), r.dependencies,
+    memo = {}
+
+    def _decl(plan):
+        key = id(plan)
+        value = memo.get(key)
+        if value is None:
+            value = memo[key] = portable_declaration(plan)
+        return value
+
+    return tuple((r.name, _decl(r.plan), r.dependencies,
                   None if r.collective is None else r.collective.ranks)
                  for r in requests if r.name in needed)
+
+
+def _local_tuning_catalog_digest(requests) -> bytes:
+    """Compact SHA-256 of the local tuning catalog with deduplicated portable declarations.
+
+    Collapses repeated per-layer declarations (e.g. 49,574 requests -> ~2,150 unique
+    declarations) before hashing locally so multi-rank catalog agreement exchanges 32 bytes
+    over Gloo instead of broadcasting tens of megabytes of nested tuples.
+    """
+    by_name = {r.name: r for r in requests}
+    needed = set()
+    pending = [r.name for r in requests if r.collective is None]
+    while pending:
+        name = pending.pop()
+        if name in needed or name not in by_name:
+            continue
+        needed.add(name)
+        pending.extend(by_name[name].dependencies)
+    plan_decl_id = {}
+    decl_to_id = {}
+    unique_decls = []
+    entries = []
+    for request in requests:
+        if request.name not in needed:
+            continue
+        plan_id = id(request.plan)
+        decl_id = plan_decl_id.get(plan_id)
+        if decl_id is None:
+            decl = portable_declaration(request.plan)
+            decl_id = decl_to_id.get(decl)
+            if decl_id is None:
+                decl_id = len(unique_decls)
+                decl_to_id[decl] = decl_id
+                unique_decls.append(decl)
+            plan_decl_id[plan_id] = decl_id
+        entries.append((
+            request.name,
+            decl_id,
+            request.dependencies,
+            None if request.collective is None else request.collective.ranks,
+        ))
+    sink = _Sha256Sink()
+    # Acyclic metadata; disable pickle memoization so distinct object sharing across ranks
+    # yields identical bytes for equal declarations.
+    pickler = pickle.Pickler(sink, protocol=5)
+    pickler.fast = True
+    pickler.dump(("local-tuning-catalog-v1", tuple(unique_decls), tuple(entries)))
+    return sink.digest.digest()
+
+
+def _scratch_binding_key(request):
+    """Deduplication key preserving every distinct memory binding inside one declaration group."""
+    plan = request.plan
+    collective = getattr(request, "collective", None)
+    ranks = None if collective is None else collective.ranks
+    finalist_policy = getattr(request, "finalist_policy", None)
+    if is_composite_plan(plan):
+        children = tuple(
+            (count, (child._memory_requirements, child.shared)
+             if type(getattr(child, "_memory_requirements", None)) is FixedMemoryRequirements
+             else id(child))
+            for count, child in plan_variants(plan).items()
+        )
+        return ("composite", children, ranks, finalist_policy)
+    memory = getattr(plan, "_memory_requirements", None)
+    if type(memory) is FixedMemoryRequirements:
+        return ("fixed", memory, getattr(plan, "shared", None), ranks, finalist_policy)
+    return ("dynamic", id(plan), ranks, finalist_policy)
 
 
 def _prepare_compiler_toolchain():
@@ -95,7 +201,8 @@ class RecordedPreparationSession(PreparationSession):
                  numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
                  race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
                  compile_workers=None, tuning_replica=None, autotune_effort="default",
-                 native_dense_activations=False, lock_gpu_clocks=False):
+                 native_dense_activations=False, lock_gpu_clocks=False,
+                 compile_headroom_bytes=COMPILE_HEADROOM_BYTES):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
         if any(not isinstance(value, str) or not value for value in (workload_schema, numerical_policy)):
@@ -121,9 +228,26 @@ class RecordedPreparationSession(PreparationSession):
         if type(headroom_bytes) is not int or headroom_bytes < 0:
             raise ValueError("headroom_bytes must be a nonnegative byte count")
         self.headroom_bytes = headroom_bytes
+        if type(compile_headroom_bytes) is not int or compile_headroom_bytes < 0:
+            raise ValueError("compile_headroom_bytes must be a nonnegative byte count")
+        self.compile_headroom_bytes = compile_headroom_bytes
+        # Near-equal race candidates resolve to the smaller workspace when supported by b12x.
+        self.scratch_preference = scratch_preference_from_environment()
+        if self.scratch_preference is not None:
+            configure = getattr(self, "configure_scratch_preference", None)
+            if configure is None:
+                warnings.warn("FLARE_TUNE_SCRATCH_TOLERANCE requires FlashInfer scratch-preference "
+                              "support; tuning keeps the fastest candidates", RuntimeWarning, stacklevel=2)
+                self.scratch_preference = None
+            elif hasattr(self, "_thread"):
+                configure(self.scratch_preference)
         cpu_workers(compile_workers)
         self.requested_compile_workers = compile_workers
         self.tuning_replica = tuning_replica
+        # FLARE_EXPORT_TUNE_ONLY=1 ends preparation after tuning, as a replica does.
+        self._tune_only = tune_only()
+        if self._tune_only and tuning_replica is not None:
+            raise ValueError(f"{TUNE_ONLY_ENV}=1 does not combine with --tuning-gpus replicas")
         self._replica_coordinator = None
         self._coordinator = coordinator
         self._recorded_requests = {}
@@ -323,8 +447,13 @@ class RecordedPreparationSession(PreparationSession):
         self.check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("benchmark fixtures can only be retired during tuning")
+        dropped = sum(1 for key in self._benchmark_resources if key not in self._benchmark_restorers)
         self._benchmark_resources = {key: value for key, value in self._benchmark_resources.items()
                                      if key in self._benchmark_restorers}
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            if dropped:
+                gc.collect()
+            torch.cuda.empty_cache()
         torch.accelerator.memory.empty_host_cache()
 
     def register_benchmark_resource(self, key: Hashable, resource, *, restore):
@@ -362,10 +491,17 @@ class RecordedPreparationSession(PreparationSession):
         if self._scratch_arena is None:
             return {}
         arena = self._scratch_arena
-        groups, keys, envelopes = {}, {}, {}
+        groups, keys, envelopes, seen_bindings = {}, {}, {}, set()
         for request in requests:
-            key = declaration_key(request.plan)
-            keys[id(request.plan)] = key
+            plan_id = id(request.plan)
+            key = keys.get(plan_id)
+            if key is None:
+                key = declaration_key(request.plan)
+                keys[plan_id] = key
+            dedup_key = (key, _scratch_binding_key(request))
+            if dedup_key in seen_bindings:
+                continue
+            seen_bindings.add(dedup_key)
             # Memory bounds are independent of execution order. Each subset must
             # stand alone while the tuning batch retains its dependency graph.
             if request.dependencies:
@@ -396,8 +532,16 @@ class RecordedPreparationSession(PreparationSession):
             pools = 1 if self._coordinator is None else self._coordinator.local_ranks
             if self.tuning_replica is not None:
                 pools = self.tuning_replica.processes
-            limit = candidate_scratch_limit(self.device.ordinal, pools=pools,
-                headroom_bytes=self.headroom_bytes, pending_persistent_bytes=envelope.pending_persistent_nbytes)
+            configured_margin = tuning_margin_bytes()
+            margin = None if configured_margin is None or self._integrated else configured_margin
+            limit = candidate_scratch_limit(
+                self.device.ordinal,
+                pools=pools,
+                headroom_bytes=0 if margin is not None else self.headroom_bytes,
+                pending_persistent_bytes=envelope.pending_persistent_nbytes,
+                compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
+                tuning_growth_bytes=_TUNING_GROWTH_BYTES if margin is None else margin,
+            )
             if self._replica_coordinator is not None:
                 limit = min(self._replica_coordinator.gather(limit))
             elif self._coordinator is not None:
@@ -441,7 +585,7 @@ class RecordedPreparationSession(PreparationSession):
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
                 reports = self._replica_coordinator.gather(
-                    (self.device.identity, _local_tuning_catalog(requests))
+                    (self.device.identity, _local_tuning_catalog_digest(requests))
                 )
                 identities = [item[0] for item in reports]
                 corresponding = identities[rank::self.tuning_replica.tensor_parallel]
@@ -466,7 +610,8 @@ class RecordedPreparationSession(PreparationSession):
 
                 # Candidate shards must cover the same local races on every rank.
                 self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                    (torch.cuda.get_device_properties(self.device.ordinal).name,
+                     _local_tuning_catalog_digest(requests)))
                 # Seed every host with rank zero's cached selections before tuning,
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
@@ -495,8 +640,17 @@ class RecordedPreparationSession(PreparationSession):
             preserve_default = self.requested_compile_workers is None and self.tuning_replica is None
             self.configure_compile_workers(None if preserve_default else
                 cpu_workers(self.requested_compile_workers, pools=pools))
-            bounded, self.race_budget = tuning_limits(self.device.ordinal, self.compile_workers,
-                pools=pools, headroom_bytes=self.headroom_bytes, race_budget=self.race_budget)
+            configured_margin = tuning_margin_bytes()
+            margin = None if configured_margin is None or self._integrated else configured_margin
+            bounded, self.race_budget = tuning_limits(
+                self.device.ordinal,
+                self.compile_workers,
+                pools=pools,
+                headroom_bytes=0 if margin is not None else self.headroom_bytes,
+                race_budget=self.race_budget,
+                compile_headroom_bytes=getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
+                tuning_growth_bytes=_TUNING_GROWTH_BYTES if margin is None else margin,
+            )
             if self._integrated and self.compile_workers:
                 # Compiling in this process would keep every program it compiles through serving;
                 # one compiler process returns its memory at the end of each tuning job.
@@ -547,14 +701,21 @@ class RecordedPreparationSession(PreparationSession):
                             self.configure_tuning_shard(shard_rank, shard_ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
+            config_cache = {}
             for request in requests:
                 selection = request.plan.selection
                 if selection is None or (self.autotune and selection.source == "default"):
                     raise RuntimeError(f"request {request.name!r} has no completed tuning selection")
+                config_key = (id(request.plan.contract), id(selection.config))
+                encoded_config = config_cache.get(config_key)
+                if encoded_config is None:
+                    encoded_config = request.plan.contract.config_payload(selection.config).to_dict()
+                    config_cache[config_key] = encoded_config
+                cov = coverage.get(request.name)
                 selections.append({"name": request.name, "component": request.plan.component_id,
                     "source": selection.source,
-                    "config": request.plan.contract.config_payload(selection.config).to_dict(),
-                    "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
+                    "config": encoded_config,
+                    "coverage": FrozenMapping(cov).to_dict() if cov else {}})
             if (self._coordinator is not None
                     and (self.tuning_replica is None or self.tuning_replica.index == 0)
                     and (self._sharded or self._coordinator.spans_hosts)):
@@ -569,7 +730,22 @@ class RecordedPreparationSession(PreparationSession):
                     if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
                         raise RuntimeError("candidate binding exceeded the planned scratch envelope")
                     self.synchronize()
-                    selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
+                    unique_reqs = []
+                    seen_plans = set()
+                    seen_fixed = set()
+                    for request in requests:
+                        plan = request.plan
+                        plan_id = id(plan)
+                        if plan_id in seen_plans:
+                            continue
+                        seen_plans.add(plan_id)
+                        mem = getattr(plan, "_memory_requirements", None)
+                        if type(mem) is FixedMemoryRequirements:
+                            if mem in seen_fixed:
+                                continue
+                            seen_fixed.add(mem)
+                        unique_reqs.append(plan.memory_requirements())
+                    selected = MemoryRequirements.sequential(unique_reqs)
                     parallel = self._scratch_arena.parallel_nbytes(lambda plan:
                         plan.memory_requirements().scratch_nbytes)
                     required = max(selected.scratch_nbytes, parallel)
@@ -584,6 +760,7 @@ class RecordedPreparationSession(PreparationSession):
                 for callback in self._finalizers:
                     callback()
             self.synchronize()
+            scratch_pref = getattr(self, "scratch_preference", None)
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),
                 "autotune_effort": self.autotune_effort,
@@ -591,6 +768,8 @@ class RecordedPreparationSession(PreparationSession):
                 "requests": len(requests), "compile_workers": self.compile_workers,
                 "tuning_replicas": 1 if self.tuning_replica is None else self.tuning_replica.replicas,
                 "race_budget_bytes": self.race_budget, "headroom_bytes": self.headroom_bytes,
+                "compile_headroom_bytes": getattr(self, "compile_headroom_bytes", COMPILE_HEADROOM_BYTES),
+                "scratch_preference": None if scratch_pref is None else scratch_pref.identity,
                 "cache_hits": sum(result.cache_hits for result in results),
                 "benchmarked_candidates": sum(result.benchmarked_candidates for result in results),
                 "restored_candidates": sum(result.restored_candidates for result in results),
@@ -651,7 +830,8 @@ class RecordedPreparationSession(PreparationSession):
                     self._tune_status = "failed"
                     raise
             self._replica_coordinator = None
-            if self._tune_status == "ready" and self.tuning_replica is not None and self.tuning_replica.index:
+            replica = self.tuning_replica is not None and self.tuning_replica.index
+            if self._tune_status == "ready" and (replica or getattr(self, "_tune_only", False)):
                 from .tuning_replicas import TuningComplete
 
                 if self._coordinator is not None:
@@ -728,6 +908,17 @@ def register_finalizer(session, callback, *, workspace=None):
         workspace.register_finalizer(callback)
     elif isinstance(session, RecordedPreparationSession):
         session.register_finalizer(callback)
+
+
+def register_context_plan(session, name, owner):
+    """Compatibility hook retained for recipes registering layer-context plans.
+
+    Joint/contextual tuning was removed in upstream #543, so this is a no-op unless
+    the session explicitly implements `register_context_plan`.
+    """
+    hook = getattr(session, "register_context_plan", None)
+    if callable(hook):
+        hook(name, owner.plan, lambda plan: setattr(owner, "plan", plan))
 
 
 def benchmark_resource(session, key, factory):

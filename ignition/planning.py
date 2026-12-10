@@ -288,6 +288,20 @@ class Plan:
         return self.parameters.compile_workers
 
     @property
+    def compile_headroom_bytes(self) -> int:
+        from ignition.cli.config import parse_size
+        from ignition.preparation.host_memory import COMPILE_HEADROOM_BYTES
+
+        raw = getattr(self.parameters, "compile_headroom", None)
+        if not raw:
+            return COMPILE_HEADROOM_BYTES
+        return parse_size(str(raw), "--compile-headroom")
+
+    @property
+    def steering_sidecar(self) -> Path | None:
+        return getattr(self.parameters, "steering_sidecar", None)
+
+    @property
     def autotune_effort(self) -> str:
         return self.parameters.autotune_effort
 
@@ -354,7 +368,8 @@ class Plan:
 
     @property
     def demand_pages(self) -> int:
-        return self.concurrency * (self.declared_context // self.page_tokens)
+        # Ceil: a context-parallel page (768 positions at three ranks) need not divide the context.
+        return self.concurrency * -(-self.declared_context // self.page_tokens)
 
     @property
     def page_tokens(self) -> int:
@@ -362,7 +377,7 @@ class Plan:
 
     @property
     def minimum_pages(self) -> int:
-        return self.concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
+        return self.concurrency * -(-MINIMUM_REQUEST_TOKENS // self.page_tokens)
 
     @property
     def free_bytes(self) -> int:
@@ -649,13 +664,17 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
                              key=lambda gpu: gpu.index)
         return fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
 
+    def selectable(size: int) -> bool:
+        """Automatic selection skips rank counts the recipe reserves for hosts with exactly that many GPUs."""
+        return size <= len(supported) and (size not in recipe.exact_rank_counts or size == len(supported))
+
     def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
         if chosen is not None:
             return [fitted(chosen, candidate_params, flags=flags)]
         candidate_sizes = candidate_params.filter_world_sizes(
             world_sizes, replace(pre_context, root=candidate_params, gpus=filter_gpus)
         )
-        return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if size <= len(supported)]
+        return [automatic(size, candidate_params, flags=flags) for size in candidate_sizes if selectable(size)]
 
     def attempt(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = frozenset()) -> Plan | None:
         return next((candidate for candidate in candidates(candidate_params, flags=flags) if candidate.fits), None)

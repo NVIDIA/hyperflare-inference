@@ -22,6 +22,7 @@ import argparse
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
+from pathlib import Path
 import re
 from typing import Any, ClassVar
 
@@ -1415,6 +1416,28 @@ class RecipeParameters(ParameterGroup):
         scope=ParameterScope.NONE,
         default_label="automatic",
         help="CPU compiler process budget per host, shared by local preparation ranks",
+    )
+    compile_headroom: str = param(
+        "8G",
+        flag="--compile-headroom",
+        group="advanced options",
+        metavar="SIZE",
+        value_type=str,
+        config_key="preparation.compile_headroom",
+        scope=ParameterScope.NONE,
+        in_dict=False,
+        help="system memory compiler and tuning pools leave free on each host, such as 6G;"
+             " a larger preparation headroom still applies (default: 8G)",
+    )
+    steering_sidecar: Path | None = param(
+        None,
+        flag="--steering-sidecar",
+        group="advanced options",
+        metavar="PATH",
+        value_type=Path,
+        scope=ParameterScope.DEPLOYMENT,
+        in_dict=False,
+        help="prepare model with per-request activation steering constants",
     )
     lock_gpu_clocks: bool = param(
         False,

@@ -35,7 +35,8 @@ class GraphSignature:
                              "decode", "resume", "vision", "speculative", "mixed"):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
-                or self.token_capacity < 64 or self.token_capacity % 64
+                or (self.token_capacity not in (16, 32)
+                    and (self.token_capacity < 64 or self.token_capacity % 64))
                 or "prompt_target_tokens" not in self.inputs):
             raise ValueError("scored prefill requires aligned prompt rows and next-token targets")
         if "prompt_logprobs" in self.inputs:
@@ -355,7 +356,7 @@ class PreparedExecution(PreparedGraphBundle):
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
                  tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
                  async_transfers=(), strided_initializers=(), deployment_id: str | None = None,
-                 **kwargs):
+                 host_embed=None, **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -476,6 +477,7 @@ class PreparedExecution(PreparedGraphBundle):
         if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
             raise TypeError("strided_initializers entries must be StridedInitializerSpec objects")
         self.deployment_id = deployment_id
+        self.host_embed = None if host_embed is None else dict(host_embed)
 
     def manifest(self, *, all_variants=False) -> dict[str, Any]:
         return self._manifest(all_variants=all_variants, export_graphs=False)
@@ -584,7 +586,8 @@ class PreparedExecution(PreparedGraphBundle):
                         "alignment": ch.alignment,
                     }
                     for ch in self.async_transfers
-                ]}
+                ],
+                **({} if (export_graphs or self.host_embed is None) else {"host_embed": dict(self.host_embed)})}
 
     def start_executor(self, *, peers=None):
         """Synchronize preparation and consume the bundle into the native executor."""

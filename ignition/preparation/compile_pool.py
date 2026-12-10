@@ -15,12 +15,12 @@ from ignition import runtime_patches
 
 from . import host_memory
 from .compilation import _OPTIONS, _compile_options, _defer_full_collection
-from .host_memory import cpu_workers, device_memory_info
+from .host_memory import COMPILE_HEADROOM_BYTES, cpu_workers, device_memory_info
 
 # Device memory one compiler worker can hold: its CUDA context plus Inductor's constant folding.
 _WORKER_DEVICE_BYTES = 2 << 30
-# A discrete GPU's worker holds only device memory, about 0.7 GiB for Kimi K3's 93-layer forwards.
-_DISCRETE_WORKER_DEVICE_BYTES = 1 << 30
+# A discrete GPU worker holds only device memory (~672 MiB measured for CUDA context and Inductor constant folding).
+_DISCRETE_WORKER_DEVICE_BYTES = 704 << 20
 # Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
 # delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
 # require 2 GiB each (total shared DRAM, including device storage); the single-worker floor admits
@@ -40,24 +40,45 @@ class CompilerResources:
     worker_bytes: int
     headroom: int
     min_worker_bytes: int | None = None
+    # The forward-compiler part of worker_bytes; None: host_memory.FORWARD_WORKER_BYTES.
+    forward_bytes: int | None = None
+    # Admission sample (reported only): device free bytes and the per-worker device estimate.
+    free: int | None = None
+    device_bytes: int | None = None
 
     def __post_init__(self):
         if self.min_worker_bytes is None:
-            if self.worker_bytes < host_memory.FORWARD_WORKER_BYTES:
+            forward = host_memory.FORWARD_WORKER_BYTES if self.forward_bytes is None else self.forward_bytes
+            if self.worker_bytes < forward:
                 raise ValueError("min_worker_bytes is required when worker_bytes is below FORWARD_WORKER_BYTES")
             object.__setattr__(
                 self,
                 "min_worker_bytes",
-                self.worker_bytes - host_memory.FORWARD_WORKER_BYTES + host_memory._WORKER_BYTES,
+                self.worker_bytes - forward + host_memory._WORKER_BYTES,
             )
         elif self.min_worker_bytes <= 0:
             raise ValueError("min_worker_bytes must be positive")
 
 
-def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None):
-    """Sample a rank's device capacity and its host's compiler memory budget."""
+def compiler_resources(device, *, headroom_bytes=0, options=None, compile_workers=None,
+                       compile_headroom_bytes=COMPILE_HEADROOM_BYTES, forward_worker_bytes=None,
+                       forward_worker_device_bytes=None):
+    """Sample a rank's device capacity and its host's compiler memory budget.
+
+    Host admission leaves the greater of `compile_headroom_bytes` and, on integrated GPUs,
+    `headroom_bytes` free. `forward_worker_bytes` replaces the per-worker host estimate
+    `host_memory.FORWARD_WORKER_BYTES` (FLARE_EXPORT_FORWARD_WORKER_GIB);
+    `forward_worker_device_bytes` replaces a discrete GPU's per-worker device estimate
+    (FLARE_EXPORT_FORWARD_WORKER_VRAM_MIB). Integrated GPUs keep their estimate.
+    """
+    for name, value in (("forward_worker_bytes", forward_worker_bytes),
+                        ("forward_worker_device_bytes", forward_worker_device_bytes)):
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"{name} must be a positive byte count")
     if type(headroom_bytes) is not int or headroom_bytes < 0:
         raise ValueError("headroom_bytes must be a nonnegative byte count")
+    if type(compile_headroom_bytes) is not int or compile_headroom_bytes < 0:
+        raise ValueError("compile_headroom_bytes must be a nonnegative byte count")
     options = _compile_options(options)
     limit = min(cpu_workers(compile_workers), cpu_workers())
     if compile_workers is None:
@@ -67,28 +88,71 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     small_integrated = shared and host_memory.is_small_integrated_memory(total)
     if small_integrated:
         device_bytes = _SMALL_INTEGRATED_WORKER_DEVICE_BYTES
+        device_headroom = headroom_bytes
         worker_bytes = _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
         min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
-        headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
+        os_headroom = (
+            host_memory._SMALL_INTEGRATED_HEADROOM_BYTES
+            if compile_headroom_bytes == COMPILE_HEADROOM_BYTES
+            else compile_headroom_bytes
+        )
+        headroom = max(os_headroom, headroom_bytes)
     else:
-        device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
-        worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        device_bytes = _WORKER_DEVICE_BYTES if shared else (
+            _DISCRETE_WORKER_DEVICE_BYTES
+            if forward_worker_device_bytes is None
+            else forward_worker_device_bytes
+        )
+        # Integrated GPUs share physical memory with the host; discrete compile workers exit before
+        # runtime allocations, so cap their device-side reserve at 1 GiB (or 256 MiB when worker
+        # VRAM is explicitly sized).
+        if shared:
+            device_headroom = headroom_bytes
+        elif forward_worker_device_bytes is not None:
+            device_headroom = min(headroom_bytes, 256 << 20)
+        else:
+            device_headroom = min(headroom_bytes, 1024 << 20)
+        forward = host_memory.FORWARD_WORKER_BYTES if forward_worker_bytes is None else forward_worker_bytes
+        worker_bytes = forward + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-        headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+        headroom = max(compile_headroom_bytes, headroom_bytes if shared else 0)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     if shared:
         available = min(available, free)
     if (available - headroom < max_workers * worker_bytes if shared
-            else free - headroom_bytes < max_workers * device_bytes):
+            else free - device_headroom < max_workers * device_bytes):
         torch.cuda.empty_cache()
         free = device_memory_info(device)[0]
         if shared:
             available = min(host_memory.available_bytes(), free)
-    capacity = max(0, (free - headroom_bytes) // device_bytes)
+    capacity = max(0, (free - device_headroom) // device_bytes)
     if compile_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
-    return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
+    return CompilerResources(
+        capacity,
+        available,
+        limit,
+        worker_bytes,
+        headroom,
+        min_worker_bytes,
+        forward_bytes=forward_worker_bytes,
+        free=free,
+        device_bytes=device_bytes,
+    )
+
+
+def admission_report(resources, counts, workers):
+    """One line: per-rank free device memory at the admission sample, estimates, and the admitted count."""
+    mib = lambda value: "?" if value is None else str(value >> 20)
+    ranks = "; ".join(f"rank {rank} free {mib(item.free)} MiB, capacity {item.capacity}, missing {count}, "
+                      f"admitted {admitted}" for rank, (item, count, admitted)
+                      in enumerate(zip(resources, counts, workers)))
+    first = resources[0] if resources else None
+    estimate = "" if first is None else (f" (per worker {mib(first.device_bytes)} MiB device, "
+                                         f"{mib(first.worker_bytes)} MiB host; "
+                                         f"host available {mib(first.available)} MiB)")
+    return f"Forward compiler admission: {sum(workers)} workers{estimate}: {ranks}"
 
 
 def allocate_workers(resources, counts, hosts):
@@ -154,20 +218,35 @@ def _compile_forward(payload, device, options, path, num_threads, grad_enabled, 
 
 
 class CompilePool:
-    def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None):
+    def __init__(self, device, *, headroom_bytes=0, options=None, compile_workers=None, workers=None,
+                 compile_headroom_bytes=COMPILE_HEADROOM_BYTES, forward_worker_bytes=None,
+                 forward_worker_device_bytes=None):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
         self.device = torch.device(device)
         self.pool = None
         options = _compile_options(options)
         if workers is None:
-            resources = compiler_resources(self.device, headroom_bytes=headroom_bytes, options=options,
-                                           compile_workers=compile_workers)
+            resources = compiler_resources(
+                self.device,
+                headroom_bytes=headroom_bytes,
+                options=options,
+                compile_workers=compile_workers,
+                compile_headroom_bytes=compile_headroom_bytes,
+                forward_worker_bytes=forward_worker_bytes,
+                forward_worker_device_bytes=forward_worker_device_bytes,
+            )
             workers = allocate_workers([resources], [resources.limit], ["local"])[0]
         if type(workers) is not int or workers < 1:
             raise ValueError("forward compiler pool requires a positive admitted worker count")
         self.workers = workers
-        # Nested Inductor pools would escape the host's admitted process budget.
-        self.options = dict(options, compile_threads=1)
+        # Partition CPU compile threads across admitted workers and use Inductor's subprocess
+        # pool on POSIX because CompilePool workers run inside spawned SubprocPool processes.
+        cpu_count = os.cpu_count() if hasattr(os, "cpu_count") else None
+        inner_threads = max(1, min(8, (cpu_count or 1) // max(1, self.workers)))
+        worker_options = dict(options, compile_threads=inner_threads)
+        if os.name != "nt":
+            worker_options["worker_start_method"] = "subprocess"
+        self.options = worker_options
 
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):
@@ -208,5 +287,13 @@ class CompilePool:
         return self
 
     def __exit__(self, kind, value, traceback):
-        if self.pool is not None:
-            self.pool.shutdown()
+        pool = self.pool
+        if pool is not None:
+            self.pool = None
+            try:
+                pool.shutdown()
+            finally:
+                for attr in ("read_thread", "health_thread"):
+                    thread = getattr(pool, attr, None)
+                    if thread is not None and thread.is_alive():
+                        thread.join(timeout=5.0)

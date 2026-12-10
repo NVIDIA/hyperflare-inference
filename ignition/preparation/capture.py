@@ -16,8 +16,24 @@ from ignition.progress import graph_catalog, phase
 from .aot import ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
+from .export_speed import forward_compile_settings, retain_compiled_forwards
 from .host_memory import release_unused
+from .memory_inventory import _cublas_workspace_sizes
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
+
+
+@contextmanager
+def _capture_collectives(collective, *, stream):
+    raw = (() if collective is None
+           else tuple(collective) if isinstance(collective, (tuple, list))
+           else (collective,))
+    seen = set()
+    with ExitStack() as stack:
+        for item in raw:
+            if item is not None and id(item) not in seen:
+                seen.add(id(item))
+                stack.enter_context(item.capture(stream=stream))
+        yield
 
 
 _warmup_streams = {}
@@ -230,38 +246,42 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     """
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
-    if aux is None:
+    extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
+    streams = []
+    seen = set()
+    for candidate in (aux, *extra):
+        if candidate is None:
+            continue
+        key = _stream_handle(candidate) or id(candidate)
+        if key not in seen:
+            seen.add(key)
+            streams.append(candidate)
+    if not streams:
         return
     with torch.cuda.device(device):
         index = torch.cuda.current_device()
     target_pool = getattr(warmup_storage, "graph_pool", None) if pool is None else pool
-    pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
-    with torch.cuda.device(index), torch.cuda.stream(aux), pool_ctx:
-        operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
-        bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
-        out = torch.empty_like(operand)
-        torch.mm(operand, operand, out=out)
-        torch.addmm(bias, operand, operand, out=out)
-        batched = operand.view(1, 512, 512)
-        torch.bmm(batched, batched, out=out.view(1, 512, 512))
-    aux.synchronize()
+    for target_stream in streams:
+        pool_ctx = nullcontext() if target_pool is None else torch.cuda.use_mem_pool(target_pool)
+        with torch.cuda.device(index), torch.cuda.stream(target_stream), pool_ctx:
+            operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
+            bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
+            out = torch.empty_like(operand)
+            torch.mm(operand, operand, out=out)
+            torch.addmm(bias, operand, operand, out=out)
+            batched = operand.view(1, 512, 512)
+            torch.bmm(batched, batched, out=out.view(1, 512, 512))
+        target_stream.synchronize()
 
 
-def _cublas_workspace_sizes():
-    """Return active PyTorch cuBLAS / cuBLASLt workspace sizes in bytes."""
-    if not torch.cuda.is_initialized():
-        return set()
-    sizes = set()
-    for name in ("cublas_workspace_size", "cublaslt_workspace_size"):
-        getter = getattr(torch.backends.cuda, name, None)
-        if callable(getter):
-            try:
-                size = int(getter())
-            except Exception:
-                continue
-            if size > 0:
-                sizes.add(size)
-    return sizes
+def _clear_warmup_cublas_workspaces_enabled():
+    raw = getattr(os, "environ", {}).get("FLARE_CLEAR_WARMUP_CUBLAS_WORKSPACES", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _trim_cublas_workspaces_enabled():
+    raw = getattr(os, "environ", {}).get("FLARE_TRIM_CUBLAS_WORKSPACES", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
 
 
 def _pool_id(pool):
@@ -283,7 +303,7 @@ def _stream_handle(stream):
 
 
 def _should_trim_cublas_workspaces(warmup_storage, pool):
-    if warmup_storage is None:
+    if not _trim_cublas_workspaces_enabled() or warmup_storage is None:
         return False
     if not callable(getattr(warmup_storage, "cublas_workspace_pool", None)):
         return False
@@ -359,8 +379,15 @@ def _explicit_side_stream_handles(session, exclude_streams=()):
             excluded.add(handle)
     arena = getattr(session, "_scratch_arena", None)
     aux = getattr(arena, "_auxiliary_stream", None)
-    handle = _stream_handle(aux)
-    return (handle,) if handle and handle not in excluded else ()
+    extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
+    handles = []
+    seen = set()
+    for candidate in (aux, *extra):
+        handle = _stream_handle(candidate)
+        if handle and handle not in excluded and handle not in seen:
+            seen.add(handle)
+            handles.append(handle)
+    return tuple(handles)
 
 
 def _active_cublas_workspace_streams(
@@ -414,7 +441,7 @@ def _active_cublas_workspace_streams(
     return tuple(found)
 
 
-def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool, *, scratch_pool):
+def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device, target_pool, *, scratch_pool=None):
     """Pre-allocate capture-stream and persistent side-stream cuBLAS workspaces in ``target_pool``.
 
     PyTorch's CUDACachingAllocator rounds each 8–32 MiB cuBLAS workspace up to a larger
@@ -425,6 +452,11 @@ def _seed_capture_cublas_workspaces(capture_stream, side_stream_handles, device,
     cuBLAS), while ``export_model`` marks the active workspace scratch in ``zero_ranges``.
     """
     with torch.cuda.device(device):
+        index = torch.cuda.current_device()
+        if scratch_pool is None:
+            scratch_pool = _warmup_pools.get(index)
+            if scratch_pool is None:
+                scratch_pool = _warmup_pools[index] = torch.cuda.MemPool()
         alloc_stream = torch.cuda.current_stream(device)
         with torch.cuda.use_mem_pool(scratch_pool):
             operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
@@ -508,6 +540,8 @@ def _clear_warmup_cublas_workspaces(
     recorded capture pool on ``device`` already holds live segments, clearing is skipped so
     earlier captured graphs never lose their bound workspace addresses.
     """
+    if not _clear_warmup_cublas_workspaces_enabled():
+        return False
     if torch.device(device).type != "cuda":
         return False
     if _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=snapshot):
@@ -539,7 +573,55 @@ def _capture_order(names, compiled, coordinator):
     return allocation_order(names, sizes, coordinator)
 
 
+def pool_request_report(compiled):
+    """One line: every compiled forward's Inductor graph-pool requests (``capture_allocation_sizes``), largest first."""
+    rows = []
+    for name, forward in compiled.items():
+        try:
+            sizes = tuple(forward.capture_allocation_sizes)
+        except AttributeError:  # an eager or guarded forward without an Inductor memory plan
+            continue
+        rows.append((max(sizes, default=0), sum(sizes), name, sizes))
+    if not rows:
+        return "Graph pool requests: no compiled forward reports a memory plan"
+    rows.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+
+    def mib(value):
+        return f"{value / (1 << 20):.1f}"
+
+    entries = ", ".join(f"{name} {mib(total)}" + ("" if len(sizes) <= 1 else f" ({'+'.join(mib(s) for s in sizes)})")
+                        for _, total, name, sizes in rows)
+    return (f"Graph pool requests (MiB, {len(rows)} compiled forwards, largest first; max {mib(rows[0][0])} "
+            f"in {rows[0][2]}): {entries}")
+
+
 @_defer_full_collection()
+def _capture_pool_prime_plan(staged_peaks, largest_overall):
+    """Compute shared graph-pool priming sizes ``(prime_single, prime_work, prime_carry)``.
+
+    Pairs work + carry per forward when deciding whether priming is needed so independent
+    ``max(work_i) + max(carry_j)`` across different graphs are not summed, and skips extra
+    carry priming when a larger forward already covers every staged peak. When a monolithic
+    graph dominates ``largest_overall`` and staged ``(work + carry)`` exceeds it, primes one
+    contiguous segment covering ``max(largest_overall, peak_combined)`` instead of separate
+    ``largest_overall`` + ``peak_carry`` segments.
+    """
+    if not staged_peaks:
+        return 0, 0, 0
+    peak_work = max(work for work, _ in staged_peaks)
+    peak_carry = max(carry for _, carry in staged_peaks)
+    peak_combined = max((work + carry for work, carry in staged_peaks), default=0)
+    needs_prime = any(
+        work >= (32 << 20) and carry > 0 and (work + carry) > largest_overall
+        for work, carry in staged_peaks
+    )
+    if needs_prime and largest_overall > peak_work:
+        return max(largest_overall, peak_combined), 0, 0
+    if needs_prime:
+        return 0, max(peak_work, largest_overall), peak_carry
+    return 0, 0, 0
+
+
 def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      collective=None, coordinator=None, compile_decoder=True, materialize=None,
                      progress=None, label="Prepare serving graphs", cache_root=None, retain_graphs=False,
@@ -600,17 +682,31 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     cleared_after_compile = False
     with ExitStack() as capture_scope:
         if compile_decoder:
+            compile_workers, forward_worker_bytes, forward_worker_device_bytes = forward_compile_settings(session)
             forward_ns = getattr(session, "forward_namespace", None)
             if forward_ns is None:
                 forward_ns = session.namespace
-            cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
-                                 headroom_bytes=getattr(session, "headroom_bytes", 0),
-                                 options=compile_options,
-                                 compile_workers=getattr(session, "requested_compile_workers", None),
-                                 lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
+            namespace_dict = forward_ns.to_dict() if hasattr(forward_ns, "to_dict") else dict(forward_ns)
+            cache_kwargs = dict(
+                namespace=namespace_dict,
+                device=device,
+                root=cache_root,
+                headroom_bytes=getattr(session, "headroom_bytes", 0),
+                options=compile_options,
+                compile_workers=compile_workers,
+                forward_worker_bytes=forward_worker_bytes,
+                forward_worker_device_bytes=forward_worker_device_bytes,
+                lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune,
+            )
+            if hasattr(session, "compile_headroom_bytes"):
+                cache_kwargs["compile_headroom_bytes"] = session.compile_headroom_bytes
+            cache = ForwardCache(**cache_kwargs)
             forwards = {name: function for name, function in functions.items()
                         if name in names and signatures[name].kind in compile_kinds}
-            stream_compiled = not retain_forwards
+            stream_compiled = (
+                not retain_forwards
+                and not retain_compiled_forwards(coordinator=coordinator)
+            )
             hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
             if hold_lock:
                 if hasattr(cache, "_catalog_roots"):
@@ -630,6 +726,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         prepare_kwargs["stream"] = True
                     if hold_lock:
                         prepare_kwargs["_locked"] = True
+                    if not retain_forwards and isinstance(ForwardCache, type) and isinstance(cache, ForwardCache):
+                        prepare_kwargs["require_identity"] = False
                     compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
                 warm.synchronize()
                 if trim_cublas:
@@ -671,28 +769,45 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             release_unused()
         elif materialize is not None:
             materialize()
+        local_to_warm = [name for name in names if name not in compiled or before_run is not None]
+        if (
+            coordinator is not None
+            and getattr(coordinator, "group", None) is not None
+            and torch.distributed.is_initialized()
+        ):
+            gathered_warm = [None] * len(coordinator.ranks)
+            torch.distributed.all_gather_object(gathered_warm, local_to_warm, group=coordinator.group)
+            to_warm = set().union(*gathered_warm)
+        else:
+            to_warm = set(local_to_warm)
         retain = getattr(warmup_storage, "retain_transient_backing", None)
         warm_retention = (
             nullcontext()
-            if retain is None or getattr(warmup_storage, "_retention_scope", False)
+            if not to_warm or retain is None or getattr(warmup_storage, "_retention_scope", False)
             else retain()
         )
         ran_uncompiled_warmup = False
         with warm_retention, phase(progress, "Warm serving graphs", total=len(names)) as stage:
-            for name in names:
-                function = functions[name]
-                if coordinator is not None:
-                    coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
-                warm.wait_stream(torch.cuda.current_stream(device))
-                warm.wait_stream(stream)
-                with warmup(), torch.cuda.stream(warm):
-                    if before_run is not None:
-                        before_run(name)
-                    if name not in compiled:
-                        function()
-                        ran_uncompiled_warmup = True
-                warm.synchronize()
-                stage.update(advance=1)
+            if not to_warm:
+                stage.update(advance=len(names))
+            else:
+                for name in names:
+                    if name not in to_warm:
+                        stage.update(advance=1)
+                        continue
+                    function = functions[name]
+                    if coordinator is not None:
+                        coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                    warm.wait_stream(torch.cuda.current_stream(device))
+                    warm.wait_stream(stream)
+                    with warmup(), torch.cuda.stream(warm):
+                        if before_run is not None:
+                            before_run(name)
+                        if name not in compiled:
+                            function()
+                            ran_uncompiled_warmup = True
+                    warm.synchronize()
+                    stage.update(advance=1)
         stream.wait_stream(warm)
         seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
         if seal_low:
@@ -757,20 +872,27 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         scratch_pool=scratch_pool,
                     )
         ordered_names = _capture_order(names, compiled, coordinator)
-        has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
-        prime_work = (
-            max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
-            if has_staged
-            else 0
+        staged_peaks = [
+            (
+                max(getattr(fwd, "capture_allocation_sizes", ()), default=0),
+                int(getattr(fwd, "carry_allocation_bytes", 0)),
+            )
+            for fwd in compiled.values()
+            if getattr(fwd, "carry_allocation_bytes", 0) > 0
+        ]
+        largest_overall = max(
+            (max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()),
+            default=0,
         )
-        prime_carry = (
-            max((getattr(fwd, "carry_allocation_bytes", 0) for fwd in compiled.values()), default=0)
-            if has_staged
-            else 0
+        prime_single, prime_work, prime_carry = _capture_pool_prime_plan(
+            staged_peaks, largest_overall
         )
-        pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
+        pool_primed = not (prime_single > 0 or (prime_work >= (32 << 20) and prime_carry > 0))
         retired = False
         with phase(progress, label, total=len(names)) as stage:
+            # Guard against cyclic Python references holding a previous graph's Inductor pool0
+            # across generations under @_defer_full_collection() + retire_after_capture(gen=0).
+            capture_baseline = torch.cuda.memory_allocated(device)
             for name in ordered_names:
                 function = compiled.get(name, functions[name])
                 if hasattr(function, "materialize_for_capture"):
@@ -787,7 +909,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 stream.wait_stream(torch.cuda.current_stream(device))
                 exporting = retain_graphs and warmup_storage is not None
                 graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                communication = _capture_collectives(collective, stream=stream)
                 def memory_detail():
                     free, total = torch.cuda.mem_get_info(device)
                     allocated = torch.cuda.memory_allocated(device)
@@ -808,14 +930,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     with _track_capture_min_compute_sms() as sm_tracker, _track_capture_cooperative_policies() as coop_policies:
                         with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                             if not pool_primed:
-                                # Prime the shared graph pool with separate work, carry, and 32 MiB
-                                # stream-workspace segments so ascending stage pools reuse one work
-                                # segment and neither persistent carry tensors nor cuBLAS workspace
-                                # splits it.
-                                _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
-                                _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
-                                _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
-                                del _work, _carry, _aux
+                                if prime_single > 0:
+                                    _single = torch.empty((prime_single,), dtype=torch.uint8, device=device)
+                                    del _single
+                                else:
+                                    # Prime the shared graph pool with separate work, carry, and 32 MiB
+                                    # stream-workspace segments so ascending stage pools reuse one work
+                                    # segment and neither persistent carry tensors nor cuBLAS workspace
+                                    # splits it.
+                                    _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
+                                    _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
+                                    _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
+                                    del _work, _carry, _aux
                                 pool_primed = True
                             function()
                     min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
@@ -844,6 +970,10 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
                     progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                 del function
+                if torch.cuda.memory_allocated(device) > capture_baseline + (64 << 20):
+                    torch.cuda.synchronize(device)
+                    release_unused()
+                    torch.cuda.empty_cache()
     if graphs:
         _record_captured_pool(device, pool)
         if trim_cublas:

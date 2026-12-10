@@ -278,7 +278,8 @@ def test_partial_compile_options_merge_over_defaults_across_entry_points(caches,
     assert pool.options['reorder_for_peak_memory'] is False
     assert pool.options['memory_planning'] is True
     assert pool.options['memory_pool'] == 'combined'
-    assert pool.options['compile_threads'] == 1
+    expected_threads = max(1, min(8, (compile_pool.os.cpu_count() or 1) // max(1, pool.workers)))
+    assert pool.options['compile_threads'] == expected_threads
 
     observed = []
     original_standalone = torch._inductor.standalone_compile

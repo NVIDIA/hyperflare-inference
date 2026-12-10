@@ -106,6 +106,7 @@ class CoreStorage:
 
         self.host_regions = []
         self.dynamic_regions = []
+        self.mixed_regions = []
         self.persistent_regions = []
         self._persistent_arena = None
         self._persistent_closed = False
@@ -135,13 +136,19 @@ class CoreStorage:
         self.HOST_RESERVATION_BYTES = layout["host_extent"]
         self._host_cursor = self.HOST_BASE
         self.low_reservations = []
-        # Bind self.device so driver calls in _reserve_low_window and MemPool creation
-        # run against self.device's CUDA context on both integrated and discrete GPUs.
+        # Bind self.device so driver calls in _reserve_low_window, library scratch priming,
+        # and MemPool creation run against self.device's CUDA context on both integrated
+        # and discrete GPUs.
         torch.cuda.set_device(self.device)
         try:
             # WDDM retains its low allocation pool; export rejects retained storage below the floor.
             if self.integrated and os.name != "nt":
                 self._reserve_low_window()
+            from .library_scratch import prime
+            from .module_images import ModuleImages
+            # Exports only (recorder active), after the low window and before this storage's pools exist: PyTorch's
+            # priming blocks and workspaces are released, not kept in core storage (library_scratch.py).
+            prime(ModuleImages.current(), device)
             allocator = torch.cuda.memory.CUDAPluggableAllocator(
                 native.__file__, "flare_core_allocate", "flare_core_free")
             self._allocator = allocator
@@ -378,6 +385,19 @@ class CoreStorage:
                     # Returned segments may reopen low addresses that later library allocations would take.
                     self.seal_low_window()
 
+    def trial_graph_pool(self):
+        """A core-backed graph pool for trial captures that are never exported.
+
+        The caller keeps the only reference; once its graphs are reset and the reference is dropped,
+        ``torch.cuda.empty_cache`` returns its segments. It is registered as a preparation pool: if a block stays
+        live there, the segment's free blocks are unused ranges (zeroed, not stored), as in the other preparation
+        pools. Nothing else allocates from it, so serving graphs never reuse its segments."""
+        import torch
+
+        pool = torch.cuda.MemPool(self._allocator.allocator())
+        self._preparation_pools.add(pool.id)
+        return pool
+
     def scratch_pool(self):
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
@@ -527,8 +547,33 @@ class CoreStorage:
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
-        self._host_cursor += region.extent
+        if self._host_vmm:
+            self._host_cursor += region.extent
+        else:
+            # Leave one unmapped virtual guard page between distinct HostRegions so
+            # export zero-range coalescing (capture.rs merge_ranges) never spans two
+            # separate cuMemHostRegister allocations in one cuMemsetD8_v2 call.
+            self._host_cursor += region.extent + mmap.PAGESIZE
         self.host_regions.append(region)
+        return region
+
+    def mixed_allocate(self, name, shape, dtype, *, device_rows):
+        """Merged expert bank: one virtual range whose first `device_rows` rows are VRAM and
+        the rest pinned host memory, so one kernel call reads hot and cold experts alike."""
+        import torch
+        from .persistent import tensor_from_pointer as _tensor_from_pointer
+
+        row = math.prod(shape[1:]) * dtype.itemsize
+        address = self._device_cursor
+        region = MixedRegion(self.cuda, address, shape[0] * row, device_rows * row, self.device)
+        if address + region.extent > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            region.close()
+            raise MemoryError("mixed expert storage address range exhausted")
+        region.name = name
+        self.mixed_regions.append(region)
+        self._device_cursor += region.extent
+        region.device_view = _tensor_from_pointer(address, shape=tuple(shape), dtype=dtype,
+            device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
         return region
 
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
@@ -752,10 +797,38 @@ class ScratchPool:
     def __exit__(self, *exc):
         self.scope.__exit__(*exc)
 
-    def retire(self):
-        """Close allocations and return cached segments after all allocation contexts have exited."""
+    def retire(self, *, discard_unbacked=False):
+        """Close allocations and return cached segments after all allocation contexts have exited.
+
+        When ``discard_unbacked=True`` and every block in the pool is already inactive (all
+        referencing tensors have been released), unbacked segments can be retired directly
+        without re-allocating physical VRAM via ``materialize()``: CUDA VMM ``cuMemUnmap``
+        on an already-unmapped range is a documented no-op, so ``flare_core_free`` reclaims
+        the virtual address range at zero peak physical memory cost.
+        """
         import torch
 
+        if self.unbacked:
+            if not discard_unbacked:
+                raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            live_bytes = sum(
+                block["size"]
+                for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            )
+            if live_bytes:
+                total_unbacked = sum(size for _, size in self.unbacked)
+                free_mib = torch.cuda.mem_get_info(self.storage.device)[0] >> 20
+                print(
+                    f"[ScratchPool.retire] pool_id={self.pool_id} has live_mib={live_bytes >> 20} "
+                    f"unbacked_mib={total_unbacked >> 20} free_mib={free_mib}; materializing",
+                    flush=True,
+                )
+                self.materialize()
+            else:
+                torch.cuda.synchronize(self.storage.device)
+                self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
 
@@ -779,10 +852,79 @@ class ScratchPool:
 
     def materialize(self):
         """Restore the scratch pool's physical storage at its original addresses."""
-        while self.unbacked:
-            address, size = self.unbacked[-1]
-            DeviceRegion(self.storage.cuda, address, size, self.storage.device)
-            self.unbacked.pop()
+        if not self.unbacked:
+            return
+        import torch
+
+        remapped = False
+        try:
+            while self.unbacked:
+                address, size = self.unbacked[-1]
+                DeviceRegion(
+                    self.storage.cuda,
+                    address,
+                    size,
+                    self.storage.device,
+                    gpudirect=self.storage.gpudirect,
+                )
+                self.unbacked.pop()
+                remapped = True
+        finally:
+            if remapped:
+                # DeviceRegion zeros via cuMemsetD8_v2 (async w.r.t. host on device memory);
+                # drain before any non-blocking stream access or retire() cuMemUnmap.
+                torch.cuda.synchronize(self.storage.device)
+
+
+class MixedRegion:
+    """Device-backed prefix and host-NUMA-backed tail mapped contiguously in the rank's device range."""
+
+    def __init__(self, cuda, address, nbytes, device_bytes, device):
+        self.cuda, self.address, self.closed = cuda, address, True
+        numa = C.c_int()
+        cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
+        device_properties = _Properties(1, 0 if os.name == "nt" else 1, _Location(1, device), None, (C.c_ubyte * 8)())
+        host_properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
+        granularity = 0
+        for properties in (device_properties, host_properties):
+            value = C.c_size_t()
+            cuda.call("cuMemGetAllocationGranularity", C.byref(value), C.byref(properties), C.c_int(0))
+            granularity = max(granularity, value.value)
+        up = lambda n: -(-n // granularity) * granularity
+        # The page holding the hot/cold boundary stays on the device.
+        self.device_bytes = min(up(device_bytes), up(nbytes))
+        self.extent = up(nbytes)
+        self.host_bytes = self.extent - self.device_bytes
+        self.granularity = granularity
+        self.mapped = []
+        try:
+            for size, properties, offset in ((self.device_bytes, device_properties, 0),
+                                             (self.host_bytes, host_properties, self.device_bytes)):
+                if not size:
+                    continue
+                physical = C.c_uint64()
+                cuda.call("cuMemCreate", C.byref(physical), C.c_size_t(size), C.byref(properties), C.c_uint64(0))
+                try:
+                    cuda.call("cuMemMap", C.c_uint64(address + offset), C.c_size_t(size), C.c_size_t(0),
+                              physical, C.c_uint64(0))
+                finally:
+                    cuda.call("cuMemRelease", physical)
+                self.mapped.append((address + offset, size))
+            access = _Access(_Location(1, device), 3)
+            cuda.call("cuMemSetAccess", C.c_uint64(address), C.c_size_t(self.extent), C.byref(access), C.c_size_t(1))
+            cuda.call("cuMemsetD8_v2", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(self.extent))
+        except BaseException:
+            for start, size in self.mapped:
+                cuda.call("cuMemUnmap", C.c_uint64(start), C.c_size_t(size))
+            raise
+        self.closed = False
+
+    def close(self):
+        if not self.closed:
+            self.cuda.call("cuCtxSynchronize")
+            for start, size in self.mapped:
+                self.cuda.call("cuMemUnmap", C.c_uint64(start), C.c_size_t(size))
+            self.closed = True
 
 
 class DeviceRegion:

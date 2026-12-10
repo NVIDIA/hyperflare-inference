@@ -8,6 +8,7 @@ import copy
 import inspect
 import hashlib
 import pickle
+from collections.abc import MutableMapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -90,14 +91,81 @@ def _materialize_selected_cubin(result):
         write_atomic(path, raw)
 
 
+def _cubin_sha256(kernel):
+    raw = getattr(kernel, "cubin_raw", None)
+    if raw is None:
+        raise ValueError("selected Inductor kernel lacks its compiled cubin bytes")
+    cached = getattr(kernel, "_flare_cubin_sha256", None)
+    if cached is not None and cached[0] is raw:
+        return cached[1]
+    digest = hashlib.sha256(raw).digest()
+    try:
+        kernel._flare_cubin_sha256 = (raw, digest)
+    except (AttributeError, TypeError):
+        pass
+    return digest
+
+
+def _selection_key(result):
+    return ("sha256", vars(result.config), _cubin_sha256(result.kernel))
+
+
 def _tuner_matches_winner(tuner, winner_key):
     if winner_key is None or len(tuner.compile_results) != 1 or len(getattr(tuner, "launchers", ())) != 1:
         return False
     result = tuner.compile_results[0]
-    raw = getattr(getattr(result, "kernel", None), "cubin_raw", None)
+    kernel = getattr(result, "kernel", None)
+    raw = getattr(kernel, "cubin_raw", None)
     if raw is None:
         return False
+    if len(winner_key) == 3 and winner_key[0] == "sha256":
+        return (vars(result.config), _cubin_sha256(kernel)) == (winner_key[1], winner_key[2])
     return (vars(result.config), raw) == winner_key
+
+
+class _WinnerStore(MutableMapping):
+    """Store canonical Inductor winners without eagerly pickling local matching cubins."""
+
+    def __init__(self):
+        self._encoded = {}
+        self._selected = {}
+
+    def set_local(self, identity, selected):
+        if identity not in self._encoded:
+            self._selected[identity] = selected
+
+    def __getitem__(self, identity):
+        encoded = self._encoded.get(identity)
+        if encoded is not None:
+            return encoded
+        selected = self._selected.pop(identity)
+        encoded = pickle.dumps(selected)
+        self._encoded[identity] = encoded
+        return encoded
+
+    def __setitem__(self, identity, encoded):
+        self._encoded[identity] = encoded
+        self._selected.pop(identity, None)
+
+    def __delitem__(self, identity):
+        if identity in self._encoded:
+            del self._encoded[identity]
+        elif identity in self._selected:
+            del self._selected[identity]
+        else:
+            raise KeyError(identity)
+
+    def __contains__(self, identity):
+        return identity in self._encoded or identity in self._selected
+
+    def __iter__(self):
+        yield from self._encoded
+        for identity in self._selected:
+            if identity not in self._encoded:
+                yield identity
+
+    def __len__(self):
+        return len(self._encoded) + len(self._selected)
 
 
 def _install(tuner, encoded):
@@ -150,25 +218,59 @@ def _kernel_globals(graph):
     return next(iter(matches.values()))
 
 
-def _execution_identity(source_identity, source, device, kernels, bindings=()):
-    """Identify executable code without device ordinals or process-local bindings."""
+def _execution_identity_from_digests(source_identity, source, device, kernels, bindings=()):
+    """Identify executable code using precomputed SHA-256 cubin digests."""
     normalized = _device_source(source, device, 0)
-    programs = tuple(sorted((name, pickle.dumps(config, protocol=5),
-                             hashlib.sha256(cubin).digest()) for name, config, cubin in kernels))
+    programs = tuple(sorted((name, pickle.dumps(config, protocol=5), digest) for name, config, digest in kernels))
     return hashlib.sha256(pickle.dumps(("prepared-forward-v2", source_identity, normalized, programs, bindings),
                                       protocol=5)).hexdigest()
+
+
+def _execution_identity(source_identity, source, device, kernels, bindings=()):
+    """Identify executable code without device ordinals or process-local bindings."""
+    return _execution_identity_from_digests(
+        source_identity,
+        source,
+        device,
+        ((name, config, hashlib.sha256(cubin).digest()) for name, config, cubin in kernels),
+        bindings,
+    )
+
+
+def _reload_serialized_inductor(backend, device):
+    """Reload portable Inductor bundle state from disk when frozen load skipped retaining zlib bytes."""
+    from torch._dynamo.aot_compile import AOTCompileUnpickler
+    from .device_binding import bind_device, relocate_inductor
+
+    source_path = getattr(backend, "_serialized_source_path", None)
+    if source_path is None:
+        raise RuntimeError("cannot update serialized Inductor bundle without retained bytes or source path")
+    with Path(source_path).open("rb") as file:
+        compiled = AOTCompileUnpickler({}, file).load()
+    _, payload = compiled["compiled_fn"]
+    artifact_bytes = pickle.loads(payload)[0]
+    entry, kernels, constants = pickle.loads(artifact_bytes)
+    entry.compiled_fw.result.inductor_post_grad_graph_str = None
+    entry.compiled_fw.result.cache_linemap = None
+    original = getattr(backend, "_original_device", device)
+    with bind_device(device):
+        relocate_inductor(entry, original, freeze_tuning=True)
+    return entry, kernels, constants
 
 
 class InductorSelections:
     """One canonical winner per exact generated kernel across a preparation catalog."""
 
-    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None):
+    def __init__(self, device, *, coordinator=None, lock_gpu_clocks=False, source_identity=None,
+                 require_identity=True):
         self.device = torch.device(device)
         self.coordinator = coordinator
         self.lock_gpu_clocks = lock_gpu_clocks
         self.source_identity = source_identity
-        self.winners = {}
+        self._require_identity = require_identity
+        self.winners = _WinnerStore()
         self.winner_keys = {}
+        self._winner_owners = {}
         self.instances = {}
         self.forwards = {}
         self._installed_updates = set()
@@ -366,7 +468,7 @@ class InductorSelections:
         try:
             for identity, _, tuner in combined_bindings.values():
                 selected = _selected(tuner)
-                actual[identity] = vars(selected.config), selected.kernel.cubin_raw
+                actual[identity] = _selection_key(selected)
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
@@ -399,37 +501,58 @@ class InductorSelections:
         import torch.distributed as dist
 
         local = {identity: tuner for identity, _, tuner in bindings.values()}
-        inventories = self._gather(sorted(local))
-        owners = {}
-        for rank, identities in enumerate(inventories):
-            for identity in identities:
-                if identity not in self.winners:
-                    owners.setdefault(identity, rank)
         me = 0 if self.coordinator is None else self.coordinator.ranks.index(dist.get_rank())
-        payload, failure = {}, None
+        local_digests, local_selected, failure = {}, {}, None
         try:
-            for identity, owner in owners.items():
-                if owner == me:
-                    selected = _selected(local[identity])
-                    payload[identity] = (
-                        pickle.dumps(selected),
-                        (vars(selected.config), selected.kernel.cubin_raw),
-                    )
+            for identity, tuner in local.items():
+                selected = _selected(tuner)
+                local_selected[identity] = selected
+                local_digests[identity] = _selection_key(selected)
+            # Honor any winner injected directly into self.winners without a winner_key.
+            for identity in list(local):
+                if identity in self.winners and identity not in self.winner_keys:
+                    self.winner_keys[identity] = _selection_key(pickle.loads(self.winners[identity]))
+                    self._winner_owners.setdefault(identity, me)
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
         self._check(failure)
-        for owner in sorted(set(owners.values())):
+        gathered_digests = self._gather(local_digests)
+        needed_by_owner = {}
+        for rank, digests in enumerate(gathered_digests):
+            for identity, key in digests.items():
+                if identity not in self.winner_keys:
+                    self.winner_keys[identity] = key
+                    self._winner_owners[identity] = rank
+        for rank, digests in enumerate(gathered_digests):
+            for identity, key in digests.items():
+                if key != self.winner_keys[identity]:
+                    owner = self._winner_owners.get(identity)
+                    if owner is not None:
+                        needed_by_owner.setdefault(owner, set()).add(identity)
+        for identity, selected in local_selected.items():
+            if local_digests[identity] == self.winner_keys.get(identity) and identity not in self.winners:
+                self.winners.set_local(identity, selected)
+        for owner in sorted(needed_by_owner):
+            identities = sorted(needed_by_owner[owner])
+            payload, failure = {}, None
+            try:
+                if owner == me:
+                    for identity in identities:
+                        payload[identity] = self.winners[identity]
+            except Exception as error:
+                failure = f"{type(error).__name__}: {error}"
+            self._check(failure)
             message = [payload if owner == me else None]
             if self.coordinator is not None:
                 dist.broadcast_object_list(message, src=self.coordinator.ranks[owner],
                                            group=self.coordinator.group)
-            for identity, (encoded, winner_key) in message[0].items():
+            for identity, encoded in message[0].items():
                 self.winners[identity] = encoded
-                self.winner_keys[identity] = winner_key
         changed = set()
         failure = None
         try:
-            for identity in set(local) | set(owners):
+            reconciled = set(local) | {identity for ids in needed_by_owner.values() for identity in ids}
+            for identity in reconciled:
                 winner_key = self.winner_keys.get(identity)
                 for tuner in self.instances.get(identity, {}).values():
                     if not _tuner_matches_winner(tuner, winner_key):
@@ -440,10 +563,43 @@ class InductorSelections:
         self._check(failure)
         return changed
 
+    def _compute_execution_identity(self, backend, graph, bindings):
+        from torch.utils._pytree import tree_map
+        from .aot import _serialized_invocations
+
+        device, = graph.device_idxs
+        selected = [(identity, _selected(tuner)) for identity, _, tuner in bindings.values()]
+        description = (backend.signature,
+            tuple((item.index, item.view, item.region) for item in backend.inputs),
+            _serialized_invocations(backend.invocations))
+        description = tree_map(lambda value: torch.device(value.type)
+                               if isinstance(value, torch.device) else value, description)
+        return _execution_identity_from_digests(
+            self.source_identity,
+            graph.source_code,
+            device,
+            ((identity, vars(result.config), _cubin_sha256(result.kernel)) for identity, result in selected),
+            description,
+        )
+
     def freeze(self, bound, *, update_serialized=True):
         import zlib
 
         backend, graph, bindings = self.forwards[id(bound)]
+        exec_identity = None
+        if self.source_identity is not None:
+            if not update_serialized:
+                cached_identity = getattr(backend, "_execution_identity", None)
+                if (
+                    isinstance(cached_identity, tuple)
+                    and len(cached_identity) == 2
+                    and cached_identity[0] == self.source_identity
+                ):
+                    exec_identity = cached_identity[1]
+                elif self._require_identity:
+                    exec_identity = self._compute_execution_identity(backend, graph, bindings)
+            else:
+                exec_identity = self._compute_execution_identity(backend, graph, bindings)
         if update_serialized:
             snapshots = [_snapshot(entry, tuner) for _, entry, tuner in bindings.values()]
             bundle = graph._triton_bundle
@@ -451,24 +607,18 @@ class InductorSelections:
                 bundle = replace(bundle, static_autotuners=snapshots)
                 _sanitize_static_bundle(bundle, frozen=True)
                 _freeze_tuning_winners(bundle)
-            entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
+            if backend._serialized_artifact is not None:
+                entry, kernels, constants = pickle.loads(zlib.decompress(backend._serialized_artifact))
+            else:
+                entry, kernels, constants = _reload_serialized_inductor(backend, self.device)
             entry.compiled_fw.result._triton_bundle = bundle
+            if exec_identity is not None and self.source_identity is not None:
+                entry.compiled_fw.result._flare_execution_identity = (self.source_identity, exec_identity)
+                backend._execution_identity = (self.source_identity, exec_identity)
             backend._serialized_artifact = zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
         backend._tuning_frozen = True
-        if self.source_identity is not None:
-            from torch.utils._pytree import tree_map
-            from .aot import _serialized_invocations
-
-            device, = graph.device_idxs
-            selected = [(identity, _selected(tuner)) for identity, _, tuner in bindings.values()]
-            description = (backend.signature,
-                tuple((item.index, item.view, item.region) for item in backend.inputs),
-                _serialized_invocations(backend.invocations))
-            description = tree_map(lambda value: torch.device(value.type)
-                                   if isinstance(value, torch.device) else value, description)
-            bound.execution_identity = _execution_identity(self.source_identity, graph.source_code, device,
-                ((identity, vars(result.config), result.kernel.cubin_raw) for identity, result in selected),
-                description)
+        if exec_identity is not None:
+            bound.execution_identity = exec_identity
 
     def release(self, bound):
         _, _, bindings = self.forwards.pop(id(bound))
