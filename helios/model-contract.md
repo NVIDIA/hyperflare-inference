@@ -31,6 +31,22 @@ mapped allocations, and workspaces through confirmed drain, with no Python
 calls, CUDA allocation, compilation, or capture during serving. Missing variants
 or inconsistent contracts fail startup; out-of-capacity requests fail admission.
 
+Signed deployment preparation metadata may declare `dp_ep = true` (and optional
+`ep_hetero_recv_tokens` and `ep_max_local_tokens`) on a single-host multi-rank
+core (`world_size >= 2`). `NativeModel::load` parses these into
+`ParallelismContract::DpEp`, rejects multi-host `dp_ep` and host prefix-cache
+offload with `dp_ep`, allocates an independent per-rank Engram delivery queue
+backed by per-process deduplicated read-only host weight and scale planes
+(`ResidentPlanes`), and `ExecutionManifest::collective_class` classifies each
+graph structurally (`RankLocal`, `EncoderOnly`, `FullMainOnly`, `DraftAndMain`).
+Single-strip heterogeneous collective wave eligibility is derived strictly from
+the declared `ep_max_local_tokens` metadata and fails closed to homogeneous
+waves when `ep_max_local_tokens` is absent or zero. Multi-rank DP-EP serving
+also rejects host-hashed Engram tables (tables lacking a device request
+mailbox), non-empty `persistent_workers`, and mismatched per-rank graph or
+tuning-graph catalogs at startup, and rejects `prompt_logprobs`
+(`ScoredPrefill`) requests at admission.
+
 Execution ABI, prepared model contract, and container payload format are
 independent version domains. ABI labels do not gate loading; Helios validates
 declared layouts and operations so engine upgrades load supported cores without
@@ -45,9 +61,11 @@ speculative widths, and serving defaults. Load-time selection may narrow
 concurrency and speculative width, ignores any `COPY_DRAFT` graphs, and packs
 inactive sentinels into bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs.
 Physical cache capacities replace preparation counts after graph load. Core
-defaults fill missing settings while explicit startup options win. Optional
-preparation metadata and weight catalogs do not affect serving even when absent
-or using unfamiliar versions.
+defaults fill missing settings while explicit startup options win. Except for
+the signed DP-EP topology parameters (`dp_ep`, `ep_hetero_recv_tokens`,
+`ep_max_local_tokens`) described above, optional preparation metadata and weight
+catalogs do not affect serving even when absent or using unfamiliar versions
+(and cores omitting `dp_ep` default to tensor parallelism).
 
 `ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
 (exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,

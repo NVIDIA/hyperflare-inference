@@ -7,9 +7,11 @@
 //! Validation, legacy projection, inspection formatting, and generic compatibility
 //! comparison for `PreparationManifest`.
 //!
-//! Serving ignores preparation metadata completely. Core combination and cached-weight
-//! reuse compare preparation compatibility generically through parameter scopes declared
-//! by Ignition, without hardcoding Ignition-specific option names or inheritance rules.
+//! Core combination and cached-weight reuse compare preparation compatibility generically
+//! through parameter scopes declared by Ignition, without hardcoding Ignition-specific
+//! option names or inheritance rules. Serving reads only the signed parallel topology
+//! parameters when present so data-parallel / expert-parallel deployments load without
+//! changing the core wire schema.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -283,6 +285,83 @@ pub fn resolve_preparation<'a>(
     }
 }
 
+fn find_deployment_parameter<'a>(
+    manifest: &'a wire::PreparationManifest,
+    key: &str,
+) -> Result<Option<&'a wire::PreparationParameter>> {
+    let deployment_scope = wire::PreparationParameterScope::Deployment as i32;
+    let mut matches = manifest.parameters.iter().filter(|p| p.key == key);
+    let Some(param) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(invalid(format!(
+            "preparation parameter {key} must not be declared more than once"
+        )));
+    }
+    if param.scope != deployment_scope {
+        return Err(invalid(format!(
+            "preparation parameter {key} must have DEPLOYMENT scope"
+        )));
+    }
+    Ok(Some(param))
+}
+
+fn dp_ep_flag(manifest: &wire::PreparationManifest) -> Result<bool> {
+    use wire::preparation_value::Value as Kind;
+    match find_deployment_parameter(manifest, "dp_ep")? {
+        None => Ok(false),
+        Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(Kind::BoolValue(v)) => Ok(*v),
+            _ => Err(invalid("preparation parameter dp_ep must be a boolean")),
+        },
+    }
+}
+
+/// Extract the serving parallelism contract from signed preparation parameters.
+///
+/// Deployments without `dp_ep = true` default to tensor parallelism (`Tp`).
+/// Recognized DP-EP parameters must carry `DEPLOYMENT` scope, appear at most
+/// once, and have valid types/bounds whenever present (even when `dp_ep` is
+/// absent or `false`).
+pub fn parallelism_from_preparation(
+    preparation: Option<&wire::PreparationManifest>,
+    world_size: usize,
+) -> Result<crate::model::ParallelismContract> {
+    use wire::preparation_value::Value as Kind;
+    let Some(manifest) = preparation else {
+        return Ok(crate::model::ParallelismContract::Tp);
+    };
+    let find = |key: &str| find_deployment_parameter(manifest, key);
+    let dp_ep = dp_ep_flag(manifest)?;
+    let parse_nonnegative = |key: &str| -> Result<usize> {
+        match find(key)? {
+            None => Ok(0),
+            Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(Kind::UintValue(v)) => usize::try_from(*v)
+                    .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
+                Some(Kind::IntValue(v)) if *v >= 0 => usize::try_from(*v)
+                    .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
+                _ => Err(invalid(format!(
+                    "preparation parameter {key} must be a nonnegative integer"
+                ))),
+            },
+        }
+    };
+    let ep_hetero_recv_tokens = parse_nonnegative("ep_hetero_recv_tokens")?;
+    let ep_max_local_tokens = parse_nonnegative("ep_max_local_tokens")?;
+    if !dp_ep {
+        return Ok(crate::model::ParallelismContract::Tp);
+    }
+    let contract = crate::model::ParallelismContract::DpEp {
+        world_size,
+        ep_hetero_recv_tokens,
+        ep_max_local_tokens,
+    };
+    contract.validate()?;
+    Ok(contract)
+}
+
 fn same_provenance(a: &wire::PreparationManifest, b: &wire::PreparationManifest) -> bool {
     a.recipe == b.recipe
         && a.checkpoint_repository == b.checkpoint_repository
@@ -308,12 +387,33 @@ fn scope_slice(
         .collect()
 }
 
+fn same_dp_ep_mode(a: &wire::PreparationManifest, b: &wire::PreparationManifest) -> bool {
+    matches!((dp_ep_flag(a), dp_ep_flag(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Return whether two parsed parallelism contracts may coexist in one combined
+/// core: tensor-parallel deployments may mix sizes, while DP-EP deployments
+/// must all use DP-EP with the same world size.
+pub fn parallelism_compatible_for_combine(
+    a: crate::model::ParallelismContract,
+    b: crate::model::ParallelismContract,
+) -> bool {
+    use crate::model::ParallelismContract::{DpEp, Tp};
+    match (a, b) {
+        (Tp, Tp) => true,
+        (DpEp { world_size: wa, .. }, DpEp { world_size: wb, .. }) => wa == wb,
+        _ => false,
+    }
+}
+
 /// Compare two resolved preparation manifests for multi-deployment combination.
 ///
-/// Provenance (`recipe`, checkpoint repository/revision, and local-checkpoint flag)
-/// and all non-deployment-scoped parameters (`combine`, `target_weight`, and
-/// `draft_weight`) must agree. Preparer `source_identity`, `reproduction_args`, and
-/// `deployment`-scoped parameters may differ between combined deployments.
+/// Provenance (`recipe`, checkpoint repository/revision, and local-checkpoint flag),
+/// all non-deployment-scoped parameters (`combine`, `target_weight`, and
+/// `draft_weight`), and the `DEPLOYMENT`-scoped `dp_ep` mode must agree (malformed
+/// `dp_ep` parameters fail closed as incompatible). Preparer `source_identity`,
+/// `reproduction_args`, and other `deployment`-scoped parameters may differ
+/// between combined deployments.
 pub fn compatible_for_combine(
     a: Option<&wire::PreparationManifest>,
     b: Option<&wire::PreparationManifest>,
@@ -323,6 +423,7 @@ pub fn compatible_for_combine(
     };
     let deployment = wire::PreparationParameterScope::Deployment as i32;
     same_provenance(a, b)
+        && same_dp_ep_mode(a, b)
         && scope_slice(a, |scope| scope != deployment)
             == scope_slice(b, |scope| scope != deployment)
 }
@@ -330,7 +431,8 @@ pub fn compatible_for_combine(
 /// Compare a cached deployment's preparation manifest against the current export's
 /// preparation manifest for `--reuse-weights`.
 ///
-/// Provenance and `target_weight`-scoped parameters must agree. `draft_weight`-scoped
+/// Provenance, the `DEPLOYMENT`-scoped `dp_ep` mode (failing closed when malformed),
+/// and `target_weight`-scoped parameters must agree. `draft_weight`-scoped
 /// parameters must agree whenever the current export declares any draft-weight
 /// parameter; target-only exports (for example `--no-mtp`) omit draft-weight
 /// parameters and can reuse target weights from a cached core that also has a draft.
@@ -338,7 +440,7 @@ pub fn compatible_for_weight_reuse(
     previous: &wire::PreparationManifest,
     expected: &wire::PreparationManifest,
 ) -> bool {
-    if !same_provenance(previous, expected) {
+    if !same_provenance(previous, expected) || !same_dp_ep_mode(previous, expected) {
         return false;
     }
     let target = wire::PreparationParameterScope::TargetWeight as i32;
@@ -628,5 +730,471 @@ mod tests {
         let target_only = base_manifest();
         assert!(compatible_for_weight_reuse(&modern, &target_only));
         assert!(compatible_for_weight_reuse(&projected, &target_only));
+    }
+
+    #[test]
+    fn parallelism_from_preparation_parses_dp_ep_and_rejects_malformed_parameters() {
+        use crate::model::ParallelismContract;
+        assert_eq!(
+            parallelism_from_preparation(None, 4).unwrap(),
+            ParallelismContract::Tp
+        );
+        let mut manifest = base_manifest();
+        assert_eq!(
+            parallelism_from_preparation(Some(&manifest), 4).unwrap(),
+            ParallelismContract::Tp
+        );
+
+        manifest.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&manifest), 4).unwrap(),
+            ParallelismContract::Tp
+        );
+
+        manifest.parameters.clear();
+        manifest.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        manifest.parameters.push(param(
+            "ep_hetero_recv_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(8192)),
+            },
+        ));
+        let parsed = parallelism_from_preparation(Some(&manifest), 4).unwrap();
+        assert_eq!(
+            parsed,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+            }
+        );
+        let serialized = serde_json::to_value(parsed).unwrap();
+        assert!(
+            serialized.get("ep_max_local_tokens").is_none(),
+            "zero ep_max_local_tokens should be omitted for wire compatibility"
+        );
+        let decoded: ParallelismContract = serde_json::from_value(serialized).unwrap();
+        assert_eq!(decoded, parsed);
+
+        manifest.parameters.push(param(
+            "ep_max_local_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(2048)),
+            },
+        ));
+        let parsed_strip = parallelism_from_preparation(Some(&manifest), 4).unwrap();
+        assert_eq!(
+            parsed_strip,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 2048,
+            }
+        );
+        let serialized_strip = serde_json::to_value(parsed_strip).unwrap();
+        assert_eq!(serialized_strip["ep_max_local_tokens"], 2048);
+        let decoded_strip: ParallelismContract = serde_json::from_value(serialized_strip).unwrap();
+        assert_eq!(decoded_strip, parsed_strip);
+
+        assert!(parallelism_from_preparation(Some(&manifest), 1).is_err());
+
+        let mut bad_bool = base_manifest();
+        bad_bool.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_string("true"),
+        ));
+        assert!(parallelism_from_preparation(Some(&bad_bool), 4).is_err());
+
+        let mut bad_hetero = manifest.clone();
+        bad_hetero.parameters[1].value = Some(wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::IntValue(-1)),
+        });
+        assert!(parallelism_from_preparation(Some(&bad_hetero), 4).is_err());
+
+        let mut missing_dp_ep_value = base_manifest();
+        missing_dp_ep_value.parameters.push(wire::PreparationParameter {
+            key: "dp_ep".into(),
+            scope: wire::PreparationParameterScope::Deployment as i32,
+            value: None,
+        });
+        assert!(
+            parallelism_from_preparation(Some(&missing_dp_ep_value), 4).is_err(),
+            "present dp_ep key with value: None must fail instead of defaulting to Tp"
+        );
+
+        let mut empty_dp_ep_value = base_manifest();
+        empty_dp_ep_value.parameters.push(wire::PreparationParameter {
+            key: "dp_ep".into(),
+            scope: wire::PreparationParameterScope::Deployment as i32,
+            value: Some(wire::PreparationValue { value: None }),
+        });
+        assert!(
+            parallelism_from_preparation(Some(&empty_dp_ep_value), 4).is_err(),
+            "present dp_ep key with empty PreparationValue must fail"
+        );
+
+        let mut missing_hetero_value = manifest.clone();
+        missing_hetero_value.parameters[1].value = None;
+        assert!(
+            parallelism_from_preparation(Some(&missing_hetero_value), 4).is_err(),
+            "present ep_hetero_recv_tokens key with value: None must fail"
+        );
+
+        let mut missing_strip_value = manifest.clone();
+        missing_strip_value.parameters[2].value = None;
+        assert!(
+            parallelism_from_preparation(Some(&missing_strip_value), 4).is_err(),
+            "present ep_max_local_tokens key with value: None must fail"
+        );
+
+        let mut bad_strip = manifest.clone();
+        bad_strip.parameters[2].value = Some(wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::IntValue(-1)),
+        });
+        assert!(parallelism_from_preparation(Some(&bad_strip), 4).is_err());
+
+        let mut bad_strip_type = manifest.clone();
+        bad_strip_type.parameters[2].value = Some(param_string("2048"));
+        assert!(parallelism_from_preparation(Some(&bad_strip_type), 4).is_err());
+    }
+
+    #[test]
+    fn parallelism_contract_validation_matches_oracle_across_boundaries() {
+        use crate::model::ParallelismContract;
+        for world_size in [0usize, 1, 2, 3, 4, 8, 64, usize::MAX] {
+            for hetero in [0usize, 1, 256, 8192, usize::MAX] {
+                for strip in [0usize, 1, 2048, 4096, usize::MAX] {
+                    let c = ParallelismContract::DpEp {
+                        world_size,
+                        ep_hetero_recv_tokens: hetero,
+                        ep_max_local_tokens: strip,
+                    };
+                    assert_eq!(c.validate().is_ok(), world_size >= 2);
+                    assert_eq!(c.is_dp_ep(), true);
+                    assert_eq!(c.world_size(), world_size);
+                }
+            }
+        }
+        assert!(ParallelismContract::Tp.validate().is_ok());
+        assert!(!ParallelismContract::Tp.is_dp_ep());
+        assert_eq!(ParallelismContract::Tp.world_size(), 1);
+
+        // Exhaustive boundary check on signed/unsigned PreparationValue encodings.
+        for world_size in [0usize, 1, 2, 4] {
+            for dp_ep_val in [None, Some(false), Some(true)] {
+                for int_val in [i64::MIN, -1, 0, 1, 4096, i64::MAX] {
+                    let mut m = base_manifest();
+                    if let Some(flag) = dp_ep_val {
+                        m.parameters.push(param(
+                            "dp_ep",
+                            wire::PreparationParameterScope::Deployment,
+                            wire::PreparationValue {
+                                value: Some(wire::preparation_value::Value::BoolValue(flag)),
+                            },
+                        ));
+                    }
+                    m.parameters.push(param(
+                        "ep_max_local_tokens",
+                        wire::PreparationParameterScope::Deployment,
+                        wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::IntValue(int_val)),
+                        },
+                    ));
+                    let res = parallelism_from_preparation(Some(&m), world_size);
+                    match dp_ep_val {
+                        None | Some(false) => {
+                            if int_val >= 0 {
+                                assert_eq!(res.unwrap(), ParallelismContract::Tp);
+                            } else {
+                                assert!(
+                                    res.is_err(),
+                                    "negative ep_max_local_tokens ({int_val}) must fail closed when dp_ep={dp_ep_val:?}"
+                                );
+                            }
+                        }
+                        Some(true) => {
+                            let expected_ok = int_val >= 0 && world_size >= 2;
+                            assert_eq!(res.is_ok(), expected_ok);
+                            if let Ok(parsed) = res {
+                                assert_eq!(
+                                    parsed,
+                                    ParallelismContract::DpEp {
+                                        world_size,
+                                        ep_hetero_recv_tokens: 0,
+                                        ep_max_local_tokens: int_val as usize,
+                                    }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallelism_from_preparation_enforces_deployment_scope_and_validates_inactive_hetero() {
+        for bad_scope in [
+            wire::PreparationParameterScope::Unspecified,
+            wire::PreparationParameterScope::TargetWeight,
+            wire::PreparationParameterScope::DraftWeight,
+            wire::PreparationParameterScope::Combine,
+        ] {
+            let mut bad_dp_ep = base_manifest();
+            bad_dp_ep
+                .parameters
+                .push(param("dp_ep", bad_scope, param_bool(true)));
+            let err = parallelism_from_preparation(Some(&bad_dp_ep), 4).unwrap_err();
+            assert!(
+                err.to_string().contains("DEPLOYMENT"),
+                "dp_ep with scope {bad_scope:?} must fail with DEPLOYMENT error, got: {err}"
+            );
+
+            let mut bad_hetero = base_manifest();
+            bad_hetero.parameters.push(param(
+                "dp_ep",
+                wire::PreparationParameterScope::Deployment,
+                param_bool(true),
+            ));
+            bad_hetero.parameters.push(param(
+                "ep_hetero_recv_tokens",
+                bad_scope,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::UintValue(4096)),
+                },
+            ));
+            let err = parallelism_from_preparation(Some(&bad_hetero), 4).unwrap_err();
+            assert!(
+                err.to_string().contains("DEPLOYMENT"),
+                "ep_hetero_recv_tokens with scope {bad_scope:?} must fail with DEPLOYMENT error, got: {err}"
+            );
+        }
+
+        // Duplicate dp_ep keys must fail closed even when the first entry is valid.
+        let mut dup = base_manifest();
+        dup.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        dup.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Combine,
+            param_bool(true),
+        ));
+        assert!(
+            parallelism_from_preparation(Some(&dup), 4).is_err(),
+            "duplicate dp_ep parameter must fail closed"
+        );
+
+        // Malformed ep_hetero_recv_tokens must fail closed even when dp_ep is absent or false.
+        for dp_ep_entry in [None, Some(false)] {
+            let mut manifest = base_manifest();
+            if let Some(flag) = dp_ep_entry {
+                manifest.parameters.push(param(
+                    "dp_ep",
+                    wire::PreparationParameterScope::Deployment,
+                    param_bool(flag),
+                ));
+            }
+            manifest.parameters.push(param(
+                "ep_hetero_recv_tokens",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::IntValue(-5)),
+                },
+            ));
+            assert!(
+                parallelism_from_preparation(Some(&manifest), 4).is_err(),
+                "negative ep_hetero_recv_tokens must fail closed when dp_ep={dp_ep_entry:?}"
+            );
+
+            manifest.parameters.last_mut().unwrap().scope =
+                wire::PreparationParameterScope::Combine as i32;
+            manifest.parameters.last_mut().unwrap().value = Some(wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(1024)),
+            });
+            assert!(
+                parallelism_from_preparation(Some(&manifest), 4).is_err(),
+                "non-DEPLOYMENT ep_hetero_recv_tokens must fail closed when dp_ep={dp_ep_entry:?}"
+            );
+        }
+
+        // Valid DEPLOYMENT-scoped ep_hetero_recv_tokens with dp_ep = false remains Tp.
+        let mut inactive_valid = base_manifest();
+        inactive_valid.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        inactive_valid.parameters.push(param(
+            "ep_hetero_recv_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(4096)),
+            },
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&inactive_valid), 4).unwrap(),
+            crate::model::ParallelismContract::Tp
+        );
+    }
+
+    #[test]
+    fn parallelism_from_preparation_validates_inactive_ep_max_local_tokens() {
+        for dp_ep_entry in [None, Some(false), Some(true)] {
+            for bad_scope in [
+                wire::PreparationParameterScope::Unspecified,
+                wire::PreparationParameterScope::TargetWeight,
+                wire::PreparationParameterScope::DraftWeight,
+                wire::PreparationParameterScope::Combine,
+            ] {
+                let mut manifest = base_manifest();
+                if let Some(flag) = dp_ep_entry {
+                    manifest.parameters.push(param(
+                        "dp_ep",
+                        wire::PreparationParameterScope::Deployment,
+                        param_bool(flag),
+                    ));
+                }
+                manifest.parameters.push(param(
+                    "ep_max_local_tokens",
+                    bad_scope,
+                    wire::PreparationValue {
+                        value: Some(wire::preparation_value::Value::UintValue(4096)),
+                    },
+                ));
+                let err = parallelism_from_preparation(Some(&manifest), 4).unwrap_err();
+                assert!(
+                    err.to_string().contains("DEPLOYMENT"),
+                    "ep_max_local_tokens with scope {bad_scope:?} (dp_ep={dp_ep_entry:?}) must fail with DEPLOYMENT error, got: {err}"
+                );
+            }
+
+            let mut dup = base_manifest();
+            if let Some(flag) = dp_ep_entry {
+                dup.parameters.push(param(
+                    "dp_ep",
+                    wire::PreparationParameterScope::Deployment,
+                    param_bool(flag),
+                ));
+            }
+            dup.parameters.push(param(
+                "ep_max_local_tokens",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::UintValue(4096)),
+                },
+            ));
+            dup.parameters.push(param(
+                "ep_max_local_tokens",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::UintValue(4096)),
+                },
+            ));
+            assert!(
+                parallelism_from_preparation(Some(&dup), 4).is_err(),
+                "duplicate ep_max_local_tokens must fail closed when dp_ep={dp_ep_entry:?}"
+            );
+        }
+
+        for dp_ep_entry in [None, Some(false)] {
+            for bad_value in [
+                wire::PreparationValue { value: None },
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::IntValue(-5)),
+                },
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::StringValue("4096".into())),
+                },
+                param_bool(true),
+            ] {
+                let mut manifest = base_manifest();
+                if let Some(flag) = dp_ep_entry {
+                    manifest.parameters.push(param(
+                        "dp_ep",
+                        wire::PreparationParameterScope::Deployment,
+                        param_bool(flag),
+                    ));
+                }
+                manifest.parameters.push(param(
+                    "ep_max_local_tokens",
+                    wire::PreparationParameterScope::Deployment,
+                    bad_value.clone(),
+                ));
+                assert!(
+                    parallelism_from_preparation(Some(&manifest), 4).is_err(),
+                    "malformed ep_max_local_tokens {bad_value:?} must fail closed when dp_ep={dp_ep_entry:?}"
+                );
+            }
+
+            for valid in [0u64, 4096] {
+                let mut manifest = base_manifest();
+                if let Some(flag) = dp_ep_entry {
+                    manifest.parameters.push(param(
+                        "dp_ep",
+                        wire::PreparationParameterScope::Deployment,
+                        param_bool(flag),
+                    ));
+                }
+                manifest.parameters.push(param(
+                    "ep_max_local_tokens",
+                    wire::PreparationParameterScope::Deployment,
+                    wire::PreparationValue {
+                        value: Some(wire::preparation_value::Value::UintValue(valid)),
+                    },
+                ));
+                assert_eq!(
+                    parallelism_from_preparation(Some(&manifest), 4).unwrap(),
+                    crate::model::ParallelismContract::Tp
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_isolates_dp_ep_from_tp_and_malformed_flags() {
+        let tp = base_manifest();
+        let mut tp_explicit = base_manifest();
+        tp_explicit.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        let mut dp_ep = base_manifest();
+        dp_ep.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        let mut malformed = base_manifest();
+        malformed.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Combine,
+            param_bool(true),
+        ));
+
+        assert!(compatible_for_combine(Some(&tp), Some(&tp_explicit)));
+        assert!(compatible_for_weight_reuse(&tp, &tp_explicit));
+        assert!(compatible_for_combine(Some(&dp_ep), Some(&dp_ep)));
+        assert!(compatible_for_weight_reuse(&dp_ep, &dp_ep));
+        assert!(!compatible_for_combine(Some(&tp), Some(&dp_ep)));
+        assert!(!compatible_for_combine(Some(&dp_ep), Some(&tp)));
+        assert!(!compatible_for_weight_reuse(&tp, &dp_ep));
+        assert!(!compatible_for_weight_reuse(&dp_ep, &tp));
+        assert!(!compatible_for_combine(Some(&malformed), Some(&malformed)));
+        assert!(!compatible_for_weight_reuse(&malformed, &malformed));
     }
 }

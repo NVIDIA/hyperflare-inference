@@ -321,6 +321,7 @@ impl Drop for Generation {
 
 struct Incoming {
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _rank_load: Option<crate::execution::dp_ep::RankLoadGuard>,
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
@@ -958,7 +959,7 @@ pub struct WakeReport {
     pub restored_bytes: u64,
 }
 
-enum AdminCommand {
+pub(super) enum AdminCommand {
     CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
     Sleep {
         level: crate::execution::SleepLevel,
@@ -968,15 +969,77 @@ enum AdminCommand {
     Wake(mpsc::SyncSender<Result<WakeReport>>),
 }
 
+enum RuntimeIngress {
+    Single(mpsc::SyncSender<Vec<Incoming>>),
+    DpEp {
+        senders: Vec<mpsc::SyncSender<Vec<Incoming>>>,
+        router: Arc<crate::execution::dp_ep::DpRouter>,
+        coordinator: Arc<crate::execution::dp_ep::DpEpCoordinator>,
+    },
+}
+
+impl RuntimeIngress {
+    fn is_dp_ep(&self) -> bool {
+        matches!(self, Self::DpEp { .. })
+    }
+
+    fn wake_coordinator(&self) {
+        if let Self::DpEp { coordinator, .. } = self {
+            coordinator.wake_all();
+        }
+    }
+
+    fn send(&self, mut incoming_group: Vec<Incoming>) -> Result<()> {
+        match self {
+            Self::Single(sender) => send_incoming_group(
+                sender,
+                incoming_group,
+                "native request queue is full",
+                "native model worker disconnected",
+            ),
+            Self::DpEp {
+                senders,
+                router,
+                coordinator,
+            } => {
+                // Multi-item groups (such as `/v1/completions` `n > 1` choices sharing one
+                // prompt, or multi-prompt batches) hash the leading prompt's prefix and route
+                // atomically to one rank so group admission is all-or-nothing and shared
+                // prompts reuse one rank's KV cache.
+                let chosen = if incoming_group.len() == 1 {
+                    let (chosen, guard) = router.route(&incoming_group[0].prompt.tokens);
+                    incoming_group[0]._rank_load = Some(guard);
+                    chosen
+                } else {
+                    let (chosen, guards) =
+                        router.route_group(&incoming_group[0].prompt.tokens, incoming_group.len());
+                    for (incoming, guard) in incoming_group.iter_mut().zip(guards) {
+                        incoming._rank_load = Some(guard);
+                    }
+                    chosen
+                };
+                send_incoming_group(
+                    &senders[chosen],
+                    incoming_group,
+                    "native DP-EP rank request queue is full",
+                    "native DP-EP rank worker disconnected",
+                )?;
+                coordinator.wake_all();
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct ModelRuntime {
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    ingress: RuntimeIngress,
     admin_tx: mpsc::SyncSender<AdminCommand>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
-    thread: Mutex<Option<JoinHandle<Shutdown>>>,
+    threads: Mutex<Vec<JoinHandle<Shutdown>>>,
     shutdown: Mutex<Option<Shutdown>>,
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
@@ -1107,6 +1170,85 @@ fn validate_rank_process_offload(
     Ok(())
 }
 
+/// Build and configure a [`RequestScheduler`] from `config`, `manifest`, and `policy`.
+/// Shared between single-rank/TP workers and per-rank DP-EP workers so graph-catalog
+/// wiring cannot drift across serving modes.
+fn configure_scheduler(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: crate::scheduler::PolicyConfig,
+) -> Result<RequestScheduler> {
+    let capabilities = crate::model::scheduler_capabilities_with_manifest(config, manifest)?;
+    let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
+    if let Some(device_pages) = config.device_pages {
+        scheduler.set_device_pages(device_pages);
+    }
+    scheduler.graph_durations(&manifest.graphs)?;
+    scheduler.configure_policy(policy)?;
+    if let Some(cache) = &manifest.cache
+        && !cache.snapshot_pages.is_empty()
+    {
+        scheduler.share_snapshot_pages(&cache.snapshot_pages)?;
+    }
+    scheduler.enable_speculation(&config.speculative_widths)?;
+    scheduler.fixed_speculative_width(config.speculative_fixed_width)?;
+    scheduler.mixed_graphs(
+        &manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::Mixed)
+            .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut scored = Vec::new();
+    let mut terminal = Vec::new();
+    let mut prefill = Vec::new();
+    let mut packed = Vec::new();
+    for graph in &manifest.graphs {
+        match (graph.kind, graph.batch_capacity) {
+            (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
+            (GraphKind::TerminalPrefill, 1) => terminal.push(graph.token_capacity),
+            (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )),
+            _ => {}
+        }
+    }
+    scheduler.scored_prefill_graphs(&scored)?;
+    scheduler.terminal_prefill_graphs(&terminal)?;
+    scheduler.prefill_graphs(&prefill)?;
+    scheduler.packed_prefill_graphs(&packed)?;
+    scheduler.speculative_graphs(
+        &manifest
+            .graphs
+            .iter()
+            .filter(|graph| matches!(graph.kind, GraphKind::Speculative))
+            .map(|graph| (graph.batch_capacity, graph.token_capacity))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(scheduler)
+}
+
+fn send_incoming_group(
+    sender: &mpsc::SyncSender<Vec<Incoming>>,
+    incoming_group: Vec<Incoming>,
+    full_message: &'static str,
+    disconnected_message: &'static str,
+) -> Result<()> {
+    sender.try_send(incoming_group).map_err(|error| match error {
+        mpsc::TrySendError::Full(_) => Error::admission(AdmissionError::Capacity, full_message),
+        mpsc::TrySendError::Disconnected(_) => {
+            Error::admission(AdmissionError::Unavailable, disconnected_message)
+        }
+    })
+}
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -1143,6 +1285,20 @@ impl ModelRuntime {
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
+        }
+        config.parallelism.validate()?;
+        if config.parallelism.is_dp_ep() {
+            return unsafe {
+                dp_ep_runtime::start_dp_ep_runtime(
+                    manifest,
+                    config,
+                    queue_capacity,
+                    event_capacity,
+                    frontend,
+                    peers,
+                    policy,
+                )
+            };
         }
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
@@ -1249,17 +1405,8 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
-                let mut scheduler = match crate::model::scheduler_capabilities_with_manifest(
-                    &worker_config, executor.manifest(),
-                ).and_then(|capabilities| RequestScheduler::new(
-                    worker_config.identity, worker_config.limits, capabilities,
-                )) {
-                    Ok(mut scheduler) => {
-                        if let Some(device_pages) = worker_config.device_pages {
-                            scheduler.set_device_pages(device_pages);
-                        }
-                        scheduler
-                    }
+                let scheduler = match configure_scheduler(&worker_config, executor.manifest(), policy) {
+                    Ok(scheduler) => scheduler,
                     Err(error) => {
                         let mut shutdown = executor.close();
                         close_store(store, &mut shutdown);
@@ -1268,81 +1415,6 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
-                if let Err(error) = scheduler
-                    .graph_durations(&executor.manifest().graphs)
-                    .and_then(|()| scheduler.configure_policy(policy))
-                    .and_then(|()| match &executor.manifest().cache {
-                        Some(cache) if !cache.snapshot_pages.is_empty() => {
-                            scheduler.share_snapshot_pages(&cache.snapshot_pages)
-                        }
-                        _ => Ok(()),
-                    })
-                    .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
-                    .and_then(|()| {
-                        scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
-                    })
-                    .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
-                        )
-                    })
-                {
-                    let mut shutdown = executor.close();
-                    close_store(store, &mut shutdown);
-                    shutdown.error.get_or_insert(error.clone());
-                    let _ = ready_tx.send(Err(error));
-                    return shutdown;
-                }
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1402,7 +1474,7 @@ impl ModelRuntime {
             })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                sender,
+                ingress: RuntimeIngress::Single(sender),
                 admin_tx,
                 stop,
                 healthy,
@@ -1410,7 +1482,7 @@ impl ModelRuntime {
                 event_capacity,
                 input_store,
                 capacity,
-                thread: Mutex::new(Some(thread)),
+                threads: Mutex::new(vec![thread]),
                 shutdown: Mutex::new(None),
                 finished,
                 metrics,
@@ -1456,6 +1528,7 @@ impl ModelRuntime {
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.ingress.wake_coordinator();
     }
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -1497,6 +1570,12 @@ impl ModelRuntime {
                 "prepared model runtime is unavailable",
             ));
         }
+        if self.ingress.is_dp_ep() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
+            ));
+        }
         let controller = self
             .sleep_controller
             .lock()
@@ -1528,6 +1607,12 @@ impl ModelRuntime {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared model runtime is unavailable",
+            ));
+        }
+        if self.ingress.is_dp_ep() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
             ));
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -1634,6 +1719,12 @@ impl ModelRuntime {
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
         for prompt in prompts {
+            if self.ingress.is_dp_ep() && prompt.prompt_logprobs {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "prompt logprobs are not supported with data-parallel expert-parallel serving",
+                ));
+            }
             prompt
                 .sampling
                 .validate()
@@ -1659,6 +1750,7 @@ impl ModelRuntime {
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
+                _rank_load: None,
                 arrival_ns: super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
@@ -1699,22 +1791,12 @@ impl ModelRuntime {
                 enqueue_ns,
             });
         }
-        self.sender
-            .try_send(incoming_group)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => {
-                    Error::admission(AdmissionError::Capacity, "native request queue is full")
-                }
-                mpsc::TrySendError::Disconnected(_) => Error::admission(
-                    AdmissionError::Unavailable,
-                    "native model worker disconnected",
-                ),
-            })?;
+        self.ingress.send(incoming_group)?;
         Ok(generations)
     }
     pub fn close(&self) -> Shutdown {
         // Join serialization precedes the cached result lock; request callbacks never use either.
-        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(shutdown) = self
             .shutdown
             .lock()
@@ -1724,24 +1806,37 @@ impl ModelRuntime {
             return shutdown;
         }
         self.stop.store(true, Ordering::Release);
-        let shutdown = thread
-            .take()
-            .map(|thread| {
-                thread.join().unwrap_or_else(|_| Shutdown {
-                    drained: false,
-                    error: Some(Error::execution(
-                        ExecutionError::Worker,
-                        "model thread panicked outside its drain boundary",
-                    )),
-                })
-            })
-            .unwrap_or(Shutdown {
+        self.ingress.wake_coordinator();
+        let handles = std::mem::take(&mut *threads);
+        let shutdown = if handles.is_empty() {
+            Shutdown {
                 drained: false,
                 error: Some(Error::execution(
                     ExecutionError::Closed,
                     "missing model worker shutdown state",
                 )),
-            });
+            }
+        } else {
+            let mut all_drained = true;
+            let mut first_error = None;
+            for thread in handles {
+                let s = thread.join().unwrap_or_else(|_| Shutdown {
+                    drained: false,
+                    error: Some(Error::execution(
+                        ExecutionError::Worker,
+                        "model thread panicked outside its drain boundary",
+                    )),
+                });
+                all_drained &= s.drained;
+                if first_error.is_none() {
+                    first_error = s.error;
+                }
+            }
+            Shutdown {
+                drained: all_drained,
+                error: first_error,
+            }
+        };
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
     }
@@ -2583,7 +2678,6 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
-    #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
         self.admit_with_executor(None)
     }
@@ -5788,6 +5882,7 @@ mod tests {
         let outcome = RequestOutcome::new(metrics.clone(), false);
         let incoming = Incoming {
             _capacity: None,
+            _rank_load: None,
             arrival_ns: super::super::observation::monotonic_ns(),
             publications: Default::default(),
             prompt: Prompt {
@@ -7171,7 +7266,114 @@ mod tests {
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
     }
+
+    #[test]
+    fn start_retaining_drain_rejects_dp_ep_without_matching_peers() {
+        use sha2::{Digest, Sha256};
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [29; 32],
+            model_id: "dp-ep-reject".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 16,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![0],
+            sampling_defaults: Default::default(),
+            sampling_ranges: Default::default(),
+            max_new_tokens: 16,
+            speculative_widths: (1..=8).collect(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 32,
+            decode_weight_bytes: 0,
+            device_pages: None,
+            parallelism: crate::model::ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+            },
+        };
+        let mut manifest = crate::model::testing::manifest(&config);
+        for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = idx + 1;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "helios-dpep-start-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = [("<eos>", 0u32), ("a", 1u32)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Arc::new(
+            crate::frontend::Frontend::load(
+                crate::frontend::FrontendAssets {
+                    tokenizer: crate::frontend::Asset {
+                        range: None,
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                    },
+                    tokens: Default::default(),
+                    chat_template: Some(crate::frontend::Asset {
+                        range: None,
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                    }),
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = unsafe {
+            ModelRuntime::start_retaining_drain(
+                manifest,
+                config,
+                4,
+                8,
+                frontend,
+                None,
+                crate::scheduler::PolicyConfig::default(),
+                false,
+            )
+        }
+        .err()
+        .expect("DP-EP serving without matching peer manifests must be rejected");
+        assert!(err.drained);
+        assert!(
+            err.message
+                .to_string()
+                .contains("mismatched rank manifests"),
+            "{}",
+            err.message
+        );
+    }
 }
+
+#[path = "runtime/dp_ep_runtime.rs"]
+mod dp_ep_runtime;
 
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]
