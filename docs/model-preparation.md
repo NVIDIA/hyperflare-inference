@@ -24,10 +24,10 @@ in `[tool.uv.sources]`, pins exact preparation and test revisions in `uv.lock`
 override), and provides the recipe-free `ignition-core` CLI. Official model
 recipes and the `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-`.github/workflows/update-lockfile.yml` refreshes `uv.lock` every 6 hours via a
-rolling `chore/sync-uv-lock` pull request validated by `scripts/check_lockfile.py`
-and `python-cpu.yml`; the rolling PR remains open for maintainer review and
-merge (no automated merge to `main`).
+`.github/workflows/update-lockfile.yml` runs every 6 hours (and on manual or
+repository dispatch), validates `scripts/check_lockfile.py` and `python-cpu.yml`
+on an ephemeral staging ref, and pushes the updated `uv.lock` commit directly
+to `main` only when all checks pass (skipping the push on failure).
 
 Build the native CLI and synchronize the locked preparation environment from
 the repository root (re-run after Rust changes in `heliopause/` or Helios code
