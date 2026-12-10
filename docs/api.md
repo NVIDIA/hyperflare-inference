@@ -327,8 +327,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   or closed by `</tool_call>`), Gemma 4 (balanced `{...}` without `<tool_call|>`),
   MiniMax XML (≥1 closed parameter without `</invoke>` or closed by
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
-  object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
-  unclosed args, strict calls, and limit/stop-truncated calls never recover.
+  object/JSON-object string/null/omitted `{}`). On closed non-strict,
+  non-structured (`structured: false`) envelopes, `TAGGED_JSON` also attempts
+  conservative JSON repair (escaping raw ASCII control characters in strings,
+  trimming excess trailing `}`, or closing 1–2 missing trailing `}` when
+  strings and arrays are balanced), recovers a clean call after a repeated
+  opener inside the envelope, and falls back to emitting `Event::Content` with
+  preserved content spans instead of aborting the response when still
+  unparseable or unclosed at EOS. Bare headers, undecided openers,
+  unclosed args, strict calls, structured-output responses, and
+  limit/stop-truncated calls never recover or fall back.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
@@ -370,8 +378,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   missing/duplicate/unknown IDs keep supplied order; never cross another
   assistant message).
 - **Strict function tools (`strict: true`).** Chat/Responses only on DSML,
-  Qwen/ChatML, GLM, and TMLv0 (rejected on Messages, custom tools, `TAGGED_JSON`,
-  and with Lark answer grammars on DSML/Qwen/GLM). All declared strict schemas
+  Qwen/ChatML, GLM, TMLv0, and `TAGGED_JSON` (rejected on Messages, custom
+  tools, XTML/MiniMax/Gemma/Atem, and with Lark answer grammars on
+  DSML/Qwen/GLM/`TAGGED_JSON`). All declared strict schemas
   validate at admission even when unselected: root/nested objects require
   `"type": "object"`, `"additionalProperties": false`, every property in
   `"required"`, no mixed `"string"` + non-string top-level types on
