@@ -480,8 +480,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   or closed by `</tool_call>`), Gemma 4 (balanced `{...}` without `<tool_call|>`),
   MiniMax XML (≥1 closed parameter without `</invoke>` or closed by
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
-  object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
-  unclosed args, strict calls, and limit/stop-truncated calls never recover.
+  object/JSON-object string/null/omitted `{}`). On closed non-strict,
+  non-structured (`structured: false`) envelopes, `TAGGED_JSON` also attempts
+  conservative JSON repair (escaping raw ASCII control characters in strings,
+  trimming excess trailing `}`, or closing 1–2 missing trailing `}` when
+  strings and arrays are balanced), recovers a clean call after a repeated
+  opener inside the envelope, and falls back to emitting `Event::Content` with
+  preserved content spans instead of aborting the response when still
+  unparseable or unclosed at EOS. Bare headers, undecided openers,
+  unclosed args, strict calls, structured-output responses, and
+  limit/stop-truncated calls never recover or fall back.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
@@ -526,9 +534,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   assistant message).
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
-  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, and TMLv0
-  (rejected on Responses `type: "custom"` tools, `TAGGED_JSON` and other
-  unsupported tool syntaxes, and with Lark answer grammars on DSML/Qwen/GLM).
+  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and
+  `TAGGED_JSON` (rejected on Responses `type: "custom"` tools, XTML/MiniMax/
+  Gemma/Atem and other unsupported tool syntaxes, and with Lark answer grammars
+  on DSML/Qwen/GLM/`TAGGED_JSON`).
   Active Responses `type: "custom"` tools with `format: {type: "grammar"}`
   compile into the same whole-generation tool grammar (Lark and regex on
   DSML/Qwen/GLM; regex on TMLv0), while standalone Lark custom tools on TMLv0
