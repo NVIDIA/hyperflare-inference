@@ -2505,7 +2505,7 @@ impl RequestScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add_candidate(
+    pub(super) fn add_candidate(
         &self,
         output: &mut Vec<Candidate>,
         kind: GraphKind,
@@ -2517,9 +2517,57 @@ impl RequestScheduler {
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
     ) {
+        if kind == GraphKind::Speculative {
+            let mut shallow_mask = 0u64;
+            let mut deep_mask = 0u64;
+            for slot in bits(mask) {
+                let pos = self.slots[slot].request.as_ref().unwrap().scheduled_consumed;
+                if cost::spec_context_bin_for_pos(pos) == 0 {
+                    shallow_mask |= 1u64 << slot;
+                } else {
+                    deep_mask |= 1u64 << slot;
+                }
+            }
+            if shallow_mask != 0 && deep_mask != 0 {
+                self.add_candidate_for_spec_bin(
+                    output, kind, batch, capacity, shallow_mask, 0, 0, values, age_price,
+                    discovery, curves,
+                );
+                self.add_candidate_for_spec_bin(
+                    output, kind, batch, capacity, mask, deep_mask, 1, values, age_price,
+                    discovery, curves,
+                );
+            } else {
+                let spec_bin = usize::from(deep_mask != 0);
+                self.add_candidate_for_spec_bin(
+                    output, kind, batch, capacity, mask, 0, spec_bin, values, age_price,
+                    discovery, curves,
+                );
+            }
+            return;
+        }
+        self.add_candidate_for_spec_bin(
+            output, kind, batch, capacity, mask, 0, 0, values, age_price, discovery, curves,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_candidate_for_spec_bin(
+        &self,
+        output: &mut Vec<Candidate>,
+        kind: GraphKind,
+        batch: usize,
+        capacity: usize,
+        mask: u64,
+        require_mask: u64,
+        spec_bin: usize,
+        values: &[LaneValue; REQUEST_LANES],
+        age_price: f64,
+        discovery: cost::PrefillDiscoveryAvailability,
+        curves: &mut CurveCache,
+    ) {
         let Some(duration_ns) = (if kind == GraphKind::Speculative {
-            self.costs
-                .speculative_duration_for_bin(self.active_spec_bin_for_mask(mask), batch, capacity)
+            self.costs.speculative_duration_for_bin(spec_bin, batch, capacity)
         } else {
             self.costs.duration(kind, batch, capacity)
         }) else {
@@ -2541,7 +2589,39 @@ impl RequestScheduler {
         if count == 0 {
             return;
         }
-        let selected = best_cohort::<REQUEST_LANES>(&offers[..count], batch);
+        let selected = if require_mask == 0 {
+            best_cohort::<REQUEST_LANES>(&offers[..count], batch)
+        } else {
+            let unconstrained = best_cohort::<REQUEST_LANES>(&offers[..count], batch);
+            if (unconstrained & require_mask) != 0 {
+                unconstrained
+            } else {
+                let Some(&(best_req_slot, _)) = offers[..count]
+                    .iter()
+                    .filter(|&&(slot, _)| (require_mask & (1u64 << slot)) != 0)
+                    .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+                else {
+                    return;
+                };
+                if batch <= 1 {
+                    1u64 << best_req_slot
+                } else {
+                    let mut rest = [(0usize, 0.0); REQUEST_LANES];
+                    let mut rest_count = 0;
+                    for &offer in &offers[..count] {
+                        if offer.0 != best_req_slot {
+                            rest[rest_count] = offer;
+                            rest_count += 1;
+                        }
+                    }
+                    (1u64 << best_req_slot)
+                        | best_cohort::<REQUEST_LANES>(&rest[..rest_count], batch - 1)
+                }
+            }
+        };
+        debug_assert!(
+            kind != GraphKind::Speculative || self.active_spec_bin_for_mask(selected) == spec_bin
+        );
         let expected = offers[..count]
             .iter()
             .filter(|(s, _)| selected & (1 << s) != 0)
@@ -2559,7 +2639,7 @@ impl RequestScheduler {
         };
         let feedback = if kind == GraphKind::Speculative {
             self.costs
-                .duration_for_spec_bin(key, self.active_spec_bin_for_mask(selected))
+                .duration_for_spec_bin(key, spec_bin)
                 .is_none_or(|ns| ns == 0)
         } else {
             self.costs.duration_key(key).is_none_or(|ns| ns == 0)
@@ -3088,8 +3168,22 @@ impl RequestScheduler {
             }
         }
         if self.refresh_ready() {
-            let mut targets: Vec<_> = self.costs.stale_keys_any_bin().filter(|key| *key != ordinary.cost_key())
-                .map(|key| (self.costs.refresh_order(key), key)).collect();
+            let has_deep_spec_candidate = candidates.iter().any(|candidate| {
+                candidate.kind == GraphKind::Speculative
+                    && self.active_spec_bin_for_mask(candidate.mask) == 1
+            });
+            let mut targets: Vec<_> = self
+                .costs
+                .stale_keys_for_refresh(has_deep_spec_candidate)
+                .filter(|key| *key != ordinary.cost_key())
+                .map(|key| {
+                    (
+                        self.costs
+                            .refresh_order_for_refresh(key, has_deep_spec_candidate),
+                        key,
+                    )
+                })
+                .collect();
             targets.sort_by_key(|(order, _)| *order);
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
             let mut choices = Vec::new();
@@ -3660,7 +3754,15 @@ impl RequestScheduler {
             });
         }
         let selected_spec_bin = if candidate.kind == GraphKind::Speculative {
-            self.active_spec_bin_for_mask(candidate.mask)
+            let bin = self.active_spec_bin_for_mask(candidate.mask);
+            debug_assert_eq!(
+                candidate.duration_ns,
+                self.costs
+                    .duration_for_spec_bin(candidate.cost_key(), bin)
+                    .unwrap_or(0),
+                "speculative candidate duration must match its cohort's context bin"
+            );
+            bin
         } else {
             0
         };

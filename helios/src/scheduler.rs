@@ -1638,9 +1638,7 @@ impl RequestScheduler {
         // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
         // force an empty-queue drain barrier ahead of prefill chunks.
         match plan.kind {
-            GraphKind::TerminalPrefill | GraphKind::Prefill
-                if plan.kind == GraphKind::TerminalPrefill || self.plan_requires_feedback(plan) =>
-            {
+            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
                 !self.submissions.values().all(|sub| {
                     sub.as_text()
                         .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)

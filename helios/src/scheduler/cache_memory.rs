@@ -836,6 +836,14 @@ impl RequestScheduler {
         &mut self,
         quote: &SnapshotQuote,
     ) -> Result<Vec<SnapshotId>> {
+        debug_assert!(
+            !quote.victims.is_empty()
+                || quote
+                    .snapshots
+                    .iter()
+                    .all(|id| self.free_snapshots.contains(id)),
+            "stale zero-eviction snapshot quote applied after intervening scheduler mutation"
+        );
         let mut report = EvictionReport::default();
         for id in &quote.victims {
             let retired = self.cache.evict_checkpoint(*id)?;
@@ -848,8 +856,19 @@ impl RequestScheduler {
         let update = self.cache.advance_completed(self.completed)?;
         self.apply_completion(update);
         for id in &quote.snapshots {
+            debug_assert!(
+                self.free_snapshots.contains(id),
+                "stale snapshot quote applied after intervening scheduler mutation: snapshot {:?} is not free",
+                id
+            );
             self.reserve_snapshot_id(*id);
         }
+        debug_assert!(
+            self.free_pages.len() >= quote.keep_pages,
+            "stale snapshot quote applied after intervening scheduler mutation: {} free pages < keep_pages {}",
+            self.free_pages.len(),
+            quote.keep_pages
+        );
         Ok(quote.snapshots.clone())
     }
 

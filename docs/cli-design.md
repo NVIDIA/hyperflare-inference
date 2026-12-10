@@ -179,7 +179,9 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   memory, or reading weights. `--dry-run-free-memory SIZE[,SIZE...]` sets the
   assumed pre-load free memory (one size for all GPUs or one per selected GPU;
   when omitted, uses each GPU's CUDA driver total minus the 606 MiB idle reserve;
-  when no GPU is visible, the explicit free size also stands in for device total).
+  when live GPUs are visible, assumed free memory cannot exceed device total;
+  when no GPU is visible, e.g. `CUDA_VISIBLE_DEVICES=""`, the explicit free size
+  also stands in for device total).
 - **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
   (default `balanced`) preserves token-service fairness; `interactive` uses
   `balanced` coefficients with a `50 ms` first-token wait target
@@ -561,7 +563,11 @@ Compiled kernels, autotuning cache, and FlashInfer JIT builds live under
 `[paths] kernel_cache` (default `~/.cache/flare/kernels`), keyed by checkpoint
 revision, recipe version, GPU, and settings. FlashInfer workspaces hash each
 installation's resolved path (`ignition/cli/environment.py`), isolating
-editable checkouts sharing a version and architecture.
+editable checkouts sharing a version and architecture. On Linux, Helios persists
+warm graph-duration priors (including per-context speculative bins and
+prefill/mixed context slopes) under `~/.cache/flare/scheduler-costs`, scoped by
+core digest, GPU topology, executable, driver, and graph catalog
+(`--no-scheduler-cost-cache` disables reads and writes).
 
 `MODEL` resolves in order: (1) existing directory, (2) `org/name[@rev]` matched
 case-insensitively against declared Hub sources, (3) alias. With

@@ -13010,3 +13010,307 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
         );
     }
 }
+
+#[test]
+fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_allow_bin_refresh() {
+    use crate::execution::GraphDescriptor;
+    let spec = |name: &str, batch, drafts, width| GraphDescriptor {
+        name: name.into(),
+        kind: GraphKind::Speculative,
+        sampling_mode: SamplingMode::General,
+        confidence_width: drafts,
+        draft_tokens: drafts,
+        handle: batch * 100 + width,
+        batch_capacity: batch,
+        token_capacity: width,
+        packed_token_capacity: batch * width,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    };
+    let build = |graphs: &[GraphDescriptor]| {
+        let mut s = RequestScheduler::new(
+            [11; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 131_072,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 4,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.graph_durations(graphs).unwrap();
+        s.enable_speculation(&[1, 2, 4]).unwrap();
+        s
+    };
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Speculative);
+    graphs.push(spec("spec-b1-w2", 1, 1, 2));
+    graphs.push(spec("spec-b1-w4", 1, 3, 4));
+    graphs.push(spec("spec-b4-w2", 4, 1, 2));
+    graphs.push(spec("spec-b4-w4", 4, 3, 4));
+
+    let make_step = |batch, drafts, width, req, pos| ScheduledStep {
+        draft_tokens: drafts,
+        kind: GraphKind::Speculative,
+        batch_capacity: batch,
+        token_capacity: width,
+        packed_token_capacity: batch * width,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: req,
+            start_position: pos,
+            tokens: width,
+        }],
+        requires_feedback: false,
+    };
+    let set_decode = |s: &mut RequestScheduler, handle: RequestHandle, pos: u64, now_ns: u64| {
+        let r = s.request_mut(handle).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = pos;
+        r.scheduled_consumed = pos;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now_ns);
+    };
+
+    // Case 1: Both bins measured (bin 0 = 6ms, bin 1 = 15ms) with mixed <64K and >=64K decoders.
+    // A purely-shallow subset cohort must be priced at 6ms (never poisoned by 15ms) and emit
+    // matching `plan.estimated_duration_ns == plan.selected_cost.retained_ns == 6ms`.
+    let mut s = build(&graphs);
+    s.advance_to(10 * MS).unwrap();
+    let shallow_req = add(&mut s, 1, 1_024, 128);
+    let deep_req = add(&mut s, 2, 80_000, 128);
+    set_decode(&mut s, shallow_req, 1_024, 10 * MS);
+    set_decode(&mut s, deep_req, 80_000, 10 * MS);
+    for (batch, drafts, width, bin0_ms, bin1_ms) in [
+        (1, 1, 2, 6, 15),
+        (1, 3, 4, 9, 25),
+        (4, 1, 2, 14, 30),
+        (4, 3, 4, 18, 40),
+    ] {
+        let st0 = make_step(batch, drafts, width, shallow_req, 1_024);
+        let st1 = make_step(batch, drafts, width, deep_req, 80_000);
+        s.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        s.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        s.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        s.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.step.kind, GraphKind::Speculative);
+    assert_eq!(plan.step.lanes.len(), 1);
+    assert_eq!(plan.step.lanes[0].request, shallow_req);
+    assert_eq!(plan.estimated_duration_ns, 6 * MS);
+    assert_eq!(plan.selected_cost.retained_ns, 6 * MS);
+    assert_eq!(plan.selected_cost.freshness, CostFreshness::Fresh);
+    s.commit(&plan, Fence(1)).unwrap();
+
+    // Case 2: Deep-only measured (bin 0 = 0, bin 1 = 15ms) with mixed <64K and >=64K decoders.
+    // A purely-shallow subset cohort must keep 0-ns Discovery priority with matching
+    // `estimated_duration_ns == 0 == selected_cost.retained_ns`, and acceptance_probe must NOT
+    // pick an unmeasured shallow cohort.
+    let mut disc = build(&graphs);
+    disc.advance_to(10 * MS).unwrap();
+    let s_req = add(&mut disc, 3, 1_024, 128);
+    let d_req = add(&mut disc, 4, 80_000, 128);
+    set_decode(&mut disc, s_req, 1_024, 10 * MS);
+    set_decode(&mut disc, d_req, 80_000, 10 * MS);
+    for (batch, drafts, width, bin1_ms) in [(1, 1, 2, 15), (1, 3, 4, 25), (4, 1, 2, 18), (4, 3, 4, 30)] {
+        let st1 = make_step(batch, drafts, width, d_req, 80_000);
+        disc.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        disc.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    let disc_plan = disc.plan().unwrap();
+    assert_eq!(disc_plan.origin, PlanOrigin::Discovery);
+    assert_eq!(disc_plan.step.kind, GraphKind::Speculative);
+    assert!(
+        disc_plan.step.lanes.iter().all(|lane| lane.start_position < 65_536),
+        "discovery plan must be purely shallow when bin 1 is measured and bin 0 is unmeasured"
+    );
+    assert_eq!(disc_plan.estimated_duration_ns, 0);
+    assert_eq!(disc_plan.selected_cost.retained_ns, 0);
+    assert_eq!(disc_plan.selected_cost.freshness, CostFreshness::Unknown);
+    disc.commit(&disc_plan, Fence(1)).unwrap();
+
+    // Case 3: Shallow-only cohort refresh works alongside deep slots when bin 0 is stale and bin 1 is fresh.
+    let mut ref_sched = build(&graphs);
+    ref_sched.advance_to(1_000).unwrap();
+    let rs = add(&mut ref_sched, 5, 1_024, 128);
+    let rd = add(&mut ref_sched, 6, 80_000, 128);
+    set_decode(&mut ref_sched, rs, 1_024, 1_000);
+    set_decode(&mut ref_sched, rd, 80_000, 1_000);
+    // Measure bin 0 at t=1_000ns, then advance past 30s TTL and refresh bin 1 + b1-w2 bin 0,
+    // leaving b1-w4 stale ONLY in bin 0 (fresh in bin 1!).
+    for (batch, drafts, width, bin0_ms) in [(1, 1, 2, 6), (1, 3, 4, 12), (4, 1, 2, 20), (4, 3, 4, 35)] {
+        let st0 = make_step(batch, drafts, width, rs, 1_024);
+        ref_sched.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        ref_sched.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    ref_sched.advance_to(35_000 * MS).unwrap();
+    set_decode(&mut ref_sched, rs, 1_024, 35_000 * MS);
+    set_decode(&mut ref_sched, rd, 80_000, 35_000 * MS);
+    // Fresh bin 1 for ALL shapes, fresh bin 0 for all shapes EXCEPT b1-w4 (stays stale in bin 0).
+    for (batch, drafts, width, bin1_ms) in [(1, 1, 2, 15), (1, 3, 4, 25), (4, 1, 2, 22), (4, 3, 4, 36)] {
+        let st1 = make_step(batch, drafts, width, rd, 80_000);
+        ref_sched.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        ref_sched.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    for (batch, drafts, width, bin0_ms) in [(1, 1, 2, 6), (4, 1, 2, 20), (4, 3, 4, 35)] {
+        let st0 = make_step(batch, drafts, width, rs, 1_024);
+        ref_sched.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        ref_sched.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    ref_sched.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let b1_w4_key = super::cost::Key {
+        drafts: 3,
+        kind: GraphKind::Speculative,
+        batch: 1,
+        tokens: 4,
+        prefill: 0,
+        packed: 4,
+    };
+    let ref_plan = ref_sched.plan().unwrap();
+    assert_eq!(ref_plan.origin, PlanOrigin::RefreshStart(b1_w4_key));
+    assert_eq!(ref_plan.step.lanes.len(), 1);
+    assert_eq!(ref_plan.step.lanes[0].request, rs);
+    assert_eq!(ref_plan.estimated_duration_ns, 12 * MS);
+    assert_eq!(ref_plan.selected_cost.retained_ns, 12 * MS);
+    assert_eq!(ref_plan.selected_cost.freshness, CostFreshness::Stale);
+    ref_sched.commit(&ref_plan, Fence(1)).unwrap();
+
+    // Case 4: Never-measured deep bin (bin 0 fresh, bin 1 == 0) keeps 2-frame pipelining on
+    // ordinary deep rounds (Stale, observed_at_ns = None, requires_feedback = false) and enables
+    // funded RefreshStart for remaining unmeasured deep shapes.
+    let mut deep_ref = build(&graphs);
+    deep_ref.advance_to(5 * MS).unwrap();
+    let d_only = add(&mut deep_ref, 7, 80_000, 128);
+    set_decode(&mut deep_ref, d_only, 80_000, 5 * MS);
+    for (batch, drafts, width, bin0_ms) in [(1, 1, 2, 6), (1, 3, 4, 12), (4, 1, 2, 18), (4, 3, 4, 30)] {
+        let st0 = make_step(batch, drafts, width, d_only, 1_024);
+        deep_ref.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        deep_ref.costs.observe(&st0, gpu_time(bin0_ms * MS));
+    }
+    let ord_deep = deep_ref.plan().unwrap();
+    assert_eq!(ord_deep.origin, PlanOrigin::Ordinary);
+    assert_eq!(ord_deep.selected_cost.freshness, CostFreshness::Stale);
+    assert_eq!(ord_deep.selected_cost.observed_at_ns, None);
+    assert!(
+        !ord_deep.step.requires_feedback,
+        "shallow-fallback deep round must keep 2-frame pipelining"
+    );
+    // With refresh credit ready, funded refresh targets another unmeasured bin-1 shape and commits cleanly.
+    deep_ref.refresh.credit_ns = super::refresh::CREDIT_CAP_NS;
+    let refresh_deep = deep_ref.plan().unwrap();
+    assert!(
+        matches!(refresh_deep.origin, PlanOrigin::RefreshStart(_)),
+        "expected funded RefreshStart for unmeasured deep bin, got {:?}",
+        refresh_deep.origin
+    );
+    assert_eq!(refresh_deep.selected_cost.freshness, CostFreshness::Stale);
+    assert_eq!(refresh_deep.selected_cost.observed_at_ns, None);
+    assert!(!refresh_deep.step.requires_feedback);
+    deep_ref.commit(&refresh_deep, Fence(1)).unwrap();
+
+    // Case 5: Fixed-width mixed <64K + >=64K cohorts also price bin 0 and bin 1 separately.
+    let mut fixed = build(&graphs);
+    fixed.speculative_fixed_width = Some(2);
+    fixed.advance_to(10 * MS).unwrap();
+    let fs = add(&mut fixed, 8, 1_024, 128);
+    let fd = add(&mut fixed, 9, 80_000, 128);
+    set_decode(&mut fixed, fs, 1_024, 10 * MS);
+    set_decode(&mut fixed, fd, 80_000, 10 * MS);
+    for (batch, drafts, width, bin0_ms, bin1_ms) in [
+        (1, 1, 2, 6, 15),
+        (1, 3, 4, 9, 25),
+        (4, 1, 2, 14, 30),
+        (4, 3, 4, 18, 40),
+    ] {
+        let st0 = make_step(batch, drafts, width, fs, 1_024);
+        let st1 = make_step(batch, drafts, width, fd, 80_000);
+        fixed.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        fixed.costs.observe(&st0, gpu_time(bin0_ms * MS));
+        fixed.costs.observe(&st1, gpu_time(bin1_ms * MS));
+        fixed.costs.observe(&st1, gpu_time(bin1_ms * MS));
+    }
+    let fixed_plan = fixed.plan().unwrap();
+    assert_eq!(fixed_plan.step.kind, GraphKind::Speculative);
+    assert_eq!(fixed_plan.estimated_duration_ns, fixed_plan.selected_cost.retained_ns);
+    assert_eq!(fixed_plan.step.lanes.len(), 1);
+    assert_eq!(fixed_plan.step.lanes[0].request, fs);
+    assert_eq!(fixed_plan.estimated_duration_ns, 6 * MS);
+
+    // Case 6: `add_candidate` for `GraphKind::Speculative` with mixed <64K + >=64K slots emits
+    // both shallow-only (bin 0) and deep-inclusive (bin 1) candidates with matching durations.
+    let mut direct_out = Vec::new();
+    let mut direct_curves = super::policy::CurveCache::new(false);
+    let (direct_values, direct_age, _) = fixed.lane_values(0);
+    let mixed_mask = (1u64 << fs.slot) | (1u64 << fd.slot);
+    fixed.add_candidate(
+        &mut direct_out,
+        GraphKind::Speculative,
+        1,
+        2,
+        mixed_mask,
+        &direct_values,
+        direct_age,
+        super::cost::PrefillDiscoveryAvailability::default(),
+        &mut direct_curves,
+    );
+    assert_eq!(direct_out.len(), 2);
+    let shallow_cand = direct_out
+        .iter()
+        .find(|c| fixed.active_spec_bin_for_mask(c.mask) == 0)
+        .expect("mixed add_candidate must emit shallow-only bin-0 candidate");
+    let deep_cand = direct_out
+        .iter()
+        .find(|c| fixed.active_spec_bin_for_mask(c.mask) == 1)
+        .expect("mixed add_candidate must emit deep-inclusive bin-1 candidate");
+    assert_eq!(shallow_cand.mask, 1u64 << fs.slot);
+    assert_eq!(shallow_cand.duration_ns, 6 * MS);
+    assert_eq!(deep_cand.mask, 1u64 << fd.slot);
+    assert_eq!(deep_cand.duration_ns, 15 * MS);
+}
+
+#[test]
+fn surplus_history_table_supports_draft_depths_at_and_above_sixteen() {
+    let depth = 24usize;
+    let mut forecasts = rounds::Forecasts::new(depth + 1);
+    let flat_forecast = vec![0.5f32; depth];
+    // Push bursty 24-depth curves (half all-1.0, half all-0.0) so order-statistic concentration
+    // exceeds 1.0 well past depth 15 (at quota = 20 < 24, factor must be > 1.0, whereas old
+    // depth-15 truncation returned 1.0 for any draft_budget >= lanes * 15).
+    for i in 0..8 {
+        let actual = if i % 2 == 0 {
+            vec![1.0f32; depth]
+        } else {
+            vec![0.0f32; depth]
+        };
+        forecasts.observe_surplus(actual, flat_forecast.clone());
+    }
+    let table = forecasts
+        .surplus_table(depth)
+        .expect("24-depth surplus table must be built without depth-15 truncation");
+    let factor_at_20 = table.factor(2, 2 * 20, 1.0);
+    assert!(
+        factor_at_20 > 1.05,
+        "expected surplus factor > 1.05 at quota 20/24 (untruncated), got {factor_at_20}"
+    );
+    let factor_at_full = table.factor(2, 2 * depth, 1.0);
+    assert!(
+        (factor_at_full - 1.0).abs() < 1e-9,
+        "expected surplus factor == 1.0 at full quota 24/24, got {factor_at_full}"
+    );
+}

@@ -27,7 +27,6 @@ const REQUEST_CALIBRATION_ANCHOR_FLOOR: f64 = 0.05;
 const SURPLUS_HISTORY_CAPACITY: usize = 256;
 const SURPLUS_MIN_SAMPLES: usize = 4;
 const SURPLUS_FACTOR_MAX: f64 = 2.0;
-const SURPLUS_CACHE_DEPTHS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct DepthCalibration {
@@ -134,18 +133,19 @@ struct SurplusHistory {
     deep_next: usize,
     depth_one: Vec<(f32, f32)>,
     depth_one_next: usize,
-    /// Per-`depth_cap` cached `SurplusTable`, invalidated only on `push()`.
-    cache: [std::sync::OnceLock<Option<SurplusTable>>; SURPLUS_CACHE_DEPTHS],
+    /// Per-`depth_cap` cached `SurplusTable`, sized from `token_capacity` and invalidated only on `push()`.
+    cache: Vec<std::sync::OnceLock<Option<SurplusTable>>>,
 }
 
 impl SurplusHistory {
-    fn new() -> Self {
+    fn new(token_capacity: usize) -> Self {
+        let depths = token_capacity.max(1);
         Self {
             deep: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
             deep_next: 0,
             depth_one: Vec::with_capacity(SURPLUS_HISTORY_CAPACITY),
             depth_one_next: 0,
-            cache: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            cache: (0..depths).map(|_| std::sync::OnceLock::new()).collect(),
         }
     }
 
@@ -173,7 +173,8 @@ impl SurplusHistory {
     }
 
     fn table(&self, depth: usize) -> Option<&SurplusTable> {
-        let idx = depth.min(SURPLUS_CACHE_DEPTHS - 1);
+        let max_idx = self.cache.len().checked_sub(1)?;
+        let idx = depth.min(max_idx);
         self.cache[idx]
             .get_or_init(|| self.build_table(idx))
             .as_ref()
@@ -366,7 +367,7 @@ impl Forecasts {
             population,
             population_weight,
             calibration,
-            surplus: SurplusHistory::new(),
+            surplus: SurplusHistory::new(token_capacity),
         }
     }
 
@@ -692,16 +693,6 @@ impl RequestScheduler {
         curve.into_iter().map(|p| p.powf(alpha)).collect()
     }
 
-    pub(super) fn active_spec_bin_for_slots(&self, slots: &[usize]) -> usize {
-        let max_pos = slots
-            .iter()
-            .filter_map(|&slot| self.slots[slot].request.as_ref())
-            .map(|r| r.scheduled_consumed)
-            .max()
-            .unwrap_or(0);
-        cost::spec_context_bin_for_pos(max_pos)
-    }
-
     pub(super) fn active_spec_bin_for_mask(&self, mask: u64) -> usize {
         let max_pos = bits(mask)
             .filter_map(|slot| self.slots[slot].request.as_ref())
@@ -856,21 +847,64 @@ impl RequestScheduler {
 }
 
 impl RequestScheduler {
-    fn fixed_round_candidate(&self, shape: &cost::PackedRoundShape, prefixes: &[(usize, usize, f64)],
-        values: &[LaneValue; REQUEST_LANES], age: f64) -> Option<Candidate> {
-        let offers: Vec<_> = prefixes.iter().filter_map(|&(slot, length, expected)| {
-            (length != 0 && length <= shape.tokens).then(||
-                (slot, length, values[slot].decode(expected, shape.nanos as f64 / 1e6)))
-        }).collect();
+    fn fixed_round_candidate(
+        &self,
+        shape: &cost::PackedRoundShape,
+        prefixes: &[(usize, usize, f64)],
+        values: &[LaneValue; REQUEST_LANES],
+        age: f64,
+        allowed_mask: u64,
+        require_mask: u64,
+    ) -> Option<Candidate> {
+        let offers: Vec<_> = prefixes
+            .iter()
+            .filter_map(|&(slot, length, expected)| {
+                ((allowed_mask & (1u64 << slot)) != 0 && length != 0 && length <= shape.tokens)
+                    .then(|| (slot, length, values[slot].decode(expected, shape.nanos as f64 / 1e6)))
+            })
+            .collect();
         let &(_, first_length, _) = offers.first()?;
+        if require_mask != 0
+            && !offers
+                .iter()
+                .any(|&(slot, _, _)| (require_mask & (1u64 << slot)) != 0)
+        {
+            return None;
+        }
         let scores: Vec<_> = offers.iter().map(|&(slot, _, value)| (slot, value)).collect();
-        let unconstrained = best_cohort::<REQUEST_LANES>(&scores, shape.batch);
-        let full_rows: usize = offers.iter().filter(|&&(slot, _, _)| unconstrained & (1 << slot) != 0)
-            .map(|offer| offer.1).sum();
+        let best_required_cohort = |cap: usize| -> Option<u64> {
+            if cap == 0 {
+                return None;
+            }
+            let unconstrained = best_cohort::<REQUEST_LANES>(&scores, cap);
+            if require_mask == 0 || (unconstrained & require_mask) != 0 {
+                return Some(unconstrained);
+            }
+            let (best_req_slot, _) = scores
+                .iter()
+                .copied()
+                .filter(|&(slot, _)| (require_mask & (1u64 << slot)) != 0)
+                .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))?;
+            if cap == 1 {
+                return Some(1u64 << best_req_slot);
+            }
+            let rest: Vec<_> = scores
+                .iter()
+                .copied()
+                .filter(|&(slot, _)| slot != best_req_slot)
+                .collect();
+            Some((1u64 << best_req_slot) | best_cohort::<REQUEST_LANES>(&rest, cap - 1))
+        };
+        let unconstrained = best_required_cohort(shape.batch)?;
+        let full_rows: usize = offers
+            .iter()
+            .filter(|&&(slot, _, _)| unconstrained & (1 << slot) != 0)
+            .map(|offer| offer.1)
+            .sum();
         let mask = if full_rows <= shape.tokens {
             unconstrained
         } else if offers.iter().all(|&(_, length, _)| length == first_length) {
-            best_cohort::<REQUEST_LANES>(&scores, shape.batch.min(shape.tokens / first_length))
+            best_required_cohort(shape.batch.min(shape.tokens / first_length))?
         } else {
             let budget = shape.tokens.min(offers.iter().map(|offer| offer.1).sum());
             let mut lengths: Vec<_> = offers.iter().map(|offer| offer.1).collect();
@@ -885,32 +919,56 @@ impl RequestScheduler {
             let cardinality = maximum_lanes > shape.batch;
             let stride = budget + 1;
             let layers = if cardinality { count + 1 } else { 1 };
-            let mut states = vec![None; layers * stride];
+            let req_dims = if require_mask != 0 { 2 } else { 1 };
+            let layer_size = layers * stride;
+            let mut states = vec![None; req_dims * layer_size];
             states[0] = Some((0.0, 0u64));
             let maximum_length = offers.iter().map(|offer| offer.1).max().unwrap();
             for (index, &(slot, length, value)) in offers.iter().enumerate() {
                 let first = usize::from(cardinality);
                 let last = if cardinality { count.min(index + 1) } else { 0 };
+                let satisfies_req = require_mask != 0 && (require_mask & (1u64 << slot)) != 0;
                 for lanes in (first..=last).rev() {
                     let previous = if cardinality { lanes - 1 } else { 0 };
                     let lower = length + if cardinality { minimum_rows[previous] } else { 0 };
                     let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
                     for rows in (lower..=upper).rev() {
-                        let Some((before, mask)) = states[previous * stride + rows - length] else { continue; };
-                        let candidate = (before + value, mask | (1 << slot));
-                        let destination = &mut states[lanes * stride + rows];
-                        if destination.is_none_or(|old: (f64, u64)| candidate.0 > old.0
-                            || candidate.0 == old.0 && (candidate.1.count_ones() > old.1.count_ones()
-                                || candidate.1.count_ones() == old.1.count_ones() && candidate.1 < old.1)) {
-                            *destination = Some(candidate);
+                        for prev_req in (0..req_dims).rev() {
+                            let Some((before, mask)) =
+                                states[prev_req * layer_size + previous * stride + rows - length]
+                            else {
+                                continue;
+                            };
+                            let next_req = usize::from(prev_req != 0 || satisfies_req);
+                            let candidate = (before + value, mask | (1 << slot));
+                            let destination =
+                                &mut states[next_req * layer_size + lanes * stride + rows];
+                            if destination.is_none_or(|old: (f64, u64)| candidate.0 > old.0
+                                || candidate.0 == old.0 && (candidate.1.count_ones() > old.1.count_ones()
+                                    || candidate.1.count_ones() == old.1.count_ones() && candidate.1 < old.1))
+                            {
+                                *destination = Some(candidate);
+                            }
                         }
                     }
                 }
             }
-            states.into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)
-                .then(a.1.count_ones().cmp(&b.1.count_ones())).then(b.1.cmp(&a.1)))?.1
+            let target_slice = if require_mask != 0 {
+                &states[layer_size..]
+            } else {
+                &states[..layer_size]
+            };
+            target_slice
+                .iter()
+                .copied()
+                .flatten()
+                .max_by(|a, b| a.0.total_cmp(&b.0)
+                    .then(a.1.count_ones().cmp(&b.1.count_ones()))
+                    .then(b.1.cmp(&a.1)))?
+                .1
         };
         if mask == 0 { return None; }
+        debug_assert!(require_mask == 0 || (mask & require_mask) != 0);
         let value = offers.iter().filter(|&&(slot, _, _)| mask & (1 << slot) != 0)
             .map(|offer| offer.2).sum();
         let mut host_lengths = [0; REQUEST_LANES];
@@ -1007,8 +1065,22 @@ impl RequestScheduler {
         scratch.forecasts_len = 0;
         scratch.fixed_prefixes_len = 0;
         scratch.host_rankings.clear();
-        let spec_bin = self.active_spec_bin_for_slots(&scratch.available);
-        for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
+        if scratch.available.is_empty() {
+            return;
+        }
+        let mut shallow_mask = 0u64;
+        let mut deep_mask = 0u64;
+        for &slot in &scratch.available {
+            let pos = self.slots[slot].request.as_ref().unwrap().scheduled_consumed;
+            if cost::spec_context_bin_for_pos(pos) == 0 {
+                shallow_mask |= 1u64 << slot;
+            } else {
+                deep_mask |= 1u64 << slot;
+            }
+        }
+        let all_mask = shallow_mask | deep_mask;
+        let mixed_bins = shallow_mask != 0 && deep_mask != 0;
+        for (shape, deep_nanos) in self.costs.packed_round_shapes_both_bins() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
             let alpha = self.policy.alpha_for_batch(shape.batch);
@@ -1046,13 +1118,43 @@ impl RequestScheduler {
                     scratch.fixed_prefixes_len += 1;
                     pos
                 };
-                if let Some(candidate) = self.fixed_round_candidate(
-                    &shape,
-                    &scratch.fixed_prefixes[prefix_idx].1,
-                    values,
-                    age,
-                ) {
-                    output.push(candidate);
+                if !mixed_bins {
+                    let priced = cost::PackedRoundShape {
+                        nanos: if deep_mask != 0 { deep_nanos } else { shape.nanos },
+                        ..shape
+                    };
+                    if let Some(candidate) = self.fixed_round_candidate(
+                        &priced,
+                        &scratch.fixed_prefixes[prefix_idx].1,
+                        values,
+                        age,
+                        all_mask,
+                        0,
+                    ) {
+                        output.push(candidate);
+                    }
+                } else {
+                    if let Some(candidate) = self.fixed_round_candidate(
+                        &shape,
+                        &scratch.fixed_prefixes[prefix_idx].1,
+                        values,
+                        age,
+                        shallow_mask,
+                        0,
+                    ) {
+                        output.push(candidate);
+                    }
+                    let deep_shape = cost::PackedRoundShape { nanos: deep_nanos, ..shape };
+                    if let Some(candidate) = self.fixed_round_candidate(
+                        &deep_shape,
+                        &scratch.fixed_prefixes[prefix_idx].1,
+                        values,
+                        age,
+                        all_mask,
+                        deep_mask,
+                    ) {
+                        output.push(candidate);
+                    }
                 }
                 continue;
             }
@@ -1130,93 +1232,165 @@ impl RequestScheduler {
             let forecast = &scratch.forecasts[forecast_idx];
             let (gains, slot_prices, ranks) = (&forecast.gains, &forecast.slot_prices, &forecast.ranks);
             let host_ranking = host_ranking_idx.map(|idx| &scratch.host_rankings[idx].1);
-            let nanos = shape.nanos;
-            let mut base = [0.0; REQUEST_LANES];
-            let mut full = [0.0; REQUEST_LANES];
             let mut limits = [0; REQUEST_LANES];
+            let mut draft_totals = [0.0; REQUEST_LANES];
             for &slot in &scratch.available {
                 let request = self.slots[slot].request.as_ref().unwrap();
-                base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
-                full[slot] = base[slot] + ranks[slot].iter().take(shape.tokens - 1)
-                    .map(|&rank| gains[rank]).sum::<f64>();
+                draft_totals[slot] = ranks[slot]
+                    .iter()
+                    .take(shape.tokens - 1)
+                    .map(|&rank| gains[rank])
+                    .sum::<f64>();
                 limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
             }
-            let mut best: Option<(u64, f64, Option<[usize; REQUEST_LANES]>)> = None;
-            // Alternate bounded orderings expose long useful prefixes, delivery
-            // fairness, and short tails. Every cohort is priced by its causal
-            // prefix allocation and the full measured physical B/D/W/P round.
-            for ordering in 0..3 {
-                scratch.order.clear();
-                scratch.order.extend(scratch.available.iter().map(|&slot| (slot, match ordering {
-                    0 => full[slot], 1 => base[slot], _ => full[slot] / limits[slot] as f64 })));
-                // Only the leading cohort-size entries of the total order are used.
-                let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-                let cohort = shape.batch.min(shape.tokens);
-                if (1..scratch.order.len()).contains(&cohort) {
-                    scratch.order.select_nth_unstable_by(cohort - 1, rank);
-                    scratch.order.truncate(cohort);
+            // When shallow (<64K) and deep (>=64K) decoders coexist, price purely-shallow
+            // cohorts against bin 0 separately from deep-inclusive cohorts priced against bin 1
+            // so `candidate.duration_ns` and `ValueRate` always match `active_spec_bin_for_mask`.
+            let pass_specs: [(u64, u64, u64, usize); 2] = if mixed_bins {
+                [
+                    (shallow_mask, 0, shape.nanos, 0),
+                    (all_mask, deep_mask, deep_nanos, 1),
+                ]
+            } else if deep_mask != 0 {
+                [(all_mask, 0, deep_nanos, 1), (0, 0, 0, 0)]
+            } else {
+                [(all_mask, 0, shape.nanos, 0), (0, 0, 0, 0)]
+            };
+            let pass_count = if mixed_bins { 2 } else { 1 };
+            for &(allowed_mask, require_deep_mask, nanos, expected_bin) in &pass_specs[..pass_count] {
+                let mut base = [0.0; REQUEST_LANES];
+                let mut full = [0.0; REQUEST_LANES];
+                for &slot in &scratch.available {
+                    if (allowed_mask & (1u64 << slot)) == 0 {
+                        continue;
+                    }
+                    base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
+                    full[slot] = base[slot] + draft_totals[slot];
                 }
-                scratch.order.sort_unstable_by(rank);
-                scratch.frontier.clear();
-                let mut host_lengths = [0; REQUEST_LANES];
-                // A lane's value changes only when its host prefix length does.
-                let mut lane_terms = [(0, 0.0); REQUEST_LANES];
-                let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
-                    (0u64, 0., 0., 0., 0usize);
-                for (count, &(slot, _)) in scratch.order.iter().take(shape.batch.min(shape.tokens)).enumerate() {
-                    mask |= 1 << slot;
-                    pending_value += base[slot];
-                    let value = if let Some(ranking) = host_ranking {
-                        ranking.extend_cohort(slot, &mut host_lengths, &mut scratch.frontier, shape.tokens - count - 1);
-                        bits(mask).map(|slot| {
-                            if lane_terms[slot].0 != host_lengths[slot] {
-                                let expected = 1.0 + ranking.probabilities[slot][..host_lengths[slot] - 1]
-                                    .iter().sum::<f64>();
-                                lane_terms[slot] = (host_lengths[slot], values[slot].decode(expected, nanos as f64 / 1e6));
-                            }
-                            lane_terms[slot].1
-                        }).sum()
-                    } else {
-                        // The heap retains the best P-count speculative positions.
-                        // Its capacity decreases as pending rows enter; discarded
-                        // positions cannot re-enter at a subsequent cohort size.
-                        for &rank in &ranks[slot] {
-                            scratch.frontier.push(rank);
-                            draft_value += gains[rank];
-                            draft_cap += slot_prices[rank];
-                        }
-                        total_ceiling_drafts += ranks[slot].len();
-                        let lanes = count + 1;
-                        let draft_budget = shape.tokens - lanes;
-                        while scratch.frontier.len() > draft_budget {
-                            let evicted = scratch.frontier.pop().unwrap();
-                            draft_value -= gains[evicted];
-                            draft_cap -= slot_prices[evicted];
-                        }
-                        let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
-                            let surplus = surplus_table.as_ref().map_or(1.0, |t|
-                                t.factor(lanes, draft_budget, alpha));
-                            (draft_value * surplus).min(draft_cap)
-                        } else {
-                            draft_value
+                let mut best: Option<(u64, f64, Option<[usize; REQUEST_LANES]>)> = None;
+                // Alternate bounded orderings expose long useful prefixes, delivery
+                // fairness, and short tails. Every cohort is priced by its causal
+                // prefix allocation and the full measured physical B/D/W/P round.
+                for ordering in 0..3 {
+                    scratch.order.clear();
+                    scratch.order.extend(
+                        scratch
+                            .available
+                            .iter()
+                            .copied()
+                            .filter(|&slot| (allowed_mask & (1u64 << slot)) != 0)
+                            .map(|slot| {
+                                (
+                                    slot,
+                                    match ordering {
+                                        0 => full[slot],
+                                        1 => base[slot],
+                                        _ => full[slot] / limits[slot] as f64,
+                                    },
+                                )
+                            }),
+                    );
+                    // Only the leading cohort-size entries of the total order are used.
+                    let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+                    let cohort = shape.batch.min(shape.tokens);
+                    if cohort == 0 || scratch.order.is_empty() {
+                        continue;
+                    }
+                    if require_deep_mask != 0 {
+                        // Place the highest-ranked deep slot first so every prefix 1..=cohort
+                        // runs in bin 1 (`active_spec_bin_for_mask(mask) == 1`) while still
+                        // reproducing every unconstrained deep-inclusive prefix.
+                        let Some(best_deep_idx) = scratch
+                            .order
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &(slot, _))| (require_deep_mask & (1u64 << slot)) != 0)
+                            .min_by(|(_, a), (_, b)| rank(a, b))
+                            .map(|(idx, _)| idx)
+                        else {
+                            continue;
                         };
-                        pending_value + effective_draft
-                    };
-                    if best.is_none_or(|(old_mask, old_value, _)|
-                        value > old_value || (value == old_value &&
-                            (mask.count_ones(), std::cmp::Reverse(mask)) >
-                            (old_mask.count_ones(), std::cmp::Reverse(old_mask)))) {
-                        best = Some((mask, value, host_ranking.map(|_| host_lengths)));
+                        scratch.order.swap(0, best_deep_idx);
+                        let rest_cohort = cohort - 1;
+                        if rest_cohort == 0 {
+                            scratch.order.truncate(1);
+                        } else {
+                            let rest = &mut scratch.order[1..];
+                            if (1..rest.len()).contains(&rest_cohort) {
+                                rest.select_nth_unstable_by(rest_cohort - 1, rank);
+                                scratch.order.truncate(1 + rest_cohort);
+                            }
+                            scratch.order[1..].sort_unstable_by(rank);
+                        }
+                    } else {
+                        if (1..scratch.order.len()).contains(&cohort) {
+                            scratch.order.select_nth_unstable_by(cohort - 1, rank);
+                            scratch.order.truncate(cohort);
+                        }
+                        scratch.order.sort_unstable_by(rank);
+                    }
+                    scratch.frontier.clear();
+                    let mut host_lengths = [0; REQUEST_LANES];
+                    // A lane's value changes only when its host prefix length does.
+                    let mut lane_terms = [(0, 0.0); REQUEST_LANES];
+                    let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
+                        (0u64, 0., 0., 0., 0usize);
+                    for (count, &(slot, _)) in scratch.order.iter().take(cohort).enumerate() {
+                        mask |= 1 << slot;
+                        pending_value += base[slot];
+                        let value = if let Some(ranking) = host_ranking {
+                            ranking.extend_cohort(slot, &mut host_lengths, &mut scratch.frontier, shape.tokens - count - 1);
+                            bits(mask).map(|slot| {
+                                if lane_terms[slot].0 != host_lengths[slot] {
+                                    let expected = 1.0 + ranking.probabilities[slot][..host_lengths[slot] - 1]
+                                        .iter().sum::<f64>();
+                                    lane_terms[slot] = (host_lengths[slot], values[slot].decode(expected, nanos as f64 / 1e6));
+                                }
+                                lane_terms[slot].1
+                            }).sum()
+                        } else {
+                            // The heap retains the best P-count speculative positions.
+                            // Its capacity decreases as pending rows enter; discarded
+                            // positions cannot re-enter at a subsequent cohort size.
+                            for &rank in &ranks[slot] {
+                                scratch.frontier.push(rank);
+                                draft_value += gains[rank];
+                                draft_cap += slot_prices[rank];
+                            }
+                            total_ceiling_drafts += ranks[slot].len();
+                            let lanes = count + 1;
+                            let draft_budget = shape.tokens - lanes;
+                            while scratch.frontier.len() > draft_budget {
+                                let evicted = scratch.frontier.pop().unwrap();
+                                draft_value -= gains[evicted];
+                                draft_cap -= slot_prices[evicted];
+                            }
+                            let effective_draft = if lanes >= 2 && draft_budget > 0 && draft_budget < total_ceiling_drafts {
+                                let surplus = surplus_table.as_ref().map_or(1.0, |t|
+                                    t.factor(lanes, draft_budget, alpha));
+                                (draft_value * surplus).min(draft_cap)
+                            } else {
+                                draft_value
+                            };
+                            pending_value + effective_draft
+                        };
+                        if best.is_none_or(|(old_mask, old_value, _)|
+                            value > old_value || (value == old_value &&
+                                (mask.count_ones(), std::cmp::Reverse(mask)) >
+                                (old_mask.count_ones(), std::cmp::Reverse(old_mask)))) {
+                            best = Some((mask, value, host_ranking.map(|_| host_lengths)));
+                        }
                     }
                 }
-            }
-            if let Some((mask, value, host_lengths)) = best {
-                let rate = ValueRate::new(nanos, value, age);
-                output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
-                    mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
-                    prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate, feedback: false, cold_seed_prefill: false,
-                    });
+                if let Some((mask, value, host_lengths)) = best {
+                    debug_assert_eq!(self.active_spec_bin_for_mask(mask), expected_bin);
+                    let rate = ValueRate::new(nanos, value, age);
+                    output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
+                        mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
+                        prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
+                        rate, feedback: false, cold_seed_prefill: false,
+                        });
+                }
             }
         }
     }

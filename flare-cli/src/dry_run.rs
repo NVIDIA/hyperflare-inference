@@ -38,34 +38,69 @@ pub fn run(args: &crate::cli::Run, authorized: AuthorizedCore) -> Result<()> {
     };
     // With explicit free sizes the plan needs no GPU: when the driver has no visible device (for
     // example CUDA_VISIBLE_DEVICES= on a host whose GPUs are busy), each assumed size stands in for
-    // the device total.
-    let totals = match (device_total_memory(&ordinals), &assumed) {
-        (Ok(totals), _) => totals,
+    // the device total. When live device totals are available, assumed free memory cannot exceed
+    // the physical device total.
+    let devices = planned_devices(
+        labels,
+        assumed.as_deref(),
+        device_total_memory(&ordinals).map_err(|error| error.to_string()),
+    )?;
+    let options = args.load_options();
+    let plan = plan_memory(authorized, &devices, &options)?;
+    print!("{}", render(&plan, assumed.is_none()));
+    Ok(())
+}
+
+fn planned_devices(
+    labels: &[i32],
+    assumed: Option<&[u64]>,
+    driver_totals: std::result::Result<Vec<u64>, String>,
+) -> Result<Vec<PlannedDevice>> {
+    let totals = match (driver_totals, assumed) {
+        (Ok(totals), Some(free)) => {
+            if totals.len() != labels.len() {
+                return Err(format!(
+                    "driver reported {} GPU totals for {} selected GPUs",
+                    totals.len(),
+                    labels.len()
+                )
+                .into());
+            }
+            for ((&label, &free_bytes), &total_bytes) in labels.iter().zip(free).zip(&totals) {
+                if free_bytes > total_bytes {
+                    return Err(format!(
+                        "--dry-run-free-memory ({}) for GPU {label} exceeds device total ({}); \
+                         set CUDA_VISIBLE_DEVICES=\"\" to plan for a hypothetical larger GPU",
+                        bytes(free_bytes),
+                        bytes(total_bytes),
+                    )
+                    .into());
+                }
+            }
+            totals
+        }
+        (Ok(totals), None) => totals,
         (Err(error), Some(free)) => {
             eprintln!(
                 "note: GPU totals unavailable ({error}); using --dry-run-free-memory as each device total"
             );
-            free.clone()
+            free.to_vec()
         }
         (Err(error), None) => return Err(error.into()),
     };
-    let devices: Vec<PlannedDevice> = labels
+    Ok(labels
         .iter()
         .zip(&totals)
         .enumerate()
         .map(|(index, (&label, &total_bytes))| PlannedDevice {
             label,
             total_bytes,
-            free_bytes: match &assumed {
+            free_bytes: match assumed {
                 Some(free) => free[index],
                 None => total_bytes.saturating_sub(IDLE_DEVICE_RESERVE_BYTES),
             },
         })
-        .collect();
-    let options = args.load_options();
-    let plan = plan_memory(authorized, &devices, &options)?;
-    print!("{}", render(&plan, assumed.is_none()));
-    Ok(())
+        .collect())
 }
 
 /// The plan as aligned text: one block per rank, the cache the loader would announce, and the
@@ -276,5 +311,42 @@ mod tests {
         let explicit = render(&plan, false);
         assert!(explicit.contains("Assumed free memory per GPU: --dry-run-free-memory."));
         assert!(!explicit.contains("device total minus"));
+    }
+
+    #[test]
+    fn planned_devices_rejects_assumed_free_exceeding_live_device_total() {
+        let total = 96u64 << 30;
+        let assumed = [300u64 << 30];
+        let err = planned_devices(&[0], Some(&assumed), Ok(vec![total]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--dry-run-free-memory")
+                && err.contains("GPU 0")
+                && err.contains("exceeds device total")
+                && err.contains("CUDA_VISIBLE_DEVICES=\"\""),
+            "unexpected error message: {err}"
+        );
+
+        let valid = [90u64 << 30];
+        let devices = planned_devices(&[2], Some(&valid), Ok(vec![total])).unwrap();
+        assert_eq!(
+            devices,
+            vec![PlannedDevice {
+                label: 2,
+                total_bytes: total,
+                free_bytes: 90u64 << 30,
+            }]
+        );
+
+        let offline = planned_devices(&[0], Some(&assumed), Err("no CUDA device".into())).unwrap();
+        assert_eq!(
+            offline,
+            vec![PlannedDevice {
+                label: 0,
+                total_bytes: 300u64 << 30,
+                free_bytes: 300u64 << 30,
+            }]
+        );
     }
 }
