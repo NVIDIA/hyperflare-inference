@@ -439,8 +439,12 @@ impl TensorParallelExecutor {
         self.0.downgrade_peers(timeout)
     }
 
-    pub(crate) fn wake_peers(&mut self, timeout: Duration) -> Result<WakeOutcome> {
-        self.0.wake_peers(timeout)
+    pub(crate) fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: Duration,
+    ) -> Result<WakeOutcome> {
+        self.0.wake_peers(current_level, timeout)
     }
 
     pub fn close(&mut self) -> Shutdown {
@@ -780,7 +784,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     }
 
     fn sleep_peers(&mut self, level: SleepLevel, timeout: Duration) -> Result<SleepOutcome> {
-        self.sleep_peers_inner(level, timeout, false)
+        self.sleep_peers_inner(level, timeout, false, true)
     }
 
     /// Downgrade already-sleeping peers from level 1 to level 2 without ever invoking `wake_peers`
@@ -788,7 +792,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
     /// and the coordinator remains healthy; if any peer already dropped level-1 backups while
     /// another peer failed, poison the coordinator and fail closed.
     fn downgrade_peers(&mut self, timeout: Duration) -> Result<SleepOutcome> {
-        self.sleep_peers_inner(SleepLevel::Level2, timeout, true)
+        self.sleep_peers_inner(SleepLevel::Level2, timeout, true, false)
     }
 
     fn sleep_peers_inner(
@@ -796,10 +800,11 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         level: SleepLevel,
         timeout: Duration,
         is_downgrade: bool,
+        allow_rollback: bool,
     ) -> Result<SleepOutcome> {
         let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
         let replies = self.exchange_idle_peers(
-            !is_downgrade,
+            !is_downgrade && allow_rollback,
             SLEEP,
             &[SLEEP_OP_EXECUTE, level.as_u8()],
             SLEPT,
@@ -856,9 +861,9 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 }
                 return Err(err);
             }
-            if any_slept {
+            if any_slept && allow_rollback {
                 // Roll back peers that already slept so the cluster remains awake and consistent.
-                if let Err(wake_err) = self.wake_peers(WAKE_TIMEOUT) {
+                if let Err(wake_err) = self.wake_peers_inner(None, WAKE_TIMEOUT) {
                     let fatal = invalid(format!(
                         "sleep rollback failed to wake already-sleeping peers: {wake_err}"
                     ));
@@ -876,14 +881,28 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         })
     }
 
-    fn wake_peers(&mut self, timeout: Duration) -> Result<WakeOutcome> {
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: Duration,
+    ) -> Result<WakeOutcome> {
+        self.wake_peers_inner(Some(current_level), timeout)
+    }
+
+    fn wake_peers_inner(
+        &mut self,
+        rollback_level: Option<SleepLevel>,
+        timeout: Duration,
+    ) -> Result<WakeOutcome> {
         let wait = timeout.max(WAKE_TIMEOUT);
         let replies = self.exchange_idle_peers(false, WAKE, &[], WOKEN, wait)?;
         let mut restored_bytes = 0u64;
         let mut recoverable_err: Option<Error> = None;
+        let mut any_woken = false;
         for (index, reply) in replies.iter().enumerate() {
             match decode_recoverable_status(index + 1, reply) {
                 Ok(payload) => {
+                    any_woken = true;
                     let parsed = (|| -> Result<u64> {
                         let mut reader = Reader(payload);
                         let restored = reader.number()? as u64;
@@ -912,6 +931,16 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
         }
         if let Some(err) = recoverable_err {
+            if any_woken
+                && let Some(level) = rollback_level
+                && let Err(resleep_err) = self.sleep_peers_inner(level, WAKE_TIMEOUT, false, false)
+            {
+                let fatal = invalid(format!(
+                    "wake rollback failed to re-sleep already-awake peers after peer rejected ({err}): {resleep_err}"
+                ));
+                self.poison = Some(fatal.clone());
+                return Err(fatal);
+            }
             return Err(err);
         }
         Ok(WakeOutcome { restored_bytes })

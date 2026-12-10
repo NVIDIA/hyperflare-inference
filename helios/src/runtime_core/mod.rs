@@ -2528,21 +2528,6 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Pause and drain all prepared `AsyncTransfer` channel workers while retaining streams,
-    /// pinned pools, and I/O backends for wake restart.
-    pub fn pause_async_transfers(&self) -> Result<()> {
-        let mut first_err = None;
-        for channel in self.async_transfers.iter().rev() {
-            if let Err(err) = channel.pause() {
-                first_err.get_or_insert(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
     /// Stop and drain all prepared `AsyncTransfer` channel workers on this rank.
     pub fn stop_async_transfers(&self) -> Result<()> {
         let mut first_err = None;

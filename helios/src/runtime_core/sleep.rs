@@ -786,6 +786,12 @@ impl ModelSleepController {
     }
 
     fn upgrade_ranks(&self) -> Result<Vec<Arc<Mutex<RankVmmState>>>> {
+        if self.ranks.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM sleep controller has no managed GPU ranks",
+            ));
+        }
         self.ranks
             .iter()
             .map(|weak| {
@@ -927,8 +933,14 @@ impl SleepController for ModelSleepController {
             for state in &mut states {
                 state.discard_pre_unmap_backups();
             }
-            let _ = run_across_ranks(&mut states, |state| state.resume_workers());
-            return Err(err);
+            let resume_result = run_across_ranks(&mut states, |state| state.resume_workers());
+            let (final_err, poison) = finalize_backup_rollback(err, resume_result);
+            if poison {
+                for state in &mut states {
+                    state.poisoned = true;
+                }
+            }
+            return Err(final_err);
         }
         // Phase 3: unmap unpinned VMM physical backing across all ranks.
         // Any partial failure across ranks marks every rank poisoned so the caller fails closed.
@@ -1102,6 +1114,18 @@ fn run_across_ranks_collect<T: Send>(
     })
 }
 
+fn finalize_backup_rollback(backup_err: Error, resume_result: Result<()>) -> (Error, bool) {
+    match resume_result {
+        Ok(()) => (backup_err, false),
+        Err(resume_err) => (
+            invalid(format!(
+                "sleep backup failed ({backup_err}) and worker resume rollback failed: {resume_err}"
+            )),
+            true,
+        ),
+    }
+}
+
 /// Pure helper classifying whether `address..address+nbytes` overlaps `roce_range`.
 pub(super) fn range_overlaps(start: u64, nbytes: u64, other_start: u64, other_nbytes: u64) -> bool {
     if nbytes == 0 || other_nbytes == 0 {
@@ -1224,5 +1248,37 @@ mod tests {
         ]);
         assert!(mixed_awake.is_sleeping);
         assert_eq!(mixed_awake.level, None);
+    }
+
+    #[test]
+    fn empty_rank_controller_rejects_sleep_and_wake() {
+        let controller = ModelSleepController::new(Vec::new());
+        assert!(!controller.status().is_sleeping);
+        assert!(matches!(
+            controller.validate(SleepLevel::Level1),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            controller.sleep(SleepLevel::Level1),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            controller.wake(),
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+    }
+
+    #[test]
+    fn backup_rollback_poisons_and_fails_closed_when_worker_resume_fails() {
+        let oom = Error::admission(AdmissionError::Capacity, "host backup OOM");
+        let (err, poison) = finalize_backup_rollback(oom.clone(), Ok(()));
+        assert!(!poison);
+        assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+
+        let resume_err = invalid("cuGraphLaunch(persistent_worker) failed");
+        let (err, poison) = finalize_backup_rollback(oom, Err(resume_err));
+        assert!(poison);
+        assert!(matches!(err, Error::Execution(_)));
+        assert!(err.to_string().contains("worker resume rollback failed"));
     }
 }

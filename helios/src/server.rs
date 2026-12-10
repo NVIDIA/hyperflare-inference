@@ -714,6 +714,13 @@ fn parse_sleep_params(
             "conflicting sleep level between query ({q}) and body ({b})"
         ));
     }
+    if let (Some(q), Some(b)) = (query_timeout, body_req.timeout_seconds)
+        && q != b
+    {
+        return Err(format!(
+            "conflicting timeout_seconds between query ({q}) and body ({b})"
+        ));
+    }
     let raw_level = query_level.or(body_req.level).unwrap_or(1);
     let level = SleepLevel::from_u8(raw_level).map_err(|e| e.to_string())?;
     let timeout_secs = query_timeout
@@ -1381,5 +1388,23 @@ mod observation_tests {
         assert_eq!(raw["worker_sm_count"], 8);
         assert_eq!(raw["state"], "running");
         assert_eq!(raw["counters"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn parse_sleep_params_rejects_conflicting_level_and_timeout_seconds() {
+        let err = parse_sleep_params(Some("level=1"), br#"{"level":2}"#).unwrap_err();
+        assert!(err.contains("conflicting sleep level"), "{err}");
+
+        let err = parse_sleep_params(Some("timeout_seconds=10"), br#"{"timeout_seconds":20}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting timeout_seconds"), "{err}");
+
+        let (level, timeout) = parse_sleep_params(
+            Some("level=2&timeout_seconds=45"),
+            br#"{"level":2,"timeout_seconds":45}"#,
+        )
+        .unwrap();
+        assert_eq!(level, SleepLevel::Level2);
+        assert_eq!(timeout, Duration::from_secs(45));
     }
 }

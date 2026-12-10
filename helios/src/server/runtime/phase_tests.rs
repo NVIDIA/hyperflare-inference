@@ -14134,6 +14134,14 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         {
             let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
             assert!(model.healthy());
+            let err = model
+                .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
+                .err()
+                .expect("in-process generate must reject synchronously during sleep transitions");
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "{err:?}"
+            );
         }
         assert!(!model.healthy());
         sleep_state.lock().unwrap().is_sleeping = true;

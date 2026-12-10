@@ -163,10 +163,14 @@ impl RankExecutorInner {
         }
     }
 
-    fn wake_peers(&mut self, timeout: std::time::Duration) -> Result<Option<WakeOutcome>> {
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WakeOutcome>> {
         match self {
             Self::Local(_) | Self::Threaded(_) => Ok(None),
-            Self::Parallel(executor) => executor.wake_peers(timeout).map(Some),
+            Self::Parallel(executor) => executor.wake_peers(current_level, timeout).map(Some),
         }
     }
 
@@ -349,9 +353,10 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn wake_peers(
         &mut self,
+        current_level: SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<Option<WakeOutcome>> {
-        self.inner.wake_peers(timeout)
+        self.inner.wake_peers(current_level, timeout)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

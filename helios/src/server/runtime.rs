@@ -1600,7 +1600,7 @@ impl ModelRuntime {
                 "prepared model runtime is unavailable",
             ));
         }
-        if self.sleep_status().is_sleeping {
+        if self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire) {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "server is sleeping",
@@ -2336,7 +2336,8 @@ impl<'a> Worker<'a> {
                 // wake peers back up so the cluster returns cleanly to awake.
                 if peer.is_some()
                     && matches!(err, Error::Admission(_))
-                    && let Err(wake_err) = executor.wake_peers(std::time::Duration::from_secs(600))
+                    && let Err(wake_err) =
+                        executor.wake_peers(level, std::time::Duration::from_secs(600))
                 {
                     return Err(Error::execution(
                         ExecutionError::Worker,
@@ -2392,7 +2393,7 @@ impl<'a> Worker<'a> {
             })?;
         let wake_timeout = std::time::Duration::from_secs(600);
         let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.wake_peers(wake_timeout)?;
+        let peer = executor.wake_peers(current_level, wake_timeout)?;
         let local = match controller.wake() {
             Ok(local) => local,
             Err(err) => {

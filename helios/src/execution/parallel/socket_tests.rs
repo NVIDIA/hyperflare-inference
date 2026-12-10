@@ -1934,7 +1934,9 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     assert_eq!(slept_l1.reclaimed_bytes, 4 << 30);
     assert_eq!(slept_l1.kept_mapped_bytes, 64 << 20);
     assert_eq!(slept_l1.host_backup_bytes, 2 << 30);
-    let woken_l1 = coord.wake_peers(Duration::from_secs(60)).unwrap();
+    let woken_l1 = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+        .unwrap();
     assert_eq!(woken_l1.restored_bytes, 4 << 30);
 
     coord.validate_peers_sleep(SleepLevel::Level2).unwrap();
@@ -1943,7 +1945,9 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
         .unwrap();
     assert_eq!(slept_l2.level, 2);
     assert_eq!(slept_l2.host_backup_bytes, 0);
-    let woken_l2 = coord.wake_peers(Duration::from_secs(60)).unwrap();
+    let woken_l2 = coord
+        .wake_peers(SleepLevel::Level2, Duration::from_secs(60))
+        .unwrap();
     assert_eq!(woken_l2.restored_bytes, 4 << 30);
 
     // Run another step after wake to prove the protocol stays aligned.
@@ -2073,9 +2077,13 @@ fn peer_sleep_recoverable_rejection_does_not_poison_coordinator() {
     assert_eq!(slept.level, 1);
 
     // First wake attempt fails with recoverable Capacity; peer stays sleeping and retry succeeds.
-    let err = coord.wake_peers(Duration::from_secs(60)).unwrap_err();
+    let err = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+        .unwrap_err();
     assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))), "{err:?}");
-    let woken = coord.wake_peers(Duration::from_secs(60)).unwrap();
+    let woken = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(60))
+        .unwrap();
     assert_eq!(woken.restored_bytes, 2 << 30);
 
     // Steps still succeed after recoverable sleep and wake rejections.
@@ -2229,7 +2237,9 @@ fn peer_downgrade_partial_failure_does_not_wake_peers_and_poisons_coordinator() 
     );
     assert_eq!(sleep2.wake_calls.load(AtomicOrdering::Acquire), 0);
     assert!(coord.poison.is_some());
-    let poisoned_err = coord.wake_peers(Duration::from_secs(30)).unwrap_err();
+    let poisoned_err = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
     assert!(matches!(poisoned_err, Error::Execution(_)), "{poisoned_err:?}");
 
     let _ = coord.close();
@@ -2272,7 +2282,9 @@ fn malformed_sleep_and_wake_replies_poison_coordinator() {
                 .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
                 .unwrap_err()
         } else {
-            coord.wake_peers(Duration::from_secs(30)).unwrap_err()
+            coord
+                .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+                .unwrap_err()
         };
         let peer = responder.join().unwrap();
         assert!(
@@ -2288,4 +2300,198 @@ fn malformed_sleep_and_wake_replies_poison_coordinator() {
         let shutdown = close_poisoned_idle_coordinator(&mut coord, peer);
         assert!(shutdown.error.is_some());
     }
+}
+
+#[test]
+fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+    struct PartialWakePeerSleep {
+        fail_wake: AtomicBool,
+        fail_sleep: AtomicBool,
+        sleep_calls: AtomicUsize,
+        wake_calls: AtomicUsize,
+        status: Mutex<SleepStatus>,
+    }
+
+    impl PartialWakePeerSleep {
+        fn new() -> Self {
+            Self {
+                fail_wake: AtomicBool::new(false),
+                fail_sleep: AtomicBool::new(false),
+                sleep_calls: AtomicUsize::new(0),
+                wake_calls: AtomicUsize::new(0),
+                status: Mutex::new(SleepStatus::default()),
+            }
+        }
+    }
+
+    impl SleepController for PartialWakePeerSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            self.sleep_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            let mut status = self.status.lock().unwrap();
+            if status.is_sleeping && status.level == Some(level.as_u8()) {
+                return Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: status.reclaimed_bytes,
+                    kept_mapped_bytes: status.kept_mapped_bytes,
+                    host_backup_bytes: status.host_backup_bytes,
+                });
+            }
+            if self.fail_sleep.load(AtomicOrdering::Acquire) {
+                return Err(Error::Admission(AdmissionError::Capacity(
+                    crate::error::Failure::new("host OOM re-sleeping peer"),
+                )));
+            }
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 2 << 30;
+            status.host_backup_bytes = if level == SleepLevel::Level1 {
+                1 << 30
+            } else {
+                0
+            };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            self.wake_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            if self.fail_wake.load(AtomicOrdering::Acquire) {
+                return Err(Error::Admission(AdmissionError::Capacity(
+                    crate::error::Failure::new("CUDA OOM waking peer"),
+                )));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 2 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let manifest = pipelined_manifest();
+    let local_ctrl = MockControl::new();
+    let peer1_ctrl = MockControl::new();
+    let peer2_ctrl = MockControl::new();
+    let sleep1 = Arc::new(PartialWakePeerSleep::new());
+    let sleep2 = Arc::new(PartialWakePeerSleep::new());
+    let (root1, peer1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (root2, peer2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let t1 = {
+        let pm = manifest.clone();
+        let pc = peer1_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep1.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                peer1,
+                1,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        })
+    };
+    let t2 = {
+        let pm = manifest.clone();
+        let pc = peer2_ctrl.clone();
+        let sc: Arc<dyn SleepController> = sleep2.clone();
+        thread::spawn(move || {
+            serve_rank_with_controller(
+                peer2,
+                2,
+                3,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(pm, pc),
+                Some(sc),
+            )
+        })
+    };
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(
+        manifest.clone(),
+        vec![root1, root2],
+        move |m| Ok(MockEngine::new(m, lc)),
+    )
+    .unwrap();
+
+    // 1. Both peers enter Level 1.
+    coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(sleep1.status().level, Some(1));
+    assert_eq!(sleep2.status().level, Some(1));
+
+    // 2. Peer 1 wakes while peer 2 hits CUDA OOM -> coordinator re-sleeps peer 1 back to Level 1
+    // and returns recoverable Capacity without poisoning so wake remains retryable.
+    sleep2.fail_wake.store(true, AtomicOrdering::Release);
+    let err = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Capacity(_))),
+        "{err:?}"
+    );
+    assert!(coord.poison.is_none());
+    assert!(sleep1.status().is_sleeping);
+    assert_eq!(sleep1.status().level, Some(1));
+    assert!(sleep2.status().is_sleeping);
+    assert_eq!(sleep2.status().level, Some(1));
+    assert_eq!(sleep1.sleep_calls.load(AtomicOrdering::Acquire), 2);
+    assert_eq!(sleep2.sleep_calls.load(AtomicOrdering::Acquire), 2);
+
+    // 3. Clearing peer 2's OOM lets retry wake both peers cleanly and resume step execution.
+    sleep2.fail_wake.store(false, AtomicOrdering::Release);
+    let woken = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(woken.restored_bytes, 4 << 30);
+    assert!(!sleep1.status().is_sleeping);
+    assert!(!sleep2.status().is_sleeping);
+
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    while local_ctrl.state.lock().unwrap().submitted.is_empty() {
+        assert!(coord.poll().unwrap().is_none());
+        thread::sleep(Duration::from_millis(1));
+    }
+    peer1_ctrl.wait_submitted(1);
+    peer2_ctrl.wait_submitted(1);
+    local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+    peer1_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 200));
+    peer2_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 300));
+    assert_eq!(poll_until_some(&mut coord).fence, Fence(1));
+
+    // 4. Re-enter Level 1; when peer 1 wakes, peer 2 hits CUDA OOM, and peer 1 fails rollback
+    // re-sleep (host OOM), the coordinator must poison and return fatal Execution without recursing.
+    coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap();
+    sleep1.fail_sleep.store(true, AtomicOrdering::Release);
+    sleep2.fail_wake.store(true, AtomicOrdering::Release);
+    let fatal = coord
+        .wake_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
+    assert!(coord.poison.is_some());
+
+    let _ = coord.close();
+    drop(coord);
+    let _ = t1.join().unwrap();
+    let _ = t2.join().unwrap();
 }
