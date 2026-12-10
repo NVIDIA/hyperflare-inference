@@ -6,6 +6,8 @@
 
 //! Fixed-capacity graph execution over two pinned transport frames.
 
+#[cfg(feature = "server")]
+pub(crate) mod dp_ep;
 mod manifest;
 pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
@@ -40,12 +42,15 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(feature = "server", test))]
+pub(crate) use manifest::CollectiveClass;
+
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
     GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,
     PersistentWorkerDescriptor, PersistentWorkerReader, PersistentWorkerSnapshot, PrefixAllocation,
     InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
     COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity,
-    MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS, REQUEST_LANES, SamplingMode,
-    WorkerState,
+    MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, NARROW_GRAPH_PREFIX, PROMPT_FIELDS, REQUEST_LANES,
+    SamplingMode, WorkerState, is_narrow_graph_name,
 };

@@ -16,6 +16,13 @@ pub fn resolve_completion_token_capacity(value: u32) -> usize {
     if value == 0 { DEFAULT_COMPLETION_TOKEN_CAPACITY } else { value as usize }
 }
 pub const REQUEST_LANES: usize = 64;
+/// Graph name prefix reserved for the narrow (low-concurrency TP-attention + EP-local-MoE)
+/// catalog embedded alongside the wide catalog in a dual-catalog DP-EP core.
+pub const NARROW_GRAPH_PREFIX: &str = "narrow-";
+
+pub fn is_narrow_graph_name(name: &str) -> bool {
+    name.starts_with(NARROW_GRAPH_PREFIX)
+}
 pub const MAX_TOP_LOGPROBS: usize = 20;
 pub const MAX_LOGPROB_TOKEN_IDS: usize = 128;
 // Each token/logprob pair occupies two int32 words, starting with the chosen token.
@@ -156,6 +163,20 @@ pub enum PrefixAllocation {
     Gpu,
 }
 
+/// Structural cross-rank collective barrier class for data-parallel / expert-parallel scheduling.
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum CollectiveClass {
+    /// Rank-local state maintenance or vision encoding without an expert-parallel collective.
+    RankLocal,
+    /// Non-terminal prefill stopping at the encoder boundary (manifest also declares a matching `TerminalPrefill` twin).
+    EncoderOnly,
+    /// Full main-model forward collective (decode, non-draft speculative, terminal/unpaired/scored prefill, width-one mixed).
+    FullMainOnly,
+    /// Fused draft + main collective (learned-draft speculative with `token_capacity > 1 && draft_tokens > 0`, or speculative mixed with `token_capacity > 1`).
+    DraftAndMain,
+}
+
 #[derive(Clone, Debug)]
 pub struct BufferDescriptor {
     pub name: String,
@@ -212,6 +233,10 @@ pub struct GraphDescriptor {
 }
 
 impl GraphDescriptor {
+    pub fn is_narrow(&self) -> bool {
+        is_narrow_graph_name(&self.name)
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -665,6 +690,55 @@ impl ExecutionManifest {
 
     pub fn completion_bytes(&self) -> usize {
         self.request_capacity() * self.completion_fields() * 8
+    }
+
+    /// Structural collective barrier class of `graph` for data-parallel / expert-parallel coordination.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn collective_class(&self, graph: &GraphDescriptor) -> CollectiveClass {
+        match graph.kind {
+            GraphKind::Init
+            | GraphKind::Restore
+            | GraphKind::Snapshot
+            | GraphKind::Vision => CollectiveClass::RankLocal,
+            GraphKind::Resume => {
+                if graph.is_narrow() {
+                    CollectiveClass::FullMainOnly
+                } else {
+                    CollectiveClass::RankLocal
+                }
+            }
+            GraphKind::Prefill => {
+                let has_terminal_twin = self.graphs.iter().any(|candidate| {
+                    candidate.kind == GraphKind::TerminalPrefill
+                        && candidate.is_narrow() == graph.is_narrow()
+                        && candidate.batch_capacity == graph.batch_capacity
+                        && candidate.token_capacity == graph.token_capacity
+                        && candidate.packed_token_capacity == graph.packed_token_capacity
+                });
+                if has_terminal_twin {
+                    CollectiveClass::EncoderOnly
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Decode => {
+                CollectiveClass::FullMainOnly
+            }
+            GraphKind::Mixed => {
+                if graph.token_capacity > 1 {
+                    CollectiveClass::DraftAndMain
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::Speculative => {
+                if graph.token_capacity > 1 && graph.draft_tokens > 0 {
+                    CollectiveClass::DraftAndMain
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+        }
     }
 
     pub fn max_top_logprobs(&self) -> Result<usize> {
