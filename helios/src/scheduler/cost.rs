@@ -226,20 +226,30 @@ impl PrefillPredictor {
 
     pub fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
         if !self.has_deep_context && self.pos_u_max > 0.0 && theta2 > 0.0 && theta2.is_finite() {
-            if self.pos_h_at_umax > 0.0 && self.pos_h_at_umax.is_finite() {
+            let applied_theta2 = if self.pos_h_at_umax > 0.0 && self.pos_h_at_umax.is_finite() {
                 // Anchor the borrowed slope at the observed (pos_u_max, pos_h_at_umax) point so a
                 // capacity only ever seen as a deep-context tail chunk keeps its measured
                 // runtime at pos_h_at_umax and scales upward at deeper contexts rather than
-                // staying flat forever and hijacking larger prefill capacities.
+                // staying flat forever and hijacking larger prefill capacities. Cap both shift
+                // and theta[2] together so the measured point stays anchored identically while
+                // keeping theta[0] >= 0 and base_at_umax - applied_shift >= 0.25 * base_at_umax.
                 let shift = theta2 * self.pos_h_at_umax;
                 let base_at_umax = self.theta[0] + self.theta[1] * self.pos_u_max;
-                let floor = 0.25 * base_at_umax;
-                self.theta[0] = (self.theta[0] - shift)
-                    .max(floor - self.theta[1] * self.pos_u_max)
-                    .max(0.0);
-                self.pos_t_at_umax = (self.pos_t_at_umax - shift).max(0.25 * self.pos_t_at_umax);
-            }
-            self.theta[2] = theta2;
+                let max_shift = self.theta[0].min(0.75 * base_at_umax);
+                let applied_theta2 = if shift > max_shift {
+                    max_shift / self.pos_h_at_umax
+                } else {
+                    theta2
+                };
+                let applied_shift = applied_theta2 * self.pos_h_at_umax;
+                self.theta[0] = (self.theta[0] - applied_shift).max(0.0);
+                self.pos_t_at_umax =
+                    (self.pos_t_at_umax - applied_shift).max(0.25 * self.pos_t_at_umax);
+                applied_theta2
+            } else {
+                theta2
+            };
+            self.theta[2] = applied_theta2;
             self.constant_nanos = None;
         }
         self
@@ -1784,7 +1794,8 @@ impl ActionCosts {
     fn borrowed_prefill_context_slope(&self, kind: GraphKind, capacity: usize) -> Option<f64> {
         let slot = prefill_kind_slot(kind)?;
         let list = &self.prefill_context_slopes[slot];
-        list.iter()
+        if let Some(theta2) = list
+            .iter()
             .find(|&&(peer_cap, slope, observed_at_ns, seeded)| {
                 peer_cap > capacity
                     && slope > 0.0
@@ -1798,6 +1809,13 @@ impl ActionCosts {
                     })
             })
             .map(|&(_, slope, _, _)| slope * capacity.max(1) as f64)
+        {
+            return Some(theta2);
+        }
+        if kind == GraphKind::TerminalPrefill {
+            return self.borrowed_prefill_context_slope(GraphKind::Prefill, capacity);
+        }
+        None
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
@@ -1818,14 +1836,10 @@ impl ActionCosts {
             return Some(theta2);
         }
         if kind == GraphKind::TerminalPrefill {
-            return self
-                .borrowed_prefill_context_slope(GraphKind::Prefill, capacity)
-                .or_else(|| {
-                    self.prefill_context_slopes[prefill_kind_slot(GraphKind::Prefill)?]
-                        .iter()
-                        .find(|&&(peer_cap, slope, _, _)| peer_cap > capacity && slope > 0.0)
-                        .map(|&(_, slope, _, _)| slope * capacity.max(1) as f64)
-                });
+            return self.prefill_context_slopes[prefill_kind_slot(GraphKind::Prefill)?]
+                .iter()
+                .find(|&&(peer_cap, slope, _, _)| peer_cap > capacity && slope > 0.0)
+                .map(|&(_, slope, _, _)| slope * capacity.max(1) as f64);
         }
         None
     }
@@ -4046,5 +4060,184 @@ mod tests {
             costs.observation_for_spec_bin(w2_key, 0),
             Some((20_000_000, Some(10_000_000), true))
         );
+    }
+
+    #[test]
+    fn borrowed_context_slope_caps_theta2_and_preserves_measured_deep_anchor() {
+        const MS: u64 = 1_000_000;
+        let graphs = vec![
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("p8192", GraphKind::Prefill, 1, 8192),
+        ];
+        let step_at = |kind, cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: false,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+        // p8192 learns theta2(8192) = 0.8 ms per 4K (0.4 ms per 4K when scaled to 4096):
+        // 20 ms at pos=0, 45.6 ms at pos=131_072 (h = 32 -> 25.6 ms / 32 = 0.8 ms).
+        costs.observe(&step_at(GraphKind::Prefill, 8192, 8192, 0), make_test_timing(20 * MS));
+        costs.observe(
+            &step_at(GraphKind::Prefill, 8192, 8192, 131_072),
+            make_test_timing(45_600_000),
+        );
+        // p4096 measured once at deep context: 12 ms at u = 1.0, start_position = 131_072 (h = 32).
+        // Uncapped borrowed shift = 0.4 ms * 32 = 12.8 ms > 0.75 * 12 ms = 9 ms.
+        costs.observe(
+            &step_at(GraphKind::Prefill, 4096, 4096, 131_072),
+            make_test_timing(12 * MS),
+        );
+
+        let pred = costs
+            .prefill_predictor(GraphKind::Prefill, 4096)
+            .expect("p4096 predictor must exist");
+        assert_eq!(
+            pred.predict(4096, 131_072),
+            12 * MS,
+            "capped borrowed slope must preserve the exact measured deep anchor (12 ms)"
+        );
+        assert_eq!(
+            pred.predict(4096, 0),
+            3 * MS,
+            "zero-context floor must stay at 0.25 * base_at_umax (3 ms)"
+        );
+        assert_eq!(
+            pred.predict(4096, 262_144),
+            21 * MS,
+            "deeper context must scale monotonically with the capped slope (3 + 9*2 = 21 ms)"
+        );
+        assert!(pred.theta[0] >= 0.0);
+
+        // Also verify the tighter theta[0] < 0.75 * base_at_umax cap when theta[1] > 0:
+        // two observations in the same deep context stratum (>= 131_072) keep has_deep_context = false,
+        // with theta = [4 ms, 8 ms, 0] at u = 0.5 -> 8 ms, u = 1.0 -> 12 ms (max_shift = min(4, 9) = 4 ms).
+        let mut partial_costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        partial_costs.advance_to(1_000_000_000, 30_000_000_000);
+        partial_costs.observe(
+            &step_at(GraphKind::Prefill, 8192, 8192, 0),
+            make_test_timing(20 * MS),
+        );
+        partial_costs.observe(
+            &step_at(GraphKind::Prefill, 8192, 8192, 131_072),
+            make_test_timing(45_600_000),
+        );
+        partial_costs.observe(
+            &step_at(GraphKind::Prefill, 4096, 2048, 131_072),
+            make_test_timing(8 * MS),
+        );
+        partial_costs.observe(
+            &step_at(GraphKind::Prefill, 4096, 4096, 131_072),
+            make_test_timing(12 * MS),
+        );
+        let partial_pred = partial_costs
+            .prefill_predictor(GraphKind::Prefill, 4096)
+            .expect("p4096 partial+full predictor must exist");
+        assert!(partial_pred.theta[0] >= 0.0);
+        assert_eq!(
+            partial_pred.predict(4096, 131_072),
+            12 * MS,
+            "theta[0]-capped borrowed slope must preserve the exact measured deep anchor (12 ms)"
+        );
+        assert_eq!(
+            partial_pred.predict(4096, 0),
+            8 * MS,
+            "theta[0]-capped zero-context prediction must stay >= 0.25 * base_at_umax (8 ms)"
+        );
+    }
+
+    #[test]
+    fn terminal_prefill_deep_observation_persists_and_recovers_borrowed_prefill_slope_after_restart() {
+        const MS: u64 = 1_000_000;
+        let graphs = vec![
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("t1024", GraphKind::TerminalPrefill, 1, 1024),
+            make_test_graph("s1024", GraphKind::ScoredPrefill, 1, 1024),
+        ];
+        let step_at = |kind, cap, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: cap,
+            }],
+            requires_feedback: false,
+        };
+
+        let mut src = ActionCosts::prepared(&graphs, 1).unwrap();
+        src.advance_to(1_000_000_000, 30_000_000_000);
+        // Prefill(4096) learns theta2(4096) = 1.5 ms per 4K (40 ms at pos=0, 64 ms at pos=65_536, h=16).
+        // Scaled to capacity 1024: theta2(1024) = 0.375 ms per 4K -> 6 ms shift at pos=65_536.
+        src.observe(&step_at(GraphKind::Prefill, 4096, 0), make_test_timing(40 * MS));
+        src.observe(&step_at(GraphKind::Prefill, 4096, 65_536), make_test_timing(64 * MS));
+        // TerminalPrefill(1024) runs once at deep context (12 ms at pos=65_536) with no larger
+        // TerminalPrefill peer; runtime and persistence must both borrow Prefill(4096)'s slope.
+        src.observe(&step_at(GraphKind::TerminalPrefill, 1024, 65_536), make_test_timing(12 * MS));
+        // ScoredPrefill(1024) must remain isolated and never borrow Prefill(4096)'s slope.
+        src.observe(&step_at(GraphKind::ScoredPrefill, 1024, 65_536), make_test_timing(12 * MS));
+
+        assert_eq!(src.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 0), Some(6 * MS));
+        assert_eq!(
+            src.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+            Some(12 * MS)
+        );
+        assert_eq!(
+            src.prefill_duration(GraphKind::ScoredPrefill, 1024, 1024, 65_536),
+            Some(12 * MS)
+        );
+        assert_eq!(src.prefill_duration(GraphKind::ScoredPrefill, 1024, 1024, 0), Some(12 * MS));
+
+        let saved = src.retained_durations();
+        let t1024_saved = saved
+            .iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
+            .expect("TerminalPrefill(1024) must be persisted");
+        assert_eq!(t1024_saved.nanos, 6 * MS);
+        assert_eq!(t1024_saved.prefill_context_slope_ns, None);
+
+        // Warm restart: TerminalPrefill(1024) must borrow Prefill(4096)'s restored slope so deep
+        // predictions recover 12 ms (and 18 ms at 128K) both before and after the 30 s TTL.
+        let mut dst = ActionCosts::prepared(&graphs, 1).unwrap();
+        assert_eq!(dst.restore_durations(&saved).unwrap(), 3);
+        for now_ns in [1_000_000_000u64, 35_000_000_000u64] {
+            dst.advance_to(now_ns, 30_000_000_000);
+            assert_eq!(
+                dst.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 0),
+                Some(6 * MS),
+                "TerminalPrefill(1024) shallow duration after restart at {now_ns} ns"
+            );
+            assert_eq!(
+                dst.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+                Some(12 * MS),
+                "TerminalPrefill(1024) must recover 12 ms deep duration via Prefill slope fallback at {now_ns} ns"
+            );
+            assert_eq!(
+                dst.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 131_072),
+                Some(18 * MS),
+                "TerminalPrefill(1024) must continue scaling past 64K at {now_ns} ns"
+            );
+            assert_eq!(
+                dst.prefill_duration(GraphKind::ScoredPrefill, 1024, 1024, 65_536),
+                Some(12 * MS),
+                "ScoredPrefill must remain isolated from Prefill slope borrowing"
+            );
+        }
+        assert_eq!(dst.retained_durations(), saved);
     }
 }
