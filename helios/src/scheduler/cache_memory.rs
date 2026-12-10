@@ -4077,4 +4077,42 @@ mod tests {
         );
         s.free_pages.extend(held);
     }
+
+    #[test]
+    fn pinned_eviction_pressure_latches_on_pinned_shortfall_and_clears_on_unpin() {
+        let mut s = super::super::tests::scheduler(2, 2, 2);
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let id = publish_at(
+            &mut s,
+            &history_fill(7, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        assert!(!s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+
+        // Pin the only cached checkpoint so eviction cannot reclaim its pages.
+        s.pin_checkpoint(id).unwrap();
+        assert!(s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+
+        assert!(s.ensure_resources(1, 0).is_err());
+        assert!(
+            s.has_pinned_eviction_pressure(),
+            "empty eviction under pinned checkpoints must latch pinned_eviction_pressure"
+        );
+
+        // Unpinning clears the latch and lets subsequent ensure_resources evict normally.
+        s.unpin_checkpoint(id).unwrap();
+        assert!(!s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+        s.ensure_resources(1, 0).unwrap();
+        assert!(!s.has_pinned_eviction_pressure());
+    }
 }

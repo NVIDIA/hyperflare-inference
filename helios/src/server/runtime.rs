@@ -941,8 +941,36 @@ impl Active<'_> {
     }
 }
 
+/// Result of transitioning the runtime into GPU VMM sleep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SleepReport {
+    pub level: u8,
+    pub reclaimed_bytes: u64,
+    pub kept_mapped_bytes: u64,
+    pub host_backup_bytes: u64,
+    pub evicted_checkpoints: usize,
+    pub evicted_pages: usize,
+}
+
+/// Result of waking the runtime from GPU VMM sleep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeReport {
+    pub restored_bytes: u64,
+}
+
+enum AdminCommand {
+    CacheReset(mpsc::SyncSender<Result<crate::execution::CacheResetReport>>),
+    Sleep {
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+        reply: mpsc::SyncSender<Result<SleepReport>>,
+    },
+    Wake(mpsc::SyncSender<Result<WakeReport>>),
+}
+
 pub struct ModelRuntime {
     sender: mpsc::SyncSender<Vec<Incoming>>,
+    admin_tx: mpsc::SyncSender<AdminCommand>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
@@ -953,6 +981,9 @@ pub struct ModelRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     input_store: Option<flare_selene::input::InputStore>,
+    sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
+    sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    sleep_transitioning: Arc<AtomicBool>,
 }
 
 /// Collect unique local Engram metric stores across rank 0 and in-process peer ranks.
@@ -983,6 +1014,82 @@ fn collect_engram_stats(
         }
     }
     stats
+}
+
+fn collect_async_transfer_health(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> Vec<crate::execution::AsyncTransferHealth> {
+    let mut checks = Vec::new();
+    if let Some(health) = &manifest.async_transfers {
+        checks.push(health.clone());
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(health) = &peer.async_transfers {
+                checks.push(health.clone());
+            }
+        }
+    }
+    checks
+}
+
+fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+    for health in &metrics.async_transfer_health {
+        health.check()?;
+    }
+    #[cfg(feature = "runtime-core")]
+    if let Some(channels) = metrics.async_transfers.get() {
+        for channel in channels {
+            crate::async_transfer::validate_channel_health(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// While the runtime is in VMM sleep or a sleep/wake transition, `AsyncTransfer` channels may
+/// intentionally be `Draining` or `Idle`. Still fail health immediately if any channel latched
+/// a fatal fault or entered `Stopped` / `FailedDrain`.
+fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
+    for health in &metrics.async_transfer_health {
+        health.check_allowing_paused()?;
+    }
+    #[cfg(feature = "runtime-core")]
+    if let Some(channels) = metrics.async_transfers.get() {
+        for channel in channels {
+            crate::async_transfer::validate_channel_health_paused(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+struct SleepTransitionGuard<'a>(Option<&'a AtomicBool>);
+
+impl<'a> SleepTransitionGuard<'a> {
+    fn new(flag: Option<&'a AtomicBool>) -> Self {
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::Release);
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for SleepTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0 {
+            flag.store(false, Ordering::Release);
+        }
+    }
 }
 
 fn validate_rank_process_offload(
@@ -1047,12 +1154,20 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
+        let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+            Arc::new(Mutex::new(None));
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_transitioning = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_health = healthy.clone();
         let worker_config = config.clone();
+        let worker_sleep_controller = sleep_controller.clone();
+        let worker_sleep_state = sleep_state.clone();
+        let worker_sleep_transitioning = sleep_transitioning.clone();
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics =
@@ -1063,6 +1178,7 @@ impl ModelRuntime {
                 config.completion_token_capacity,
             );
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
+        metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
             .first()
@@ -1228,9 +1344,14 @@ impl ModelRuntime {
                     &worker_metrics,
                     scheduler,
                     receiver,
+                    admin_rx,
+                    worker_sleep_controller,
+                    worker_sleep_state,
                     queue_capacity,
                 );
                 worker.attach_store(store);
+                worker.attach_health(&worker_health);
+                worker.attach_sleep_transitioning(&worker_sleep_transitioning);
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1276,6 +1397,7 @@ impl ModelRuntime {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 sender,
+                admin_tx,
                 stop,
                 healthy,
                 config,
@@ -1286,6 +1408,9 @@ impl ModelRuntime {
                 shutdown: Mutex::new(None),
                 finished,
                 metrics,
+                sleep_controller,
+                sleep_state,
+                sleep_transitioning,
             }),
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
@@ -1310,8 +1435,18 @@ impl ModelRuntime {
         self.input_store.as_ref()
     }
 
+    pub(super) fn sleep_or_transitioning(&self) -> bool {
+        self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire)
+    }
+
     pub fn healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
+        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.sleep_or_transitioning() {
+            return check_async_transfers_fatal_only(&self.metrics).is_ok();
+        }
+        check_async_transfers_health(&self.metrics).is_ok()
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -1336,6 +1471,92 @@ impl ModelRuntime {
         if !channels.is_empty() {
             let _ = self.metrics.async_transfers.set(channels);
         }
+    }
+    /// Attach a VMM sleep/wake controller owned by the model loader.
+    pub fn attach_sleep_controller(&self, controller: Arc<dyn crate::execution::SleepController>) {
+        *self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(controller);
+    }
+    /// Current VMM sleep state sampled without blocking the model worker loop.
+    pub fn sleep_status(&self) -> crate::execution::SleepStatus {
+        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Pre-validate sleep feasibility before pausing HTTP admission.
+    pub fn validate_sleep(&self, level: crate::execution::SleepLevel) -> Result<()> {
+        if !self.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        let controller = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "VMM GPU sleep is not configured for this runtime",
+                )
+            })?;
+        let current = self.sleep_status();
+        if current.is_sleeping
+            && current.level == Some(2)
+            && level == crate::execution::SleepLevel::Level1
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "server is already sleeping at level 2; wake before sleeping at level 1",
+            ));
+        }
+        controller.validate(level)
+    }
+    fn admin_request<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<Result<T>>) -> AdminCommand,
+    ) -> Result<T> {
+        if !self.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.admin_tx.send(build(reply_tx)).map_err(|_| {
+            Error::admission(
+                AdmissionError::Unavailable,
+                "native model worker disconnected",
+            )
+        })?;
+        reply_rx.recv().map_err(|_| {
+            Error::admission(
+                AdmissionError::Unavailable,
+                "native model worker exited before completing admin command",
+            )
+        })?
+    }
+    /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
+    pub fn reset_cache(&self) -> Result<crate::execution::CacheResetReport> {
+        self.admin_request(AdminCommand::CacheReset)
+    }
+    /// Drain native execution and Selene transfers, evict GPU KV, and release VMM physical backing.
+    pub fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<SleepReport> {
+        self.admin_request(|reply| AdminCommand::Sleep {
+            level,
+            timeout,
+            reply,
+        })
+    }
+    /// Re-create VMM physical backing, restore weights and multi-VA cache aliases, and resume workers.
+    pub fn wake_up(&self) -> Result<WakeReport> {
+        self.admin_request(AdminCommand::Wake)
     }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,6 +1602,12 @@ impl ModelRuntime {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared model runtime is unavailable",
+            ));
+        }
+        if self.sleep_status().is_sleeping || self.sleep_transitioning.load(Ordering::Acquire) {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "server is sleeping",
             ));
         }
         let count = u32::try_from(prompts.len())
@@ -1599,6 +1826,12 @@ struct Worker<'a> {
     stop: &'a AtomicBool,
     metrics: &'a super::metrics::Metrics,
     receiver: mpsc::Receiver<Vec<Incoming>>,
+    admin_rx: mpsc::Receiver<AdminCommand>,
+    sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
+    sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
+    worker_health: Option<&'a AtomicBool>,
+    sleep_transitioning: Option<&'a AtomicBool>,
+    draining_for_sleep: bool,
     scheduler: RequestScheduler,
     pending: VecDeque<Incoming>,
     /// Preempted requests, readmitted before new ones.
@@ -1624,6 +1857,8 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    store_outbound_in_flight: usize,
+    offload_background_urgent: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1649,6 +1884,7 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
 }
 
 impl<'a> Worker<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: &'a ModelConfig,
         frontend: &'a crate::frontend::Frontend,
@@ -1656,6 +1892,9 @@ impl<'a> Worker<'a> {
         metrics: &'a super::metrics::Metrics,
         scheduler: RequestScheduler,
         receiver: mpsc::Receiver<Vec<Incoming>>,
+        admin_rx: mpsc::Receiver<AdminCommand>,
+        sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
+        sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
         queue_capacity: usize,
     ) -> Self {
         Self {
@@ -1665,6 +1904,12 @@ impl<'a> Worker<'a> {
             metrics,
             scheduler,
             receiver,
+            admin_rx,
+            sleep_controller,
+            sleep_state,
+            worker_health: None,
+            sleep_transitioning: None,
+            draining_for_sleep: false,
             queue_capacity,
             store: None,
             deferred_stores: Vec::new(),
@@ -1684,13 +1929,68 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            store_outbound_in_flight: 0,
+            offload_background_urgent: false,
         }
+    }
+
+    fn update_offload_gate_urgency(&mut self, executor: &RankExecutor) {
+        if !executor.has_copy_gate() || self.store.is_none() {
+            return;
+        }
+        let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
+        let urgent = outbound_active
+            && self.scheduler.has_pinned_checkpoints()
+            && (!self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pinned_eviction_pressure()
+                || self.pending.iter().any(|r| r.blocked.is_some())
+                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+        if urgent != self.offload_background_urgent {
+            self.offload_background_urgent = urgent;
+            executor.set_offload_background_urgent(urgent);
+        }
+    }
+
+    fn check_async_transfers(&self) -> Result<()> {
+        check_async_transfers_health(self.metrics)
+    }
+
+    fn attach_health(&mut self, healthy: &'a AtomicBool) {
+        self.worker_health = Some(healthy);
+    }
+
+    fn attach_sleep_transitioning(&mut self, transitioning: &'a AtomicBool) {
+        self.sleep_transitioning = Some(transitioning);
+    }
+
+    fn sleeping_level(&self) -> Option<crate::execution::SleepLevel> {
+        let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !status.is_sleeping {
+            return None;
+        }
+        status
+            .level
+            .and_then(|level| crate::execution::SleepLevel::from_u8(level).ok())
+    }
+
+    fn set_sleep_status(&self, status: crate::execution::SleepStatus) {
+        *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
+            if self.sleeping_level().is_some() {
+                if self.sleep_step(executor)?.is_break() {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.check_async_transfers()?;
+            if self.poll_admin_command(executor)? {
+                continue;
+            }
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
                 return Ok(());
             };
@@ -1703,8 +2003,12 @@ impl<'a> Worker<'a> {
             progress |= self.service_store()?;
             let (step, planned) = self.plan()?;
             progress |= planned;
+            if progress {
+                self.update_offload_gate_urgency(executor);
+            }
             if let Some(step) = step {
-                progress |= self.submit(executor, &step)?;
+                let submitted = self.submit(executor, &step)?;
+                progress |= submitted;
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -1753,6 +2057,413 @@ impl<'a> Worker<'a> {
             }
         }
         Ok(())
+    }
+
+    fn flush_store_evictions(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            let _ = self.scheduler.take_evictions();
+            let _ = self.scheduler.take_evictions_lost();
+            return;
+        };
+        for evicted in self.scheduler.take_evictions() {
+            store.evicted(evicted.key, evicted.heir.as_ref());
+        }
+        if self.scheduler.take_evictions_lost() {
+            store.evictions_lost();
+        }
+    }
+
+    fn poll_admin_command(&mut self, executor: &mut RankExecutor) -> Result<bool> {
+        let command = match self.admin_rx.try_recv() {
+            Ok(command) => command,
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                return Ok(false);
+            }
+        };
+        self.handle_admin_command(executor, command)?;
+        Ok(true)
+    }
+
+    fn handle_admin_command(
+        &mut self,
+        executor: &mut RankExecutor,
+        command: AdminCommand,
+    ) -> Result<()> {
+        match command {
+            AdminCommand::CacheReset(reply) => {
+                if self.sleeping_level().is_some() {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    return Ok(());
+                }
+                let result = self.scheduler.reset_prefix_cache();
+                self.flush_store_evictions();
+                self.metrics.scheduler(self.scheduler.stats());
+                let _ = reply.send(result);
+                Ok(())
+            }
+            AdminCommand::Sleep {
+                level,
+                timeout,
+                reply,
+            } => {
+                let result = self.handle_sleep(executor, level, timeout);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                // Clear worker health BEFORE sending a fatal reply so HTTP handlers never
+                // observe stale healthy=true and re-enable admission during unwind.
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+            AdminCommand::Wake(reply) => {
+                let result = self.handle_wake(executor);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn handle_sleep(
+        &mut self,
+        executor: &mut RankExecutor,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<SleepReport> {
+        let result = self.handle_sleep_inner(executor, level, timeout);
+        if self.sleeping_level().is_none() {
+            self.draining_for_sleep = false;
+        }
+        result
+    }
+
+    fn handle_sleep_inner(
+        &mut self,
+        executor: &mut RankExecutor,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<SleepReport> {
+        let controller = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Feature,
+                    "VMM GPU sleep is not configured for this runtime",
+                )
+            })?;
+        if let Some(current) = self.sleeping_level() {
+            if current == level {
+                let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+                return Ok(SleepReport {
+                    level: level.as_u8(),
+                    reclaimed_bytes: status.reclaimed_bytes,
+                    kept_mapped_bytes: status.kept_mapped_bytes,
+                    host_backup_bytes: status.host_backup_bytes,
+                    evicted_checkpoints: 0,
+                    evicted_pages: 0,
+                });
+            }
+            if current == crate::execution::SleepLevel::Level2
+                && level == crate::execution::SleepLevel::Level1
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "server is already sleeping at level 2; wake before sleeping at level 1",
+                ));
+            }
+            // Level 1 -> Level 2 downgrade while already sleeping.
+            controller.validate(level)?;
+            executor.validate_peers_sleep(level)?;
+            let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+            // Run local downgrade first: rank 0 prepares all tuning slices before mutating, so a
+            // recoverable host OOM leaves rank 0 and every peer untouched at level 1.
+            let local = controller.sleep(level)?;
+            let peer = match executor.downgrade_peers(timeout) {
+                Ok(peer) => peer,
+                Err(err) => {
+                    // Rank 0 already dropped its level-1 host backups; fail closed rather than
+                    // leaving rank 0 at level 2 while peers stay at level 1.
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "multi-rank level-1 -> level-2 downgrade failed on peers after rank 0 committed: {err}"
+                        ),
+                    ));
+                }
+            };
+            let reclaimed_bytes = local
+                .reclaimed_bytes
+                .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
+            let kept_mapped_bytes = local
+                .kept_mapped_bytes
+                .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
+            let host_backup_bytes = local
+                .host_backup_bytes
+                .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
+            self.set_sleep_status(crate::execution::SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes,
+                kept_mapped_bytes,
+                host_backup_bytes,
+            });
+            return Ok(SleepReport {
+                level: level.as_u8(),
+                reclaimed_bytes,
+                kept_mapped_bytes,
+                host_backup_bytes,
+                evicted_checkpoints: 0,
+                evicted_pages: 0,
+            });
+        }
+        controller.validate(level)?;
+        let started = std::time::Instant::now();
+        // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
+        while !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || executor.outstanding() > 0
+        {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            }
+            if started.elapsed() >= timeout {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "timed out waiting for active requests to drain before sleep",
+                ));
+            }
+            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            };
+            if let Some(completion) = executor.poll()? {
+                let kind = executor.manifest().graphs[completion.graph_index].kind;
+                self.complete(kind, completion)?;
+                progress = true;
+            }
+            progress |= self.publish()?;
+            progress |= self.service_store()?;
+            let (step, planned) = self.plan()?;
+            progress |= planned;
+            if let Some(step) = step {
+                progress |= self.submit(executor, &step)?;
+            }
+            if !progress {
+                if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                    }
+                    thread::yield_now();
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        // Validate peer ranks once idle BEFORE draining Selene / evicting GPU KV cache or
+        // unmapping any memory.
+        executor.validate_peers_sleep(level)?;
+        // Drain any in-flight Selene host prefix-cache copy-outs, restores, and exports while
+        // refusing new export pins so GPU KV cache can be evicted completely without UAF.
+        if self.store.is_some() {
+            self.draining_for_sleep = true;
+            loop {
+                let _ = self.service_store()?;
+                let stats = self.store.as_ref().unwrap().stats();
+                if stats.outbound_in_flight == 0
+                    && stats.inbound_in_flight == 0
+                    && self.exports.is_empty()
+                {
+                    break;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "native model runtime is stopping",
+                    ));
+                }
+                if started.elapsed() >= timeout {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "timed out waiting for host prefix-cache transfers to drain before sleep",
+                    ));
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.deferred_stores.clear();
+            self.deferred_copyouts.clear();
+        }
+        let reset = self.scheduler.reset_prefix_cache()?;
+        self.flush_store_evictions();
+        self.metrics.scheduler(self.scheduler.stats());
+        if reset.remaining_checkpoints != 0 || !self.scheduler.prefix_cache_empty() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                format!(
+                    "cannot sleep while {} GPU prefix-cache checkpoints remain pinned",
+                    reset.remaining_checkpoints
+                ),
+            ));
+        }
+        self.scheduler.assert_idle()?;
+        executor.synchronize_idle()?;
+        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+        let peer = executor.sleep_peers(level, timeout)?;
+        let local = match controller.sleep(level) {
+            Ok(local) => local,
+            Err(err) => {
+                // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
+                // wake peers back up so the cluster returns cleanly to awake.
+                if peer.is_some()
+                    && matches!(err, Error::Admission(_))
+                    && let Err(wake_err) =
+                        executor.wake_peers(level, std::time::Duration::from_secs(600))
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        let reclaimed_bytes = local
+            .reclaimed_bytes
+            .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes));
+        let kept_mapped_bytes = local
+            .kept_mapped_bytes
+            .saturating_add(peer.map_or(0, |p| p.kept_mapped_bytes));
+        let host_backup_bytes = local
+            .host_backup_bytes
+            .saturating_add(peer.map_or(0, |p| p.host_backup_bytes));
+        self.set_sleep_status(crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(level.as_u8()),
+            reclaimed_bytes,
+            kept_mapped_bytes,
+            host_backup_bytes,
+        });
+        Ok(SleepReport {
+            level: level.as_u8(),
+            reclaimed_bytes,
+            kept_mapped_bytes,
+            host_backup_bytes,
+            evicted_checkpoints: reset.evicted_checkpoints,
+            evicted_pages: reset.evicted_pages,
+        })
+    }
+
+    fn handle_wake(&mut self, executor: &mut RankExecutor) -> Result<WakeReport> {
+        let Some(current_level) = self.sleeping_level() else {
+            self.draining_for_sleep = false;
+            return Ok(WakeReport { restored_bytes: 0 });
+        };
+        let controller = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Worker,
+                    "VMM GPU sleep controller missing during wake",
+                )
+            })?;
+        let wake_timeout = std::time::Duration::from_secs(600);
+        let _transition = SleepTransitionGuard::new(self.sleep_transitioning);
+        let peer = executor.wake_peers(current_level, wake_timeout)?;
+        let local = match controller.wake() {
+            Ok(local) => local,
+            Err(err) => {
+                // If peers woke and rank 0 hit a recoverable CUDA OOM rollback, return peers to
+                // sleep so the cluster stays consistently sleeping and retryable.
+                if peer.is_some()
+                    && matches!(err, Error::Admission(_))
+                    && let Err(resleep_err) = executor.sleep_peers(current_level, wake_timeout)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        format!(
+                            "wake rollback failed to re-sleep already-awake peers after rank 0 rejected ({err}): {resleep_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        let restored_bytes = local
+            .restored_bytes
+            .saturating_add(peer.map_or(0, |p| p.restored_bytes));
+        self.draining_for_sleep = false;
+        self.set_sleep_status(crate::execution::SleepStatus::default());
+        Ok(WakeReport { restored_bytes })
+    }
+
+    fn sleep_step(&mut self, executor: &mut RankExecutor) -> Result<std::ops::ControlFlow<()>> {
+        self.poll_sleep_channels(|worker, command| worker.handle_admin_command(executor, command))
+    }
+
+    fn poll_sleep_channels(
+        &mut self,
+        handle_admin: impl FnOnce(&mut Self, AdminCommand) -> Result<()>,
+    ) -> Result<std::ops::ControlFlow<()>> {
+        // Reject any stray requests queued concurrently while sleeping.
+        loop {
+            match self.receiver.try_recv() {
+                Ok(group) => {
+                    let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
+                    for incoming in group {
+                        incoming.reject_admission(err.clone());
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+            }
+        }
+        if self.store.is_some() {
+            let _ = self.service_store()?;
+        }
+        match self
+            .admin_rx
+            .recv_timeout(std::time::Duration::from_millis(10))
+        {
+            Ok(command) => {
+                handle_admin(self, command)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(std::ops::ControlFlow::Continue(())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(std::ops::ControlFlow::Break(())),
+        }
     }
 
     fn idle_wait(&self) -> std::time::Duration {
@@ -2267,6 +2978,9 @@ impl<'a> Worker<'a> {
         kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
     ) -> Result<()> {
+        // Reject completions if an async weight-transfer channel faulted during or before replay
+        // so outputs computed over stale or invalidated VRAM weights are never published.
+        self.check_async_transfers()?;
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -3590,6 +4304,7 @@ impl<'a> Worker<'a> {
     }
 
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
+        self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let graph = crate::model::catalog::select_shape_with_drafts(
@@ -3740,15 +4455,24 @@ impl<'a> Worker<'a> {
                     want_row,
                     ..
                 } => {
-                    let next = next_admission(&self.scheduler, &self.parked, &self.pending);
-                    serve_export(
-                        &mut self.scheduler,
-                        store.as_mut(),
-                        &mut self.exports,
-                        next,
-                        export,
-                        (key, begin_tokens, want_row),
-                    )?;
+                    let is_sleeping = self
+                        .sleep_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_sleeping;
+                    if self.draining_for_sleep || is_sleeping {
+                        store.export_refused(export, flare_selene::ExportRefusal::Busy);
+                    } else {
+                        let next = next_admission(&self.scheduler, &self.parked, &self.pending);
+                        serve_export(
+                            &mut self.scheduler,
+                            store.as_mut(),
+                            &mut self.exports,
+                            next,
+                            export,
+                            (key, begin_tokens, want_row),
+                        )?;
+                    }
                 }
                 StoreEvent::ExportEnded { export } => {
                     // A second end for the same export finds nothing: one unpin.
@@ -3830,7 +4554,9 @@ impl<'a> Worker<'a> {
             }
         }
 
-        let current_progress = store.stats().progress;
+        let store_stats = store.stats();
+        let current_progress = store_stats.progress;
+        self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
         let mut pending = Pending::new();
@@ -3950,8 +4676,11 @@ impl<'a> Worker<'a> {
             if let Ok(outcome) = outcome {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
-                    StoreOutcome::Queued
-                    | StoreOutcome::Present
+                    StoreOutcome::Queued => {
+                        self.store_outbound_in_flight += 1;
+                        progress = true;
+                    }
+                    StoreOutcome::Present
                     | StoreOutcome::Oversize
                     | StoreOutcome::Unprofitable => {
                         progress = true;
@@ -6060,6 +6789,7 @@ mod tests {
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
             collectives: None,
+            async_transfers: None,
             cache: None,
             offload: None,
             abi_version: 1,
@@ -6070,6 +6800,8 @@ mod tests {
             input_frame_bytes: 0,
             buffers: Vec::new(),
             graphs: Vec::new(),
+            async_transfer_channels: 0,
+            queued_upload_module: None,
             peer_copy_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
@@ -6238,6 +6970,36 @@ mod tests {
         let proc_stats = collect_engram_stats(&part_manifests[0], Some(&peers_proc));
         assert_eq!(proc_stats.len(), 1);
         assert!(Arc::ptr_eq(&proc_stats[0], &partitioned[0].stats()));
+    }
+
+    #[test]
+    fn async_transfer_health_rejects_fatal_fault_or_non_running_channel() {
+        use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+
+        assert!(validate_channel_health("experts", 0, ChannelState::Running, None).is_ok());
+
+        let io_err = validate_channel_health(
+            "experts",
+            1,
+            ChannelState::Running,
+            Some(ErrorCode::IoFailure),
+        )
+        .expect_err("fatal IoFailure must fail step health check");
+        assert!(io_err.to_string().contains("IoFailure"));
+
+        let cuda_err = validate_channel_health(
+            "experts",
+            0,
+            ChannelState::Draining,
+            Some(ErrorCode::CudaFailure),
+        )
+        .expect_err("fatal CudaFailure must fail step health check");
+        assert!(cuda_err.to_string().contains("CudaFailure"));
+
+        let stopped_err =
+            validate_channel_health("experts", 2, ChannelState::Stopped, None)
+                .expect_err("unexpectedly stopped channel must fail step health check");
+        assert!(stopped_err.to_string().contains("Stopped"));
     }
 }
 

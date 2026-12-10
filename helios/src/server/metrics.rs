@@ -217,6 +217,7 @@ pub(super) struct Metrics {
     decode_weight_bytes: u64,
     pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
+    pub async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
     #[cfg(feature = "runtime-core")]
     pub async_transfers:
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,

@@ -76,7 +76,7 @@ requests first. Parsers match `flare/src/runtime_settings.rs` and the CLI, with
 four desktop-specific rules:
 
 - **KV history capacity** defaults to `context` (one prepared context), whereas
-  the CLI defaults to `memory` (`memory` and `concurrency` remain selectable).
+  the CLI defaults to `memory`. Both accept a shared KV token count.
 - **mDNS advertisement** defaults off on non-loopback listeners and enables
   only when `[server] advertise = true` is set in `config.toml` (no UI toggle;
   see [mDNS advertisement](../docs/api.md#mdns-advertisement)).
@@ -90,7 +90,7 @@ four desktop-specific rules:
 | Serving GPU (`gpu`) | Visible NVIDIA GPU index (default `0`), single-GPU cores only |
 | Serving memory (`memory_limit`) | Per-GPU occupied size (`30G`), free reserve (`-8G`), or total fraction (`0.8`); blank inherits config/core reserve |
 | Pool budgets (`pool_vram`, `pool_ram`) | Per-GPU `Capacity::DEVICE_POOL` and per-host pinned `AsyncTransfer` ceilings (`0`, `12G`, `-8G`, `0.25`); blank inherits config/automatic budget |
-| KV capacity (`kv_cache_limit`) | `context` (default), `memory`, or `concurrency` |
+| KV capacity (`kv_cache_limit`) | `context` (default), `memory`, `concurrency`, or a positive shared token count |
 | Concurrency (`max_concurrency`) | `1..=64` within prepared capacity; blank inherits config/core default |
 | Listener (`host`, `port`) | IPv4/IPv6 bind (default `127.0.0.1:8000`) |
 | Weight verification (`verify_weights`) | Off by default; scans stored weights before GPU load (signature/executable checks stay on) |

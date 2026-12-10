@@ -13,6 +13,7 @@ in subsequent turns.
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
 | `POST /v1/messages/count_tokens` | Anthropic message request | Exact prepared input token count |
 | `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
+| `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 
 ## Model discovery
@@ -102,9 +103,10 @@ and Messages reject `prompt_logprobs`.
 
 ## Transport and admission
 
-Generation uses HTTP JSON or `stream: true` SSE. WebSockets, background
-execution, and hosted tools are unsupported (`GET /v1/responses` returns HTTP
-400 `invalid_request_error`). Anthropic requires `anthropic-version: 2023-06-01`.
+Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
+`GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
+`invalid_request_error`; background execution, `conversation`, and hosted tools
+are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
 api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
 Bearer and/or `x-api-key: KEY` (if both are present, both must match).
@@ -141,7 +143,10 @@ live KV pages.
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated and expose aggregate
 state only:
 
-- `GET /health`: `{"status":"ok"}` when healthy, else HTTP 503.
+- `GET /health`: `{"status":"ok"}` when healthy and awake,
+  `{"status":"sleeping","level":1|2}` (HTTP 200; readiness probes that route
+  generation traffic should inspect `status == "ok"` or `GET /v1/sleep`) while
+  in VMM sleep, else HTTP 503.
 - `GET /v1/worker`: persistent-worker telemetry JSON when configured, else HTTP
   404 `not_found_error` (`helios/src/server.rs`).
 - `GET /metrics`: Prometheus text 0.0.4 by default, or JSON via `?format=json`
@@ -173,6 +178,47 @@ offload, and async-transfer series. Key invariants:
   and `flare_constrained_max_inflight` (max outstanding executor frames right
   after a constrained submission: `0` before any constrained submission, must
   stay `1` afterward).
+
+## Administration: VMM sleep, wake, and cache reset
+
+Administration routes require `Authorization: Bearer KEY` when a serving key is
+configured and bypass generation admission limits so operators can manage a
+paused or sleeping server (`helios/src/server.rs`,
+`helios/src/runtime_core/sleep.rs`):
+
+- `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
+- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`) and
+  `timeout_seconds` (`1..=3600`, default `30`) in query parameters or JSON body.
+  Pauses HTTP admission, waits up to `timeout_seconds` for in-flight requests and
+  any attached Selene offload transfers to drain (returning HTTP 409 Conflict
+  and resuming admission on drain timeout or pinned-checkpoint conflict), evicts
+  GPU prefix-cache checkpoints, pauses persistent workers, synchronizes CUDA
+  contexts across ranks, and unmaps unpinned CUDA VMM physical allocations
+  while preserving fixed device virtual address reservations, captured
+  `CUgraphExec` instances, mapped-host buffers (including RoCE RDMA memory
+  regions), and RoCE device counters. Returns
+  `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "elapsed_ms"}`.
+  Level `1` backs up weight slabs to host RAM for H2D restore on wake (rolling
+  back with HTTP 503 if host RAM allocation fails); level `2` drops weight
+  backing and reloads from local core files on wake. Transitioning from level
+  `1` to level `2` while sleeping drops the host backup without waking; level
+  `2` to level `1` returns HTTP 400. Cores using non-VMM device allocations
+  (`cuMemAlloc_v2`) or declaring `Execution.async_transfers` channels reject
+  sleep with HTTP 400 (`unsupported_feature`). While sleeping, generation
+  routes return HTTP 503 (`server is sleeping`).
+- `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
+  virtual addresses (preserving multi-VA physical aliasing in shared KV/state
+  pools and cross-GPU P2P access grants), restores weights (host RAM for level
+  `1`, direct-I/O core reload plus relocations and saved startup tuning outputs
+  for level `2`), zeroes scratch/KV/state pools, restarts persistent workers,
+  and resumes HTTP admission if sleep paused it (preserving any explicit
+  `Server::pause_admission()`). If CUDA memory allocation fails
+  with OOM during wake, newly mapped ranges roll back cleanly and backups stay
+  intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when
+  already awake.
+- `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
+  notifies any attached host store, and returns
+  `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
 
 ## mDNS advertisement
 
@@ -356,18 +402,53 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).
 
-## Stateless Responses
+## Stateless Responses and WebSocket mode
 
-`store` defaults to `false`; `store: true`, `previous_response_id`,
-`conversation`, background requests, and automatic truncation are rejected.
-Output items keep stable IDs across SSE (`response.completed`,
-`response.incomplete`/`max_output_tokens`, `response.failed`; no `[DONE]`).
-Responses echo `tools` and `text.format` (default `{"type":"text"}`);
-`function_call_output` / `custom_tool_call_output` honor optional boolean
-`is_error`. Readable reasoning emits as `reasoning_text` with empty summary;
-opaque encrypted-only histories are rejected. Plaintext `agent_message` input
-items decode as user turns; `agent_message` items carrying `encrypted_content`
-are rejected.
+`store` defaults to `false`; `store: true`, `conversation`, background
+requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
+`previous_response_id` is also rejected (`unsupported_feature`).
+
+`GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
+`max_body_bytes` per frame/message). Clients send `{"type": "response.create",
+...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
+JSON event stream (`response.created` through `response.completed`,
+`response.incomplete`, `response.failed`, or `response.cancelled`). Setting
+`stream: false` in a WebSocket `response.create` frame is rejected (`status: 400`).
+Each `response.create` turn acquires an HTTP generation admission slot only while
+running (idle sockets hold no generation slots). Sending a second
+`response.create` while a response is already running emits a `status: 400`
+WebSocket error event while leaving the active turn and socket open. Each
+WebSocket connection retains at most one connection-local response entry (capped
+at `64 MiB`, dropped on disconnect, never shared across sockets or HTTP) holding
+canonical conversation items (excluding per-request top-level `instructions`) and
+a verified rendered-prompt prefix handle. The connection-local entry updates only
+after the terminal `response.completed` or `response.incomplete` event is sent;
+if the completed entry exceeds `64 MiB`, the connection-local entry is cleared so
+a subsequent chained turn returns `previous_response_not_found`. Chaining
+`previous_response_id` over the same socket splices only the delta `input` items
+and reuses verified rendered token prefixes without re-tokenizing unchanged prior
+turns; unresolved IDs return a WebSocket error event with `status: 400`,
+`code: "previous_response_not_found"`, and `param: "previous_response_id"`.
+Setting `generate: false` validates and tokenizes the request (updating the
+connection-local entry) without submitting GPU decode, completing with
+`output: []`. Sending `{"type": "response.cancel"}` while a turn is active
+cancels the active generation immediately, drains native work without modifying
+connection-local state, and emits `{"type": "response.cancelled",
+"sequence_number": N, "response": {"id": "...", "object": "response",
+"status": "cancelled"}}`; sending `response.cancel` when no response is active
+emits a `status: 400` WebSocket error event. Closing the socket cancels active
+generation immediately and drops connection-local state. Pre-generation WebSocket
+rejections emit `{"type": "error", "status": <HTTP status>, "error": {...}}`.
+
+Output items keep stable IDs across SSE and WebSocket events
+(`response.completed`, `response.incomplete`/`max_output_tokens`,
+`response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
+echo `store: false`, `previous_response_id`, `tools`, and `text.format` (default
+`{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
+optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
+empty summary; opaque encrypted-only histories are rejected. Plaintext
+`agent_message` input items decode as user turns; `agent_message` items carrying
+`encrypted_content` are rejected.
 
 ## Reasoning, sampling, and usage
 

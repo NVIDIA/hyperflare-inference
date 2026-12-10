@@ -102,7 +102,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Doctor(args) => {
-            return Ok(if doctor::run(args)? {
+            return Ok(if doctor::run(args, &configuration.roce_selection())? {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -151,6 +151,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     configuration
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
+                    configuration.roce_selection(),
                 ),
                 Some(cli::AgentCommand::Install {
                     join_code,
@@ -330,6 +331,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let routing = cluster::Routing {
         shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy),
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
+        roce: args.serving.roce.clone(),
     };
     let rendezvous = args.rendezvous;
     // SAFETY: The trusted core owners remain live until every rank drains.
@@ -597,6 +599,15 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Stop { cluster, group } => {
             controller.stop(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } => controller.sleep(cluster.as_deref(), group.as_deref(), level, timeout),
+        cli::OrbitCommand::Wake { cluster, group } => {
+            controller.wake(cluster.as_deref(), group.as_deref())
+        }
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(
@@ -660,10 +671,17 @@ fn serve_peer(
         "Serving rank {} of {} for rank zero at {address}",
         cluster.rank, cluster.world
     );
+    let sleep_controller = owner.sleep_controller();
     // SAFETY: The core owner and the transport stay live until rank zero confirms drain, and
     // are intentionally retained when it does not.
     let shutdown = unsafe {
-        flare_helios::execution::serve_rank(manifest, joined.streams, cluster.rank, cluster.world)
+        flare_helios::execution::serve_rank_with_sleep(
+            manifest,
+            joined.streams,
+            cluster.rank,
+            cluster.world,
+            Some(sleep_controller),
+        )
     };
     if !shutdown.drained {
         std::mem::forget(records);
@@ -746,6 +764,7 @@ fn serve(
     } {
         Ok(server) => {
             server.attach_async_transfers(owner.async_transfer_handles());
+            server.attach_sleep_controller(owner.sleep_controller());
             server
         }
         Err(error) => {

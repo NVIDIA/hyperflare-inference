@@ -12,7 +12,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -23,15 +23,15 @@ use crate::{
     Error, ExecutionError, Result,
     runtime_core::driver::{
         CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS, CU_MEMHOSTREGISTER_PORTABLE,
-        CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT, CUDA_ERROR_NOT_READY, Driver,
-        Handle,
+        CU_STREAM_NON_BLOCKING, CU_STREAM_WRITE_VALUE_DEFAULT, CUDA_ERROR_NOT_READY,
+        CUDA_ERROR_OUT_OF_MEMORY, Driver, Handle,
     },
 };
 
 use super::{
     io_backend::{IoBackend, IoCompletion},
     ring::{
-        ABI_VERSION, ChannelState, ControlHeader, ErrorCode, ExtentEntry,
+        ABI_VERSION, COMPLETION_ERROR_BIT, ChannelState, ControlHeader, ErrorCode, ExtentEntry,
         FLAG_DEVICE_COMPLETIONS, FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, Priority,
         TransferCommand, ValidatedCommand, completion_error_sentinel, host_completions_offset,
         validate_command,
@@ -40,6 +40,9 @@ use super::{
 };
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_NONE: u8 = 0;
+const DRAIN_PAUSE: u8 = 1;
+const DRAIN_STOP: u8 = 2;
 const ACTIVE_SPIN_WINDOW: Duration = Duration::from_millis(50);
 const BUSY_SPIN_LIMIT: u32 = 512;
 const IDLE_SPIN_LIMIT: u32 = 4096;
@@ -179,8 +182,69 @@ struct PinnedHostRegion {
 unsafe impl Send for PinnedHostRegion {}
 unsafe impl Sync for PinnedHostRegion {}
 
+/// Only physical allocation and registration OOMs can be resolved by shrinking the pool.
+struct PinFailure {
+    error: Error,
+    out_of_memory: bool,
+}
+
+impl PinFailure {
+    fn mapping(bytes: usize, err: std::io::Error) -> Self {
+        let out_of_memory = err.kind() == std::io::ErrorKind::OutOfMemory;
+        #[cfg(windows)]
+        let out_of_memory = out_of_memory
+            || matches!(
+                err.raw_os_error().map(|n| n as u32),
+                Some(
+                    windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+                        | windows_sys::Win32::Foundation::ERROR_OUTOFMEMORY
+                        | windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT
+                        | windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES
+                        | windows_sys::Win32::Foundation::ERROR_WORKING_SET_QUOTA
+                )
+            );
+        Self {
+            error: format!("map {bytes} bytes for async transfer host pool failed: {err}").into(),
+            out_of_memory,
+        }
+    }
+}
+
+const POOL_ALIGNMENT: u64 = 2 << 20;
+
+fn register_host_pool<T>(
+    initial: u64,
+    automatic: bool,
+    windows: bool,
+    mut allocate: impl FnMut(u64) -> std::result::Result<T, PinFailure>,
+) -> Result<(T, u64)> {
+    let mut bytes = initial;
+    // At most sixteen decrements even when the entire WDDM estimate is unavailable.
+    let decrement = initial
+        .div_ceil(16)
+        .max(256 << 20)
+        .next_multiple_of(POOL_ALIGNMENT);
+    loop {
+        match allocate(bytes) {
+            Ok(pool) => return Ok((pool, bytes)),
+            Err(failure) if automatic && failure.out_of_memory && bytes > 0 => {
+                bytes = if windows {
+                    bytes.saturating_sub(decrement)
+                } else {
+                    bytes / 2
+                } & !(POOL_ALIGNMENT - 1);
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+}
+
 impl PinnedHostRegion {
-    unsafe fn allocate(driver: &Driver, context: Handle, nbytes: usize) -> Result<Self> {
+    unsafe fn allocate(
+        driver: &Driver,
+        context: Handle,
+        nbytes: usize,
+    ) -> std::result::Result<Self, PinFailure> {
         if nbytes == 0 {
             return Ok(Self {
                 ptr: null_mut(),
@@ -188,9 +252,8 @@ impl PinnedHostRegion {
                 cuda_registered: false,
             });
         }
-        let address = crate::os::map_host(nbytes).map_err(|err| {
-            format!("map {nbytes} bytes for async transfer host pool failed: {err}")
-        })?;
+        let address =
+            crate::os::map_host(nbytes).map_err(|err| PinFailure::mapping(nbytes, err))?;
         let ptr = address as *mut u8;
         let mut region = Self {
             ptr,
@@ -203,7 +266,10 @@ impl PinnedHostRegion {
             let had_prev = (driver.context_get)(&mut prev) == 0;
             if let Err(err) = driver.check("cuCtxSetCurrent", (driver.context_set)(context)) {
                 region.release_unregistered();
-                return Err(err);
+                return Err(PinFailure {
+                    error: err,
+                    out_of_memory: false,
+                });
             }
             let status = (driver.host_register)(ptr.cast(), nbytes, CU_MEMHOSTREGISTER_PORTABLE);
             if had_prev && prev != context {
@@ -211,7 +277,10 @@ impl PinnedHostRegion {
             }
             if let Err(err) = driver.check("cuMemHostRegister_v2(host_pool)", status) {
                 region.release_unregistered();
-                return Err(err);
+                return Err(PinFailure {
+                    error: err,
+                    out_of_memory: status == CUDA_ERROR_OUT_OF_MEMORY,
+                });
             }
         }
         region.cuda_registered = true;
@@ -391,12 +460,12 @@ struct UntrackedFaultedDma {
 
 enum WorkerExit {
     StartupFailed(Box<dyn IoBackend>),
-    Drained(bool),
+    Drained(bool, Option<Box<dyn IoBackend>>),
 }
 
 struct WorkerStateInner {
     state: ChannelState,
-    stop_requested: Arc<AtomicBool>,
+    drain_mode: Arc<AtomicU8>,
     join_handle: Option<JoinHandle<WorkerExit>>,
     io_backend: Option<Box<dyn IoBackend>>,
     copy_stream: Handle,
@@ -415,9 +484,11 @@ unsafe impl Send for WorkerStateInner {}
 /// Thread-safe runtime owner for one stateless `AsyncTransfer` channel.
 pub struct AsyncTransferRuntime {
     config: ChannelConfig,
-    driver: Arc<Driver>,
+    cuda: WorkerCudaOps,
+    driver: Option<Arc<Driver>>,
     context: Handle,
     atomic_state: Arc<AtomicU32>,
+    fatal_error: Arc<AtomicU32>,
     control: ControlRegionGuard,
     inner: Mutex<WorkerStateInner>,
 }
@@ -440,6 +511,19 @@ impl AsyncTransferRuntime {
         device: i32,
         io_backend: Box<dyn IoBackend>,
     ) -> Result<Arc<Self>> {
+        unsafe { Self::prepare(config, driver, context, device, io_backend, false) }
+    }
+
+    /// Prepare a channel, allowing a smaller pinned pool only when the caller selected auto sizing.
+    /// The context and mapped storage must satisfy the same requirements as `new`.
+    pub(crate) unsafe fn prepare(
+        mut config: ChannelConfig,
+        driver: Arc<Driver>,
+        context: Handle,
+        device: i32,
+        io_backend: Box<dyn IoBackend>,
+        automatic: bool,
+    ) -> Result<Arc<Self>> {
         // Query v2 64-bit stream memory op capability (attribute 122, NOT deprecated _V1).
         let use_write_value64 = unsafe {
             let mut cap = 0i32;
@@ -451,25 +535,56 @@ impl AsyncTransferRuntime {
             ok && cap != 0 && driver.stream_write_value64.is_some()
         };
 
-        let host_pool_usize = usize::try_from(config.host_pool_bytes)
+        usize::try_from(config.host_pool_bytes)
             .map_err(|_| Error::execution(ExecutionError::Manifest, "host pool exceeds usize"))?;
-        let host_pool = unsafe { PinnedHostRegion::allocate(&driver, context, host_pool_usize)? };
-
         let total_host_ram = total_host_ram_bytes();
         let max_extent = config.extents.iter().map(|e| e.nbytes).max().unwrap_or(0);
         let (bounce_slots, bounce_slot_bytes) =
             bounce_pool_geometry_for_host(max_extent, config.alignment, total_host_ram);
         let bounce_total = usize::try_from(bounce_slot_bytes.saturating_mul(bounce_slots as u64))
             .map_err(|_| Error::execution(ExecutionError::Manifest, "bounce pool exceeds usize"))?;
-        let bounce_pool = match unsafe { PinnedHostRegion::allocate(&driver, context, bounce_total) }
-        {
+        // Mandatory disk staging must fit even if the optional host pool shrinks to zero.
+        let mut bounce_pool = unsafe { PinnedHostRegion::allocate(&driver, context, bounce_total) }
+            .map_err(|failure| {
+                let detail = format!(
+                    "allocate {bounce_total} bytes of pinned transfer staging: {}",
+                    failure.error
+                );
+                Error::Execution(ExecutionError::State(crate::Failure::caused_by(
+                    detail,
+                    failure.error,
+                )))
+            })?;
+        let pool = register_host_pool(config.host_pool_bytes, automatic, cfg!(windows), |bytes| {
+            let attempt = unsafe { PinnedHostRegion::allocate(&driver, context, bytes as usize) };
+            #[cfg(windows)]
+            {
+                let size_mib = bytes >> 20;
+                match &attempt {
+                    Ok(_) if bytes == 0 => eprintln!(
+                        "GPU {device} {}: 0 MiB host pool (disk offload)",
+                        config.name
+                    ),
+                    Ok(_) => eprintln!(
+                        "GPU {device} {}: pinned {size_mib} MiB host pool",
+                        config.name
+                    ),
+                    Err(failure) => eprintln!(
+                        "GPU {device} {}: {size_mib} MiB host pool failed: {}",
+                        config.name, failure.error
+                    ),
+                }
+            }
+            attempt
+        });
+        let (host_pool, registered) = match pool {
             Ok(pool) => pool,
             Err(err) => {
-                let mut hp = host_pool;
-                unsafe { hp.release(&driver, context) };
+                unsafe { bounce_pool.release(&driver, context) };
                 return Err(err);
             }
         };
+        config.host_pool_bytes = registered;
 
         let mut copy_stream = null_mut();
         let mut d2h_stream = null_mut();
@@ -555,15 +670,18 @@ impl AsyncTransferRuntime {
         }
 
         let control = ControlRegionGuard::new(config.control_address);
+        let cuda = WorkerCudaOps::from_driver(&driver);
         Ok(Arc::new(Self {
             config,
-            driver,
+            cuda,
+            driver: Some(driver),
             context,
             atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+            fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
             control,
             inner: Mutex::new(WorkerStateInner {
                 state: ChannelState::Idle,
-                stop_requested: Arc::new(AtomicBool::new(false)),
+                drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
                 join_handle: None,
                 io_backend: Some(io_backend),
                 copy_stream,
@@ -582,8 +700,19 @@ impl AsyncTransferRuntime {
         &self.config.name
     }
 
+    pub fn rank(&self) -> usize {
+        self.config.rank
+    }
+
     pub fn state(&self) -> ChannelState {
         ChannelState::from_u32(self.atomic_state.load(Ordering::Acquire))
+    }
+
+    /// First fatal runtime transfer fault (`IoFailure`, `CudaFailure`, or `RingOverrun`) latched
+    /// by this channel, or `None` while the channel has suffered no fatal fault.
+    pub fn fatal_error(&self) -> Option<ErrorCode> {
+        let raw = self.fatal_error.load(Ordering::Acquire);
+        ErrorCode::from_u32(raw).filter(|code| code.is_fatal_transfer_fault())
     }
 
     pub fn host_pool_bytes(&self) -> u64 {
@@ -610,7 +739,20 @@ impl AsyncTransferRuntime {
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match inner.state {
+        if let Some(code) = self.fatal_error() {
+            return Err(Error::execution(
+                ExecutionError::Worker,
+                format!(
+                    "async transfer channel {:?} faulted with {code:?}",
+                    self.config.name
+                ),
+            ));
+        }
+        let live_state = match inner.state {
+            ChannelState::Running => self.state(),
+            other => other,
+        };
+        match live_state {
             ChannelState::Running => return Ok(()),
             ChannelState::Idle => {}
             ChannelState::Draining => {
@@ -645,11 +787,12 @@ impl AsyncTransferRuntime {
                 "async transfer I/O backend missing",
             )
         })?;
-        inner.stop_requested.store(false, Ordering::Release);
+        inner.drain_mode.store(DRAIN_NONE, Ordering::Release);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
 
         let args = WorkerThreadArgs {
             config: self.config.clone(),
+            cuda: self.cuda,
             driver: self.driver.clone(),
             context: self.context as usize,
             copy_stream: inner.copy_stream as usize,
@@ -661,8 +804,9 @@ impl AsyncTransferRuntime {
             bounce_slot_bytes: inner.bounce_slot_bytes,
             bounce_slots: inner.bounce_slots,
             use_write_value64: inner.use_write_value64,
-            stop_requested: inner.stop_requested.clone(),
+            drain_mode: inner.drain_mode.clone(),
             atomic_state: self.atomic_state.clone(),
+            fatal_error: self.fatal_error.clone(),
             io_backend,
             ready_tx,
         };
@@ -681,8 +825,6 @@ impl AsyncTransferRuntime {
         match ready_rx.recv() {
             Ok(Ok(())) => {
                 inner.state = ChannelState::Running;
-                self.atomic_state
-                    .store(ChannelState::Running as u32, Ordering::Release);
                 inner.join_handle = Some(handle);
                 Ok(())
             }
@@ -702,6 +844,89 @@ impl AsyncTransferRuntime {
                     ),
                 ))
             }
+        }
+    }
+
+    /// Pause the worker thread and drain all in-flight storage I/O and Copy Engine work while
+    /// retaining CUDA streams, pinned host pools, and the I/O backend so `start()` can resume it.
+    pub fn pause(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        match inner.state {
+            ChannelState::Idle => return Ok(()),
+            ChannelState::Running => {}
+            ChannelState::Draining => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "async transfer channel is already draining",
+                ));
+            }
+            ChannelState::Stopped => {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "async transfer channel has already been stopped",
+                ));
+            }
+            ChannelState::FailedDrain => {
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "async transfer channel failed to drain",
+                ));
+            }
+        }
+
+        inner.state = ChannelState::Draining;
+        self.atomic_state
+            .store(ChannelState::Draining as u32, Ordering::Release);
+        inner.drain_mode.store(DRAIN_PAUSE, Ordering::Release);
+
+        let (drained, returned_backend) = match inner.join_handle.take() {
+            Some(handle) => match handle.join() {
+                Ok(WorkerExit::Drained(ok, backend)) => (ok, backend),
+                Ok(WorkerExit::StartupFailed(backend)) => (true, Some(backend)),
+                Err(_) => (false, None),
+            },
+            None => (true, None),
+        };
+
+        if drained && let Some(backend) = returned_backend {
+            if let Some(code) = self.fatal_error() {
+                inner.state = ChannelState::Stopped;
+                self.atomic_state
+                    .store(ChannelState::Stopped as u32, Ordering::Release);
+                self.control.store_worker_state(ChannelState::Stopped);
+                drop(backend);
+                return Err(Error::execution(
+                    ExecutionError::Worker,
+                    format!(
+                        "async transfer channel {:?} faulted with {code:?} during pause",
+                        self.config.name
+                    ),
+                ));
+            }
+            // `worker_main` already finalized `TransferScheduler::finish_pause` and published
+            // `ChannelState::Idle` into `ControlHeader::worker_state` and `self.atomic_state`.
+            inner.io_backend = Some(backend);
+            inner.state = ChannelState::Idle;
+            Ok(())
+        } else {
+            inner.state = ChannelState::FailedDrain;
+            self.atomic_state
+                .store(ChannelState::FailedDrain as u32, Ordering::Release);
+            self.control.store_worker_state(ChannelState::FailedDrain);
+            if let Some(driver) = self.driver.as_ref() {
+                std::mem::forget(driver.clone());
+            }
+            Err(Error::execution(
+                ExecutionError::Drain,
+                format!(
+                    "async transfer channel {:?} did not confirm hardware drain within {} ms",
+                    self.config.name,
+                    DRAIN_TIMEOUT.as_millis()
+                ),
+            ))
         }
     }
 
@@ -738,13 +963,17 @@ impl AsyncTransferRuntime {
         }
 
         inner.state = ChannelState::Draining;
-        self.atomic_state
-            .store(ChannelState::Draining as u32, Ordering::Release);
-        inner.stop_requested.store(true, Ordering::Release);
+        let _ = self.atomic_state.compare_exchange(
+            ChannelState::Running as u32,
+            ChannelState::Draining as u32,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        inner.drain_mode.store(DRAIN_STOP, Ordering::Release);
 
         let drained = match inner.join_handle.take() {
             Some(handle) => match handle.join() {
-                Ok(WorkerExit::Drained(ok)) => ok,
+                Ok(WorkerExit::Drained(ok, _)) => ok,
                 Ok(WorkerExit::StartupFailed(_)) => true,
                 Err(_) => false,
             },
@@ -765,7 +994,9 @@ impl AsyncTransferRuntime {
             self.control.store_worker_state(ChannelState::FailedDrain);
             // Retain driver and pinned memory until process termination so in-flight hardware
             // operations never access unmapped addresses.
-            std::mem::forget(self.driver.clone());
+            if let Some(driver) = self.driver.as_ref() {
+                std::mem::forget(driver.clone());
+            }
             Err(Error::execution(
                 ExecutionError::Drain,
                 format!(
@@ -783,22 +1014,24 @@ impl AsyncTransferRuntime {
         }
         inner.released = true;
         inner.io_backend = None;
-        unsafe {
-            let mut prev = null_mut();
-            let had_prev = (self.driver.context_get)(&mut prev) == 0;
-            if (self.driver.context_set)(self.context) == 0 {
-                for s in [&mut inner.copy_stream, &mut inner.d2h_stream] {
-                    if !s.is_null() {
-                        let _ = (self.driver.stream_destroy)(*s);
-                        *s = null_mut();
+        if let Some(driver) = self.driver.as_ref() {
+            unsafe {
+                let mut prev = null_mut();
+                let had_prev = (driver.context_get)(&mut prev) == 0;
+                if (driver.context_set)(self.context) == 0 {
+                    for s in [&mut inner.copy_stream, &mut inner.d2h_stream] {
+                        if !s.is_null() {
+                            let _ = (driver.stream_destroy)(*s);
+                            *s = null_mut();
+                        }
                     }
                 }
+                if had_prev && prev != self.context {
+                    let _ = (driver.context_set)(prev);
+                }
+                inner.bounce_pool.release(driver, self.context);
+                inner.host_pool.release(driver, self.context);
             }
-            if had_prev && prev != self.context {
-                let _ = (self.driver.context_set)(prev);
-            }
-            inner.bounce_pool.release(&self.driver, self.context);
-            inner.host_pool.release(&self.driver, self.context);
         }
     }
 
@@ -831,9 +1064,46 @@ impl Drop for AsyncTransferRuntime {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WorkerCudaOps {
+    context_set: unsafe extern "C" fn(Handle) -> std::ffi::c_int,
+    event_create: unsafe extern "C" fn(*mut Handle, std::ffi::c_uint) -> std::ffi::c_int,
+    event_record: unsafe extern "C" fn(Handle, Handle) -> std::ffi::c_int,
+    event_query: unsafe extern "C" fn(Handle) -> std::ffi::c_int,
+    event_destroy: unsafe extern "C" fn(Handle) -> std::ffi::c_int,
+    host_device: unsafe extern "C" fn(*mut u64, Handle, std::ffi::c_uint) -> std::ffi::c_int,
+    stream_wait_event: unsafe extern "C" fn(Handle, Handle, std::ffi::c_uint) -> std::ffi::c_int,
+    stream_query: unsafe extern "C" fn(Handle) -> std::ffi::c_int,
+    upload_async:
+        unsafe extern "C" fn(u64, *const std::ffi::c_void, usize, Handle) -> std::ffi::c_int,
+    download_async:
+        unsafe extern "C" fn(*mut std::ffi::c_void, u64, usize, Handle) -> std::ffi::c_int,
+    stream_write_value64:
+        Option<unsafe extern "C" fn(Handle, u64, u64, std::ffi::c_uint) -> std::ffi::c_int>,
+}
+
+impl WorkerCudaOps {
+    fn from_driver(driver: &Driver) -> Self {
+        Self {
+            context_set: driver.context_set,
+            event_create: driver.event_create,
+            event_record: driver.event_record,
+            event_query: driver.event_query,
+            event_destroy: driver.event_destroy,
+            host_device: driver.host_device,
+            stream_wait_event: driver.stream_wait_event,
+            stream_query: driver.stream_query,
+            upload_async: driver.upload_async,
+            download_async: driver.download_async,
+            stream_write_value64: driver.stream_write_value64,
+        }
+    }
+}
+
 struct WorkerThreadArgs {
     config: ChannelConfig,
-    driver: Arc<Driver>,
+    cuda: WorkerCudaOps,
+    driver: Option<Arc<Driver>>,
     context: usize,
     copy_stream: usize,
     d2h_stream: usize,
@@ -844,8 +1114,9 @@ struct WorkerThreadArgs {
     bounce_slot_bytes: u64,
     bounce_slots: usize,
     use_write_value64: bool,
-    stop_requested: Arc<AtomicBool>,
+    drain_mode: Arc<AtomicU8>,
     atomic_state: Arc<AtomicU32>,
+    fatal_error: Arc<AtomicU32>,
     io_backend: Box<dyn IoBackend>,
     ready_tx: mpsc::SyncSender<Result<()>>,
 }
@@ -887,11 +1158,23 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let context = args.context as Handle;
     let copy_stream = args.copy_stream as Handle;
     let d2h_stream = args.d2h_stream as Handle;
-    let driver = &args.driver;
+    let cuda = args.cuda;
+    let check_cuda = |op: &str, status: std::ffi::c_int| -> Result<()> {
+        if let Some(driver) = args.driver.as_ref() {
+            driver.check(op, status)
+        } else if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::execution(
+                ExecutionError::Worker,
+                format!("{op} failed with CUDA error {status}"),
+            ))
+        }
+    };
     // SAFETY: The worker binds the channel's CUDA context once for its entire lifetime.
-    if let Err(err) = driver.check(
+    if let Err(err) = check_cuda(
         "cuCtxSetCurrent(async_transfer_worker)",
-        unsafe { (driver.context_set)(context) },
+        unsafe { (cuda.context_set)(context) },
     ) {
         let _ = args.ready_tx.send(Err(err));
         return WorkerExit::StartupFailed(args.io_backend);
@@ -911,11 +1194,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let mut free_events: Vec<Handle> = Vec::with_capacity(event_pool_cap);
     for _ in 0..event_pool_cap {
         let mut ev = null_mut();
-        let status = unsafe { (driver.event_create)(&mut ev, 0x2) };
-        if let Err(err) = driver.check("cuEventCreate(async_transfer)", status) {
+        let status = unsafe { (cuda.event_create)(&mut ev, 0x2) };
+        if let Err(err) = check_cuda("cuEventCreate(async_transfer)", status) {
             for created in free_events.drain(..) {
                 unsafe {
-                    let _ = (driver.event_destroy)(created);
+                    let _ = (cuda.event_destroy)(created);
                 }
             }
             let _ = args.ready_tx.send(Err(err));
@@ -944,7 +1227,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let host_comp_base = (args.config.control_address + host_comp_offset as usize) as *const AtomicU64;
     let host_comp_gpu_base = if args.config.device_completions_base == 0 && args.use_write_value64 {
         let mut gpu_ptr = 0u64;
-        if unsafe { (driver.host_device)(&mut gpu_ptr, host_comp_base as Handle, 0) } == 0 {
+        if unsafe { (cuda.host_device)(&mut gpu_ptr, host_comp_base as Handle, 0) } == 0 {
             gpu_ptr
         } else {
             0
@@ -998,7 +1281,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         |target_stream: Handle, slot: u32, other: &VecDeque<PendingEventDma>| {
             for pending in other {
                 if pending.completion_slot == Some(slot) {
-                    let _ = unsafe { (driver.stream_wait_event)(target_stream, pending.event, 0) };
+                    let _ = unsafe { (cuda.stream_wait_event)(target_stream, pending.event, 0) };
                 }
             }
         };
@@ -1006,8 +1289,14 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     // Track the highest completion value already queued per slot across all CUDA streams so
     // priority preemption (for example, a Demand transfer jumping ahead of a queued Prefetch
     // transfer reusing the same slot) cannot regress `device_completions[slot]` backwards.
-    let stream_comp_max: Vec<std::cell::Cell<u64>> =
-        vec![std::cell::Cell::new(0); args.config.completion_slots as usize];
+    // Seed from `host_comp_base` so monotonic non-regression holds across `pause()` -> `start()`.
+    let stream_comp_max: Vec<std::cell::Cell<u64>> = (0..args.config.completion_slots as usize)
+        .map(|slot| {
+            // SAFETY: `host_comp_base` holds `completion_slots` live 64-bit completion words.
+            let prior = unsafe { (*host_comp_base.add(slot)).load(Ordering::Acquire) };
+            std::cell::Cell::new(prior)
+        })
+        .collect();
     let should_write_stream_comp = |slot: u32, value: u64| -> bool {
         value >= stream_comp_max[slot as usize].get()
     };
@@ -1018,63 +1307,122 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
-    let signal_completion_slot = |slot: u32, value: u64, d2h_q: &VecDeque<PendingEventDma>| {
+    let record_fatal_error = |code: ErrorCode| {
+        if args
+            .fatal_error
+            .compare_exchange(
+                ErrorCode::Ok as u32,
+                code as u32,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            header.last_error.store(code as u32, Ordering::Release);
+        }
+    };
+    let latched_fatal_error = || -> Option<ErrorCode> {
+        let raw = args.fatal_error.load(Ordering::Acquire);
+        ErrorCode::from_u32(raw).filter(|code| code.is_fatal_transfer_fault())
+    };
+    let has_fatal_error = || latched_fatal_error().is_some();
+
+    let signal_completion_slot = |slot: u32, value: u64, d2h_q: &VecDeque<PendingEventDma>| -> bool {
         // Serialize host-initiated completions (`DiskToHost`, `CancelEpoch`, errors) on
         // `copy_stream`, waiting on any in-flight `d2h_stream` op using `slot`.
         if args.config.device_completions_base != 0 {
             update_host_comp(slot, value);
             if !should_write_stream_comp(slot, value) {
-                return;
+                return true;
             }
             wait_other_stream_on_slot(copy_stream, slot, d2h_q);
             let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
             let status = if args.use_write_value64 {
-                let write_fn = driver.stream_write_value64.unwrap();
+                let write_fn = cuda.stream_write_value64.unwrap();
                 unsafe { write_fn(copy_stream, dev_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) }
             } else {
                 let host_ptr = unsafe { host_comp_base.add(slot as usize) } as *const std::ffi::c_void;
-                unsafe { (driver.upload_async)(dev_addr, host_ptr, 8, copy_stream) }
+                unsafe { (cuda.upload_async)(dev_addr, host_ptr, 8, copy_stream) }
             };
             if status == 0 {
                 record_stream_comp(slot, value);
+                true
             } else {
-                header
-                    .last_error
-                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
-                update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                record_fatal_error(ErrorCode::CudaFailure);
+                let host_sentinel = if value >= COMPLETION_ERROR_BIT {
+                    value
+                } else {
+                    completion_error_sentinel(ErrorCode::CudaFailure)
+                };
+                update_host_comp(slot, host_sentinel);
+                false
             }
         } else if host_comp_gpu_base != 0 {
             // When `device_completions_base == 0` with `cuStreamWriteValue64_v2`, route all
             // writes to `host_comp` through `copy_stream` so DMA writes and host-side completions
             // execute in strict FIFO order without CPU/Copy-Engine races.
             if !should_write_stream_comp(slot, value) {
-                return;
+                return true;
             }
             wait_other_stream_on_slot(copy_stream, slot, d2h_q);
-            let write_fn = driver.stream_write_value64.unwrap();
+            let write_fn = cuda.stream_write_value64.unwrap();
             let target_addr = host_comp_gpu_base + u64::from(slot) * 8;
             let status =
                 unsafe { write_fn(copy_stream, target_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) };
             if status == 0 {
                 record_stream_comp(slot, value);
+                true
             } else {
-                header
-                    .last_error
-                    .store(ErrorCode::CudaFailure as u32, Ordering::Release);
-                update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                record_fatal_error(ErrorCode::CudaFailure);
+                let host_sentinel = if value >= COMPLETION_ERROR_BIT {
+                    value
+                } else {
+                    completion_error_sentinel(ErrorCode::CudaFailure)
+                };
+                update_host_comp(slot, host_sentinel);
+                false
             }
         } else {
             update_host_comp(slot, value);
+            true
         }
     };
+
+    let broadcast_fatal_sentinel =
+        |code: ErrorCode, d2h_q: &VecDeque<PendingEventDma>, already_broadcast: &mut bool| -> bool {
+            if *already_broadcast {
+                return false;
+            }
+            *already_broadcast = true;
+            let sentinel = completion_error_sentinel(code);
+            let mut cuda_ok = true;
+            let mut enqueued_stream_work = false;
+            for slot in 0..args.config.completion_slots {
+                if cuda_ok && stream_comp_max[slot as usize].get() < COMPLETION_ERROR_BIT {
+                    let wrote = signal_completion_slot(slot, sentinel, d2h_q);
+                    if wrote && (args.config.device_completions_base != 0 || host_comp_gpu_base != 0)
+                    {
+                        enqueued_stream_work = true;
+                    }
+                    cuda_ok = wrote;
+                } else {
+                    update_host_comp(slot, sentinel);
+                }
+            }
+            enqueued_stream_work
+        };
 
     let publish_notice = |notice: CompletionNotice,
                           write_slot: bool,
                           d2h_q: &VecDeque<PendingEventDma>| {
         if notice.error != ErrorCode::Ok {
-            header
-                .last_error
-                .store(notice.error as u32, Ordering::Release);
+            if notice.error.is_fatal_transfer_fault() {
+                record_fatal_error(notice.error);
+            } else if !has_fatal_error() {
+                header
+                    .last_error
+                    .store(notice.error as u32, Ordering::Release);
+            }
         }
         if notice.bytes_disk_to_host != 0 {
             header
@@ -1098,24 +1446,34 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 } else {
                     completion_error_sentinel(notice.error)
                 };
-                signal_completion_slot(slot, value, d2h_q);
+                let _ = signal_completion_slot(slot, value, d2h_q);
             }
         }
     };
 
+    // Preserve monotonic command counters across pause()/start() restarts instead of regressing
+    // ControlHeader telemetry back to zero when a fresh TransferScheduler is instantiated.
+    let base_submitted = header.submitted_cmds.load(Ordering::Relaxed);
+    let base_completed = header.completed_cmds.load(Ordering::Relaxed);
+    let base_canceled = header.canceled_cmds.load(Ordering::Relaxed);
+    let base_rejected = header.rejected_cmds.load(Ordering::Relaxed);
     let sync_telemetry = |sched: &TransferScheduler| {
-        header
-            .submitted_cmds
-            .store(sched.submitted_cmds, Ordering::Relaxed);
-        header
-            .completed_cmds
-            .store(sched.completed_cmds, Ordering::Relaxed);
-        header
-            .canceled_cmds
-            .store(sched.canceled_cmds, Ordering::Relaxed);
-        header
-            .rejected_cmds
-            .store(sched.rejected_cmds, Ordering::Relaxed);
+        header.submitted_cmds.store(
+            base_submitted.saturating_add(sched.submitted_cmds),
+            Ordering::Relaxed,
+        );
+        header.completed_cmds.store(
+            base_completed.saturating_add(sched.completed_cmds),
+            Ordering::Relaxed,
+        );
+        header.canceled_cmds.store(
+            base_canceled.saturating_add(sched.canceled_cmds),
+            Ordering::Relaxed,
+        );
+        header.rejected_cmds.store(
+            base_rejected.saturating_add(sched.rejected_cmds),
+            Ordering::Relaxed,
+        );
         header.active_inflight.store(
             (sched.inflight_io_count()
                 + sched.inflight_dma_count()
@@ -1127,7 +1485,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         );
     };
 
-    while !args.stop_requested.load(Ordering::Acquire) {
+    while args.drain_mode.load(Ordering::Acquire) == DRAIN_NONE && !has_fatal_error() {
         let mut did_work = false;
 
         // 1. Observe out-of-band GPU epoch advancement before dispatching queued work.
@@ -1142,13 +1500,11 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         let pending = tail.wrapping_sub(head);
         if pending > u64::from(args.config.ring_capacity) {
             // Producer overran the command ring before the worker consumed older slots;
-            // skip the overwritten span explicitly instead of executing corrupted entries.
+            // fail-stop the channel rather than silently dropping in-flight commands.
             for _ in 0..pending.min(u64::from(args.config.ring_capacity)) {
                 scheduler.record_rejected();
             }
-            header
-                .last_error
-                .store(ErrorCode::RingOverrun as u32, Ordering::Release);
+            record_fatal_error(ErrorCode::RingOverrun);
             head = tail;
             did_work = true;
         } else {
@@ -1187,17 +1543,30 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         if did_work {
             header.cmd_head.store(head, Ordering::Release);
         }
+        if has_fatal_error() {
+            break;
+        }
 
         // 3. Harvest completed storage reads and advance fused DiskToDev ops to DMA queue.
         io_completions.clear();
-        if args.io_backend.poll_completions(&mut io_completions).is_ok() && !io_completions.is_empty()
-        {
-            did_work = true;
-            for c in io_completions.drain(..) {
-                if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
-                    publish_notice(notice, true, &pending_d2h_events);
+        match args.io_backend.poll_completions(&mut io_completions) {
+            Ok(()) => {
+                if !io_completions.is_empty() {
+                    did_work = true;
+                    for c in io_completions.drain(..) {
+                        if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
+                    }
                 }
             }
+            Err(_) => {
+                record_fatal_error(ErrorCode::IoFailure);
+                did_work = true;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 4. Harvest completed Copy Engine DMA events separately for H2D (`copy_stream`) and
@@ -1207,7 +1576,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 let Some(front) = pending_dma_events.front() else {
                     break;
                 };
-                unsafe { (driver.event_query)(front.event) }
+                unsafe { (cuda.event_query)(front.event) }
             };
             if status == CUDA_ERROR_NOT_READY {
                 break;
@@ -1223,7 +1592,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                             update_host_comp(slot, val);
                         }
                         EventCompletionAction::HostAndDevice(slot, val) => {
-                            signal_completion_slot(slot, val, &pending_d2h_events);
+                            let _ = signal_completion_slot(slot, val, &pending_d2h_events);
                         }
                     }
                     if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
@@ -1255,7 +1624,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 let Some(front) = pending_d2h_events.front() else {
                     break;
                 };
-                unsafe { (driver.event_query)(front.event) }
+                unsafe { (cuda.event_query)(front.event) }
             };
             if status == CUDA_ERROR_NOT_READY {
                 break;
@@ -1271,7 +1640,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                             update_host_comp(slot, val);
                         }
                         EventCompletionAction::HostAndDevice(slot, val) => {
-                            signal_completion_slot(slot, val, &pending_d2h_events);
+                            let _ = signal_completion_slot(slot, val, &pending_d2h_events);
                         }
                     }
                     if let Some(notice) = scheduler.complete_d2h(done.op_id, true) {
@@ -1304,7 +1673,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     FaultedStreamKind::H2d => copy_stream,
                     FaultedStreamKind::D2h => d2h_stream,
                 };
-                let stream_status = unsafe { (driver.stream_query)(target_stream) };
+                let stream_status = unsafe { (cuda.stream_query)(target_stream) };
                 if stream_status == 0 {
                     did_work = true;
                     match item.kind {
@@ -1327,9 +1696,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }
                 } else {
                     if stream_status != CUDA_ERROR_NOT_READY {
-                        header
-                            .last_error
-                            .store(ErrorCode::CudaFailure as u32, Ordering::Release);
+                        record_fatal_error(ErrorCode::CudaFailure);
                         if let Some(notice) = item.pending_notice.take() {
                             did_work = true;
                             publish_notice(notice, !item.hardware_signaled, &pending_d2h_events);
@@ -1340,12 +1707,15 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             untracked_faulted_dmas = still_pending;
         }
+        if has_fatal_error() {
+            break;
+        }
 
         // 5. Submit highest-priority eligible H2D DMAs onto `copy_stream`.
         let has_faulted_h2d = untracked_faulted_dmas
             .iter()
             .any(|f| f.kind == FaultedStreamKind::H2d);
-        while !has_faulted_h2d && !free_events.is_empty() {
+        while !has_faulted_h2d && !free_events.is_empty() && !has_fatal_error() {
             let Some(dma) = scheduler.pop_next_dma() else {
                 break;
             };
@@ -1367,7 +1737,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             };
             let dst_addr = args.config.device_pool_base + dma.device_offset;
             let copy_status = unsafe {
-                (driver.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
+                (cuda.upload_async)(dst_addr, src_ptr, dma.nbytes as usize, copy_stream)
             };
             if copy_status != 0 {
                 free_events.push(ev);
@@ -1394,7 +1764,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                                 .unwrap_or(0)
                         };
                         if target_addr != 0 {
-                            let write_fn = driver.stream_write_value64.unwrap();
+                            let write_fn = cuda.stream_write_value64.unwrap();
                             signal_status = unsafe {
                                 write_fn(
                                     copy_stream,
@@ -1422,7 +1792,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
 
-            let rec_status = unsafe { (driver.event_record)(ev, copy_stream) };
+            if signal_status != 0 {
+                record_fatal_error(ErrorCode::CudaFailure);
+                if let Some(slot) = dma.completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                }
+            }
+            let rec_status = unsafe { (cuda.event_record)(ev, copy_stream) };
             if rec_status == 0 {
                 pending_dma_events.push_back(PendingEventDma {
                     op_id: dma.op_id,
@@ -1438,6 +1814,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
             } else {
                 free_events.push(ev);
+                record_fatal_error(ErrorCode::CudaFailure);
                 let host_mirror_on_drain =
                     completion_action.host_mirror_on_drain(hardware_signaled);
                 let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
@@ -1450,13 +1827,19 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
                 break;
             }
+            if has_fatal_error() {
+                break;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 5b. Submit full-duplex D2H transfers onto dedicated `d2h_stream`.
         let has_faulted_d2h = untracked_faulted_dmas
             .iter()
             .any(|f| f.kind == FaultedStreamKind::D2h);
-        while !has_faulted_d2h && !free_events.is_empty() {
+        while !has_faulted_d2h && !free_events.is_empty() && !has_fatal_error() {
             let Some(d2h) = scheduler.pop_next_d2h() else {
                 break;
             };
@@ -1465,7 +1848,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let dst_ptr = (args.host_pool_ptr + d2h.host_offset as usize) as *mut std::ffi::c_void;
             let src_addr = args.config.device_pool_base + d2h.device_offset;
             let copy_status = unsafe {
-                (driver.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
+                (cuda.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
             };
             if copy_status != 0 {
                 free_events.push(ev);
@@ -1492,7 +1875,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                                 .unwrap_or(0)
                         };
                         if target_addr != 0 {
-                            let write_fn = driver.stream_write_value64.unwrap();
+                            let write_fn = cuda.stream_write_value64.unwrap();
                             signal_status = unsafe {
                                 write_fn(
                                     d2h_stream,
@@ -1520,7 +1903,13 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
 
-            let rec_status = unsafe { (driver.event_record)(ev, d2h_stream) };
+            if signal_status != 0 {
+                record_fatal_error(ErrorCode::CudaFailure);
+                if let Some(slot) = d2h.completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                }
+            }
+            let rec_status = unsafe { (cuda.event_record)(ev, d2h_stream) };
             if rec_status == 0 {
                 pending_d2h_events.push_back(PendingEventDma {
                     op_id: d2h.op_id,
@@ -1536,6 +1925,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
             } else {
                 free_events.push(ev);
+                record_fatal_error(ErrorCode::CudaFailure);
                 let host_mirror_on_drain =
                     completion_action.host_mirror_on_drain(hardware_signaled);
                 let pending_notice = scheduler.mark_d2h_faulted(d2h.op_id, hardware_signaled);
@@ -1548,11 +1938,20 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 });
                 break;
             }
+            if has_fatal_error() {
+                break;
+            }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         // 6. Submit highest-priority eligible storage reads (DEMAND jumps ahead of background).
         let mut submitted_io = false;
-        while let Some(io_op) = scheduler.pop_next_io() {
+        while !has_fatal_error() {
+            let Some(io_op) = scheduler.pop_next_io() else {
+                break;
+            };
             did_work = true;
             let dst_ptr = match (io_op.host_offset, io_op.bounce_slot) {
                 (Some(off), _) => (args.host_pool_ptr + off as usize) as *mut u8,
@@ -1585,6 +1984,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             } else if let Some(notice) = scheduler.complete_io(io_op.op_id, false) {
                 publish_notice(notice, true, &pending_d2h_events);
+                break;
             }
         }
         // Flush unconditionally whenever new reads were staged or earlier SQEs remain queued
@@ -1599,10 +1999,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 did_work = true;
             }
             if flush_result.is_err() {
-                header
-                    .last_error
-                    .store(ErrorCode::IoFailure as u32, Ordering::Release);
+                record_fatal_error(ErrorCode::IoFailure);
+                break;
             }
+        }
+        if has_fatal_error() {
+            break;
         }
 
         if did_work {
@@ -1632,13 +2034,22 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     }
 
-    // Shutdown drain sequence: drop queued work, cancel/drain storage I/O, drain all Copy Engine streams.
+    // Shutdown drain sequence: drop queued work, broadcast fatal fault sentinels when faulted,
+    // cancel/drain storage I/O, and drain all Copy Engine streams.
     let _ = scheduler.begin_drain();
     header
         .worker_state
         .store(ChannelState::Draining as u32, Ordering::Release);
     args.atomic_state
         .store(ChannelState::Draining as u32, Ordering::Release);
+
+    let mut fatal_sentinel_broadcast = false;
+    // On fatal fail-stop, immediately broadcast the bit-63 fault sentinel across every completion
+    // slot before storage drain so GPU waiters on queued, in-flight, or unread/overrun commands
+    // unblock without stalling behind storage cancel timeouts.
+    if let Some(code) = latched_fatal_error() {
+        let _ = broadcast_fatal_sentinel(code, &pending_d2h_events, &mut fatal_sentinel_broadcast);
+    }
 
     io_completions.clear();
     let io_drained = args
@@ -1652,36 +2063,122 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     }
     let _ = args.io_backend.poll_completions(&mut io_completions);
     for c in io_completions.drain(..) {
-        let _ = scheduler.complete_io(c.op_id, c.ok);
+        if let Some(notice) = scheduler.complete_io(c.op_id, c.ok) {
+            // During normal stop(), publish successful in-flight DiskToHost completions while
+            // ignoring AsyncCancel cancellations (c.ok == false) generated by cancel_and_drain.
+            if latched_fatal_error().is_none() && notice.error == ErrorCode::Ok {
+                publish_notice(notice, true, &pending_d2h_events);
+            }
+        }
     }
 
     let deadline = Instant::now() + DRAIN_TIMEOUT;
-    let mut stream_drained = false;
-    loop {
-        let copy_status = unsafe { (driver.stream_query)(copy_stream) };
-        let d2h_status = unsafe { (driver.stream_query)(d2h_stream) };
-        if copy_status == 0 && d2h_status == 0 {
-            stream_drained = true;
-            break;
+    let drain_streams = || -> bool {
+        loop {
+            let copy_status = unsafe { (cuda.stream_query)(copy_stream) };
+            let d2h_status = unsafe { (cuda.stream_query)(d2h_stream) };
+            if copy_status == 0 && d2h_status == 0 {
+                return true;
+            }
+            let all_ok = [copy_status, d2h_status]
+                .into_iter()
+                .all(|s| s == 0 || s == CUDA_ERROR_NOT_READY);
+            if !all_ok {
+                record_fatal_error(ErrorCode::CudaFailure);
+                return false;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
-        let all_ok = [copy_status, d2h_status]
-            .into_iter()
-            .all(|s| s == 0 || s == CUDA_ERROR_NOT_READY);
-        if !all_ok || Instant::now() >= deadline {
-            break;
+    };
+    let mut stream_drained = drain_streams();
+
+    // Publish host-side error sentinels for any non-hardware-signaled faulted DMAs regardless of
+    // whether Copy Engine stream drain succeeded.
+    for item in &mut untracked_faulted_dmas {
+        if !item.hardware_signaled {
+            if let Some(notice) = item.pending_notice.take() {
+                if let Some(slot) = notice.completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(notice.error));
+                }
+            }
         }
-        thread::sleep(Duration::from_millis(1));
     }
+
     if stream_drained {
+        let empty_d2h: VecDeque<PendingEventDma> = VecDeque::new();
+        let mut enqueued_copy_stream_work = false;
         while let Some(done) = pending_dma_events.pop_front() {
-            let _ = scheduler.complete_dma(done.op_id, !done.failed);
+            if latched_fatal_error().is_none() {
+                if !done.failed {
+                    match done.completion_action {
+                        EventCompletionAction::None => {}
+                        EventCompletionAction::HostOnly(slot, val) => {
+                            update_host_comp(slot, val);
+                        }
+                        EventCompletionAction::HostAndDevice(slot, val) => {
+                            if signal_completion_slot(slot, val, &empty_d2h)
+                                && (args.config.device_completions_base != 0
+                                    || host_comp_gpu_base != 0)
+                            {
+                                enqueued_copy_stream_work = true;
+                            }
+                        }
+                    }
+                    if let Some(notice) = scheduler.complete_dma(done.op_id, true) {
+                        publish_notice(notice, false, &empty_d2h);
+                    }
+                } else if let Some(notice) = scheduler.complete_dma(done.op_id, false) {
+                    publish_notice(notice, true, &empty_d2h);
+                }
+            } else {
+                let _ = scheduler.complete_dma(done.op_id, !done.failed);
+            }
             free_events.push(done.event);
         }
         while let Some(done) = pending_d2h_events.pop_front() {
-            let _ = scheduler.complete_d2h(done.op_id, !done.failed);
+            if latched_fatal_error().is_none() {
+                if !done.failed {
+                    match done.completion_action {
+                        EventCompletionAction::None => {}
+                        EventCompletionAction::HostOnly(slot, val) => {
+                            update_host_comp(slot, val);
+                        }
+                        EventCompletionAction::HostAndDevice(slot, val) => {
+                            if signal_completion_slot(slot, val, &empty_d2h)
+                                && (args.config.device_completions_base != 0
+                                    || host_comp_gpu_base != 0)
+                            {
+                                enqueued_copy_stream_work = true;
+                            }
+                        }
+                    }
+                    if let Some(notice) = scheduler.complete_d2h(done.op_id, true) {
+                        publish_notice(notice, false, &empty_d2h);
+                    }
+                } else if let Some(notice) = scheduler.complete_d2h(done.op_id, false) {
+                    publish_notice(notice, true, &empty_d2h);
+                }
+            } else {
+                let _ = scheduler.complete_d2h(done.op_id, !done.failed);
+            }
             free_events.push(done.event);
         }
+        if let Some(code) = latched_fatal_error() {
+            enqueued_copy_stream_work |=
+                broadcast_fatal_sentinel(code, &empty_d2h, &mut fatal_sentinel_broadcast);
+        }
+        if enqueued_copy_stream_work {
+            stream_drained = drain_streams();
+        }
         for item in untracked_faulted_dmas.drain(..) {
+            if item.hardware_signaled {
+                if let Some((slot, val)) = item.host_mirror_on_drain {
+                    update_host_comp(slot, val);
+                }
+            }
             match item.kind {
                 FaultedStreamKind::H2d => {
                     let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
@@ -1691,21 +2188,62 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
         }
-        for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
-            unsafe {
-                let _ = (driver.event_destroy)(ev);
+        if stream_drained {
+            for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
+                unsafe {
+                    let _ = (cuda.event_destroy)(ev);
+                }
             }
         }
     }
-    if !io_drained {
+    // Ensure host completion words hold the latched fatal fault sentinel even if Copy Engine
+    // drain failed or host completions were routed through `host_comp_gpu_base`.
+    if let Some(code) = latched_fatal_error() {
+        let sentinel = completion_error_sentinel(code);
+        for slot in 0..args.config.completion_slots {
+            update_host_comp(slot, sentinel);
+        }
+    }
+    let returned_backend = if !io_drained {
         // Retain the storage backend handle until process exit so dropping `IoUring` cannot block
         // thread join on uninterruptible kernel I/O after `DRAIN_TIMEOUT` already expired.
         std::mem::forget(args.io_backend);
-    }
+        None
+    } else if stream_drained {
+        Some(args.io_backend)
+    } else {
+        None
+    };
 
-    let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
+    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();
+    let (ok, final_state) = if pause {
+        let ok = scheduler.finish_pause(io_drained && stream_drained).is_ok();
+        (
+            ok,
+            if ok {
+                ChannelState::Idle
+            } else {
+                ChannelState::FailedDrain
+            },
+        )
+    } else {
+        let ok = scheduler.finish_drain(io_drained && stream_drained).is_ok();
+        (
+            ok,
+            if ok {
+                ChannelState::Stopped
+            } else {
+                ChannelState::FailedDrain
+            },
+        )
+    };
+    header
+        .worker_state
+        .store(final_state as u32, Ordering::Release);
+    args.atomic_state
+        .store(final_state as u32, Ordering::Release);
     sync_telemetry(&scheduler);
-    WorkerExit::Drained(ok)
+    WorkerExit::Drained(ok, returned_backend)
 }
 
 #[cfg(all(test, unix))]
@@ -2328,6 +2866,49 @@ mod cuda_tests {
             wait_host_comp(ctrl_ptr as usize, 5, io_err_sentinel);
             wait_dev_comp(5, io_err_sentinel);
 
+            // Runtime IoFailure must fail-stop the channel out of Running and latch fatal_error
+            // so neither slot reuse nor further commands proceed on a faulted channel.
+            let stop_wait_start = Instant::now();
+            while header.worker_state.load(Ordering::Acquire) == ChannelState::Running as u32
+                && stop_wait_start.elapsed() < Duration::from_secs(5)
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rt.fatal_error(), Some(ErrorCode::IoFailure));
+            assert_ne!(
+                header.worker_state.load(Ordering::Acquire),
+                ChannelState::Running as u32
+            );
+            assert_ne!(rt.state(), ChannelState::Running);
+            // Calling start() on a faulted/self-drained channel must fail rather than return Ok.
+            assert!(rt.start().is_err());
+            // Fail-stop drain must broadcast the fault sentinel to every completion slot so
+            // waiters on sibling slots unblock cleanly.
+            for slot in 0..completion_slots {
+                wait_host_comp(ctrl_ptr as usize, slot, io_err_sentinel);
+                wait_dev_comp(slot, io_err_sentinel);
+            }
+
+            // A follow-up valid command targeting the same slot must not execute after fail-stop.
+            push_cmd(
+                ctrl_ptr as usize,
+                TransferCommand {
+                    opcode: Opcode::DiskToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 5,
+                    host_offset: BOUNCE_HOST_OFFSET,
+                    device_offset: 0,
+                    nbytes: extent_bytes as u64,
+                    epoch: 1,
+                    signal_value: 8888,
+                    _reserved: 0,
+                },
+            );
+            thread::sleep(Duration::from_millis(5));
+            wait_host_comp(ctrl_ptr as usize, 5, io_err_sentinel);
+            wait_dev_comp(5, io_err_sentinel);
+
             rt.stop().unwrap();
             assert_eq!(rt.state(), ChannelState::Stopped);
             assert_eq!(header.active_inflight.load(Ordering::Acquire), 0);
@@ -2356,6 +2937,72 @@ mod cuda_tests {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn windows_pool_oom_retains_capacity_near_the_pinning_limit() {
+        let initial = (16 << 30) + (896 << 20);
+        let maximum = 13 << 30;
+        let mut attempts = Vec::new();
+        let ((), registered) = register_host_pool(initial, true, true, |bytes| {
+            attempts.push(bytes);
+            if bytes > maximum {
+                Err(PinFailure::mapping(
+                    bytes as usize,
+                    std::io::ErrorKind::OutOfMemory.into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(registered, *attempts.last().unwrap());
+        assert!(registered <= maximum && registered > 12 << 30);
+        assert!(attempts.windows(2).all(|a| a[0] > a[1]));
+        assert!(attempts.iter().all(|size| size % POOL_ALIGNMENT == 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_pool_recognizes_windows_commit_exhaustion() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT};
+        for (code, retry) in [(ERROR_COMMITMENT_LIMIT, true), (ERROR_ACCESS_DENIED, false)] {
+            let failure = PinFailure::mapping(4096, std::io::Error::from_raw_os_error(code as i32));
+            assert_eq!(failure.out_of_memory, retry);
+        }
+    }
+
+    #[test]
+    fn host_pool_retries_only_automatic_memory_failures_and_can_reach_disk() {
+        for (automatic, kind) in [
+            (false, std::io::ErrorKind::OutOfMemory),
+            (true, std::io::ErrorKind::PermissionDenied),
+        ] {
+            let mut attempts = 0;
+            let result = register_host_pool::<()>(4 << 30, automatic, true, |bytes| {
+                attempts += 1;
+                Err(PinFailure::mapping(bytes as usize, kind.into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, 1);
+        }
+        for initial in [0, POOL_ALIGNMENT, 1 << 30, 128 << 30] {
+            let mut attempts = 0;
+            let (_, bytes) = register_host_pool(initial, true, true, |size| {
+                attempts += 1;
+                if size == 0 {
+                    Ok(())
+                } else {
+                    Err(PinFailure::mapping(
+                        size as usize,
+                        std::io::ErrorKind::OutOfMemory.into(),
+                    ))
+                }
+            })
+            .unwrap();
+            assert_eq!(bytes, 0);
+            assert!(attempts <= 17);
+        }
+    }
 
     #[test]
     fn bounce_pool_geometry_rounds_before_capping_and_never_exceeds_reserve() {
@@ -2525,5 +3172,799 @@ mod unit_tests {
             None
         );
         assert_eq!(EventCompletionAction::None.host_mirror_on_drain(true), None);
+    }
+
+    mod worker_main_cpu_tests {
+        use super::*;
+        use crate::async_transfer::ring::{
+            BOUNCE_HOST_OFFSET, Opcode, required_control_bytes, validate_channel_health_paused,
+        };
+        use std::collections::HashSet;
+        use std::ffi::{c_int, c_uint, c_void};
+        use std::sync::atomic::AtomicBool;
+
+        struct FakeCudaState {
+            fail_write_value64: AtomicBool,
+            hold_events: AtomicBool,
+            stream_queries: AtomicUsize,
+        }
+
+        impl FakeCudaState {
+            fn new() -> Box<Self> {
+                Box::new(Self {
+                    fail_write_value64: AtomicBool::new(false),
+                    hold_events: AtomicBool::new(false),
+                    stream_queries: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        struct FakeEvent {
+            state: AtomicUsize,
+        }
+
+        unsafe extern "C" fn fake_ctx_set(_ctx: Handle) -> c_int {
+            0
+        }
+        unsafe extern "C" fn fake_event_create(out: *mut Handle, _flags: c_uint) -> c_int {
+            let ev = Box::into_raw(Box::new(FakeEvent {
+                state: AtomicUsize::new(0),
+            }));
+            unsafe { *out = ev.cast() };
+            0
+        }
+        unsafe extern "C" fn fake_event_record(ev: Handle, stream: Handle) -> c_int {
+            let ev = unsafe { &*(ev as *const FakeEvent) };
+            ev.state.store(stream as usize, Ordering::Release);
+            0
+        }
+        unsafe extern "C" fn fake_event_query(ev: Handle) -> c_int {
+            let ev = unsafe { &*(ev as *const FakeEvent) };
+            let ptr = ev.state.load(Ordering::Acquire) as *const FakeCudaState;
+            if !ptr.is_null() && unsafe { &*ptr }.hold_events.load(Ordering::Acquire) {
+                CUDA_ERROR_NOT_READY
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn fake_event_destroy(ev: Handle) -> c_int {
+            if !ev.is_null() {
+                drop(unsafe { Box::from_raw(ev as *mut FakeEvent) });
+            }
+            0
+        }
+        unsafe extern "C" fn fake_host_device(
+            out: *mut u64,
+            host_ptr: Handle,
+            _flags: c_uint,
+        ) -> c_int {
+            unsafe { *out = host_ptr as u64 };
+            0
+        }
+        unsafe extern "C" fn fake_stream_wait_event(
+            _stream: Handle,
+            _ev: Handle,
+            _flags: c_uint,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn fake_stream_query(stream: Handle) -> c_int {
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                state.stream_queries.fetch_add(1, Ordering::AcqRel);
+            }
+            0
+        }
+        unsafe extern "C" fn fake_upload_async(
+            dst: u64,
+            src: *const c_void,
+            nbytes: usize,
+            _stream: Handle,
+        ) -> c_int {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes);
+            }
+            0
+        }
+        unsafe extern "C" fn fake_download_async(
+            dst: *mut c_void,
+            src: u64,
+            nbytes: usize,
+            _stream: Handle,
+        ) -> c_int {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes);
+            }
+            0
+        }
+        unsafe extern "C" fn fake_write_value64(
+            stream: Handle,
+            addr: u64,
+            value: u64,
+            _flags: c_uint,
+        ) -> c_int {
+            let state = unsafe { &*(stream as *const FakeCudaState) };
+            if state.fail_write_value64.load(Ordering::Acquire) {
+                return 1;
+            }
+            unsafe {
+                let word = &*(addr as *const AtomicU64);
+                word.store(value, Ordering::Release);
+            }
+            0
+        }
+
+        fn fake_cuda_ops() -> WorkerCudaOps {
+            WorkerCudaOps {
+                context_set: fake_ctx_set,
+                event_create: fake_event_create,
+                event_record: fake_event_record,
+                event_query: fake_event_query,
+                event_destroy: fake_event_destroy,
+                host_device: fake_host_device,
+                stream_wait_event: fake_stream_wait_event,
+                stream_query: fake_stream_query,
+                upload_async: fake_upload_async,
+                download_async: fake_download_async,
+                stream_write_value64: Some(fake_write_value64),
+            }
+        }
+
+        struct ScriptedIoBackend {
+            fail_offsets: HashSet<u64>,
+            hold_offsets: HashSet<u64>,
+            fail_flush: bool,
+            pending: Vec<(OpId, u64)>,
+            inflight_held: Vec<OpId>,
+            ready: Vec<IoCompletion>,
+        }
+
+        impl ScriptedIoBackend {
+            fn new() -> Self {
+                Self {
+                    fail_offsets: HashSet::new(),
+                    hold_offsets: HashSet::new(),
+                    fail_flush: false,
+                    pending: Vec::new(),
+                    inflight_held: Vec::new(),
+                    ready: Vec::new(),
+                }
+            }
+        }
+
+        impl IoBackend for ScriptedIoBackend {
+            unsafe fn submit_read(
+                &mut self,
+                op_id: OpId,
+                _file_index: u32,
+                offset: u64,
+                _dst: *mut u8,
+                _len: u64,
+            ) -> std::io::Result<()> {
+                self.pending.push((op_id, offset));
+                Ok(())
+            }
+
+            fn pending_submissions(&self) -> usize {
+                self.pending.len()
+            }
+
+            fn in_flight(&self) -> usize {
+                self.pending.len() + self.inflight_held.len() + self.ready.len()
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    return Err(std::io::Error::other("injected flush failure"));
+                }
+                for (op_id, offset) in self.pending.drain(..) {
+                    if self.hold_offsets.contains(&offset) {
+                        self.inflight_held.push(op_id);
+                    } else {
+                        let ok = !self.fail_offsets.contains(&offset);
+                        self.ready.push(IoCompletion { op_id, ok });
+                    }
+                }
+                Ok(())
+            }
+
+            fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> std::io::Result<()> {
+                out.append(&mut self.ready);
+                Ok(())
+            }
+
+            fn cancel_and_drain(
+                &mut self,
+                _timeout: Duration,
+                out: &mut Vec<IoCompletion>,
+            ) -> bool {
+                out.append(&mut self.ready);
+                for (op_id, _) in self.pending.drain(..) {
+                    out.push(IoCompletion { op_id, ok: false });
+                }
+                for op_id in self.inflight_held.drain(..) {
+                    out.push(IoCompletion { op_id, ok: false });
+                }
+                true
+            }
+        }
+
+        #[repr(C, align(64))]
+        #[derive(Clone, Copy)]
+        struct AlignedLine([u8; 64]);
+
+        struct TestRig {
+            control: Vec<AlignedLine>,
+            dev_pool: Vec<u8>,
+            host_pool: Vec<u8>,
+            bounce_pool: Vec<u8>,
+            dev_comp: Vec<AtomicU64>,
+            cuda_state: Box<FakeCudaState>,
+            ring_capacity: u32,
+            completion_slots: u32,
+            drain_mode: Arc<AtomicU8>,
+            atomic_state: Arc<AtomicU32>,
+            fatal_error: Arc<AtomicU32>,
+        }
+
+        impl TestRig {
+            fn new(completion_slots: u32, bounce_slots: usize) -> Self {
+                let ring_capacity = 16u32;
+                let ctrl_bytes =
+                    required_control_bytes(ring_capacity, completion_slots).unwrap() as usize;
+                let control = vec![AlignedLine([0u8; 64]); ctrl_bytes.div_ceil(64)];
+                let dev_comp = (0..completion_slots).map(|_| AtomicU64::new(0)).collect();
+                Self {
+                    control,
+                    dev_pool: vec![0u8; 64 * 4096],
+                    host_pool: vec![0u8; 64 * 4096],
+                    bounce_pool: vec![0u8; bounce_slots.max(1) * 4096],
+                    dev_comp,
+                    cuda_state: FakeCudaState::new(),
+                    ring_capacity,
+                    completion_slots,
+                    drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
+                    atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+                    fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
+                }
+            }
+
+            fn control_addr(&self) -> usize {
+                self.control.as_ptr() as usize
+            }
+
+            fn header(&self) -> &ControlHeader {
+                unsafe { &*(self.control_addr() as *const ControlHeader) }
+            }
+
+            fn host_comp(&self, slot: u32) -> u64 {
+                let off = host_completions_offset(self.ring_capacity).unwrap() as usize;
+                let base = (self.control_addr() + off) as *const AtomicU64;
+                unsafe { (*base.add(slot as usize)).load(Ordering::Acquire) }
+            }
+
+            fn dev_comp(&self, slot: u32) -> u64 {
+                self.dev_comp[slot as usize].load(Ordering::Acquire)
+            }
+
+            fn push_cmd(&self, cmd: TransferCommand) {
+                let header = self.header();
+                let tail = header.cmd_tail.load(Ordering::Relaxed);
+                let ring_base = (self.control_addr() + HEADER_BYTES) as *mut TransferCommand;
+                let idx = (tail & (u64::from(self.ring_capacity) - 1)) as usize;
+                unsafe { std::ptr::write_volatile(ring_base.add(idx), cmd) };
+                header.cmd_tail.store(tail + 1, Ordering::Release);
+            }
+
+            fn spawn(
+                &self,
+                io_backend: Box<dyn IoBackend>,
+                bounce_slots: usize,
+                use_write_value64: bool,
+            ) -> JoinHandle<WorkerExit> {
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let stream_ptr = (&*self.cuda_state as *const FakeCudaState) as usize;
+                let extents = vec![
+                    ExtentEntry { file_index: 0, offset: 0, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 4096, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 8192, nbytes: 4096 },
+                ];
+                let cfg = ChannelConfig {
+                    name: "cpu-test".into(),
+                    rank: 0,
+                    device_pool_base: self.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: self.dev_pool.len() as u64,
+                    host_pool_bytes: self.host_pool.len() as u64,
+                    control_address: self.control_addr(),
+                    control_bytes: required_control_bytes(
+                        self.ring_capacity,
+                        self.completion_slots,
+                    )
+                    .unwrap() as usize,
+                    device_completions_base: self.dev_comp.as_ptr() as u64,
+                    completion_slots: self.completion_slots,
+                    ring_capacity: self.ring_capacity,
+                    alignment: 4096,
+                    extents,
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: fake_cuda_ops(),
+                    driver: None,
+                    context: 1,
+                    copy_stream: stream_ptr,
+                    d2h_stream: stream_ptr,
+                    host_pool_ptr: self.host_pool.as_ptr() as usize,
+                    host_pool_len: self.host_pool.len(),
+                    bounce_pool_ptr: self.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: self.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots,
+                    use_write_value64,
+                    drain_mode: self.drain_mode.clone(),
+                    atomic_state: self.atomic_state.clone(),
+                    fatal_error: self.fatal_error.clone(),
+                    io_backend,
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+                handle
+            }
+
+            fn runtime(
+                &self,
+                io_backend: Box<dyn IoBackend>,
+                bounce_slots: usize,
+                use_write_value64: bool,
+            ) -> Arc<AsyncTransferRuntime> {
+                let stream_ptr = (&*self.cuda_state as *const FakeCudaState) as Handle;
+                let extents = vec![
+                    ExtentEntry { file_index: 0, offset: 0, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 4096, nbytes: 4096 },
+                    ExtentEntry { file_index: 0, offset: 8192, nbytes: 4096 },
+                ];
+                let config = ChannelConfig {
+                    name: "cpu-runtime-test".into(),
+                    rank: 0,
+                    device_pool_base: self.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: self.dev_pool.len() as u64,
+                    host_pool_bytes: self.host_pool.len() as u64,
+                    control_address: self.control_addr(),
+                    control_bytes: required_control_bytes(
+                        self.ring_capacity,
+                        self.completion_slots,
+                    )
+                    .unwrap() as usize,
+                    device_completions_base: self.dev_comp.as_ptr() as u64,
+                    completion_slots: self.completion_slots,
+                    ring_capacity: self.ring_capacity,
+                    alignment: 4096,
+                    extents,
+                };
+                let control = ControlRegionGuard::new(config.control_address);
+                Arc::new(AsyncTransferRuntime {
+                    config,
+                    cuda: fake_cuda_ops(),
+                    driver: None,
+                    context: 1usize as Handle,
+                    atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
+                    fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
+                    control,
+                    inner: Mutex::new(WorkerStateInner {
+                        state: ChannelState::Idle,
+                        drain_mode: Arc::new(AtomicU8::new(DRAIN_NONE)),
+                        join_handle: None,
+                        io_backend: Some(io_backend),
+                        copy_stream: stream_ptr,
+                        d2h_stream: stream_ptr,
+                        host_pool: PinnedHostRegion {
+                            ptr: self.host_pool.as_ptr() as *mut u8,
+                            nbytes: self.host_pool.len(),
+                            cuda_registered: false,
+                        },
+                        bounce_pool: PinnedHostRegion {
+                            ptr: self.bounce_pool.as_ptr() as *mut u8,
+                            nbytes: self.bounce_pool.len(),
+                            cuda_registered: false,
+                        },
+                        bounce_slot_bytes: 4096,
+                        bounce_slots,
+                        use_write_value64,
+                        released: false,
+                    }),
+                })
+            }
+        }
+
+        #[test]
+        fn worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops() {
+            let rig = TestRig::new(8, 1);
+            // Hold DMA events so an in-flight Demand HostToDev remains in pending_dma_events.
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            let mut io = ScriptedIoBackend::new();
+            // Extent 1 (offset 4096) stays in-flight in io_backend; extent 2 (offset 8192) fails.
+            io.hold_offsets.insert(4096);
+            io.fail_offsets.insert(8192);
+            let handle = rig.spawn(Box::new(io), 1, false);
+
+            // 1. In-flight Demand HostToDev on slot 1 (non-hardware-signaled because !use_write_value64).
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 101,
+                _reserved: 0,
+            });
+            // 2. In-flight Demand DiskToDev using the sole bounce slot on slot 2 (held in io_backend).
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 1,
+                completion_slot: 2,
+                host_offset: BOUNCE_HOST_OFFSET,
+                device_offset: 4096,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 202,
+                _reserved: 0,
+            });
+            // 3. Queued Demand DiskToDev on slot 3 blocked on the sole bounce slot (dropped by begin_drain).
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 3,
+                host_offset: BOUNCE_HOST_OFFSET,
+                device_offset: 8192,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 303,
+                _reserved: 0,
+            });
+            // Wait deterministically until all 3 commands are consumed and tracked (1 in-flight DMA,
+            // 1 in-flight IO holding the sole bounce slot, 1 queued IO blocked on bounce), then
+            // submit a failing DiskToHost on slot 4.
+            let wait_start = Instant::now();
+            while (rig.header().cmd_head.load(Ordering::Acquire) < 3
+                || rig.header().active_inflight.load(Ordering::Acquire) < 3)
+                && wait_start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.header().cmd_head.load(Ordering::Acquire), 3);
+            assert_eq!(rig.header().active_inflight.load(Ordering::Acquire), 3);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 2,
+                completion_slot: 4,
+                host_offset: 4096,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 404,
+                _reserved: 0,
+            });
+
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(
+                rig.fatal_error.load(Ordering::Acquire),
+                ErrorCode::IoFailure as u32
+            );
+            assert_eq!(
+                rig.header().last_error.load(Ordering::Acquire),
+                ErrorCode::IoFailure as u32
+            );
+            assert_eq!(
+                rig.atomic_state.load(Ordering::Acquire),
+                ChannelState::Stopped as u32
+            );
+            let sentinel = completion_error_sentinel(ErrorCode::IoFailure);
+            for slot in 0..8u32 {
+                assert_eq!(
+                    rig.host_comp(slot),
+                    sentinel,
+                    "host completion slot {slot} must receive fault sentinel during fail-stop drain"
+                );
+                assert_eq!(
+                    rig.dev_comp(slot),
+                    sentinel,
+                    "device completion slot {slot} must receive fault sentinel during fail-stop drain"
+                );
+            }
+        }
+
+        #[test]
+        fn worker_main_ring_overrun_broadcasts_sentinels_across_all_slots() {
+            let rig = TestRig::new(6, 2);
+            let handle = rig.spawn(Box::new(ScriptedIoBackend::new()), 2, true);
+            // Advance cmd_tail past ring_capacity (16) to trigger RingOverrun.
+            rig.header().cmd_tail.store(32, Ordering::Release);
+
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(
+                rig.fatal_error.load(Ordering::Acquire),
+                ErrorCode::RingOverrun as u32
+            );
+            assert_eq!(
+                rig.header().last_error.load(Ordering::Acquire),
+                ErrorCode::RingOverrun as u32
+            );
+            let sentinel = completion_error_sentinel(ErrorCode::RingOverrun);
+            for slot in 0..6u32 {
+                assert_eq!(rig.host_comp(slot), sentinel);
+                assert_eq!(rig.dev_comp(slot), sentinel);
+            }
+        }
+
+        #[test]
+        fn worker_main_flush_failure_preserves_root_cause_last_error_under_secondary_cuda_failure()
+        {
+            let rig = TestRig::new(4, 2);
+            // Force stream_write_value64 to fail during drain sentinel broadcast so a secondary
+            // CudaFailure occurs after the primary IoFailure from io_backend.flush().
+            rig.cuda_state
+                .fail_write_value64
+                .store(true, Ordering::Release);
+            let mut io = ScriptedIoBackend::new();
+            io.fail_flush = true;
+            let handle = rig.spawn(Box::new(io), 2, true);
+
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 2,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 55,
+                _reserved: 0,
+            });
+
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(
+                rig.fatal_error.load(Ordering::Acquire),
+                ErrorCode::IoFailure as u32
+            );
+            assert_eq!(
+                rig.header().last_error.load(Ordering::Acquire),
+                ErrorCode::IoFailure as u32,
+                "secondary CudaFailure during broadcast must not overwrite primary IoFailure"
+            );
+            let sentinel = completion_error_sentinel(ErrorCode::IoFailure);
+            for slot in 0..4u32 {
+                assert_eq!(rig.host_comp(slot), sentinel);
+            }
+        }
+
+        #[test]
+        fn worker_main_normal_stop_drain_publishes_host_and_device_dma_completion() {
+            let rig = TestRig::new(4, 2);
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            let handle = rig.spawn(Box::new(ScriptedIoBackend::new()), 2, false);
+
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 2,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 777,
+                _reserved: 0,
+            });
+            // Wait until the worker consumes the ring command and queues the DMA event.
+            let wait_start = Instant::now();
+            while rig.header().cmd_head.load(Ordering::Acquire) < 1
+                && wait_start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(2), 0);
+            assert_eq!(rig.dev_comp(2), 0);
+
+            // Request clean stop while DMA is still in pending_dma_events.
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(rig.fatal_error.load(Ordering::Acquire), ErrorCode::Ok as u32);
+            assert_eq!(rig.header().last_error.load(Ordering::Acquire), 0);
+            assert_eq!(rig.host_comp(2), 777);
+            assert_eq!(rig.dev_comp(2), 777);
+            // Stream drain ran once initially and a second time after HostAndDevice upload_async.
+            assert!(rig.cuda_state.stream_queries.load(Ordering::Acquire) >= 4);
+        }
+
+        #[test]
+        fn async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch() {
+            let rig = TestRig::new(4, 2);
+            let runtime = rig.runtime(Box::new(ScriptedIoBackend::new()), 2, true);
+            assert_eq!(runtime.state(), ChannelState::Idle);
+            runtime.start().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Running);
+
+            // Execute one transfer so telemetry counters and slot 1 completion advance.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 500,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 500);
+            assert_eq!(rig.dev_comp(1), 500);
+
+            // Observe state concurrently across pause() to prove `worker_main` calls
+            // `TransferScheduler::finish_pause` and never transiently publishes `Stopped`.
+            let done = Arc::new(AtomicBool::new(false));
+            let saw_stopped = Arc::new(AtomicBool::new(false));
+            let paused_health_failed = Arc::new(AtomicBool::new(false));
+            let observer = {
+                let runtime = runtime.clone();
+                let done = done.clone();
+                let saw_stopped = saw_stopped.clone();
+                let paused_health_failed = paused_health_failed.clone();
+                let ctrl_addr = rig.control_addr();
+                thread::spawn(move || {
+                    let header = unsafe { &*(ctrl_addr as *const ControlHeader) };
+                    while !done.load(Ordering::Acquire) {
+                        let st = runtime.state();
+                        let hdr_st =
+                            ChannelState::from_u32(header.worker_state.load(Ordering::Acquire));
+                        if st == ChannelState::Stopped || hdr_st == ChannelState::Stopped {
+                            saw_stopped.store(true, Ordering::Release);
+                        }
+                        if validate_channel_health_paused(
+                            runtime.name(),
+                            runtime.rank(),
+                            st,
+                            runtime.fatal_error(),
+                        )
+                        .is_err()
+                        {
+                            paused_health_failed.store(true, Ordering::Release);
+                        }
+                        thread::yield_now();
+                    }
+                })
+            };
+
+            runtime.pause().unwrap();
+            done.store(true, Ordering::Release);
+            observer.join().unwrap();
+
+            assert!(
+                !saw_stopped.load(Ordering::Acquire),
+                "pause() must transition directly Draining -> Idle via finish_pause without publishing Stopped"
+            );
+            assert!(
+                !paused_health_failed.load(Ordering::Acquire),
+                "validate_channel_health_paused must stay healthy throughout pause()"
+            );
+            assert_eq!(runtime.state(), ChannelState::Idle);
+            assert_eq!(
+                ChannelState::from_u32(rig.header().worker_state.load(Ordering::Acquire)),
+                ChannelState::Idle
+            );
+            let snap_paused = runtime.snapshot();
+            assert_eq!(snap_paused.completed_cmds, 1);
+
+            // Resume on a fresh worker thread and verify monotonic completion & telemetry.
+            runtime.start().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Running);
+
+            // Lower cookie (400 < 500) must not regress `dev_comp(1)` because `stream_comp_max`
+            // is seeded from `host_comp_base` on restart.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 400,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.snapshot().completed_cmds < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(runtime.snapshot().completed_cmds, 2);
+            assert_eq!(rig.host_comp(1), 500);
+            assert_eq!(
+                rig.dev_comp(1),
+                500,
+                "lower completion cookie after pause() -> start() must not regress device_completions"
+            );
+
+            // Higher cookie (600 > 500) advances slot 1 normally.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 600,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(1), 600);
+            assert_eq!(rig.dev_comp(1), 600);
+            let snap_resumed = runtime.snapshot();
+            assert!(
+                snap_resumed.completed_cmds >= 3,
+                "ControlHeader telemetry must stay monotonic across pause -> start, got {}",
+                snap_resumed.completed_cmds
+            );
+
+            runtime.stop().unwrap();
+            assert_eq!(runtime.state(), ChannelState::Stopped);
+        }
+
+        #[test]
+        fn async_transfer_runtime_pause_fail_stops_when_fatal_fault_latches() {
+            let rig = TestRig::new(4, 2);
+            let mut io = ScriptedIoBackend::new();
+            io.fail_offsets.insert(8192);
+            let runtime = rig.runtime(Box::new(io), 2, true);
+            runtime.start().unwrap();
+
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 2,
+                completion_slot: 1,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 10,
+                _reserved: 0,
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while runtime.fatal_error().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(runtime.fatal_error(), Some(ErrorCode::IoFailure));
+
+            let err = runtime.pause().unwrap_err();
+            assert!(matches!(err, Error::Execution(_)), "{err:?}");
+            assert_eq!(runtime.state(), ChannelState::Stopped);
+            assert_eq!(
+                ChannelState::from_u32(rig.header().worker_state.load(Ordering::Acquire)),
+                ChannelState::Stopped
+            );
+            assert!(runtime.start().is_err());
+        }
     }
 }

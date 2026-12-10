@@ -270,7 +270,7 @@ fn export_payload_assemble(
 /// multi-deployment directory core, packing shared and shard atoms into
 /// bounded group companions without emitting derivations.
 #[pyfunction]
-#[pyo3(signature = (sources, destination, publisher, profiles, accepted, target_accepted, fail_on_divergence=false))]
+#[pyo3(signature = (sources, destination, publisher, profiles, accepted, target_accepted, fail_on_divergence=false, exclude_deployments=None))]
 fn export_payload_assemble_lcm(
     py: Python<'_>,
     sources: Vec<String>,
@@ -280,16 +280,18 @@ fn export_payload_assemble_lcm(
     accepted: String,
     target_accepted: String,
     fail_on_divergence: bool,
+    exclude_deployments: Option<Vec<(usize, String)>>,
 ) -> PyResult<String> {
     let request: PublisherRequest =
         serde_json::from_str(&publisher).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let publishers =
         payload_publishers(&profiles).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let exclusions = exclude_deployments.unwrap_or_default();
     py.detach(|| {
         let source_paths: Vec<std::path::PathBuf> =
             sources.iter().map(std::path::PathBuf::from).collect();
         let publisher = request.publisher()?;
-        let report = super::lcm_atoms::assemble_lcm_deployments(
+        let report = super::lcm_atoms::assemble_lcm_deployments_excluding(
             &super::lcm_atoms::LcmAssembleRequest {
                 sources: &source_paths,
                 output: Path::new(&destination),
@@ -299,6 +301,7 @@ fn export_payload_assemble_lcm(
                 key: publisher.signing_key(),
                 fail_on_divergence,
             },
+            &exclusions,
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_string(&report)?)
     })

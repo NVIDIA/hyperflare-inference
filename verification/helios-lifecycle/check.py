@@ -33,9 +33,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20),
+           "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
-           "COPY_ENGINE_GATE_EDGE ", 7)]
+           "COPY_ENGINE_GATE_EDGE ", 14)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -367,21 +367,28 @@ def main():
                  "       /\\ TRUE",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
-                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ OffloadActive(st) > 0",
                  "PeerNeedsWait(st) ==\n    \\/ FALSE",
                  "MutualExclusion"),
                 ("CopyEngineGate",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
-                 "                    !.offloadActive = @ + 1]",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.offloadActive = @ + 1]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                           !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE st.turn]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1]",
                  "OffloadWaveDrainable"),
                 ("CopyEngineGate",
-                 "    \\/ /\\ st.peerWaiting > 0\n"
-                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
-                 "    \\/ st.peerWaiting > 0",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ (st.peerWaiting > 0 /\\ ~(st.turn = UrgentTurn /\\ st.waveRemaining > 0))",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ st.peerWaiting > 0",
                  "ProgressAvailable"),
+                ("CopyEngineGate",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ ~before.poisoned",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ TRUE",
+                 "UnconfirmedPeerExcludesOffload"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -447,6 +454,15 @@ def main():
                  "    /\\ before.phase = DRAINING",
                  "StoppedHasZeroInflight"),
                 ("AsyncTransfer",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING\n"
+                 "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0\n"
+                 "    /\\ before.inD2h = 0",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING",
+                 "IdleHasZeroInflight"),
+                ("AsyncTransfer",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
                  "          /\\ (~isBg \\/ before.inBgDma < MaxBgDma)",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
@@ -454,10 +470,16 @@ def main():
                  "BoundedHardwareDepth"),
                 ("AsyncTransfer",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @ + before.bQDma])",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "          /\\ (~isBg \\/ takeBounce = 0 \\/ (before.bgBInIo + before.bgBQDma + before.bgBInDma) < MaxBgBounce)",
+                 "          /\\ TRUE",
+                 "BgBounceBounded"),
                 ("AsyncTransfer",
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
@@ -582,11 +604,23 @@ def main():
                 "offload::copy_gate::tests::try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens",
                 [
                     ("try_enter_offload_batch ignores peer gate",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
-                     "        if Self::offload_must_wait(&state) {",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
+                     "        if inner.state.offload_must_wait(priority) {",
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
                      "        if false {",
                      "try_enter_offload_batch must return None while peer-copy graphs block entry"),
                 ],
@@ -895,6 +929,61 @@ def main():
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sparse_urgent_restores_do_not_reset_background_peer_streak",
+                [
+                    ("urgent wave resets background peer streak",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        self.background_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "arming UrgentOffload must not reset background_peer_streak"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sustained_urgent_restores_do_not_starve_background_or_emergency_unpin",
+                [
+                    ("background wave blocked by urgent waiters despite aging",
+                     "            if bg_ready && bg_aged_out {\n"
+                     "                self.arm_background_wave();",
+                     "            if false {\n"
+                     "                self.arm_background_wave();",
+                     "background must earn a bounded wave under sustained urgent waiters"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close",
+                [
+                    ("skip poison on post-commit submit error",
+                     "                if poison_on_error(target) && (guard.is_some() || !self.guards.is_empty()) {\n"
+                     "                    self.poison(error.to_string());\n"
+                     "                }",
+                     "                let _ = poison_on_error(target);",
+                     "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing",
+                [
+                    ("clear leases without poisoning on undrained close",
+                     "        if shutdown.drained {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "        if true {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "waiting offload must fail with poisoned error on undrained close"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
@@ -937,13 +1026,21 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
-                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "if true",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "if true\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
+                ("unconfirmed async transfer pause",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Idle;",
+                 "if true\n                {\n                    self.state = ChannelState::Idle;",
+                 "unconfirmed pause drain must not return to Idle"),
                 ("exceeded background DMA cap",
                  "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
                  "background DMA depth exceeded cap"),
+                ("ignored queued background bounce residency",
+                 "let bg_bounce_used = self.bg_bounce_held();",
+                 "let bg_bounce_used = self.bg_bounce_in_io();",
+                 "background bounce residency exceeded cap"),
                 ("leaked bounce slot on drain",
                  "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
                  "let _ = op.bounce_slot();",
@@ -973,14 +1070,76 @@ def main():
                  "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
                 ("inflight d2h allowed stopped drain",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
                 ("hardware-signaled faulted d2h clobbered completion slot",
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_complete_and_health_fail_active_request_on_faulted_async_transfer",
+                [
+                    ("worker complete skipped async transfer health check",
+                     "        // Reject completions if an async weight-transfer channel faulted during or before replay\n"
+                     "        // so outputs computed over stale or invalidated VRAM weights are never published.\n"
+                     "        self.check_async_transfers()?;",
+                     "        let _ = &self.metrics;",
+                     "Worker::complete must fail when an async transfer channel faulted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/manifest.rs",
+                "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
+                [
+                    ("manifest skipped per-rank async transfer health check",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        if let Some(health) = &self.async_transfers {\n"
+                     "            health.check()?;\n"
+                     "        }\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        let _ = &self.async_transfers;\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "expected coordinator error, got completion"),
+                ],
+            )
+            cargo_rc = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
+                        "--features", "runtime-core,server"]
+            if args.target_dir:
+                cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops",
+                [
+                    ("fail-stop drain skipped fatal sentinel broadcast",
+                     "    if let Some(code) = latched_fatal_error() {\n"
+                     "        let _ = broadcast_fatal_sentinel(code, &pending_d2h_events, &mut fatal_sentinel_broadcast);\n"
+                     "    }",
+                     "    if let Some(_code) = latched_fatal_error() {\n"
+                     "        fatal_sentinel_broadcast = true;\n"
+                     "    }",
+                     "device completion slot"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch",
+                [
+                    ("worker pause fell back to finish_drain",
+                     "    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();",
+                     "    let pause = false;",
+                     "Stopped"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/model/packing.rs",

@@ -295,17 +295,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value) -> Result<Vec<Message>> {
-    let mut messages = vec![];
-    if present(body, "instructions") {
-        messages.push(Message {
-            role: Role::System,
-            parts: vec![Part::Text(field(body, "instructions")?.into())],
-            phase: None,
-        });
-    }
+fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+    let instructions = if present(body, "instructions") {
+        Some(field(body, "instructions")?.to_owned())
+    } else {
+        None
+    };
+    let mut messages: Vec<Message> = vec![];
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
+    } else if allow_empty_input && !present(body, "input") {
+        vec![]
     } else {
         array(body, "input")?.to_vec()
     };
@@ -419,7 +419,7 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
             });
         }
     }
-    Ok(messages)
+    Ok((instructions, messages))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -844,16 +844,15 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &body,
         &["logit_bias", "guided_json"],
     )?;
+    let mut previous_response_id = None;
+    let mut generate = true;
     if protocol == Protocol::Responses {
-        reject(
-            &body,
-            &[
-                "previous_response_id",
-                "conversation",
-                "background",
-                "store",
-            ],
-        )?;
+        reject(&body, &["conversation", "background", "store"])?;
+        generate = flag(&body, "generate", true)?;
+        previous_response_id = optional_id(&body, "previous_response_id")?;
+        if previous_response_id.as_deref() == Some("") {
+            return Err("previous_response_id must be a nonempty string".into());
+        }
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
         }
@@ -984,6 +983,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         return Err("max_tokens is required".into());
     }
     let mut checkpoint_hints = Vec::new();
+    let mut instructions = None;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
@@ -996,7 +996,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
             Input::Conversation(messages)
         }
-        Protocol::Responses => Input::Conversation(responses_messages(&body)?),
+        Protocol::Responses => {
+            let (inst, mut messages) =
+                responses_messages(&body, previous_response_id.is_some())?;
+            if previous_response_id.is_none()
+                && let Some(ref text) = inst
+            {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        parts: vec![Part::Text(text.clone())],
+                        phase: None,
+                    },
+                );
+            }
+            instructions = inst;
+            Input::Conversation(messages)
+        }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
     options.logprobs = logprobs;
@@ -1034,6 +1051,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         observation,
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
         text_format,
+        previous_response_id,
+        generate,
+        instructions,
     })
 }
 

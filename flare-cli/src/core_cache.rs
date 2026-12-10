@@ -164,7 +164,7 @@ fn component_valid(part: &str) -> bool {
         && !part.contains("..")
         && part
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
 /// A cache entry path: `bin/NAME` or `cores/DIRECTORY/FILENAME`, with no traversal.
@@ -1936,6 +1936,7 @@ mod entry_path_tests {
             Path::new("/cache/cores/export-1").to_path_buf()
         );
         assert!(entry(cache, "cores", "export-1/model.safetensors").is_ok());
+        assert!(entry(cache, "cores", "export-1/gb10-tp1+tp2-202612091708").is_ok());
         assert!(entry(cache, "cores", "underlying-payload/..").is_err());
         assert!(entry(cache, "cores", "../escape/file").is_err());
         assert!(entry(cache, "bin", "nested/tool").is_err());

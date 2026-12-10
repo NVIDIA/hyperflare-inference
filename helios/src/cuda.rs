@@ -228,6 +228,14 @@ struct Driver {
 }
 
 impl Driver {
+    fn module_function(&self, module: Handle, name: &CStr) -> Result<usize> {
+        let mut func: Handle = std::ptr::null_mut();
+        self.check("cuModuleGetFunction", unsafe {
+            (self.module_get_function)(&mut func, module, name.as_ptr())
+        })?;
+        Ok(func as usize)
+    }
+
     fn load() -> Result<Arc<Self>> {
         // SAFETY: The CUDA driver exports these ABI signatures. The retained
         // Library keeps every resolved function pointer valid for this Driver.
@@ -804,6 +812,26 @@ impl Stream {
         Ok(integrated != 0)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_single_engine_wddm_sm89(&self, device: i32) -> Result<bool> {
+        const CU_DEVICE_ATTRIBUTE_TCC_DRIVER: i32 = 35;
+        const CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT: i32 = 40;
+        const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+        const COMPUTE_CAPABILITY_MINOR: i32 = 76;
+        let attribute = |id, name| -> Result<i32> {
+            let mut value = 0;
+            // SAFETY: The ordinal belongs to the bound context and the output is live.
+            self.driver.check(name, unsafe {
+                (self.driver.device_attribute)(&mut value, id, device)
+            })?;
+            Ok(value)
+        };
+        Ok(attribute(CU_DEVICE_ATTRIBUTE_TCC_DRIVER, "cuDeviceGetAttribute(TCC_DRIVER)")? == 0
+            && attribute(CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, "cuDeviceGetAttribute(ASYNC_ENGINE_COUNT)")? == 1
+            && attribute(COMPUTE_CAPABILITY_MAJOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)")? == 8
+            && attribute(COMPUTE_CAPABILITY_MINOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)")? == 9)
+    }
+
     /// A stream at the lowest priority the context supports, for copies that
     /// must yield to model work.
     pub(crate) fn open_lowest_priority(context: usize, expected_device: i32) -> Result<Self> {
@@ -1168,6 +1196,12 @@ impl Stream {
         })
     }
 
+    /// The caller owns a live module loaded in the stream's current CUDA context.
+    #[cfg(windows)]
+    pub(crate) unsafe fn module_function(&self, module: usize, name: &CStr) -> Result<usize> {
+        self.driver.module_function(module as Handle, name)
+    }
+
     pub(crate) fn load_module(&self, image: &[u8]) -> Result<LoadedModule> {
         let mut ctx: Handle = std::ptr::null_mut();
         self.driver
@@ -1308,11 +1342,7 @@ unsafe impl Send for LoadedModule {}
 
 impl LoadedModule {
     pub(crate) fn function(&self, name: &CStr) -> Result<usize> {
-        let mut func: Handle = std::ptr::null_mut();
-        self.driver.check("cuModuleGetFunction", unsafe {
-            (self.driver.module_get_function)(&mut func, self.handle, name.as_ptr())
-        })?;
-        Ok(func as usize)
+        self.driver.module_function(self.handle, name)
     }
 
     pub(crate) fn set_max_dynamic_shared_bytes(&self, func: usize, bytes: i32) -> Result<()> {

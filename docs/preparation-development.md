@@ -239,6 +239,10 @@ Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
 (for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
 retire the pool before releasing native physical-retention references.
+Mutable allocations that must outlive an enclosing `CoreStorage.transient()`
+scope (such as `RecordedPreparationSession.tune()` finalization and retained
+scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
+a distinct core-backed preparation pool registered with `CoreStorage`.
 
 ## Tensor-parallel compilation
 

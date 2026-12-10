@@ -10,6 +10,7 @@ use flare_helios::{
 };
 pub(crate) use runtime::RuntimeIdentity;
 pub use runtime::RuntimeSettings;
+pub use flare_helios::runtime_core::DEFAULT_KV_TARGET;
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},

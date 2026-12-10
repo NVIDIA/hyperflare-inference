@@ -97,6 +97,8 @@ class CoreStorage:
         self._retention_pool = None
         self._warmup_pool = None
         self._cublas_workspace_pool = None
+        self._retained_pool = None
+        self._retained_storage_depth = 0
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -413,6 +415,33 @@ class CoreStorage:
             self._cublas_workspace_pool = pool
         return pool
 
+    @contextmanager
+    def retained_storage(self):
+        """Route retained mutable allocations into a core-backed pool outside ``transient()``.
+
+        Intended to escape an enclosing ``transient()`` scope on the preparation thread. Re-entering
+        ``retained_storage()`` while already active is a no-op, so do not nest ``transient()``
+        inside ``retained_storage()`` and expect an inner ``retained_storage()`` to re-enter the
+        retained pool.
+        """
+        import torch
+
+        depth = getattr(self, "_retained_storage_depth", 0)
+        if depth > 0:
+            yield
+            return
+        pool = getattr(self, "_retained_pool", None)
+        if pool is None:
+            pool = torch.cuda.MemPool(self._allocator.allocator())
+            self._retained_pool = pool
+            self._preparation_pools.add(pool.id)
+        self._retained_storage_depth = depth + 1
+        try:
+            with torch.cuda.use_mem_pool(pool, device=self.device):
+                yield
+        finally:
+            self._retained_storage_depth -= 1
+
     def packed_weights(self):
         """Own aligned immutable weight storage until graph users have drained."""
         from .packed_weights import PackedWeights
@@ -505,7 +534,7 @@ class CoreStorage:
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
@@ -523,8 +552,8 @@ class CoreStorage:
         region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
         self.dynamic_regions.append(region)
         self._device_cursor += extent
-        return _tensor_from_pointer(address, shape=shape, dtype=dtype,
-                                    device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
+        return tensor_from_pointer(address, shape=shape, dtype=dtype,
+                                   device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""
@@ -584,7 +613,7 @@ class HostRegion:
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
         import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         self.cuda, self.address, self.extent = cuda, address, extent
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -608,7 +637,7 @@ class HostRegion:
             cuda.call("cuMemHostGetDevicePointer_v2", C.byref(gpu), C.c_void_p(address), C.c_uint(0))
             if gpu.value != address:
                 raise RuntimeError("mapped host storage requires identical CPU and CUDA addresses")
-            views = [_tensor_from_pointer(address, shape=shape, dtype=dtype, device=device, nbytes=self.nbytes)
+            views = [tensor_from_pointer(address, shape=shape, dtype=dtype, device=device, nbytes=self.nbytes)
                      for device in (torch.device("cpu"), torch.device("cuda", device))]
             self.host_view, self.device_view = views
         except BaseException:
@@ -649,7 +678,7 @@ class HostVmmRegion:
         if not supported.value:
             raise RuntimeError("mapped core storage requires host-backed CUDA VMM")
         import torch
-        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         numa = C.c_int()
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
@@ -676,7 +705,7 @@ class HostVmmRegion:
             cuda.call("cuMemSetAccess", pointer, C.c_size_t(self.extent), access, C.c_size_t(2))
             C.memset(address, 0, self.extent)
             self.host_view, self.device_view = [
-                _tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
+                tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
                 for location in (torch.device("cpu"), torch.device("cuda", device))]
         except BaseException:
             if mapped:

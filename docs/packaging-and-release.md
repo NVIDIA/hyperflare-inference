@@ -51,8 +51,8 @@ verify-asset`; delete a failed draft before rerunning.
 
 See `.github/workflows/release.yml` and `packaging/archive.py` for build and
 verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
-`DT_NEEDED`, notices, and CLI help in clean `ubuntu:22.04`/`24.04` containers
-without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
+and `libstdc++.so` `DT_NEEDED`, notices, and CLI help in clean
+`ubuntu:22.04`/`24.04` containers without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
 /dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
 isolated `flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop
 launch runs in a separate `windows-2025` job because NVIDIA self-hosted Windows

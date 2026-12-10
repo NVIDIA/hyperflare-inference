@@ -392,7 +392,7 @@ JIT-compiling PTX.
 multiple deployments for one TP size, callers may pin one directly with
 `--deployment ID` (bypassing automatic selection and multi-host cluster
 re-negotiation) or let `deployment_select::select_deployment` rank candidates
-structurally by `(has_external_extents, has_async_transfers, has_device_pool,
+within the same concurrency and KV fit by `(has_external_extents, has_async_transfers, has_device_pool,
 has_mapped_host_weights, deployment_id)` ascending using pre-context
 `NativeResources::visible_device_capabilities` probes, host RAM, and configured
 options (`--memory-limit`, `--pool-vram`, `--pool-ram`, `--kv-cache-limit`,
@@ -410,24 +410,61 @@ negotiates across every participating rank's GPU capability and host RAM via
 `deployment_select::select_cluster_deployment` before core transfer or rank
 plans (unless `--deployment ID` pins the deployment), reopening rank zero's
 authorized deployment when cluster-wide feasibility differs from rank zero's
-local-only selection. Pure-VRAM fixed
-residency ranks first, followed by mapped-host-weight fixed residency (checked
+local-only selection. The selector first compares the prepared or explicitly
+requested concurrency. When a candidate offers automatic expert offload, it
+checks whether each deployment can also back 131,072 shared KV tokens within
+the selected KV mode. A numeric KV limit supplies the comparison target
+directly. A deployment that needs the automatic one-request feasibility retry
+ranks behind one that fits at the requested width. At the same fit, pure-VRAM
+fixed residency ranks first, followed by mapped-host-weight fixed residency (checked
 against host RAM on discrete GPUs), non-disk pooled, and disk-capable
 pooled/async deployments whose `Sizing.minimum` fits. Under automatic host-pool
 sizing (`--pool-ram` omitted), Linux `host_memory_bytes` clamps available host
 RAM to cgroup v2 ceilings (`memory.max`, `memory.current`, reclaimable
-`inactive_file`), and `prepare_async_transfers` steps `HOST_POOL` down (halving
-aligned to 2 MiB down to `0`) on pinning failure—yielding a zero-flag
-`resident -> RAM offload -> disk offload` waterfall. Explicit `--pool-ram`
-values fail without step-down.
+`inactive_file`). On discrete Windows GPUs the process's WDDM non-local
+headroom also bounds the automatic pool. A host allocation or registration OOM
+reduces the optional pool in aligned steps down to disk-only operation. Linux
+halves each attempt. Windows uses the smaller decrements described in
+[Windows serving](windows.md#pinned-ram-for-asynchronous-transfers-on-discrete-gpus).
+Explicit `--pool-ram` values fail without step-down.
+
+While sizing automatic device pools, Helios reserves backing for up to 131,072
+shared KV tokens after required device-pool minima and execution storage. A
+numeric `--kv-cache-limit` sets both the preferred capacity and its ceiling in
+total tokens across all requests. Whole logical pages, the prepared extents,
+and the available budget bound the allocation. The [runtime memory limits](cli-design.md#runtime-memory-limits)
+specify how explicit pool limits interact with the target.
+
+Automatic concurrency uses the ordinary KV minimum on resident-only deployments
+and with explicit device-pool limits in named KV modes. For automatic device
+pools or an explicit numeric KV limit, it aims for the shared KV target. A
+single-host prefix-pool launch checks local cache capacity before registration.
+If the manager offers regions that exceed the remaining budget, automatic
+concurrency retries with fewer slots before registering those regions.
+On a single discrete GPU with automatic device pools, a fixed
+auxiliary staging footprint, and no prefix offload or persistent worker, Helios
+loads the graphs required for a single request and measures their CUDA charge.
+The relative serialized sizes of each larger set's cubins and graph records
+give a first estimate of its additional device memory. The largest estimated
+fit supplies a starting batch. Missing size data selects incremental probing.
+
+Helios adds only the modules, functions, events and graphs still needed by a
+larger batch. Before upload it checks whether the smallest count using that
+batch could fit with the resources already resident. After upload it uses live
+device memory to resolve the exact count within that batch. A failed upload
+due to CUDA out-of-memory or a measured miss at the smallest count releases
+the context and retries below that batch. The retry grows from the smallest
+catalog. Other topologies and explicit device-pool limits use cold catalog
+sizing. All hosts agree on concurrency before publishing cache capacities.
+Explicit concurrency bypasses the search.
 
 Cores combining `Capacity::DEVICE_POOL` / `async_transfers` with Copy Engine
 `Memory::Peer` graph copy nodes are rejected at load time to avoid
-`CopyEngineGate` deadlocks. `allocate_caches` enforces each `Sizing.minimum`
+`CopyEngineGate` deadlocks. Cache sizing enforces each `Sizing.minimum`
 floor across memory-limit checks, prefix-cache sizing, multi-pool sequential
 allocation, and `validate_agreed_device_pools`:
 
-- On discrete GPUs, `allocate_caches` subtracts planned prefix-cache offload
+- On discrete GPUs, Helios subtracts planned prefix-cache offload
   and vision input windows (`host_future`, omitting Selene's implicit host
   reserve when `--pool-ram` is explicit), applies `--pool-ram` host-wide before
   dividing across local discrete ranks, reserves
@@ -443,7 +480,7 @@ allocation, and `validate_agreed_device_pools`:
   above the minimum KV requirement, and
   `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
   unified budget before sizing `DEVICE_POOL`.
-- Each `DEVICE_POOL` leaves room for execution state rows and minimum KV, caps
+- Each `DEVICE_POOL` leaves room for execution state rows and the attainable KV target, caps
   at `--pool-vram`, agrees on the elementwise minimum across local and remote
   ranks via `CacheAgreement::device_pools`, maps at its fixed reserved VA, and
   truncates `Execution.buffers` views to `floor(agreed_bytes / row_bytes)`
