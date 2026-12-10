@@ -1412,6 +1412,11 @@ impl ModelRuntime {
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
+        if manifest.has_split_speculative() || manifest.packed_grammar_layout().is_some() {
+            return Err(
+                "split-speculative cores require the split-speculative runtime".into(),
+            );
+        }
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());

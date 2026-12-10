@@ -442,10 +442,10 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     Ok(())
 }
 
-fn reads_speculative_survival(manifest: &ExecutionManifest, graph: &super::GraphDescriptor) -> bool {
+fn reads_speculative_survival(graph: &super::GraphDescriptor, is_split_proposal: bool) -> bool {
     graph.token_capacity > 1
         && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
-        && !manifest.is_split_proposal(graph)
+        && !is_split_proposal
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -700,6 +700,9 @@ struct Resources {
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    /// Precomputed per-graph paired `SplitProposal` classification indexed by `graph_index`
+    /// so submit/poll hot paths never rescan `manifest.graphs`.
+    split_proposal_graphs: Vec<bool>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -860,6 +863,15 @@ impl GraphExecutor {
             let _ = graph_count;
             Vec::new()
         };
+        let split_pairs = manifest.split_pair_keys();
+        let split_proposal_graphs: Vec<bool> = manifest
+            .graphs
+            .iter()
+            .map(|graph| {
+                ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs)
+                    == Some(super::SpeculativeRole::SplitProposal)
+            })
+            .collect();
         let engram = manifest
             .engram
             .clone()
@@ -867,6 +879,7 @@ impl GraphExecutor {
             .transpose()?;
         Ok(Self {
             manifest,
+            split_proposal_graphs,
             copy_logprobs: true,
             resources: Some(Resources {
                 model,
@@ -1233,7 +1246,7 @@ impl GraphExecutor {
         let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
-        let is_split_proposal = self.manifest.is_split_proposal(graph);
+        let is_split_proposal = self.split_proposal_graphs[graph_index];
         let blocks_following = blocks_following || !graph.kind.pipelines() || is_split_proposal;
         let must_be_empty = is_split_proposal
             || super::threaded::protocol::step_requires_empty_queue(
@@ -1291,13 +1304,20 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        let is_split_proposal = self.split_proposal_graphs.get(graph).copied().unwrap_or(false);
+        validate_uploads_with_role(
+            &self.manifest,
+            graph,
+            is_split_proposal,
+            uploads,
+            &mut self.resolved_uploads,
+        )?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        if self.manifest.graph_consumes_engram(&self.manifest.graphs[graph]) {
+        if crate::engram::consumes(self.manifest.graphs[graph].kind) && !is_split_proposal {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -1367,9 +1387,11 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
-        let mut resolved = validate_uploads(
+        let is_split_proposal = self.split_proposal_graphs[graph_index];
+        let mut resolved = validate_uploads_with_role(
             &self.manifest,
             graph_index,
+            is_split_proposal,
             uploads,
             &mut self.resolved_uploads,
         )?;
@@ -1392,8 +1414,7 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        let is_split_proposal = self.manifest.is_split_proposal(graph);
-        let consumes_engram = self.manifest.graph_consumes_engram(graph);
+        let consumes_engram = crate::engram::consumes(graph.kind) && !is_split_proposal;
         if consumes_engram {
             if let Some(engram) = &resources.engram {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
@@ -1506,7 +1527,7 @@ impl GraphExecutor {
                         &mut submit_downloads,
                     )?;
                 }
-                if reads_speculative_survival(&self.manifest, graph) {
+                if reads_speculative_survival(graph, is_split_proposal) {
                     if let Some(readback) = &frame.survival {
                         let buffer = self.manifest.buffer("completion_speculative_survival")?;
                         downloads.push_readback(
@@ -1603,8 +1624,8 @@ impl GraphExecutor {
         }
         let pending = frame.pending.take().unwrap();
         let completed_graph = &self.manifest.graphs[pending.graph_index];
-        let is_split_proposal = self.manifest.is_split_proposal(completed_graph);
-        let consumes_engram = self.manifest.graph_consumes_engram(completed_graph);
+        let is_split_proposal = self.split_proposal_graphs[pending.graph_index];
+        let consumes_engram = crate::engram::consumes(completed_graph.kind) && !is_split_proposal;
         if consumes_engram {
             if let Some(engram) = &resources.engram {
                 if let Err(error) = engram.finish(pending.fence.0) {
@@ -1692,7 +1713,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let speculative_survival = if reads_speculative_survival(&self.manifest, &self.manifest.graphs[pending.graph_index]) {
+        let speculative_survival = if reads_speculative_survival(completed_graph, is_split_proposal) {
             frame.survival.as_ref().map(|readback| {
                 let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
                 // SAFETY: The completion transfer protects this frame's retained feedback bytes.
@@ -1933,9 +1954,24 @@ impl ResolvedUploads<'_, '_, '_> {
 /// Storage grows only to the fragment-count high-water; valid nonempty disjoint
 /// fragments are bounded by input_frame_bytes. The executor reserves four uploads
 /// per binding for physical request lanes before accepting any submissions.
+#[cfg(test)]
 pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     manifest: &ExecutionManifest,
     graph_index: usize,
+    uploads: &'uploads [Upload<'bytes>],
+    storage: &'storage mut Vec<ResolvedUpload>,
+) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
+    let is_split_proposal = manifest
+        .graphs
+        .get(graph_index)
+        .is_some_and(|graph| manifest.is_split_proposal(graph));
+    validate_uploads_with_role(manifest, graph_index, is_split_proposal, uploads, storage)
+}
+
+fn validate_uploads_with_role<'uploads, 'bytes, 'storage>(
+    manifest: &ExecutionManifest,
+    graph_index: usize,
+    is_split_proposal: bool,
     uploads: &'uploads [Upload<'bytes>],
     storage: &'storage mut Vec<ResolvedUpload>,
 ) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
@@ -2022,7 +2058,7 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         }
         storage.push(resolved);
     }
-    let samples_output = graph.kind.samples() && !manifest.is_split_proposal(graph);
+    let samples_output = graph.kind.samples() && !is_split_proposal;
     let mut logprobs = 0u64;
     if samples_output {
         for upload in uploads.iter().filter(|u| u.buffer == "logprob_requested") {

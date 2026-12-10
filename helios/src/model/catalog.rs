@@ -417,6 +417,8 @@ pub fn select_family_shape_with_drafts(
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
     narrow: bool,
 ) -> Result<usize> {
+    let split_pairs = (kind == GraphKind::Speculative && tokens > 1)
+        .then(|| manifest.split_pair_keys());
     let role = if kind == GraphKind::Speculative {
         if tokens == 1 {
             Some(crate::execution::SpeculativeRole::WidthOne)
@@ -429,7 +431,10 @@ pub fn select_family_shape_with_drafts(
                 && graph.packed_token_capacity == packed
                 && graph.draft_tokens == drafts
                 && graph.sampling_mode == mode
-                && manifest.speculative_role(graph) == Some(crate::execution::SpeculativeRole::Fused)
+                && ExecutionManifest::speculative_role_with_pairs(
+                    graph,
+                    split_pairs.as_ref().unwrap(),
+                ) == Some(crate::execution::SpeculativeRole::Fused)
         }) {
             Some(crate::execution::SpeculativeRole::Fused)
         } else {
@@ -506,6 +511,8 @@ pub fn select_family_shape_with_role(
         )
         .into());
     }
+    let split_pairs = (role.is_some() && kind == GraphKind::Speculative && tokens > 1)
+        .then(|| manifest.split_pair_keys());
     let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
         graph.is_narrow() == narrow
             && graph.kind == kind
@@ -515,7 +522,13 @@ pub fn select_family_shape_with_role(
             && graph.packed_token_capacity == packed
             && graph.draft_tokens == drafts
             && graph.sampling_mode == mode
-            && (role.is_none() || manifest.speculative_role(graph) == role)
+            && (role.is_none()
+                || match split_pairs.as_ref() {
+                    Some(pairs) => {
+                        ExecutionManifest::speculative_role_with_pairs(graph, pairs) == role
+                    }
+                    None => manifest.speculative_role(graph) == role,
+                })
     });
     let (index, _) = matches.next().ok_or_else(|| {
         format!("prepared model lacks {kind:?}/{mode:?} graph with batch {batch}, tokens {tokens}")

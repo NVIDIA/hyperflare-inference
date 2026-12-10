@@ -1797,3 +1797,128 @@ fn split_proposal_skips_stale_completion_records_while_non_proposal_rejects_them
     assert_eq!(records.len(), capacity);
     assert!(records.iter().all(|r| r.status == 0 && r.token_id == -1));
 }
+
+#[test]
+fn packed_grammar_orphan_buffer_proposal_overflow_and_tuning_overlap_are_rejected() {
+    let mut m = manifest();
+    m.completion_token_capacity = 5;
+    let fields = COMPLETION_METADATA_FIELDS + 5;
+    let req_cap = m.request_capacity();
+    let completion = m
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "completion_records")
+        .unwrap();
+    completion.shape = vec![2, req_cap, fields];
+    completion.strides = vec![req_cap * fields, fields, 1];
+    completion.nbytes = 2 * req_cap * fields * 8;
+
+    // Orphan packed_grammar_drafts without packed_grammar_mask must fail validation.
+    let mut orphan = m.clone();
+    orphan.buffers.push(BufferDescriptor {
+        name: PACKED_GRAMMAR_DRAFTS.into(),
+        address: 0x9000_0000,
+        nbytes: 4 * 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 4],
+        strides: vec![4, 1],
+    });
+    let err = orphan.validate().expect_err("orphan packed_grammar_drafts must fail");
+    assert!(err.to_string().contains("declared as a pair"), "{err}");
+
+    // Tuning output aliasing packed_grammar_drafts must fail validation.
+    let mut tuning_overlap = m.clone();
+    tuning_overlap.buffers.push(BufferDescriptor {
+        name: PACKED_GRAMMAR_DRAFTS.into(),
+        address: 0x9000_0000,
+        nbytes: 4 * 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 4],
+        strides: vec![4, 1],
+    });
+    tuning_overlap.buffers.push(BufferDescriptor {
+        name: PACKED_GRAMMAR_MASK.into(),
+        address: 0x9100_0000,
+        nbytes: 4 * 5 * 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 5, 4],
+        strides: vec![20, 4, 1],
+    });
+    tuning_overlap.buffers.push(BufferDescriptor {
+        name: "tune_status".into(),
+        address: 0x9200_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    tuning_overlap.tuning_graphs.push(TuningGraphDescriptor {
+        name: "tune_clash".into(),
+        handle: 77,
+        status_buffer: "tune_status".into(),
+        outputs: vec![PACKED_GRAMMAR_DRAFTS.into()],
+    });
+    let err = tuning_overlap
+        .validate()
+        .expect_err("tuning output overlapping packed_grammar_drafts must fail");
+    assert!(
+        err.to_string()
+            .contains("tuning storage cannot overlap request transport storage"),
+        "{err}"
+    );
+
+    // Paired buffers whose draft batch/depth fail to cover an unbound SplitProposal must fail.
+    let mut small = m.clone();
+    small.buffers.push(BufferDescriptor {
+        name: "proposal_confidence".into(),
+        address: 0x8000_0000,
+        nbytes: 2 * small.request_capacity() * 4 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![2, small.request_capacity(), 4],
+        strides: vec![small.request_capacity() * 4, 4, 1],
+    });
+    small.buffers.push(BufferDescriptor {
+        name: PACKED_GRAMMAR_DRAFTS.into(),
+        address: 0x9000_0000,
+        nbytes: 2 * 2 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![2, 2],
+        strides: vec![2, 1],
+    });
+    small.buffers.push(BufferDescriptor {
+        name: PACKED_GRAMMAR_MASK.into(),
+        address: 0x9100_0000,
+        nbytes: 2 * 4 * 4 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![2, 4, 4],
+        strides: vec![16, 4, 1],
+    });
+    let mut prop = small.graphs[0].clone();
+    prop.name = "split_prop_b4_d3".into();
+    prop.handle = 101;
+    prop.kind = GraphKind::Speculative;
+    prop.batch_capacity = 4;
+    prop.token_capacity = 4;
+    prop.packed_token_capacity = 4;
+    prop.draft_tokens = 3;
+    prop.confidence_width = 3;
+    let mut ver = small.graphs[0].clone();
+    ver.name = "split_ver_b4_d3_p8".into();
+    ver.handle = 102;
+    ver.kind = GraphKind::Speculative;
+    ver.batch_capacity = 4;
+    ver.token_capacity = 4;
+    ver.packed_token_capacity = 8;
+    ver.draft_tokens = 3;
+    ver.confidence_width = 0;
+    small.graphs.push(prop);
+    small.graphs.push(ver);
+    let err = small
+        .validate()
+        .expect_err("SplitProposal larger than packed_grammar_drafts must fail");
+    assert!(
+        err.to_string()
+            .contains("packed_grammar_drafts buffer does not cover split proposal geometry"),
+        "{err}"
+    );
+}

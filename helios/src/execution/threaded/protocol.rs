@@ -48,7 +48,7 @@ pub(crate) fn can_submit_pending<P: PendingFrame>(
         && pending.back().is_none_or(|frame| frame.committed())
         && (!barrier || pending.is_empty())
         && !pending.iter().any(|frame| {
-            frame.blocks_following() || !manifest.graphs[frame.graph()].kind.pipelines()
+            frame.blocks_following() || !manifest.graph_pipelines(frame.graph())
         })
 }
 
@@ -59,19 +59,23 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     blocks_following: bool,
     manifest: &ExecutionManifest,
 ) -> bool {
-    let Some(kind) = manifest.graphs.get(graph).map(|g| g.kind) else {
+    let Some(descriptor) = manifest.graphs.get(graph) else {
         return false;
     };
-    let blocks_following = blocks_following || !kind.pipelines();
+    let kind = descriptor.kind;
+    let is_split_proposal = manifest.is_split_proposal(descriptor);
+    let requires_empty_queue = requires_empty_queue || is_split_proposal;
+    let blocks_following = blocks_following || !kind.pipelines() || is_split_proposal;
     let pending_all_non_feedback_prefill = pending.iter().all(|frame| {
         !frame.blocks_following() && manifest.graphs[frame.graph()].kind == GraphKind::Prefill
     });
-    let must_be_empty = step_requires_empty_queue(
-        kind,
-        requires_empty_queue,
-        blocks_following,
-        pending_all_non_feedback_prefill,
-    );
+    let must_be_empty = is_split_proposal
+        || step_requires_empty_queue(
+            kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_all_non_feedback_prefill,
+        );
     can_submit_pending(pending, must_be_empty, manifest)
 }
 

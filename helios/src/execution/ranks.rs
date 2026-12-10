@@ -102,7 +102,7 @@ impl RankExecutorInner {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)
             }
             Self::Parallel(executor) => {
-                executor.can_submit(requires_empty_queue || blocks_following)
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
             }
             Self::Threaded(executor) => {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)

@@ -13,6 +13,106 @@ use serde_json::Value;
 use super::format::{Core, invalid};
 use crate::{Result, execution::REQUEST_LANES};
 
+type WireSplitKey = (bool, String, u64, u64, u32);
+
+fn wire_split_key(graph: &super::wire::ExecutionGraph) -> Option<WireSplitKey> {
+    let drafts = graph.draft_tokens?;
+    Some((
+        crate::execution::is_narrow_graph_name(&graph.name),
+        graph.sampling_mode.clone(),
+        graph.batch_capacity,
+        graph.token_capacity,
+        drafts,
+    ))
+}
+
+pub(super) fn wire_split_pair_keys(
+    graphs: &[super::wire::ExecutionGraph],
+) -> HashSet<WireSplitKey> {
+    let mut proposals = HashSet::new();
+    let mut verifiers = HashSet::new();
+    for graph in graphs {
+        let Ok(kind) = crate::execution::GraphKind::try_from(graph.kind.as_str()) else {
+            continue;
+        };
+        let Some(key) = wire_split_key(graph) else {
+            continue;
+        };
+        let (Ok(b), Ok(t), Ok(p)) = (
+            usize::try_from(graph.batch_capacity),
+            usize::try_from(graph.token_capacity),
+            usize::try_from(graph.packed_token_capacity),
+        ) else {
+            continue;
+        };
+        let drafts = key.4 as usize;
+        if crate::execution::is_split_proposal_shape(
+            kind,
+            b,
+            t,
+            p,
+            drafts,
+            graph.confidence_width as usize,
+        ) {
+            proposals.insert(key);
+        } else if crate::execution::is_split_verify_shape(
+            kind,
+            b,
+            t,
+            p,
+            drafts,
+            graph.confidence_width as usize,
+        ) {
+            verifiers.insert(key);
+        }
+    }
+    proposals.intersection(&verifiers).cloned().collect()
+}
+
+pub(super) fn wire_speculative_role_with_pairs(
+    graph: &super::wire::ExecutionGraph,
+    split_pairs: &HashSet<WireSplitKey>,
+) -> Option<crate::execution::SpeculativeRole> {
+    use crate::execution::{GraphKind, SpeculativeRole};
+    if GraphKind::try_from(graph.kind.as_str()).ok() != Some(GraphKind::Speculative) {
+        return None;
+    }
+    if graph.token_capacity == 1 {
+        return Some(SpeculativeRole::WidthOne);
+    }
+    if let Some(key) = wire_split_key(graph)
+        && split_pairs.contains(&key)
+        && let (Ok(b), Ok(t), Ok(p)) = (
+            usize::try_from(graph.batch_capacity),
+            usize::try_from(graph.token_capacity),
+            usize::try_from(graph.packed_token_capacity),
+        )
+    {
+        let drafts = key.4 as usize;
+        if crate::execution::is_split_proposal_shape(
+            GraphKind::Speculative,
+            b,
+            t,
+            p,
+            drafts,
+            graph.confidence_width as usize,
+        ) {
+            return Some(SpeculativeRole::SplitProposal);
+        }
+        if crate::execution::is_split_verify_shape(
+            GraphKind::Speculative,
+            b,
+            t,
+            p,
+            drafts,
+            graph.confidence_width as usize,
+        ) {
+            return Some(SpeculativeRole::SplitVerify);
+        }
+    }
+    Some(SpeculativeRole::Fused)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
@@ -299,93 +399,9 @@ impl LoadOptions {
                 return Err(invalid("rank concurrency capacities differ"));
             }
             let all_serving_names: HashSet<_> = execution.graphs.iter().map(|graph| graph.name.clone()).collect();
-            let split_proposals: HashSet<(bool, String, u64, u64, u32)> = execution
-                .graphs
-                .iter()
-                .filter_map(|graph| {
-                    let kind = crate::execution::GraphKind::try_from(graph.kind.as_str()).ok()?;
-                    let drafts = graph.draft_tokens?;
-                    crate::execution::is_split_proposal_shape(
-                        kind,
-                        usize::try_from(graph.batch_capacity).ok()?,
-                        usize::try_from(graph.token_capacity).ok()?,
-                        usize::try_from(graph.packed_token_capacity).ok()?,
-                        drafts as usize,
-                        graph.confidence_width as usize,
-                    )
-                    .then_some((
-                        crate::execution::is_narrow_graph_name(&graph.name),
-                        graph.sampling_mode.clone(),
-                        graph.batch_capacity,
-                        graph.token_capacity,
-                        drafts,
-                    ))
-                })
-                .collect();
-            let split_verifiers: HashSet<(bool, String, u64, u64, u32)> = execution
-                .graphs
-                .iter()
-                .filter_map(|graph| {
-                    let kind = crate::execution::GraphKind::try_from(graph.kind.as_str()).ok()?;
-                    let drafts = graph.draft_tokens?;
-                    (kind == crate::execution::GraphKind::Speculative
-                        && graph.token_capacity > 1
-                        && graph.confidence_width == 0
-                        && drafts > 0
-                        && graph.packed_token_capacity > graph.batch_capacity)
-                        .then_some((
-                            crate::execution::is_narrow_graph_name(&graph.name),
-                            graph.sampling_mode.clone(),
-                            graph.batch_capacity,
-                            graph.token_capacity,
-                            drafts,
-                        ))
-                })
-                .collect();
-            let split_pairs: HashSet<(bool, String, u64, u64, u32)> = split_proposals
-                .intersection(&split_verifiers)
-                .cloned()
-                .collect();
-            let wire_speculative_role = |graph: &super::wire::ExecutionGraph| -> Option<crate::execution::SpeculativeRole> {
-                use crate::execution::{GraphKind, SpeculativeRole, is_narrow_graph_name};
-                if GraphKind::try_from(graph.kind.as_str()).ok() != Some(GraphKind::Speculative) {
-                    return None;
-                }
-                if graph.token_capacity == 1 {
-                    return Some(SpeculativeRole::WidthOne);
-                }
-                if let Some(drafts) = graph.draft_tokens {
-                    let key = (
-                        is_narrow_graph_name(&graph.name),
-                        graph.sampling_mode.clone(),
-                        graph.batch_capacity,
-                        graph.token_capacity,
-                        drafts,
-                    );
-                    if split_pairs.contains(&key) {
-                        if let (Ok(b), Ok(t), Ok(p)) = (
-                            usize::try_from(graph.batch_capacity),
-                            usize::try_from(graph.token_capacity),
-                            usize::try_from(graph.packed_token_capacity),
-                        ) && crate::execution::is_split_proposal_shape(
-                            GraphKind::Speculative,
-                            b,
-                            t,
-                            p,
-                            drafts as usize,
-                            graph.confidence_width as usize,
-                        ) {
-                            return Some(SpeculativeRole::SplitProposal);
-                        }
-                        if graph.confidence_width == 0
-                            && drafts > 0
-                            && graph.packed_token_capacity > graph.batch_capacity
-                        {
-                            return Some(SpeculativeRole::SplitVerify);
-                        }
-                    }
-                }
-                Some(SpeculativeRole::Fused)
+            let split_pairs = wire_split_pair_keys(&execution.graphs);
+            let wire_speculative_role = |graph: &super::wire::ExecutionGraph| {
+                wire_speculative_role_with_pairs(graph, &split_pairs)
             };
             let mut names = HashSet::new();
             let mut variants = HashSet::new();
@@ -525,22 +541,13 @@ impl LoadOptions {
                                 graph.packed_token_capacity == (budget as u64).min(graph.batch_capacity * graph.token_capacity)))
             });
             let prune_orphan_split_graphs = |graphs: &mut Vec<super::wire::ExecutionGraph>| {
-                let split_key = |g: &super::wire::ExecutionGraph| {
-                    (
-                        crate::execution::is_narrow_graph_name(&g.name),
-                        g.sampling_mode.clone(),
-                        g.batch_capacity,
-                        g.token_capacity,
-                        g.draft_tokens,
-                    )
-                };
                 let surviving_verifiers: HashSet<_> = graphs
                     .iter()
                     .filter(|g| {
                         wire_speculative_role(g)
                             == Some(crate::execution::SpeculativeRole::SplitVerify)
                     })
-                    .map(split_key)
+                    .filter_map(wire_split_key)
                     .collect();
                 let surviving_proposals: HashSet<_> = graphs
                     .iter()
@@ -548,14 +555,14 @@ impl LoadOptions {
                         wire_speculative_role(g)
                             == Some(crate::execution::SpeculativeRole::SplitProposal)
                     })
-                    .map(split_key)
+                    .filter_map(wire_split_key)
                     .collect();
                 graphs.retain(|graph| match wire_speculative_role(graph) {
                     Some(crate::execution::SpeculativeRole::SplitProposal) => {
-                        surviving_verifiers.contains(&split_key(graph))
+                        wire_split_key(graph).is_some_and(|key| surviving_verifiers.contains(&key))
                     }
                     Some(crate::execution::SpeculativeRole::SplitVerify) => {
-                        surviving_proposals.contains(&split_key(graph))
+                        wire_split_key(graph).is_some_and(|key| surviving_proposals.contains(&key))
                     }
                     _ => true,
                 });
@@ -931,6 +938,7 @@ pub(super) fn fixed_batch_staging(
     let speculative = graphs.iter().any(|g| g.kind == "speculative");
     let batch = generation_batch(graphs, speculative, 1);
     let base = |g: &super::protobuf::wire::ExecutionGraph| within_batch_limit(g, 1, batch);
+    let split_pairs = wire_split_pair_keys(graphs);
     let same_embedding = embedding_tokens.is_none_or(|tokens| {
         graphs
             .iter()
@@ -938,14 +946,8 @@ pub(super) fn fixed_batch_staging(
                 base(g)
                     && crate::execution::GraphKind::try_from(g.kind.as_str()).is_ok_and(|kind| {
                         crate::engram::consumes(kind)
-                            && !crate::execution::is_split_proposal_shape(
-                                kind,
-                                g.batch_capacity as usize,
-                                g.token_capacity as usize,
-                                g.packed_token_capacity as usize,
-                                g.draft_tokens.unwrap_or(0) as usize,
-                                g.confidence_width as usize,
-                            )
+                            && wire_speculative_role_with_pairs(g, &split_pairs)
+                                != Some(crate::execution::SpeculativeRole::SplitProposal)
                     })
             })
             .map(|g| g.packed_tokens())

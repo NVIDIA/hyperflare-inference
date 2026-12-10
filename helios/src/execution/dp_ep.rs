@@ -96,6 +96,7 @@ impl DpEpCatalog {
             return Err("DP-EP catalog requires a DP-EP parallelism contract".into());
         };
         parallelism.validate()?;
+        let split_pairs = manifest.split_pair_keys();
         let mut graphs = Vec::with_capacity(manifest.graphs.len());
         let mut wide_indices = Vec::new();
         let mut narrow_indices = Vec::new();
@@ -105,7 +106,14 @@ impl DpEpCatalog {
             match graph.sampling_mode {
                 SamplingMode::General => {}
             }
-            let collective_class = manifest.collective_class(graph);
+            let role = ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs);
+            let collective_class = if role == Some(super::SpeculativeRole::SplitProposal) {
+                CollectiveClass::DraftOnly
+            } else if role == Some(super::SpeculativeRole::SplitVerify) {
+                CollectiveClass::FullMainOnly
+            } else {
+                manifest.collective_class(graph)
+            };
             let packed_prefill =
                 matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
                     && graph.batch_capacity >= 2
@@ -115,10 +123,12 @@ impl DpEpCatalog {
             // when strip capacity is undeclared (`ep_max_local_tokens == 0`).
             let single_strip = ep_max_local_tokens > 0 && effective_tokens <= ep_max_local_tokens;
             let is_narrow = graph.is_narrow();
-            if is_narrow {
-                narrow_indices.push(index);
-            } else {
-                wide_indices.push(index);
+            if collective_class != CollectiveClass::DraftOnly {
+                if is_narrow {
+                    narrow_indices.push(index);
+                } else {
+                    wide_indices.push(index);
+                }
             }
             graphs.push(DpEpGraphInfo {
                 index,
@@ -184,7 +194,7 @@ impl DpEpCatalog {
                     single_terminal_prefill_indices.push(g.index);
                 }
                 GraphKind::Decode => decode_indices.push(g.index),
-                GraphKind::Speculative => {
+                GraphKind::Speculative if g.collective_class != CollectiveClass::DraftOnly => {
                     speculative_indices.push(g.index);
                     if g.token_capacity == 1 {
                         width_one_speculative_indices.push(g.index);
@@ -256,7 +266,7 @@ impl DpEpCatalog {
         match class {
             CollectiveClass::FullMainOnly => self.zero_live_full_main,
             CollectiveClass::EncoderOnly => self.zero_live_encoder,
-            _ => None,
+            CollectiveClass::DraftOnly | CollectiveClass::DraftAndMain | CollectiveClass::RankLocal => None,
         }
     }
 
