@@ -2935,7 +2935,9 @@ impl PayloadAuthorizedCore {
                     .allocations
                     .iter()
                     .filter(|allocation| matches!(allocation.memory, super::format::Memory::Device))
-                    .map(|allocation| allocation.nbytes as u64)
+                    .map(|allocation| {
+                        super::mixed_device_bytes(allocation).unwrap_or(allocation.nbytes) as u64
+                    })
                     .sum::<u64>()
                     .saturating_add(super::memory::min_device_pool_bytes(core).unwrap_or(0)),
             })

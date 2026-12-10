@@ -46,15 +46,15 @@ fn four_cuda_rank_threads_preserve_two_frames_and_device_continuations() {
             let confidence = [0.75, 0.25];
             let owned = [uploads(limits[0], confidence[0], true, terminal, slots[0]),
                          uploads(limits[1], confidence[1], false, false, slots[1])];
-            let first = executor.submit(0, &borrowed(&owned[0]), false).unwrap().unwrap();
+            let first = executor.submit(0, &borrowed(&owned[0]), &[], false).unwrap().unwrap();
             assert_eq!(executor.outstanding(), 1);
             assert!(executor.can_submit(false));
             let deadline = Instant::now() + Duration::from_secs(30);
-            let second = executor.submit(0, &borrowed(&owned[1]), false).unwrap().unwrap();
+            let second = executor.submit(0, &borrowed(&owned[1]), &[], false).unwrap().unwrap();
             assert_eq!(second.0, first.0 + 1);
             assert_eq!(executor.outstanding(), 2);
             assert!(!executor.can_submit(false));
-            assert!(executor.submit(0, &borrowed(&owned[1]), false).unwrap().is_none());
+            assert!(executor.submit(0, &borrowed(&owned[1]), &[], false).unwrap().is_none());
             for (round, fence) in [first, second].into_iter().enumerate() {
                 let completion = loop {
                     assert!(Instant::now() < deadline, "rank completion timed out");
@@ -97,9 +97,9 @@ fn four_cuda_rank_threads_preserve_two_frames_and_device_continuations() {
             }
         }
         let owned = uploads([2, 1, 0, 0], 0.5, true, false, [3, 0, 2, 1]);
-        executor.submit(0, &borrowed(&owned), false).unwrap().unwrap();
+        executor.submit(0, &borrowed(&owned), &[], false).unwrap().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
-        while executor.submit(0, &borrowed(&owned), false).unwrap().is_none() {
+        while executor.submit(0, &borrowed(&owned), &[], false).unwrap().is_none() {
             assert!(Instant::now() < deadline, "preparation before shutdown timed out");
             assert!(executor.poll().unwrap().is_none());
             thread::yield_now();
@@ -576,16 +576,16 @@ mod synthetic_cuda_fault_tests {
 
         // Frame 1 in flight -> grammar barrier and non-pipelining Init barrier return Ok(None)
         // without poisoning, while a second pipelining frame succeeds (2-deep pipeline).
-        let f1 = executor.submit(0, &u1, false).unwrap().unwrap();
+        let f1 = executor.submit(0, &u1, &[], false).unwrap().unwrap();
         assert_eq!(executor.outstanding(), 1);
-        assert!(executor.submit(0, &u2, true).unwrap().is_none());
-        assert!(executor.submit(2, &u2, false).unwrap().is_none());
+        assert!(executor.submit(0, &u2, &[], true).unwrap().is_none());
+        assert!(executor.submit(2, &u2, &[], false).unwrap().is_none());
 
-        let f2 = executor.submit(0, &u2, false).unwrap().unwrap();
+        let f2 = executor.submit(0, &u2, &[], false).unwrap().unwrap();
         assert_eq!(f2.0, f1.0 + 1);
         assert_eq!(executor.outstanding(), 2);
         // 2-deep pipeline full -> local backpressure returns Ok(None).
-        assert!(executor.submit(0, &u2, false).unwrap().is_none());
+        assert!(executor.submit(0, &u2, &[], false).unwrap().is_none());
 
         let c1 = poll_until_completion(&mut executor);
         assert_eq!(c1.fence, f1);
@@ -601,8 +601,8 @@ mod synthetic_cuda_fault_tests {
         let final_vals = [901, 902, 903, 904];
         let final_payload = tokens_payload(final_vals);
         let u_final = tokens_upload(&final_payload, 0);
-        executor.submit(0, &u1, false).unwrap().unwrap();
-        executor.submit(0, &u_final, false).unwrap().unwrap();
+        executor.submit(0, &u1, &[], false).unwrap().unwrap();
+        executor.submit(0, &u_final, &[], false).unwrap().unwrap();
         assert_eq!(executor.outstanding(), 2);
 
         close_and_assert_clean(executor, "pipeline drain");
@@ -627,10 +627,10 @@ mod synthetic_cuda_fault_tests {
 
             let payload = tokens_payload([11, 22, 33, 44]);
             let valid = tokens_upload(&payload, 0);
-            let f1 = executor.submit(0, &valid, false).unwrap().unwrap();
+            let f1 = executor.submit(0, &valid, &[], false).unwrap().unwrap();
 
             let bad = tokens_upload(&payload, 32);
-            assert!(executor.submit(0, &bad, false).is_err());
+            assert!(executor.submit(0, &bad, &[], false).is_err());
 
             let c1 = poll_until_completion(&mut executor);
             assert_eq!(c1.fence, f1);
@@ -647,14 +647,14 @@ mod synthetic_cuda_fault_tests {
             let payload2 = tokens_payload([81, 82, 83, 84]);
             let uploads1 = tokens_upload(&payload1, 0);
             let uploads2 = tokens_upload(&payload2, 0);
-            executor.submit(1, &uploads1, false).unwrap().unwrap();
-            executor.submit(0, &uploads2, false).unwrap().unwrap();
+            executor.submit(1, &uploads1, &[], false).unwrap().unwrap();
+            executor.submit(0, &uploads2, &[], false).unwrap().unwrap();
             assert_eq!(executor.outstanding(), 2);
 
             let err = poll_until_error(&mut executor, "expected rank 1 agreement mismatch");
             assert!(err.contains("rank 1:"), "{err}");
             assert!(!executor.can_submit(false));
-            assert!(executor.submit(0, &uploads1, false).is_err());
+            assert!(executor.submit(0, &uploads1, &[], false).is_err());
             assert!(executor.poll().is_err());
 
             close_and_assert_poisoned(executor, "agreement mismatch poison");
@@ -724,7 +724,7 @@ mod synthetic_cuda_fault_tests {
             let vals = [31, 32, 33, 34];
             let payload = tokens_payload(vals);
             let uploads = tokens_upload(&payload, 0);
-            let f1 = executor.submit(0, &uploads, false).unwrap().unwrap();
+            let f1 = executor.submit(0, &uploads, &[], false).unwrap().unwrap();
             let c1 = poll_until_completion(&mut executor);
             assert_eq!(c1.fence, f1);
             assert!(c1.timing.gpu_ns[..4].iter().all(Option::is_some));
@@ -749,7 +749,7 @@ mod synthetic_cuda_fault_tests {
             let prior_vals = [41, 42, 43, 44];
             let prior_payload = tokens_payload(prior_vals);
             let valid = tokens_upload(&prior_payload, 0);
-            executor.submit(0, &valid, false).unwrap().unwrap();
+            executor.submit(0, &valid, &[], false).unwrap().unwrap();
 
             let bad = tokens_upload(&prior_payload, 32);
             let fence = executor.next_fence().unwrap();
@@ -812,7 +812,7 @@ mod synthetic_cuda_fault_tests {
                     TIMEOUT,
                     || ThreadedCoordinator::<GraphExecutor>::surface_peer_error(peers),
                     &mut executor.0.local,
-                    |exec| exec.validate_submission(0, &uploads, false),
+                    |exec| exec.validate_submission(0, &uploads, &[], false),
                     |_| Err(invalid("injected local submit failure")),
                 )
             }
@@ -851,7 +851,7 @@ mod synthetic_cuda_fault_tests {
             let (ranks, mut executor) = four_rank_executor(None);
             let payload = tokens_payload([round as i64 + 1, 2, 3, 4]);
             let uploads = tokens_upload(&payload, 0);
-            let fence = executor.submit(0, &uploads, false).unwrap().unwrap();
+            let fence = executor.submit(0, &uploads, &[], false).unwrap().unwrap();
             let completion = poll_until_completion(&mut executor);
             assert_eq!(completion.fence, fence);
 

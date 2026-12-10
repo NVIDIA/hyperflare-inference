@@ -253,6 +253,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        tools: false,
         preserve_message_anchor: false,
     }
 }
@@ -536,7 +537,7 @@ fn prefill_buckets_mask_capacity_and_allocate_only_live_pages() {
         )
         .unwrap();
     let step = scheduler.plan().unwrap();
-    assert_eq!((step.token_capacity, step.lanes[0].tokens), (256, 17));
+    assert_eq!((step.token_capacity, step.lanes[0].tokens), (128, 17));
     scheduler.commit(&step, Fence(3)).unwrap();
     assert_eq!(scheduler.request(handle).unwrap().pages().count(), 9);
     scheduler
@@ -580,7 +581,7 @@ fn prefill_uses_only_declared_capacities() {
 #[test]
 fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents() {
     for (chunk_size, tail, tail_capacity) in
-        [(4096, 17, 256), (3072, 2050, 2560), (8192, 513, 1024)]
+        [(4096, 17, 128), (3072, 2050, 2560), (8192, 513, 1024)]
     {
         let mut scheduler = RequestScheduler::new(
             [9; 32],
@@ -2092,6 +2093,7 @@ fn execution_plan_survives_unrelated_arrival_and_cost_observation() {
             ],
             wall_ns: 50,
             queued: false,
+            cold_graph_build: false,
         },
     );
     s.commit(&plan, Fence(1)).unwrap();
@@ -2273,6 +2275,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
                 ],
                 wall_ns: 100_000,
                 queued,
+                cold_graph_build: false,
             },
         );
     }
@@ -2290,6 +2293,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
             gpu_ns: [None; 16],
             wall_ns: 999_999,
             queued: false,
+            cold_graph_build: false,
         },
     );
     assert_eq!(s.estimated_duration_ns(&plan), Some(1800));
@@ -2306,7 +2310,7 @@ fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     gpu_ns[0] = Some(10_000);
     gpu_ns[1] = Some(9_000);
     let mut timing = ExecutionTiming { gpu_ns, readiness: Some(ReadinessIntervals::decode(&timestamps).unwrap()),
-        wall_ns: 12_000, queued: false };
+        wall_ns: 12_000, queued: false, cold_graph_build: false };
     costs.observe(&step, timing);
     assert_eq!(costs.get(&step), Some(8_000));
     assert_eq!(cost::observed_duration_ns(timing), Some(12_000));
@@ -2430,6 +2434,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -2541,14 +2546,16 @@ fn scheduler_uses_only_loaded_verification_shapes() {
 fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
-    assert_eq!(capacities(1000), [256, 512, 1000]);
+    assert_eq!(capacities(1000), [128, 256, 512, 1000]);
     assert_eq!(
         capacities(4096),
-        [256, 512, 1024, 2048, 3072, 4096]
+        [128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096]
     );
     assert_eq!(
         capacities(8192),
-        [256, 512, 1024, 2048, 4096, 6144, 8192]
+        [
+            128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192
+        ]
     );
 }
 
@@ -4132,9 +4139,9 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
         assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
-        let powered = scheduler.powered_curve(request, false);
+        let powered = scheduler.powered_curve(request, 1, false);
         assert_eq!(powered.len(), capacity - 1);
-        assert_eq!(scheduler.expected_speculative_tokens(request, capacity),
+        assert_eq!(scheduler.expected_speculative_tokens(request, 1, capacity),
             1.0 + powered.iter().sum::<f64>());
     }
 }

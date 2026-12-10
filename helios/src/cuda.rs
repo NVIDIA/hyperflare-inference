@@ -19,17 +19,22 @@ type StreamCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
 type StreamGetGreenCtx = unsafe extern "C" fn(Handle, *mut Handle) -> c_int;
 type StreamOperation = unsafe extern "C" fn(Handle) -> c_int;
 type GraphLaunch = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphInstantiate = unsafe extern "C" fn(*mut Handle, Handle, u64) -> c_int;
+type GraphUpload = unsafe extern "C" fn(Handle, Handle) -> c_int;
+type GraphExecDestroy = unsafe extern "C" fn(Handle) -> c_int;
 type ErrorText = unsafe extern "C" fn(c_int, *mut *const c_char) -> c_int;
 type HostAlloc = unsafe extern "C" fn(*mut Handle, usize, c_uint) -> c_int;
 type HostFree = unsafe extern "C" fn(Handle) -> c_int;
 type Upload = unsafe extern "C" fn(u64, *const c_void, usize, Handle) -> c_int;
 type Download = unsafe extern "C" fn(Handle, u64, usize, Handle) -> c_int;
 type Download2D = unsafe extern "C" fn(*const Copy2D, Handle) -> c_int;
+type Fill = unsafe extern "C" fn(u64, u8, usize, Handle) -> c_int;
 type EventCreate = unsafe extern "C" fn(*mut Handle, c_uint) -> c_int;
 type EventRecord = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type EventElapsed = unsafe extern "C" fn(*mut f32, Handle, Handle) -> c_int;
 type StreamWait = unsafe extern "C" fn(Handle, Handle, c_uint) -> c_int;
 type WaitValue = unsafe extern "C" fn(Handle, u64, u32, c_uint) -> c_int;
+type BatchMemOp = unsafe extern "C" fn(Handle, c_uint, *mut StreamBatchMemOpParams, c_uint) -> c_int;
 type HostPointer = unsafe extern "C" fn(*mut u64, Handle, c_uint) -> c_int;
 type PointerAttribute = unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int;
 type StreamCreatePriority = unsafe extern "C" fn(*mut Handle, c_uint, c_int) -> c_int;
@@ -144,6 +149,80 @@ struct AccessDescriptor {
 const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+
+const CU_STREAM_MEM_OP_WAIT_VALUE_32: c_uint = 1;
+const CU_STREAM_MEM_OP_WRITE_VALUE_32: c_uint = 2;
+const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 1;
+const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0;
+const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+
+/// `CUstreamMemOpWaitValueParams_st` / `CUstreamMemOpWriteValueParams_st` inside
+/// `CUstreamBatchMemOpParams_v1`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamBatchMemOpWaitWrite {
+    operation: c_uint,
+    _pad0: c_uint,
+    address: u64,
+    value: u64,
+    flags: c_uint,
+    _pad1: c_uint,
+    alias: u64,
+}
+
+/// `CUstreamBatchMemOpParams_v1` (`cuda.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+union StreamBatchMemOpParams {
+    wait_write: StreamBatchMemOpWaitWrite,
+    pad: [u64; 6],
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<StreamBatchMemOpWaitWrite>() == 40);
+    assert!(align_of::<StreamBatchMemOpWaitWrite>() == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, address) == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, value) == 16);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, flags) == 24);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, alias) == 32);
+    assert!(size_of::<StreamBatchMemOpParams>() == 48);
+    assert!(align_of::<StreamBatchMemOpParams>() == 8);
+};
+
+fn build_write_then_wait_batch(
+    write_word: usize,
+    write_value: u32,
+    wait_flag: usize,
+    wait_generation: u32,
+) -> [StreamBatchMemOpParams; 2] {
+    [
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                _pad0: 0,
+                address: write_word as u64,
+                value: u64::from(write_value),
+                flags: CU_STREAM_WRITE_VALUE_DEFAULT,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                _pad0: 0,
+                address: wait_flag as u64,
+                value: u64::from(wait_generation),
+                flags: CU_STREAM_WAIT_VALUE_GEQ,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+    ]
+}
+
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
@@ -180,6 +259,9 @@ struct Driver {
     stream_synchronize: StreamOperation,
     stream_destroy: StreamOperation,
     graph_launch: GraphLaunch,
+    graph_instantiate: GraphInstantiate,
+    graph_upload: GraphUpload,
+    graph_exec_destroy: GraphExecDestroy,
     error_name: ErrorText,
     error_string: ErrorText,
     host_alloc: HostAlloc,
@@ -187,6 +269,7 @@ struct Driver {
     upload: Upload,
     download: Download,
     download_2d: Download2D,
+    fill: Fill,
     event_create: EventCreate,
     event_record: EventRecord,
     event_elapsed: EventElapsed,
@@ -195,6 +278,7 @@ struct Driver {
     stream_wait: StreamWait,
     wait_value: WaitValue,
     write_value: WaitValue,
+    batch_mem_op: Option<BatchMemOp>,
     host_pointer: HostPointer,
     pointer_attribute: PointerAttribute,
     stream_create_priority: StreamCreatePriority,
@@ -264,6 +348,9 @@ impl Driver {
                 stream_synchronize: symbol!("cuStreamSynchronize"),
                 stream_destroy: symbol!("cuStreamDestroy_v2"),
                 graph_launch: symbol!("cuGraphLaunch"),
+                graph_instantiate: symbol!("cuGraphInstantiateWithFlags"),
+                graph_upload: symbol!("cuGraphUpload"),
+                graph_exec_destroy: symbol!("cuGraphExecDestroy"),
                 error_name: symbol!("cuGetErrorName"),
                 error_string: symbol!("cuGetErrorString"),
                 host_alloc: symbol!("cuMemHostAlloc"),
@@ -271,6 +358,7 @@ impl Driver {
                 upload: symbol!("cuMemcpyHtoDAsync_v2"),
                 download: symbol!("cuMemcpyDtoHAsync_v2"),
                 download_2d: symbol!("cuMemcpy2DAsync_v2"),
+                fill: symbol!("cuMemsetD8Async"),
                 event_create: symbol!("cuEventCreate"),
                 event_record: symbol!("cuEventRecord"),
                 event_elapsed: symbol!("cuEventElapsedTime"),
@@ -279,6 +367,10 @@ impl Driver {
                 stream_wait: symbol!("cuStreamWaitEvent"),
                 wait_value: symbol!("cuStreamWaitValue32_v2"),
                 write_value: symbol!("cuStreamWriteValue32_v2"),
+                batch_mem_op: library
+                    .get::<BatchMemOp>(b"cuStreamBatchMemOp_v2\0")
+                    .ok()
+                    .map(|f| *f),
                 host_pointer: symbol!("cuMemHostGetDevicePointer_v2"),
                 pointer_attribute: symbol!("cuPointerGetAttribute"),
                 stream_create_priority: symbol!("cuStreamCreateWithPriority"),
@@ -398,6 +490,21 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// CUDA driver API version used for graph timing cache compatibility.
+#[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+pub(crate) fn driver_version() -> Result<i32> {
+    let driver = Driver::load()?;
+    // SAFETY: CUDA exports this signature and Driver retains the library.
+    let version: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_int) -> c_int> = unsafe {
+        driver._library.get(b"cuDriverGetVersion\0")
+    }
+    .map_err(|_| Error::from("cannot resolve cuDriverGetVersion"))?;
+    let mut value = 0;
+    // SAFETY: value is a valid writable int.
+    driver.check("cuDriverGetVersion", unsafe { version(&mut value) })?;
+    Ok(value)
 }
 
 /// Page-locked registration of process memory, released on drop.
@@ -921,6 +1028,55 @@ impl Stream {
         })
     }
 
+    /// Instantiate a borrowed `CUgraph` template and upload the resulting executable
+    /// onto this stream in stream order so a subsequent [`Self::launch`] waits for
+    /// upload automatically without synchronizing the context.
+    ///
+    /// # Safety
+    /// `template` must be a valid `CUgraph` created in `self.context` whose referenced
+    /// modules, events, and allocations outlive the returned executable.
+    pub(crate) unsafe fn instantiate_and_upload_graph(
+        &self,
+        template: usize,
+        flags: u64,
+    ) -> Result<usize> {
+        // SAFETY: `self.context` and `self.handle` remain valid for the stream's lifetime.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))?;
+            let mut executable: Handle = std::ptr::null_mut();
+            self.driver.check(
+                "cuGraphInstantiateWithFlags",
+                (self.driver.graph_instantiate)(&mut executable, template as Handle, flags),
+            )?;
+            let status = (self.driver.graph_upload)(executable, self.handle as Handle);
+            if status != 0 {
+                let _ = (self.driver.graph_exec_destroy)(executable);
+                self.driver.check("cuGraphUpload", status)?;
+            }
+            Ok(executable as usize)
+        }
+    }
+
+    /// Destroy a `CUgraphExec` previously created by [`Self::instantiate_and_upload_graph`].
+    ///
+    /// # Safety
+    /// Every launch of `executable` must have completed before destruction.
+    pub(crate) unsafe fn destroy_graph_exec(&self, executable: usize) -> Result<()> {
+        if executable == 0 {
+            return Ok(());
+        }
+        // SAFETY: `self.context` is valid and the caller guarantees all launches completed.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))?;
+            self.driver.check(
+                "cuGraphExecDestroy",
+                (self.driver.graph_exec_destroy)(executable as Handle),
+            )
+        }
+    }
+
     pub(crate) fn host_buffer(&self, nbytes: usize) -> Result<PinnedHost> {
         self.allocate_host(nbytes, 0)
     }
@@ -1016,6 +1172,36 @@ impl Stream {
         self.driver.check("cuStreamWriteValue32_v2", unsafe {
             (self.driver.write_value)(self.handle as Handle, word as u64, value, 0)
         })
+    }
+
+    /// Coalesce a stream-ordered 32-bit write followed by a 32-bit `GEQ` wait into one
+    /// `cuStreamBatchMemOp_v2` submission when supported, falling back to sequential
+    /// `write_value` + `wait_value` with identical stream ordering.
+    /// Both mapped addresses must remain allocated until this stream drains.
+    pub(crate) unsafe fn write_then_wait_value(
+        &self,
+        write_word: usize,
+        write_value: u32,
+        wait_flag: usize,
+        wait_generation: u32,
+    ) -> Result<()> {
+        if let Some(batch) = self.driver.batch_mem_op {
+            let mut ops =
+                build_write_then_wait_batch(write_word, write_value, wait_flag, wait_generation);
+            // SAFETY: `ops` matches `CUstreamBatchMemOpParams_v1`, `count = 2 < 256`,
+            // `flags = 0`, and both addresses remain mapped until this stream drains.
+            let status = unsafe { batch(self.handle as Handle, 2, ops.as_mut_ptr(), 0) };
+            if status == 0 {
+                return Ok(());
+            }
+            if status != CUDA_ERROR_NOT_SUPPORTED {
+                return self.driver.check("cuStreamBatchMemOp_v2", status);
+            }
+        }
+        unsafe {
+            self.write_value(write_word, write_value)?;
+            self.wait_value(wait_flag, wait_generation)
+        }
     }
 
     pub(crate) fn mapped_address(&self, host: &PinnedHost) -> Result<usize> {
@@ -1151,6 +1337,18 @@ impl Stream {
         self.driver.check("cuMemcpy2DAsync_v2", unsafe {
             (self.driver.download_2d)(&copy, self.handle as Handle)
         })
+    }
+
+    /// No queued or concurrent work may access the range until this stream passes the fill.
+    pub(crate) unsafe fn zero(&self, device: u64, nbytes: usize) -> Result<()> {
+        self.driver.check("cuMemsetD8Async", unsafe {
+            (self.driver.fill)(device, 0, nbytes, self.handle as Handle)
+        })
+    }
+
+    pub(crate) fn with_context<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.context` is the CUDA context bound when this stream was opened and outlives it.
+        unsafe { self.driver.with_context(self.context, operation) }
     }
 
     pub(crate) fn synchronize(&self) -> Result<()> {
@@ -1919,6 +2117,27 @@ mod tests {
             loader
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_memop_write_then_wait_matches_cuda_driver_abi() {
+        let ops = build_write_then_wait_batch(0x1122_3344_5566_7780, 42, 0x8899_aabb_ccdd_ee00, 9);
+        // SAFETY: `build_write_then_wait_batch` initializes the `wait_write` union variant.
+        unsafe {
+            let write = ops[0].wait_write;
+            assert_eq!(write.operation, CU_STREAM_MEM_OP_WRITE_VALUE_32);
+            assert_eq!(write.address, 0x1122_3344_5566_7780);
+            assert_eq!(write.value, 42);
+            assert_eq!(write.flags, CU_STREAM_WRITE_VALUE_DEFAULT);
+            assert_eq!(write.alias, 0);
+
+            let wait = ops[1].wait_write;
+            assert_eq!(wait.operation, CU_STREAM_MEM_OP_WAIT_VALUE_32);
+            assert_eq!(wait.address, 0x8899_aabb_ccdd_ee00);
+            assert_eq!(wait.value, 9);
+            assert_eq!(wait.flags, CU_STREAM_WAIT_VALUE_GEQ);
+            assert_eq!(wait.alias, 0);
         }
     }
 }

@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, PlaneSegment, Planes, Table},
+    engram::{Index, Plane, PlaneSegment, Planes, RowHash, Table},
     execution::GraphKind,
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Payload ownership follows the table layout; absent partitions retain shared storage.
 pub(super) fn spans(
@@ -205,6 +205,11 @@ pub(super) fn decode<F: super::payload::Files>(
     let mut buffers = HashSet::new();
     let mut events = HashSet::new();
     let mut tables = Vec::new();
+    let token_map: Arc<[u32]> = if crate::engram::read_ahead_requested() {
+        value.token_map.clone().into()
+    } else {
+        Arc::from([])
+    };
     for table in value.tables {
         let gpu = !table.request_buffer.is_empty();
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
@@ -354,15 +359,29 @@ pub(super) fn decode<F: super::payload::Files>(
                 .collect();
             (weights, scales)
         };
+        let hash = (crate::engram::read_ahead_requested()
+            && table.shards.is_empty()
+            && matches!(method, wire::engram_hash::Method::XorModulo)
+            && !token_map.is_empty())
+        .then(|| {
+            Arc::new(RowHash {
+                orders: geometry.orders.clone(),
+                multipliers: geometry.multipliers.clone(),
+                primes: geometry.primes.clone(),
+                offsets: geometry.offsets.clone(),
+                rows: table.rows,
+                token_map: token_map.clone(),
+                pad_token_id: value.pad_token_id,
+            })
+        });
         let planes = Planes {
             weights: make_plane(&weight_segments, row_bytes)?,
             scales: scale_bytes
                 .map(|bytes| make_plane(&scale_segments, bytes))
                 .transpose()?,
         };
-        let compact_heads = (gpu && !table.shards.is_empty() && world > 1 && heads % world == 0)
-            .then_some(heads / world);
-        let mut table_heads = heads;
+        let compact_heads = (gpu && world > 1 && heads % world == 0).then_some(heads / world);
+        let mut staged_heads: Option<usize> = None;
         let mut prefetch_max_rows = 0usize;
         for core in cores {
             if !core.events.contains(&table.ready_event) {
@@ -392,7 +411,12 @@ pub(super) fn decode<F: super::payload::Files>(
             if core_heads != heads && compact_heads != Some(core_heads) {
                 return Err(invalid("invalid Engram staged head width"));
             }
-            table_heads = core_heads;
+            if let Some(prev) = staged_heads
+                && prev != core_heads
+            {
+                return Err(invalid("ranks declare different Engram staged head widths"));
+            }
+            staged_heads = Some(core_heads);
             let max_staged_rows = tokens
                 .checked_mul(core_heads as u64)
                 .ok_or_else(|| invalid("Engram staging row count overflow"))?;
@@ -504,15 +528,19 @@ pub(super) fn decode<F: super::payload::Files>(
                 }
             }
         }
+        let table_heads = staged_heads.unwrap_or(heads);
         tables.push(Table {
+            layer: table.layer,
             planes,
             partition: (!table.shards.is_empty()).then_some(rank),
             heads: table_heads,
+            per_rank: table_heads < heads,
             weights: table.weight_buffer,
             scales: has_scales.then_some(table.scale_buffer),
             hashes: table.hash_buffer,
             event: table.ready_event,
             request: gpu.then_some(table.request_buffer),
+            hash,
             prefetch: has_prefetch.then_some((table.prefetch_buffer, prefetch_max_rows)),
         });
     }
@@ -802,12 +830,14 @@ mod tests {
         let (legacy_catalog, legacy_core) = decode_fixture(4, 24, true, true);
         let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4).unwrap();
         assert_eq!(legacy.tables[0].heads, 24);
-        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384).unwrap();
+        assert!(!legacy.tables[0].per_rank);
+        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384, 1).unwrap();
 
         let (compact_catalog, compact_core) = decode_fixture(4, 6, true, true);
         let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4).unwrap();
         assert_eq!(compact.tables[0].heads, 6);
-        let compact_staging = crate::engram::staging_bytes(&compact, 16384).unwrap();
+        assert!(compact.tables[0].per_rank);
+        let compact_staging = crate::engram::staging_bytes(&compact, 16384, 1).unwrap();
         // 4x fewer staged payload bytes per frame (99.0 MiB -> 24.75 MiB at 16,384 tokens).
         assert_eq!(legacy_staging, 2 * (103_809_024 + 4));
         assert_eq!(compact_staging, 2 * (25_952_256 + 4));
@@ -820,9 +850,12 @@ mod tests {
             );
         }
 
-        // Unpartitioned and host-hashed tables still require all 24 canonical heads.
+        // Compact shared unpartitioned GPU tables accept local-head staging (`per_rank = true`);
+        // host-hashed tables still require all 24 canonical heads.
         let (unpart_catalog, unpart_core) = decode_fixture(4, 6, false, true);
-        assert!(decode(unpart_catalog, &archive, &[unpart_core], 0, 4).is_err());
+        let unpart = decode(unpart_catalog, &archive, &[unpart_core], 0, 4).unwrap();
+        assert_eq!(unpart.tables[0].heads, 6);
+        assert!(unpart.tables[0].per_rank);
         let (host_catalog, host_core) = decode_fixture(4, 6, false, false);
         assert!(decode(host_catalog, &archive, &[host_core], 0, 1).is_err());
     }

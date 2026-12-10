@@ -55,7 +55,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), unpenalized_rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -145,6 +145,7 @@ fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> Request
         grammar_constrained: false,
         prompt_logprobs: false,
         growable_output: false,
+        tools: false,
         preserve_message_anchor: false,
     })
     .unwrap()
@@ -757,7 +758,7 @@ fn neglected_stale_shapes_require_funding_while_the_winner_stays_fresh() {
     let mut s = cold_engine(1, true);
     s.configure_policy(PolicyConfig {
         estimate_ttl_ns: 20 * MS,
-        ..s.policy
+        ..s.policy.clone()
     })
     .unwrap();
     let h = add(&mut s, 1, 1, 1024);
@@ -1217,6 +1218,7 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         }).unwrap());
     }
@@ -1490,7 +1492,7 @@ fn decode_waiting_selects_a_smaller_prefill_at_the_efficiency_knee() {
         token_fairness: 0.0,
         delivery_fairness: 0.0,
         decode_age_price: 0.04,
-        ..s.policy
+        ..s.policy.clone()
     })
     .unwrap();
     set_cost(&mut s, GraphKind::Prefill, 1, 512, 8 * MS);
@@ -1804,6 +1806,7 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -1996,7 +1999,7 @@ fn mixed_prefill_capacity_matches_quoted_work_without_snapshot_storage() {
                 assert_eq!(plan.selection_value_rate(), before.selection_value_rate());
                 continue;
             }
-            let output = s.expected_speculative_tokens(s.request(decoder).unwrap(), plan.lanes[0].tokens);
+            let output = s.expected_speculative_tokens(s.request(decoder).unwrap(), plan.batch_capacity, plan.lanes[0].tokens);
             let expected = (plan.lanes[1].tokens as f64 + 64.0 * output
                 + if prompt_tokens <= 512 { 64.0 } else { 0.0 })
                 / (plan.estimated_duration_ns() as f64 / 1e6);
@@ -2436,6 +2439,7 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .is_err()
@@ -2595,6 +2599,9 @@ fn ordinary_income_excludes_queued_wall_wait_and_idle_retains_credit_while_abort
 
 #[test]
 fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
+    // Already-measured ordinary Decode plans refresh expired TTL estimates asynchronously from
+    // queued CUDA event timing (`timing.gpu_ns`), while lifecycle / empty-queue-gated plans (such
+    // as Init) and probes still enforce a staleness barrier at commit.
     let mut s = engine(2, false);
     let a = add(&mut s, 1, 64, 4096);
     let b = add(&mut s, 2, 64, 4096);
@@ -2603,16 +2610,42 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     let second = s.phase_plan(GraphKind::Decode, Some(b));
     assert!(!first.requires_feedback);
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
-    assert!(s.plan_requires_feedback(&first));
+    // Ordinary measured Decode stays pipelined past TTL expiry and refreshes asynchronously.
+    assert!(!s.plan_requires_feedback(&first));
+    assert!(!s.plan_requires_empty_queue(&first));
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&first, fence).unwrap();
-    assert!(s.submitted_step(fence).unwrap().requires_feedback);
+    assert!(!s.submitted_step(fence).unwrap().requires_feedback);
     assert_eq!(s.submitted_timing(fence).unwrap().freshness, CostFreshness::Fresh);
-    let order = s.costs.refresh_order(cost::Key::from_step(&second));
-    let pending = s.request(b).unwrap().pending;
-    assert!(s.commit(&second, Fence(fence.0 + 1)).is_err());
-    assert_eq!(s.request(b).unwrap().pending, pending);
-    assert_eq!(s.costs.refresh_order(cost::Key::from_step(&second)), order);
+    s.commit(&second, Fence(fence.0 + 1)).unwrap();
+    // Completing the queued Decode refreshes its cost table entry back to fresh.
+    let mut timing = gpu_time(10 * MS);
+    timing.queued = true;
+    complete_timed(&mut s, &first, fence, 0, false, timing);
+    assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
+    complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
+
+    // Conversely, a saved fresh Init plan DOES gain an empty-queue staleness barrier at commit
+    // once its cost expires, and blocks following work once committed.
+    let mut s2 = engine(2, false);
+    let d = add(&mut s2, 1, 64, 4096);
+    ready(&mut s2, &[d]);
+    let w = add(&mut s2, 2, 64, 4096);
+    let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
+    assert!(s2.plan_requires_feedback(&saved_init));
+    assert!(!s2.plan_requires_empty_queue(&saved_init));
+    s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
+    assert!(
+        s2.plan_requires_empty_queue(&saved_init),
+        "stale Init must require an empty queue at commit"
+    );
+    let f_dec = Fence(s2.submitted.0 + 1);
+    let dec = s2.phase_plan(GraphKind::Decode, Some(d));
+    s2.commit(&dec, f_dec).unwrap();
+    assert!(
+        s2.commit(&saved_init, Fence(f_dec.0 + 1)).is_err(),
+        "stale saved Init must be rejected behind an in-flight Decode"
+    );
 }
 
 #[test]
@@ -3135,14 +3168,21 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
-    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     let publications = s.stats().snapshot_publications;
+    // Slot-disjoint terminal Snapshot chains behind in-flight Decode (`other`),
+    // while keeping `requires_feedback = true` so no following work enters until Snapshot completes.
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
+    assert!(
+        s.plan().is_none(),
+        "committed Snapshot must block following submissions until completion"
+    );
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
@@ -3191,6 +3231,7 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         s.commit(&plan, fence).unwrap();
         let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
+            tools: false,
             prompt_logprobs: false, growable_output: false, preserve_message_anchor: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
         assert_eq!(s.stats().snapshot_publications, publications);
@@ -3287,6 +3328,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
                         grammar_constrained: false,
                         prompt_logprobs: false,
                         growable_output: true,
+                        tools: false,
                         preserve_message_anchor: false,
                     })
                     .unwrap()
@@ -3376,10 +3418,15 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
-    assert!(
-        s.plan().is_none(),
-        "refilling decode hides higher-value feedback work"
-    );
+    // Fresh, slot-disjoint Init chains directly into Frame 1 behind Decode instead of stalling
+    // Frame 0 to drain, while still blocking any following step until Init completes.
+    let feedback = s.plan().expect("fresh slot-disjoint Init should chain behind Decode");
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    assert!(!s.plan_requires_empty_queue(&feedback));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "2-frame window is full and Init blocks following work");
     let finish = s.submissions[&fence].expected_finish_ns;
     s.advance_to(finish).unwrap();
     complete_timed(
@@ -3390,17 +3437,45 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         true,
         gpu_time(plan.estimated_duration_ns()),
     );
-    let feedback = s.plan().unwrap();
-    // The arriving request first needs its feedback-only initialization.
-    assert_eq!(feedback.kind, GraphKind::Init);
-    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&feedback, next).unwrap();
-    assert!(s.plan().is_none(), "feedback still owns the entire window");
+    // Even after Frame 0 completes (submissions.len() == 1), in-flight Init MUST block following work!
+    assert!(s.plan().is_none(), "feedback Init still owns the window until completion");
+
+    // Non-chainable higher-value feedback work (e.g. a grammar-constrained Init) MUST still
+    // drain the in-flight queue rather than letting lower-value Decode steal Frame 1.
+    let mut s2 = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s2, GraphKind::Decode, 1, 1, 10 * MS);
+    let dec_h = add(&mut s2, 1, 64, 128);
+    ready(&mut s2, &[dec_h]);
+    let dec_plan = s2.plan().unwrap();
+    let f_dec = Fence(s2.submitted.0 + 1);
+    s2.commit(&dec_plan, f_dec).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s2, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let _gram_wait = s2
+        .admit(RequestSpec {
+            prompt: vec![42; 54],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 128,
+            grammar_constrained: true,
+            prompt_logprobs: false,
+            growable_output: false,
+            tools: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    assert!(
+        s2.plan().is_none(),
+        "refilling decode must not hide non-chainable grammar Init feedback work"
+    );
 }
 
 #[test]
 fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
+    // An already-measured stale ordinary Decode cohort pipelines directly behind an in-flight
+    // Decode frame and refreshes asynchronously from CUDA GPU timing (`timing.gpu_ns`) without
+    // draining the 2-frame pipeline.
     let mut policy = PolicyConfig::throughput();
     policy.estimate_ttl_ns = 3 * MS;
     let mut s = feedback_window_engine(None, policy);
@@ -3417,10 +3492,18 @@ fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
     s.commit(&first, fence).unwrap();
     s.advance_to(s.now_ns + 4 * MS).unwrap();
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
-    assert!(
-        s.plan().is_none(),
-        "a stale higher-value cohort must drain rather than be hidden by a fresh alternative"
-    );
+    // Decode(B=2) is stale (TTL expired) but already has a retained measured cost (10 ms),
+    // so it wins AND pipelines directly into Frame 1 without draining Frame 0.
+    let queued_refresh = s
+        .plan()
+        .expect("stale already-measured ordinary Decode(B=2) should pipeline asynchronously");
+    assert_eq!(queued_refresh.batch_capacity, 2);
+    assert!(!s.plan_requires_feedback(&queued_refresh));
+    assert!(!s.plan_requires_empty_queue(&queued_refresh));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&queued_refresh, next).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+
     s.advance_to(s.submissions[&fence].expected_finish_ns)
         .unwrap();
     complete_timed(
@@ -3431,23 +3514,17 @@ fn stale_feedback_winner_drains_once_then_rejoins_the_pipeline() {
         true,
         gpu_time(first.estimated_duration_ns()),
     );
-    let probe = s.plan().unwrap();
-    assert_eq!(probe.batch_capacity, 2);
-    assert!(s.plan_requires_feedback(&probe));
-    let next = Fence(s.submitted.0 + 1);
-    s.commit(&probe, next).unwrap();
     s.advance_to(s.submissions[&next].expected_finish_ns)
         .unwrap();
-    complete_timed(
-        &mut s,
-        &probe,
-        next,
-        0,
-        true,
-        gpu_time(probe.estimated_duration_ns()),
+    let mut queued_timing = gpu_time(queued_refresh.estimated_duration_ns());
+    queued_timing.queued = true;
+    complete_timed(&mut s, &queued_refresh, next, 0, true, queued_timing);
+    assert!(
+        s.costs.is_fresh(cost::Key::from_step(&queued_refresh)),
+        "queued completion GPU timing must refresh the stale Decode(B=2) estimate"
     );
     for _ in 0..2 {
-        let plan = s.plan().expect("refreshed work must not repeatedly drain");
+        let plan = s.plan().expect("refreshed work must stay 2-frame pipelined");
         assert!(!s.plan_requires_feedback(&plan));
         let fence = Fence(s.submitted.0 + 1);
         s.commit(&plan, fence).unwrap();
@@ -3534,21 +3611,22 @@ fn terminal_age_starts_at_eos_and_survives_an_already_queued_decode() {
 
 #[test]
 fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_it_unset() {
-    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 256).
+    // Only capacity 512 splits into non-terminal Prefill / TerminalPrefill (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
-    // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 768
+    // Start with an expensive Snapshot estimate so chunk 0 skips the optional message cut at 640
     // and selects non-terminal Prefill(512), setting deferred_prefill.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
 
     let handle = s
         .admit(RequestSpec {
-            prompt: vec![1; 1024],
-            message_boundaries: vec![768, 1024],
+            prompt: vec![1; 896],
+            message_boundaries: vec![640, 896],
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -3565,14 +3643,14 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
     assert!(s.request(handle).unwrap().deferred_prefill);
 
     // Once Snapshot timing drops within the checkpoint budget, chunk 1 cuts at message boundary
-    // 768 (256 tokens). Because deferred_prefill is set, it must run TerminalPrefill(512) to
-    // rebuild complete continuation state before capturing the message checkpoint.
+    // 640 (128 tokens <= SWA replay window). Because deferred_prefill is set, it must run
+    // TerminalPrefill(512) to rebuild complete continuation state before capturing the checkpoint.
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
 
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::TerminalPrefill, 512, 256)
+        (GraphKind::TerminalPrefill, 512, 128)
     );
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&second, fence).unwrap();
@@ -4022,16 +4100,27 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     let fence = Fence(scheduler.submitted.0 + 1);
     scheduler.commit(&ordinary, fence).unwrap();
     scheduler.refresh.acceptance_credit_ns = refresh::CREDIT_CAP_NS;
-    assert!(scheduler.plan().is_none());
+    // Speculative AcceptanceStart stays 2-frame pipelined behind `ordinary`
+    // because CUDA event `timing.gpu_ns` isolates GPU duration per frame.
+    let probe = scheduler.plan().unwrap();
+    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(MS));
+    assert_eq!((probe.token_capacity, probe.packed_token_capacity), (8, 7));
+    assert_eq!(probe.lanes.iter().map(|lane| lane.tokens).sum::<usize>(), 7);
+    let probe_fence = Fence(fence.0 + 1);
+    scheduler.commit(&probe, probe_fence).unwrap();
     let mut records = completion_records(&scheduler, &ordinary, fence, 0);
     for lane in &ordinary.lanes {
         records[lane.request.slot as usize].vector.as_mut().unwrap().offered_drafts = lane.tokens as i64 - 1;
     }
     scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
-    let probe = scheduler.plan().unwrap();
-    assert_eq!(probe.origin, PlanOrigin::AcceptanceStart(MS));
-    assert_eq!((probe.token_capacity, probe.packed_token_capacity), (8, 7));
-    assert_eq!(probe.lanes.iter().map(|lane| lane.tokens).sum::<usize>(), 7);
+    let mut probe_records = completion_records(&scheduler, &probe, probe_fence, 0);
+    for lane in &probe.lanes {
+        probe_records[lane.request.slot as usize].vector.as_mut().unwrap().offered_drafts =
+            lane.tokens as i64 - 1;
+    }
+    scheduler
+        .complete(probe_fence, &probe_records, ExecutionTiming { queued: true, ..gpu_time(MS) })
+        .unwrap();
 }
 
 #[test]
@@ -4049,12 +4138,18 @@ fn funded_refresh_winner_drains_a_busy_generation_queue() {
     let fence = Fence(scheduler.submitted.0 + 1);
     scheduler.commit(&ordinary, fence).unwrap();
     scheduler.refresh.credit_ns = refresh::CREDIT_CAP_NS;
-    assert!(scheduler.plan().is_none());
-    let records = completion_records(&scheduler, &ordinary, fence, 0);
-    scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
+    // Speculative RefreshStart stays 2-frame pipelined behind `ordinary`.
     let refresh = scheduler.plan().unwrap();
     assert!(matches!(refresh.origin, PlanOrigin::RefreshStart(_)));
     assert!(refresh.token_capacity > 1);
+    let refresh_fence = Fence(fence.0 + 1);
+    scheduler.commit(&refresh, refresh_fence).unwrap();
+    let records = completion_records(&scheduler, &ordinary, fence, 0);
+    scheduler.complete(fence, &records, gpu_time(MS)).unwrap();
+    let refresh_records = completion_records(&scheduler, &refresh, refresh_fence, 0);
+    scheduler
+        .complete(refresh_fence, &refresh_records, ExecutionTiming { queued: true, ..gpu_time(MS) })
+        .unwrap();
 }
 
 #[test]
@@ -4258,7 +4353,7 @@ fn fixed_host_cohort_competes_by_full_prefix_utility_within_the_row_budget() {
     for (handle, value) in handles.iter().zip([11.0, 6.0, 5.0, 1.0]) {
         let request = scheduler.request(*handle).unwrap();
         let length = (request.max_new_tokens - request.generated_tokens) as usize;
-        values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, length);
+        values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, 4, length);
     }
     let mut candidates = Vec::new();
     scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
@@ -4413,7 +4508,7 @@ fn fixed_host_cohort_enforces_lane_capacity_when_three_short_tails_would_be_more
     for (handle, value) in handles.iter().zip([6.0, 5.0, 4.0, 4.0]) {
         let request = scheduler.request(*handle).unwrap();
         let length = (request.max_new_tokens - request.generated_tokens) as usize;
-        values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, length);
+        values[handle.slot as usize].output_token = value / scheduler.expected_speculative_tokens(request, 2, length);
     }
     let mut candidates = Vec::new();
     scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
@@ -4476,7 +4571,7 @@ fn cached_host_prefix_ranks_match_greedy_allocation_for_every_small_cohort_order
                 let mut values = [utility::LaneValue::default(); REQUEST_LANES];
                 for (&slot, weight) in available.iter().zip(weights) { values[slot].output_token = weight; }
                 for optimistic in [false, true] {
-                    let ranking = scheduler.host_prefix_ranking(&available, 7, 8, &values, optimistic);
+                    let ranking = scheduler.host_prefix_ranking(&available, 4, 7, 8, &values, optimistic);
                     for a in 0..4 { for b in 0..4 { for c in 0..4 { for d in 0..4 {
                         let order = [a, b, c, d];
                         if order.iter().fold(0, |mask, index| mask | 1 << index) != 15 { continue; }
@@ -4854,6 +4949,7 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -5012,24 +5108,25 @@ fn deferred_prefill_finish_early_skips_incomplete_terminal_snapshot() {
 
 #[test]
 fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode() {
-    // Only capacity 512 has a TerminalPrefill graph (window = 256).
+    // Only capacity 512 has a TerminalPrefill graph (window = 128).
     let mut s = engine_with_terminal_prefill(&[512]);
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
     let handle = s
         .admit(RequestSpec {
-            prompt: vec![5; 1024],
-            message_boundaries: vec![768, 1024],
+            prompt: vec![5; 896],
+            message_boundaries: vec![640, 896],
             conditioning: vec![],
             max_new_tokens: 4,
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
     initialize(&mut s, handle);
 
-    // Chunk 0 (0..512) skips the expensive 768 cut and runs non-terminal Prefill(512).
+    // Chunk 0 (0..512) skips the expensive 640 cut and runs non-terminal Prefill(512).
     let first = s.plan().unwrap();
     assert_eq!(
         (first.kind, first.token_capacity, first.lanes[0].tokens),
@@ -5041,9 +5138,9 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     assert!(s.request(handle).unwrap().deferred_prefill);
     assert!(s.allocate_terminal_capture(handle).unwrap().is_none());
 
-    // Make Prefill(256) stale + refresh-ready while keeping Snapshot fresh and cheap so 768
-    // becomes a cut (256 remaining, outside the terminal catalog [512]) and RefreshStart would
-    // pick Prefill(256) if deferred_prefill were ignored.
+    // Make Prefill(128) stale + refresh-ready while keeping Snapshot fresh and cheap so 640
+    // becomes a cut (128 remaining <= SWA replay window, outside terminal catalog [512]) and
+    // RefreshStart would pick Prefill(128) if deferred_prefill were ignored.
     s.advance_to(s.now_ns + 60_000 * MS).unwrap();
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
     s.refresh.credit_ns = (100 * MS) as f64;
@@ -5051,8 +5148,8 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     let second = s.plan().unwrap();
     assert_eq!(
         (second.kind, second.token_capacity, second.lanes[0].tokens),
-        (GraphKind::TerminalPrefill, 512, 256),
-        "deferred_prefill must force TerminalPrefill even for a 256-token cut and stale Prefill(256)"
+        (GraphKind::TerminalPrefill, 512, 128),
+        "deferred_prefill must force TerminalPrefill even for a 128-token cut and stale Prefill(128)"
     );
     assert!(!matches!(second.origin, PlanOrigin::RefreshStart(_)));
     let fence = Fence(s.submitted.0 + 1);
@@ -5076,7 +5173,7 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
         s.commit(&step, fence).unwrap();
         let emitted = usize::from(
             step.kind.is_prefill()
-                && step.lanes[0].start_position + step.lanes[0].tokens as u64 == 1024,
+                && step.lanes[0].start_position + step.lanes[0].tokens as u64 == 896,
         );
         complete_timed(&mut s, &step, fence, emitted, false, gpu_time(MS));
     }
@@ -5170,6 +5267,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6188,6 +6286,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6216,6 +6315,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6307,6 +6407,7 @@ fn run_turn_to_completion(
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -6955,7 +7056,7 @@ fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
 }
 
 fn coalescing_bonus(s: &mut RequestScheduler, slot: usize) -> f64 {
-    let saved = s.policy;
+    let saved = s.policy.clone();
     let (with_vals, _, with_scale) = s.lane_values(0);
     let with_unscaled = with_vals[slot].prefill_token * with_scale.exp();
     s.policy.coalescing_horizon_tokens = 0.0;
@@ -7119,7 +7220,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
     // Inspect the deterministic population acceptance curve on this engine so expected output
     // is exact and independent of prior tuning constants.
     let (probe, d0, _) = make_spec_scheduler(10, None);
-    let curve = probe.powered_curve(probe.request(d0).unwrap(), false);
+    let curve = probe.powered_curve(probe.request(d0).unwrap(), 1, false);
     let exp8 = super::rounds::forecast_tokens(&curve, 8);
     assert!(exp8 > 1.5, "speculative prior must predict >1.5 tokens at width 8, got {exp8}");
     let cohort_mean_8 = (exp8.min(1.0) + exp8.min(100.0)) / 2.0;
@@ -7238,10 +7339,9 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
         }
     }
     s.measured_graph_durations(&graphs).unwrap();
-    // 1024 > 512 (the largest non-terminal capacity), so completion requires TerminalPrefill(4096);
-    // even when deferred_prefill forces a 512-token tail onto TerminalPrefill(4096), discovery must
-    // use terminal_prefill_catalog rather than prefill_catalog.
-    let handle = add(&mut s, 1, 512, 32);
+    // A 64-token tail (<= 128 SWA window) under deferred_prefill forces TerminalPrefill(4096);
+    // discovery must use terminal_prefill_catalog rather than prefill_catalog.
+    let handle = add(&mut s, 1, 64, 32);
     s.request_mut(handle).unwrap().deferred_prefill = true;
     initialize(&mut s, handle);
     let plan = s.plan().unwrap();
@@ -7261,8 +7361,8 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
         m.request_mut(d).unwrap().acceptance.observe(0, 7, 3, true, None);
     }
     let req = m.request(d).unwrap();
-    let opt = m.optimistic_tokens(req, 8);
-    let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, true), 8);
+    let opt = m.optimistic_tokens(req, 1, 8);
+    let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, 1, true), 8);
     assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
 }
 
@@ -7301,6 +7401,7 @@ fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_onl
             grammar_constrained: false,
             prompt_logprobs: true,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7379,6 +7480,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7425,6 +7527,7 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7608,6 +7711,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7641,6 +7745,7 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -7716,6 +7821,7 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -8244,6 +8350,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         work: 2048,
         duration_ns: 239 * MS,
         rate: ValueRate::new(239 * MS, 1.0, age_price),
+        unpenalized_rate: ValueRate::new(239 * MS, 1.0, age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
@@ -8463,6 +8570,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         work: 128,
         duration_ns: 76 * MS,
         rate: ValueRate::new(76 * MS, 1.0, age_price),
+        unpenalized_rate: ValueRate::new(76 * MS, 1.0, age_price),
         feedback: true,
         cold_seed_prefill: false,
     };
@@ -9190,6 +9298,7 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9306,6 +9415,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9354,6 +9464,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         let boosted = s.lane_value_for_tokens_within(
             req,
             GraphKind::TerminalPrefill,
+            1,
             to_cut,
             0,
             18 * MS,
@@ -9376,6 +9487,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         let non_terminal_val = s.lane_value_for_tokens_within(
             req,
             GraphKind::Prefill,
+            1,
             256,
             0,
             8 * MS,
@@ -9409,6 +9521,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9436,6 +9549,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         let actual = s.lane_value_for_tokens_within(
             req,
             GraphKind::TerminalPrefill,
+            1,
             to_cut,
             0,
             18 * MS,
@@ -9458,6 +9572,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         })
         .unwrap();
@@ -9474,6 +9589,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         let actual = s.lane_value_for_tokens_within(
             req,
             GraphKind::TerminalPrefill,
+            1,
             1534,
             0,
             130 * MS,
@@ -9510,6 +9626,7 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
         let actual = s.lane_value_for_tokens_within(
             req,
             GraphKind::TerminalPrefill,
+            1,
             remaining,
             0,
             45 * MS,
@@ -9740,7 +9857,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         let mut s = mixed_engine(8, true, &shapes);
         s.configure_policy(PolicyConfig {
             adaptive_verification_alpha: alpha,
-            ..s.policy
+            ..s.policy.clone()
         })
         .unwrap();
         // Two decoding lanes with distinct observations and two identical lanes to exercise ties.
@@ -9776,13 +9893,13 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                     .into_iter()
                     .map(|p| p.powf(alpha))
                     .collect();
-                assert_eq!(s.powered_curve(r, optimistic), reference_curve);
+                assert_eq!(s.powered_curve(r, 1, optimistic), reference_curve);
                 for width in [0usize, 1, 2, 4, 8] {
                     let expected = super::rounds::forecast_tokens(&reference_curve, width);
                     let actual = if optimistic {
-                        s.optimistic_tokens(r, width)
+                        s.optimistic_tokens(r, 1, width)
                     } else {
-                        s.expected_speculative_tokens(r, width)
+                        s.expected_speculative_tokens(r, 1, width)
                     };
                     assert_eq!(actual.to_bits(), expected.to_bits());
                 }
@@ -9802,9 +9919,9 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                     s.speculative_tokens(r, capacity)
                 };
                 let cached =
-                    s.cached_lane_value(r, kind, capacity, 3 * MS, values[slot], &mut curves);
+                    s.cached_lane_value(r, kind, 1, capacity, 3 * MS, values[slot], &mut curves);
                 let fresh_cache =
-                    s.lane_value_for_tokens_within(r, kind, tokens, 0, 3 * MS, values[slot]);
+                    s.lane_value_for_tokens_within(r, kind, 1, tokens, 0, 3 * MS, values[slot]);
                 let reference = values[slot].decode(
                     super::rounds::forecast_tokens(&ordinary_reference_curve, tokens),
                     3.0,
@@ -9873,6 +9990,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                         expected += s.lane_value_for_tokens_within(
                             r,
                             GraphKind::Prefill,
+                            c.batch,
                             s.prefill_work(r, c.prefill_capacity),
                             0,
                             c.duration_ns,
@@ -9888,7 +10006,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
                         let expected_tokens = super::rounds::forecast_tokens(&ref_curve, tokens);
                         if optimistic {
                             assert_eq!(
-                                s.optimistic_tokens(r, tokens).to_bits(),
+                                s.optimistic_tokens(r, c.batch, tokens).to_bits(),
                                 expected_tokens.to_bits()
                             );
                         }
@@ -10245,6 +10363,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
                 grammar_constrained: false,
                 prompt_logprobs: true,
                 growable_output: false,
+                tools: false,
                 preserve_message_anchor: false,
             })
             .unwrap();
@@ -12139,7 +12258,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
         host_lengths: None, draft_tokens: 0, kind: GraphKind::Mixed, mask: 1u64 << prompt.slot,
         batch: 2, capacity: 1, packed_token_capacity: 0, prefill_capacity: 256,
         prefill_slot: Some(prompt.slot as usize), work: 256, duration_ns: 30 * MS,
-        rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
+        rate: ValueRate::new(30 * MS, 1.0, 1.0), unpenalized_rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
     };
     assert!(!s.candidate_services_age_priced_lane(&prompt_only_cand));
 
@@ -12226,6 +12345,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: true,
         })
         .unwrap();
@@ -12255,6 +12375,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: true,
         })
         .unwrap();

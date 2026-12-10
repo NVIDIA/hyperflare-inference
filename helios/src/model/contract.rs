@@ -979,7 +979,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, host_embed: None, collectives: None, async_transfers: None, cache: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -988,7 +988,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], lazy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();

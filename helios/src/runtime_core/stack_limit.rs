@@ -46,6 +46,12 @@ use std::collections::{HashMap, HashSet};
 /// `CUlimit` id of `CU_LIMIT_STACK_SIZE`.
 pub(super) const STACK_LIMIT_ID: usize = 0;
 
+/// Environment variable read when `LoadOptions::cuda_stack_limit` is absent.
+pub const STACK_LIMIT_ENV: &str = "FLARE_CUDA_STACK_LIMIT";
+
+/// Largest explicit override accepted (1 MiB per thread); larger values are almost certainly a typo.
+const MAX_STACK_LIMIT: usize = 1 << 20;
+
 /// Minimum non-zero per-thread stack size (in bytes) chosen by automatic ELF64 stack sizing.
 /// Matches the CUDA hardware local-memory/warp-stack 32-byte alignment floor so 0-byte kernels
 /// still receive a valid non-zero driver allocation without falling back to the 1 KiB default.
@@ -62,8 +68,40 @@ pub(super) struct AutoStackLimit {
     pub(super) target: usize,
     /// Largest statically verified per-thread stack requirement across all verified kernels.
     pub(super) max_verified: u64,
+    /// Kernel symbol achieving `max_verified` (empty only if zero kernels).
+    pub(super) max_symbol: String,
     /// Original `CU_LIMIT_STACK_SIZE` recorded in the core's context limits.
     pub(super) recorded: usize,
+}
+
+/// Parse an explicit override: a positive number of bytes per thread, at most 1 MiB.
+pub fn parse_stack_limit(value: &str) -> Result<usize, String> {
+    let bytes: usize = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("CUDA stack limit must be a number of bytes per thread, got {value:?}"))?;
+    if bytes == 0 || bytes > MAX_STACK_LIMIT {
+        return Err(format!(
+            "CUDA stack limit must be between 1 and {MAX_STACK_LIMIT} bytes per thread, got {bytes}"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The explicit override in effect: the option when given, else a nonempty environment value.
+pub(super) fn resolve_stack_limit(
+    option: Option<usize>,
+    environment: Option<&str>,
+) -> crate::Result<Option<usize>> {
+    if let Some(bytes) = option {
+        return Ok(Some(parse_stack_limit(&bytes.to_string())?));
+    }
+    match environment.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => parse_stack_limit(value)
+            .map(Some)
+            .map_err(|error| format!("{STACK_LIMIT_ENV}: {error}").into()),
+    }
 }
 
 /// The context limits with the stack entry replaced (or prepended) by `bytes`.
@@ -84,6 +122,13 @@ pub(super) fn recorded_stack_limit(limits: &[[usize; 2]]) -> Option<usize> {
         .iter()
         .find(|[id, _]| *id == STACK_LIMIT_ID)
         .map(|[_, value]| *value)
+}
+
+/// Align a verified stack requirement up to the automatic 32-byte floor/stride.
+pub(super) fn align_auto_stack_limit(max_verified: u64) -> Option<usize> {
+    let needed = max_verified.max(MIN_AUTO_STACK_LIMIT);
+    let aligned = needed.checked_add(AUTO_STACK_ALIGNMENT - 1)? & !(AUTO_STACK_ALIGNMENT - 1);
+    usize::try_from(aligned).ok()
 }
 
 /// Per-thread stack bytes of each kernel in one cubin, keyed by symbol; `None` marks a symbol
@@ -606,17 +651,20 @@ fn has_cycle(edges: &HashMap<u32, Vec<u32>>) -> bool {
     false
 }
 
-/// The largest stack requirement among `registered` kernels (`(symbol, needs of its module)`),
-/// or an error naming the first kernel whose requirement cannot be bounded.
+/// The largest stack requirement `(bytes, symbol)` among `registered` kernels
+/// (`(symbol, needs of its module)`), or an error naming the first kernel whose requirement
+/// cannot be bounded.
 pub(super) fn registered_stack_need<'a>(
     registered: impl IntoIterator<Item = (&'a str, Result<&'a StackNeeds, &'a String>)>,
-) -> Result<Option<u64>, String> {
-    let mut largest: Option<u64> = None;
+) -> Result<Option<(u64, String)>, String> {
+    let mut largest: Option<(u64, String)> = None;
     for (symbol, needs) in registered {
         let needs = needs.map_err(|error| format!("kernel {symbol}: {error}"))?;
         match needs.get(symbol) {
             Some(Some(bytes)) => {
-                largest = Some(largest.map_or(*bytes, |prev| prev.max(*bytes)));
+                if largest.as_ref().is_none_or(|(prev, _)| *bytes > *prev) {
+                    largest = Some((*bytes, symbol.to_owned()));
+                }
             }
             Some(None) => {
                 return Err(format!(
@@ -633,6 +681,28 @@ pub(super) fn registered_stack_need<'a>(
     Ok(largest)
 }
 
+/// Refuse an explicit stack override below the largest verified requirement of the registered
+/// kernels, or whenever any kernel's stack cannot be statically bounded.
+pub(super) fn check_stack_limit(
+    limit: usize,
+    rank: usize,
+    need: &Result<Option<(u64, String)>, String>,
+) -> crate::Result<()> {
+    match need {
+        Ok(None) => Ok(()),
+        Ok(Some((bytes, _))) if *bytes <= limit as u64 => Ok(()),
+        Ok(Some((bytes, symbol))) => Err(format!(
+            "CUDA stack limit {limit} B is below rank {rank}'s largest kernel stack {bytes} B \
+             ({symbol}); use at least {bytes} or drop the override"
+        )
+        .into()),
+        Err(error) => Err(format!(
+            "CUDA stack limit {limit} B refused: rank {rank}'s kernel stack cannot be bounded ({error})"
+        )
+        .into()),
+    }
+}
+
 /// Compute a strictly smaller safe `CU_LIMIT_STACK_SIZE` from statically bounded kernel stack
 /// requirements.
 ///
@@ -644,15 +714,13 @@ pub(super) fn registered_stack_need<'a>(
 /// - `align_up(max(32, max_verified), 32) >= recorded_limit`.
 pub(super) fn automatic_stack_limit(
     recorded_limits: &[[usize; 2]],
-    need: &Result<Option<u64>, String>,
+    need: &Result<Option<(u64, String)>, String>,
 ) -> Option<AutoStackLimit> {
     let recorded = recorded_stack_limit(recorded_limits)?;
-    let Ok(Some(max_verified)) = need else {
+    let Ok(Some((max_verified, max_symbol))) = need else {
         return None;
     };
-    let needed = (*max_verified).max(MIN_AUTO_STACK_LIMIT);
-    let aligned = needed.checked_add(AUTO_STACK_ALIGNMENT - 1)? & !(AUTO_STACK_ALIGNMENT - 1);
-    let aligned_usize = usize::try_from(aligned).ok()?;
+    let aligned_usize = align_auto_stack_limit(*max_verified)?;
     let target = recorded.min(aligned_usize);
     if target >= recorded {
         return None;
@@ -660,24 +728,60 @@ pub(super) fn automatic_stack_limit(
     Some(AutoStackLimit {
         target,
         max_verified: *max_verified,
+        max_symbol: max_symbol.clone(),
         recorded,
     })
 }
 
+/// Evaluate the largest verified stack requirement across `core.functions` using pre-parsed
+/// per-module `StackNeeds`, plus an optional auxiliary cubin (`kv_codec_gpu`) when GPU codec
+/// compression shares the context's `CU_LIMIT_STACK_SIZE`.
+pub(super) fn analyze_stack_need_from_needs(
+    core: &super::Core,
+    stack_needs: &HashMap<&str, Result<StackNeeds, String>>,
+    shared_codec_cubin: Option<&[u8]>,
+) -> Result<Option<(u64, String)>, String> {
+    if core.functions.is_empty() {
+        return Ok(None);
+    }
+    let missing_module = "module is missing from loaded cubins".to_owned();
+    let mut largest = registered_stack_need(core.functions.iter().map(|function| {
+        let entry = match stack_needs.get(function.module.as_str()) {
+            Some(result) => result.as_ref(),
+            None => Err(&missing_module),
+        };
+        (function.symbol.as_str(), entry)
+    }))?;
+
+    if let Some(codec_image) = shared_codec_cubin {
+        let codec_symbols = global_kernel_symbols(codec_image)?;
+        if codec_symbols.is_empty() {
+            return Err("GPU codec cubin has no global kernel symbols".to_owned());
+        }
+        let codec_needs = kernel_stack_needs(codec_image)?;
+        let codec_max = registered_stack_need(
+            codec_symbols
+                .iter()
+                .map(|sym| (sym.as_str(), Ok(&codec_needs))),
+        )?
+        .ok_or_else(|| "GPU codec cubin has no stack records".to_owned())?;
+        if largest.as_ref().is_none_or(|(prev, _)| codec_max.0 > *prev) {
+            largest = Some(codec_max);
+        }
+    }
+
+    Ok(largest)
+}
+
 /// Analyze already-loaded ELF64 cubin images referenced by `core.functions` (and optionally an
-/// extra auxiliary cubin such as `kv_codec_gpu` when it executes on the base CUDA context),
-/// returning an automatic stack-limit reduction when every kernel is statically bounded below the
-/// recorded driver limit.
-///
-/// Any malformed cubin, missing/frame-only stack record, indirect/external call, or recursive call
-/// graph falls back safely to `None`, leaving `core.context.limits` untouched.
-pub(super) fn analyze_core_stack_limit_from_images(
+/// extra auxiliary cubin such as `kv_codec_gpu` when it executes on the base CUDA context).
+pub(super) fn analyze_core_stack_need_from_images(
     core: &super::Core,
     module_images: &HashMap<&str, &[u8]>,
     shared_codec_cubin: Option<&[u8]>,
-) -> Option<AutoStackLimit> {
-    if core.functions.is_empty() || recorded_stack_limit(&core.context.limits).is_none() {
-        return None;
+) -> Result<Option<(u64, String)>, String> {
+    if core.functions.is_empty() {
+        return Ok(None);
     }
     let used_modules: HashSet<&str> = core
         .functions
@@ -693,32 +797,20 @@ pub(super) fn analyze_core_stack_limit_from_images(
         };
         stack_needs.insert(module_name, parsed);
     }
-    let missing_module = "module is missing from core".to_owned();
-    let mut max_need = registered_stack_need(core.functions.iter().map(|function| {
-        let entry = match stack_needs.get(function.module.as_str()) {
-            Some(result) => result.as_ref(),
-            None => Err(&missing_module),
-        };
-        (function.symbol.as_str(), entry)
-    }))
-    .ok()??;
+    analyze_stack_need_from_needs(core, &stack_needs, shared_codec_cubin)
+}
 
-    if let Some(codec_image) = shared_codec_cubin {
-        let codec_symbols = global_kernel_symbols(codec_image).ok()?;
-        if codec_symbols.is_empty() {
-            return None;
-        }
-        let codec_needs = kernel_stack_needs(codec_image).ok()?;
-        let codec_max = registered_stack_need(
-            codec_symbols
-                .iter()
-                .map(|sym| (sym.as_str(), Ok(&codec_needs))),
-        )
-        .ok()??;
-        max_need = max_need.max(codec_max);
+#[cfg(test)]
+pub(super) fn analyze_core_stack_limit_from_images(
+    core: &super::Core,
+    module_images: &HashMap<&str, &[u8]>,
+    shared_codec_cubin: Option<&[u8]>,
+) -> Option<AutoStackLimit> {
+    if core.functions.is_empty() || recorded_stack_limit(&core.context.limits).is_none() {
+        return None;
     }
-
-    automatic_stack_limit(&core.context.limits, &Ok(Some(max_need)))
+    let need = analyze_core_stack_need_from_images(core, module_images, shared_codec_cubin);
+    automatic_stack_limit(&core.context.limits, &need)
 }
 
 #[cfg(test)]
@@ -1171,13 +1263,14 @@ mod tests {
                 &[],
             ));
             let need = registered_stack_need([("mxfp4_moe", mxfp4.as_ref())]);
-            assert_eq!(need, Ok(Some(u64::from(raw_need))));
+            assert_eq!(need, Ok(Some((u64::from(raw_need), "mxfp4_moe".to_owned()))));
             let auto = automatic_stack_limit(&recorded, &need).expect("should lower 1024 -> 32");
             assert_eq!(
                 auto,
                 AutoStackLimit {
                     target: 32,
                     max_verified: u64::from(raw_need),
+                    max_symbol: "mxfp4_moe".to_owned(),
                     recorded: 1024,
                 }
             );
@@ -1202,16 +1295,56 @@ mod tests {
             ("trellismx_p8_decode", p8.as_ref()),
             ("rmsnorm", small.as_ref()),
         ]);
-        assert_eq!(need, Ok(Some(184)));
+        assert_eq!(need, Ok(Some((184, "trellismx_p8_decode".to_owned()))));
         let auto = automatic_stack_limit(&recorded, &need).expect("should lower 1024 -> 192");
         assert_eq!(
             auto,
             AutoStackLimit {
                 target: 192,
                 max_verified: 184,
+                max_symbol: "trellismx_p8_decode".to_owned(),
                 recorded: 1024,
             }
         );
+
+        check_stack_limit(256, 0, &need).unwrap();
+        check_stack_limit(184, 0, &need).unwrap();
+        let error = check_stack_limit(183, 2, &need).unwrap_err().to_string();
+        assert!(
+            error.contains("184 B") && error.contains("trellismx_p8_decode"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parses_bytes_and_rejects_zero_huge_and_text() {
+        assert_eq!(parse_stack_limit("256"), Ok(256));
+        assert_eq!(parse_stack_limit(" 1024 "), Ok(1024));
+        assert_eq!(parse_stack_limit("1048576"), Ok(1 << 20));
+        for bad in ["0", "1048577", "-256", "256B", "0x100", "", "2.5"] {
+            assert!(parse_stack_limit(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn option_wins_over_environment_and_empty_environment_means_none() {
+        assert_eq!(resolve_stack_limit(None, None).unwrap(), None);
+        assert_eq!(resolve_stack_limit(None, Some("")).unwrap(), None);
+        assert_eq!(resolve_stack_limit(None, Some(" ")).unwrap(), None);
+        assert_eq!(resolve_stack_limit(None, Some("256")).unwrap(), Some(256));
+        assert_eq!(
+            resolve_stack_limit(Some(512), Some("256")).unwrap(),
+            Some(512)
+        );
+        assert_eq!(
+            resolve_stack_limit(Some(512), Some("junk")).unwrap(),
+            Some(512)
+        );
+        let error = resolve_stack_limit(None, Some("junk"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(STACK_LIMIT_ENV), "{error}");
+        assert!(resolve_stack_limit(Some(0), None).is_err());
     }
 
     #[test]
@@ -1227,6 +1360,10 @@ mod tests {
         let need = registered_stack_need([("recur", recursive.as_ref())]);
         assert!(need.is_err());
         assert_eq!(automatic_stack_limit(&recorded, &need), None);
+        assert!(check_stack_limit(1 << 20, 0, &need)
+            .unwrap_err()
+            .to_string()
+            .contains("unbounded"));
 
         let small = kernel_stack_needs(&cubin(
             &["present"],
@@ -1237,23 +1374,28 @@ mod tests {
         let missing = registered_stack_need([("absent", small.as_ref())]);
         assert!(missing.is_err());
         assert_eq!(automatic_stack_limit(&recorded, &missing), None);
+        assert!(check_stack_limit(1024, 0, &missing).is_err());
 
         let malformed = kernel_stack_needs(b"not an elf");
         let unreadable = registered_stack_need([("kernel", malformed.as_ref())]);
         assert!(unreadable.is_err());
         assert_eq!(automatic_stack_limit(&recorded, &unreadable), None);
+        assert!(check_stack_limit(1024, 1, &unreadable)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be bounded"));
 
         let empty = registered_stack_need(std::iter::empty());
         assert_eq!(empty, Ok(None));
         assert_eq!(automatic_stack_limit(&recorded, &empty), None);
 
-        let bounded = Ok(Some(32));
+        let bounded = Ok(Some((32, "k".to_owned())));
         assert_eq!(automatic_stack_limit(&[[1, 9_240_576]], &bounded), None);
     }
 
     #[test]
     fn automatic_sizing_is_noop_when_target_meets_or_exceeds_recorded_limit() {
-        let need_184 = Ok(Some(184));
+        let need_184 = Ok(Some((184, "k".to_owned())));
         assert_eq!(
             automatic_stack_limit(&[[STACK_LIMIT_ID, 192]], &need_184),
             None
@@ -1262,17 +1404,17 @@ mod tests {
             automatic_stack_limit(&[[STACK_LIMIT_ID, 128]], &need_184),
             None
         );
-        let need_0 = Ok(Some(0));
+        let need_0 = Ok(Some((0, "k".to_owned())));
         assert_eq!(
             automatic_stack_limit(&[[STACK_LIMIT_ID, 32]], &need_0),
             None
         );
-        let need_1024 = Ok(Some(1024));
+        let need_1024 = Ok(Some((1024, "k".to_owned())));
         assert_eq!(
             automatic_stack_limit(&[[STACK_LIMIT_ID, 1024]], &need_1024),
             None
         );
-        let need_1500 = Ok(Some(1500));
+        let need_1500 = Ok(Some((1500, "k".to_owned())));
         assert_eq!(
             automatic_stack_limit(&[[STACK_LIMIT_ID, 1024]], &need_1500),
             None
@@ -1348,6 +1490,7 @@ mod tests {
             .expect("should lower 1024 -> 192");
         assert_eq!(auto.target, 192);
         assert_eq!(auto.max_verified, 184);
+        assert_eq!(auto.max_symbol, "trellismx_p8_decode");
 
         // When codec kernels share the base context, their verified stack raises the bound.
         let with_codec =
@@ -1355,6 +1498,7 @@ mod tests {
                 .expect("should lower 1024 -> 256");
         assert_eq!(with_codec.target, 256);
         assert_eq!(with_codec.max_verified, 256);
+        assert_eq!(with_codec.max_symbol, "kv_encode");
 
         // An unbounded shared codec kernel fails closed to None.
         assert_eq!(

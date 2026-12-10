@@ -34,6 +34,33 @@ pub(super) fn preferred_kv_tokens(options: &LoadOptions, has_device_pool: bool) 
     }
 }
 
+/// `FLARE_ENGINE_HEADROOM_MIB` replaces [`HEADROOM_BYTES`] (unset or empty = 64 MiB) for the
+/// loader and the memory dry run alike. Accepted 16..=1024 MiB; any other value fails the load.
+pub(super) const HEADROOM_ENV: &str = "FLARE_ENGINE_HEADROOM_MIB";
+
+pub(super) fn parse_headroom_mib(value: &str) -> std::result::Result<u64, String> {
+    let mib: u64 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("{HEADROOM_ENV}={value:?}: expected a whole number of MiB"))?;
+    if !(16..=1024).contains(&mib) {
+        return Err(format!("{HEADROOM_ENV}={mib}: must be 16..=1024 MiB"));
+    }
+    Ok(mib << 20)
+}
+
+/// Engine headroom in bytes: [`HEADROOM_ENV`] when set, else [`HEADROOM_BYTES`]. Read once per process.
+pub(super) fn headroom_bytes() -> Result<u64> {
+    static VALUE: std::sync::OnceLock<std::result::Result<u64, String>> =
+        std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| match std::env::var(HEADROOM_ENV) {
+            Ok(value) if !value.trim().is_empty() => parse_headroom_mib(&value),
+            _ => Ok(HEADROOM_BYTES),
+        })
+        .clone()
+        .map_err(invalid)
+}
 /// Conservative allowance for CUDA context creation, module images, and graph runtime structures
 /// when estimating pre-context device memory feasibility before `cuCtxCreate`.
 pub(super) const PRE_CONTEXT_OVERHEAD_BYTES: u64 = 512 << 20;
@@ -594,7 +621,7 @@ fn headroom(config: &serde_json::Value) -> Result<u64> {
         .transpose()?
         .unwrap_or(0);
     reserve
-        .checked_add(HEADROOM_BYTES)
+        .checked_add(headroom_bytes()?)
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -669,7 +696,7 @@ impl NativeResources {
     }
 }
 
-fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
+pub(super) fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
     core
         .allocations
         .iter()
@@ -680,7 +707,7 @@ fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
         })
         .try_fold(0u64, |total, a| {
             total
-                .checked_add(a.nbytes as u64)
+                .checked_add(super::mixed_device_bytes(a).unwrap_or(a.nbytes) as u64)
                 .ok_or_else(|| invalid("fixed model memory overflows the device budget"))
         })
 }
@@ -978,6 +1005,91 @@ pub(super) fn plan_engram_host_memory(
     let prefetch_enabled = options.embedding_prefetch(cache_bytes);
     let prefetch_queue_bytes = if prefetch_enabled {
         prefetch_queue_bytes
+    } else {
+        0
+    };
+    let total_bytes = resident_bytes
+        .checked_add(staging_bytes)
+        .and_then(|bytes| bytes.checked_add(cache_bytes))
+        .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
+        .ok_or_else(|| {
+            invalid("embedding tables, staging, and row cache exceed the memory budget")
+        })?;
+    Ok(EngramHostPlan {
+        resident_scales,
+        resident_bytes,
+        staging_bytes,
+        cache_bytes,
+        prefetch_enabled,
+        prefetch_queue_bytes,
+        total_bytes,
+    })
+}
+
+/// Host RAM bytes required by RAM-resident embedding tables (and resident scale planes of
+/// disk-backed tables) under a resolved per-table `[group][table]` storage layout.
+pub(super) fn engram_resident_bytes(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    table_storage: &super::selection::EmbeddingTableStorage,
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut total = 0u64;
+    for ((index, _), group_storage) in engram.iter().zip(table_storage) {
+        for (table, storage) in index.tables.iter().zip(group_storage) {
+            match storage {
+                crate::engram::Storage::Ram => {
+                    for plane in table.planes.iter() {
+                        total = total
+                            .checked_add(plane.resident_bytes()? as u64)
+                            .ok_or_else(|| {
+                                invalid("resident embedding tables exceed the memory budget")
+                            })?;
+                    }
+                }
+                crate::engram::Storage::Disk if resident_scales => {
+                    if let Some(scale_plane) = &table.planes.scales {
+                        total = total
+                            .checked_add(scale_plane.resident_bytes()? as u64)
+                            .ok_or_else(|| {
+                                invalid("resident embedding tables exceed the memory budget")
+                            })?;
+                    }
+                }
+                crate::engram::Storage::Disk => {}
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Per-table-aware host memory plan for Engram embedding tables (supports mixed RAM/disk layouts).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory_per_table(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    table_storage: &super::selection::EmbeddingTableStorage,
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
+    if engram.is_empty() {
+        return Ok(EngramHostPlan::default());
+    }
+    let has_disk_tables = table_storage
+        .iter()
+        .flatten()
+        .any(|&s| s == crate::engram::Storage::Disk);
+    let resident_scales =
+        options.embedding_resident_scales_for_disk(has_disk_tables, has_scale_planes, integrated);
+    let resident_bytes = engram_resident_bytes(engram, table_storage, resident_scales)?;
+    let cache_bytes = options.embedding_cache_bytes_for_disk(has_disk_tables, integrated);
+    let prefetch_enabled = options.embedding_prefetch_for_disk(has_disk_tables, cache_bytes);
+    let prefetch_queue_bytes = if prefetch_enabled {
+        engram.iter().try_fold(0u64, |total, (index, _)| {
+            total
+                .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+        })?
     } else {
         0
     };
@@ -1431,6 +1543,182 @@ pub(super) fn capacities(
     Ok((execution + cached, low, cached))
 }
 
+/// Cache geometry and non-cache headroom derived from the selected cores and serving options.
+/// Both the loader and the offline memory dry run size caches from these.
+pub(super) struct CacheSizingSummary {
+    /// Core serving reserve plus [`headroom_bytes`], subtracted from each rank's free memory.
+    pub reserve: u64,
+    /// Tokens per physical page on each rank.
+    pub page_tokens: u64,
+    pub contract: crate::model::PreparedContract,
+    /// Continuation rows one active request needs across the selected graphs.
+    pub width: u64,
+    /// Ordinary host memory for serialized prepared inputs; zero without image inputs.
+    pub input_window: u64,
+    /// Device bytes each rank sets aside for host prefix cache transfer streams and intake.
+    pub offload_bytes: u64,
+    /// Host bytes the prefix cache occupies: retention memory, intake slots, input staging and index.
+    pub offload_host: u64,
+}
+
+pub(super) fn cache_sizing(
+    cores: &[Core],
+    server_config: &serde_json::Value,
+    options: &LoadOptions,
+    active: usize,
+    capture: bool,
+) -> Result<CacheSizingSummary> {
+    let reserve = headroom(server_config)?;
+    let page_tokens = server_config["page_tokens"]
+        .as_u64()
+        .filter(|&tokens| tokens != 0)
+        .ok_or_else(|| invalid("model requires physical page geometry"))?;
+    let mut contract: crate::model::PreparedContract =
+        serde_json::from_value(server_config["model_contract"].clone())
+            .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+    let execution = cores
+        .first()
+        .and_then(|core| core.execution.as_ref())
+        .ok_or_else(|| invalid("model core has no serving contract"))?;
+    contract
+        .graphs
+        .retain(|g| execution.graphs.iter().any(|graph| graph.name == g.graph));
+    let width = execution
+        .graphs
+        .iter()
+        .map(|graph| {
+            contract
+                .graph(&graph.name)
+                .map(|g| g.state_rows_per_request as u64)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(1);
+    let input_window = crate::offload::input_staging_bytes(&contract, |name| {
+        execution
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == name)
+            .map(|buffer| buffer.nbytes)
+    })?;
+    let context = server_config["max_sequence_tokens"]
+        .as_u64()
+        .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
+    let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+    let minimum_pages = ceiling.map_or(
+        active as u64 * 8192u64.div_ceil(page_tokens),
+        |limit| limit.minimum,
+    );
+    let (offload_bytes, offload_host) = if options.prefix_cache.enabled() {
+        let codec_layout = if options.prefix_cache.compression != crate::offload::KvCompression::Off {
+            Some(contract.cache.codec_layout.as_ref().ok_or_else(|| {
+                invalid("checkpoint compression requested, but the core was exported without a codec layout")
+            })?)
+        } else {
+            None
+        };
+        let geometry = cores
+            .iter()
+            .map(|core| {
+                cache_geometry(
+                    core,
+                    contract.cache.page_tokens as u64,
+                    (active as u64)
+                        .checked_mul(width)
+                        .and_then(|rows| rows.checked_add(1))
+                        .filter(|&rows| rows < u32::MAX as u64)
+                        .ok_or_else(|| {
+                            invalid("cache execution row capacity exceeds state slot IDs")
+                        })?,
+                    1,
+                    codec_layout,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let staging = input_window;
+        let max_seq_pages = NonZeroU64::new(context)
+            .map(|c| max_sequence_pages(c, contract.cache.page_tokens))
+            .transpose()?;
+        let (device, tier_host) = options.prefix_cache.headroom_with_inputs(
+            cores.len(),
+            &flare_selene::Layout::new(&geometry)?,
+            crate::offload::PrepareInputs {
+                max_active: active,
+                input_staging: staging,
+                shard: None,
+                integrated: false,
+                max_sequence_pages: max_seq_pages,
+            },
+            capture.then_some(minimum_pages),
+        )?;
+        let index = if staging == 0 {
+            0
+        } else {
+            flare_selene::input::INDEX_HEADROOM_BYTES
+        };
+        let host = tier_host
+            .checked_add(staging)
+            .and_then(|n| n.checked_add(index))
+            .ok_or_else(|| invalid("prepared input staging overflows host memory"))?;
+        (device, host)
+    } else {
+        (0, 0)
+    };
+    #[cfg(feature = "images")]
+    let source_window = if input_window == 0 {
+        0
+    } else {
+        crate::frontend::images::ImageLimits::default().source_retention_bytes()?
+    };
+    #[cfg(not(feature = "images"))]
+    let source_window = 0;
+    let _ = offload_host
+        .checked_add(input_window)
+        .and_then(|bytes| bytes.checked_add(source_window))
+        .ok_or_else(|| invalid("CPU image input windows overflow host memory"))?;
+    Ok(CacheSizingSummary {
+        reserve,
+        page_tokens,
+        contract,
+        width,
+        input_window,
+        offload_bytes,
+        offload_host,
+    })
+}
+
+/// What bounded the agreed page count: the KV cache limit, the prepared virtual extent, or memory.
+pub(super) fn limiting_factor(
+    cores: &[Core],
+    ceiling: Option<PageLimit>,
+    pages: u64,
+    mode: KvCacheLimit,
+) -> String {
+    let virtual_pages = cores
+        .iter()
+        .flat_map(|p| &p.allocations)
+        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+        .map(|s| s.maximum)
+        .min()
+        .unwrap_or(0);
+    if ceiling.is_some_and(|limit| pages == limit.maximum) {
+        mode.to_string()
+    } else if pages == virtual_pages {
+        "prepared extent".into()
+    } else {
+        "memory".into()
+    }
+}
+
+/// Physical bytes one rank's cache takes: its execution rows plus `pages` KV pages, each plane
+/// rounded to its allocation granularity. Snapshot rows alias page backing and add nothing.
+pub(super) fn rank_cache_bytes(core: &Core, execution: u64, pages: u64) -> Result<u64> {
+    row_backing_bytes(core, execution)?
+        .checked_add(bytes(core, 1, pages)?)
+        .ok_or_else(|| invalid("cache footprint overflow"))
+}
+
 impl NativeModel {
     /// Refuse an occupied limit smaller than the known fixed model storage before loading it.
     pub(super) unsafe fn check_memory_limit(
@@ -1758,11 +2046,18 @@ impl NativeModel {
                 let fixed = fixed.checked_add(embedding_host_bytes).ok_or_else(|| {
                     invalid("resident host memory overflows the shared budget")
                 })?;
+                let lazy_reserve = self
+                    .ranks
+                    .iter()
+                    .filter(|r| r.integrated)
+                    .map(NativeResources::lazy_graph_reserve_bytes)
+                    .fold(0u64, u64::saturating_add);
                 (
                     memory,
                     fixed.max(initial[index].free.saturating_sub(memory.free)),
                     offload_bytes
                         .saturating_mul(integrated)
+                        .saturating_add(lazy_reserve)
                         .saturating_add(host_future),
                     integrated,
                 )
@@ -1771,7 +2066,7 @@ impl NativeModel {
                     observations[index],
                     fixed_bytes(core, false)?
                         .max(initial[index].free.saturating_sub(observations[index].free)),
-                    offload_bytes,
+                    offload_bytes.saturating_add(rank.lazy_graph_reserve_bytes()),
                     1,
                 )
             };
@@ -2288,7 +2583,7 @@ impl NativeModel {
         );
         match options
             .memory_limit
-            .unwrap_or(MemoryLimit::Reserve(reserve - HEADROOM_BYTES))
+            .unwrap_or(MemoryLimit::Reserve(reserve - headroom_bytes()?))
         {
             MemoryLimit::Reserve(0) => {}
             MemoryLimit::Reserve(bytes) => {
@@ -4175,5 +4470,14 @@ SwapTotal:              0 kB
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
+    }
+
+    #[test]
+    fn engine_headroom_override_parses_and_rejects_out_of_range_values() {
+        assert_eq!(parse_headroom_mib("32"), Ok(32 << 20));
+        assert_eq!(parse_headroom_mib(" 64 "), Ok(HEADROOM_BYTES));
+        assert!(parse_headroom_mib("8").is_err());
+        assert!(parse_headroom_mib("2048").is_err());
+        assert!(parse_headroom_mib("32MiB").is_err());
     }
 }

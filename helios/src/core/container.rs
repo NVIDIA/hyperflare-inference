@@ -1075,8 +1075,30 @@ fn open_directory(path: &Path) -> Result<std::os::fd::OwnedFd> {
 fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>)> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let segments: Vec<&str> = relative.split('/').collect();
-    let mut directory = open_directory(root)?;
+    // Optional Dual-NVMe split: when FLARE_ENGRAM_TABLES_DIR is explicitly configured,
+    // open weights/engram-*.safetensors directly from that directory using the same
+    // openat(O_NOFOLLOW) security path (no symlinks followed).
+    let (eff_root, eff_relative): (PathBuf, &str) = if let Some(fname) = relative
+        .strip_prefix("weights/")
+        .filter(|name| {
+            !name.contains('/') && name.starts_with("engram-") && name.ends_with(".safetensors")
+        }) {
+        if let Ok(dir) = std::env::var("FLARE_ENGRAM_TABLES_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                (PathBuf::from(trimmed), fname)
+            } else {
+                (root.to_path_buf(), relative)
+            }
+        } else {
+            (root.to_path_buf(), relative)
+        }
+    } else {
+        (root.to_path_buf(), relative)
+    };
+
+    let segments: Vec<&str> = eff_relative.split('/').collect();
+    let mut directory = open_directory(&eff_root)?;
     for (index, segment) in segments.iter().enumerate() {
         let name = std::ffi::CString::new(segment.as_bytes())
             .map_err(|_| invalid("core path contains a zero byte"))?;
@@ -1098,7 +1120,7 @@ fn open_relative_impl(root: &Path, relative: &str) -> Result<(PathBuf, Arc<File>
         if intermediate {
             directory = opened;
         } else {
-            return Ok((root.join(relative), Arc::new(File::from(opened))));
+            return Ok((eff_root.join(eff_relative), Arc::new(File::from(opened))));
         }
     }
     Err(invalid("core path must name a file"))

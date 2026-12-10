@@ -19,6 +19,7 @@ mod core_cache;
 #[cfg(unix)]
 mod distribution;
 mod doctor;
+mod dry_run;
 mod environment;
 #[cfg(unix)]
 mod fabric;
@@ -52,6 +53,33 @@ static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+}
+
+/// `FLARE_FAST_EXIT=1`: once a signalled shutdown has confirmed the drain (HTTP joined, every
+/// request failed or finished, replay streams synchronized, host prefix store closed), end the
+/// process with `_exit(0)` instead of releasing the model object by object. The kernel and the
+/// GPU driver reclaim host mappings, pinned/registered memory, VMM allocations and contexts at
+/// process exit. Nothing on disk depends on the skipped destructors: the prefix store is closed
+/// (durable records flushed) before the drain is reported. Unconfirmed drains, errors and
+/// unexpected stops keep the normal path. Default off (orderly release).
+#[cfg(unix)]
+fn fast_exit_requested() -> bool {
+    env_switch(std::env::var("FLARE_FAST_EXIT").ok().as_deref())
+}
+
+#[cfg(any(unix, test))]
+fn env_switch(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+#[cfg(unix)]
+fn fast_exit() -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: Terminates the process without running destructors or atexit handlers; the caller
+    // has confirmed that no GPU work, host transfer or durable write is outstanding.
+    unsafe { libc::_exit(0) }
 }
 
 #[cfg(all(feature = "roce", not(target_os = "linux")))]
@@ -193,6 +221,18 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
     };
+    if args
+        .scheduler
+        .apply_environment(std::env::var(cli::PREFILL_MERGE_ENV).ok().as_deref())?
+    {
+        eprintln!(
+            "scheduler: prefill merge below {} rows (from {})",
+            args.scheduler
+                .scheduler_prefill_merge_min_rows
+                .unwrap_or_default(),
+            cli::PREFILL_MERGE_ENV
+        );
+    }
     #[cfg(windows)]
     if args.rank.is_some()
         || args.rendezvous.is_some()
@@ -248,6 +288,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
             && !args.stage_only
+            && !args.dry_run
         {
             cluster::require_transport()?;
             let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
@@ -322,6 +363,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if args.dry_run {
+        progress.finish_animation();
+        dry_run::run(&args, authorized)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if membership.is_some() {
         cluster::require_transport()?;
     }
@@ -378,8 +424,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
-    if let Some(alpha) = args.serving.mtp_adaptive_verification_alpha {
-        config["mtp_adaptive_verification_alpha"] = alpha.into();
+    if let Some(alpha) = &args.serving.mtp_adaptive_verification_alpha {
+        config["mtp_adaptive_verification_alpha"] = alpha.to_json_value();
     }
     config["scheduler_policy"] = args.scheduler_policy.into();
     if let Some(value) = args.scheduler_terminal_value {
@@ -391,6 +437,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    args.scheduler.configure(&mut config);
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
@@ -842,6 +889,22 @@ fn serve_local(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    #[cfg(target_os = "linux")]
+    {
+        let cost_cache_disabled = std::env::var("FLARE_COST_CACHE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| {
+                matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off" | "none" | "no"
+                )
+            });
+        if !cost_cache_disabled && let Ok(home) = environment::home_directory() {
+            loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
+        }
+    }
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);
@@ -872,7 +935,9 @@ fn serve_local(
     server.stop_dashboard();
     std::thread::sleep(Duration::from_millis(50));
     let phase = progress.phase("Shut down server", None);
+    let begin = std::time::Instant::now();
     let shutdown = session.close();
+    let drained_in = begin.elapsed().as_secs_f64();
     if !shutdown.drained {
         return Err(shutdown
             .error
@@ -885,8 +950,18 @@ fn serve_local(
     if !STOP.load(Ordering::Relaxed) {
         return Err("native server stopped unexpectedly".into());
     }
+    #[cfg(unix)]
+    if fast_exit_requested() {
+        phase.finish(format!("drain {drained_in:.1}s · fast exit"));
+        drop(progress);
+        fast_exit();
+    }
+    let release = std::time::Instant::now();
     drop(session);
-    phase.finish("");
+    phase.finish(format!(
+        "drain {drained_in:.1}s · release {:.1}s",
+        release.elapsed().as_secs_f64()
+    ));
     Ok(())
 }
 

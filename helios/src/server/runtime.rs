@@ -16,6 +16,9 @@ use std::{
 
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
+#[cfg(all(feature = "runtime-core", target_os = "linux"))]
+mod cost_cache;
+
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
     cache::ConditioningEvent,
@@ -30,6 +33,8 @@ pub struct Prompt {
     pub tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
     pub message_boundaries: Vec<usize>,
+    /// The rendered chat prompt includes tool definitions (prefill tail merge tools-only rule).
+    pub tools: bool,
     pub data: crate::model::PromptData,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
     pub conditioning: Vec<ConditioningEvent>,
@@ -546,6 +551,7 @@ impl Incoming {
                     && (!speculative || !self.speculative_grammar_reasoning())),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
+            tools: self.prompt.tools,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
         }
     }
@@ -1139,6 +1145,34 @@ impl ModelRuntime {
         policy: crate::scheduler::PolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_with_graph_cost_cache(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                log_to_stderr,
+                None,
+            )
+        }
+    }
+
+    pub(super) unsafe fn start_with_graph_cost_cache(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<super::GraphCostCacheLocation>,
+    ) -> std::result::Result<Self, super::StartFailure> {
+        #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
+        let _ = graph_cost_cache;
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
@@ -1236,6 +1270,17 @@ impl ModelRuntime {
                 // SAFETY: start's caller retains all prepared resources through
                 // confirmed drain. This thread exclusively owns the executor;
                 // construction binds both streams to the manifest's context.
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                let graph_cost_cache = match &peers {
+                    None => graph_cost_cache.map(|(root, core)| (root, core, vec![manifest.device])),
+                    Some(crate::execution::RankPeers::Threads(ranks)) => {
+                        let devices: Vec<i32> = std::iter::once(manifest.device)
+                            .chain(ranks.iter().map(|r| r.device))
+                            .collect();
+                        graph_cost_cache.map(|(root, core)| (root, core, devices))
+                    }
+                    Some(crate::execution::RankPeers::Processes(_)) => None,
+                };
                 let mut executor = match unsafe { RankExecutor::new(manifest, peers) } {
                     Ok(executor) => executor,
                     Err(error) => {
@@ -1262,8 +1307,9 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
+                let base_graphs = crate::model::catalog::scheduling_graphs(&executor.manifest().graphs);
                 if let Err(error) = scheduler
-                    .graph_durations(&executor.manifest().graphs)
+                    .graph_durations(&base_graphs)
                     .and_then(|()| scheduler.configure_policy(policy))
                     .and_then(|()| match &executor.manifest().cache {
                         Some(cache) if !cache.snapshot_pages.is_empty() => {
@@ -1275,61 +1321,7 @@ impl ModelRuntime {
                     .and_then(|()| {
                         scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
                     })
-                    .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
-                        )
-                    })
+                    .and_then(|()| scheduler.shape_catalogs(&executor.manifest().graphs))
                 {
                     let mut shutdown = executor.close();
                     close_store(store, &mut shutdown);
@@ -1337,6 +1329,47 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
+                sync_cold_spec_shapes(&mut scheduler, &executor);
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                let graph_cost_cache = if cost_cache::cost_cache_enabled() {
+                    graph_cost_cache.and_then(|(root, core, rank_devices)| {
+                        match cost_cache::Cache::new(
+                            root,
+                            core,
+                            &rank_devices,
+                            &worker_config,
+                            executor.manifest(),
+                        ) {
+                            Ok(cache) => {
+                                let restored = match cache.load(&mut scheduler) {
+                                    Ok(n) => {
+                                        if n > 0 && log_to_stderr {
+                                            eprintln!("Scheduler graph costs restored: {n}");
+                                        }
+                                        n
+                                    }
+                                    Err(error) => {
+                                        if log_to_stderr {
+                                            eprintln!(
+                                                "warning: scheduler graph cost cache: {error}"
+                                            );
+                                        }
+                                        0
+                                    }
+                                };
+                                Some((cache, restored))
+                            }
+                            Err(error) => {
+                                if log_to_stderr {
+                                    eprintln!("warning: scheduler graph cost cache: {error}");
+                                }
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    None
+                };
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1349,6 +1382,10 @@ impl ModelRuntime {
                     worker_sleep_state,
                     queue_capacity,
                 );
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                if let Some((cache, _restored)) = graph_cost_cache {
+                    worker.attach_cost_cache(cache);
+                }
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
@@ -1377,6 +1414,28 @@ impl ModelRuntime {
                 let mut shutdown = executor.close();
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    if error.is_none() && shutdown.error.is_none() {
+                        if let Some(cache) = worker.take_cost_cache() {
+                            if cost_cache::profiler_active() {
+                                if log_to_stderr {
+                                    eprintln!(
+                                        "Scheduler graph cost cache save skipped: profiler environment detected"
+                                    );
+                                }
+                            } else {
+                                match cache.save(&worker.scheduler) {
+                                    Ok(n) if n > 0 && log_to_stderr => {
+                                        eprintln!("Scheduler graph costs saved: {n}")
+                                    }
+                                    Err(error) if log_to_stderr => {
+                                        eprintln!("warning: scheduler graph cost cache: {error}")
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker_metrics.scheduler(worker.scheduler.stats());
                 }
@@ -1812,12 +1871,34 @@ impl Drop for ImagePreparation {
     }
 }
 
+mod read_ahead;
+use read_ahead::ReadAhead;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CopyoutResources {
     completed: crate::cache::Fence,
     scheduler: crate::scheduler::SchedulerStats,
     exports: usize,
     next: Option<(usize, u32, bool)>,
+}
+
+/// Non-control-flow completion metrics deferred past `Worker::submit()` so counter, histogram,
+/// and trace updates overlap behind the next GPU frame instead of adding host gap.
+struct DeferredCompleteMetrics {
+    prefill: u64,
+    generated_len: usize,
+    accepted: u64,
+    draft_rounds: u64,
+    verification_drafts: u64,
+    verification_rounds: u64,
+    completed_at_ns: u64,
+    timing: crate::execution::ExecutionTiming,
+    fence: crate::cache::Fence,
+    graph_index: usize,
+    measured_step: crate::scheduler::ScheduledStep,
+    selection: crate::scheduler::SubmittedTiming,
+    credit_ns: f64,
+    spec_records: Option<crate::execution::CompletionRecords>,
 }
 
 struct Worker<'a> {
@@ -1841,6 +1922,8 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_pooled: bool,
+    store_in_flight: bool,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
@@ -1856,9 +1939,21 @@ struct Worker<'a> {
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
+    read_ahead: Option<ReadAhead>,
+    deferred_metrics: Option<DeferredCompleteMetrics>,
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    graph_cost_cache: Option<cost_cache::Cache>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    last_saved_cost_revision: u64,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    idle_since: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_retry_after: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_backoff: std::time::Duration,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1912,6 +2007,8 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            store_pooled: false,
+            store_in_flight: false,
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
@@ -1927,10 +2024,22 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
+            read_ahead: None,
+            deferred_metrics: None,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            graph_cost_cache: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            last_saved_cost_revision: 0,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            idle_since: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_retry_after: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_backoff: std::time::Duration::from_secs(10),
         }
     }
 
@@ -1978,8 +2087,15 @@ impl<'a> Worker<'a> {
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
+        crate::os::pin_current_thread(1);
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.read_ahead = executor
+            .manifest()
+            .engram
+            .as_ref()
+            .and_then(|binding| ReadAhead::new(&binding.shared, self.config.limits.max_active));
+        let mut idle_polls = 0u32;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -1991,17 +2107,28 @@ impl<'a> Worker<'a> {
             if self.poll_admin_command(executor)? {
                 continue;
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+            let std::ops::ControlFlow::Continue(mut progress) =
+                self.admit_with_executor(Some(executor))?
+            else {
                 return Ok(());
             };
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
-                self.complete(kind, completion)?;
+                self.complete_with_defer(kind, completion, true)?;
+                self.zero_reclaimed_kv_pages(executor)?;
                 progress = true;
             }
-            progress |= self.publish()?;
-            progress |= self.service_store()?;
+            if self.has_publishable_work()? {
+                progress |= self.publish()?;
+                self.zero_reclaimed_kv_pages(executor)?;
+            }
+            let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
+            if self.store.is_some() && !defer_store {
+                progress |= self.service_store()?;
+                self.zero_reclaimed_kv_pages(executor)?;
+            }
             let (step, planned) = self.plan()?;
+            self.zero_reclaimed_kv_pages(executor)?;
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
@@ -2009,6 +2136,14 @@ impl<'a> Worker<'a> {
             if let Some(step) = step {
                 let submitted = self.submit(executor, &step)?;
                 progress |= submitted;
+            }
+            self.flush_deferred_metrics();
+            if defer_store {
+                progress |= self.service_store()?;
+                self.zero_reclaimed_kv_pages(executor)?;
+            }
+            if !progress && executor.outstanding() > 0 {
+                progress |= self.prewarm_next_prefill_graph(executor)?;
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -2038,21 +2173,47 @@ impl<'a> Worker<'a> {
                     }),
                 }
             });
-            if !progress {
-                if executor.outstanding() > 0 {
-                    // A park is bounded; the yield keeps the old loop's cooperative handoff.
-                    if !executor.park() {
-                        std::hint::spin_loop();
-                    }
+            if progress {
+                idle_polls = 0;
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                {
+                    self.idle_since = None;
+                }
+            } else if executor.outstanding() > 0 {
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                {
+                    self.idle_since = None;
+                }
+                // A park is bounded; spin briefly before cooperative yield to cut kernel sched_yield overhead.
+                if !executor.park() {
+                    std::hint::spin_loop();
+                }
+                idle_polls += 1;
+                if idle_polls >= 64 {
+                    idle_polls = 0;
                     thread::yield_now();
-                } else {
-                    self.scheduler.assert_idle()?;
-                    let wait = self.idle_wait();
-                    match self.receiver.recv_timeout(wait) {
-                        Ok(request) => self.enqueue(request),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                }
+            } else {
+                idle_polls = 0;
+                self.scheduler.assert_idle()?;
+                // Proactively evict one LRU prefill victim while idle (`outstanding == 0`) so
+                // the next in-flight prewarm has a free slot without calling `cuGraphExecDestroy`
+                // while a GPU graph executes.
+                let _ = executor.evict_idle_prefill()?;
+                let wait = self.idle_wait();
+                match self.receiver.recv_timeout(wait) {
+                    Ok(request) => {
+                        #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                        {
+                            self.idle_since = None;
+                        }
+                        self.enqueue(request);
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                        self.maybe_flush_cost_cache_idle();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
         }
@@ -2257,7 +2418,9 @@ impl<'a> Worker<'a> {
                     "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
+            let std::ops::ControlFlow::Continue(mut progress) =
+                self.admit_with_executor(Some(executor))?
+            else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
@@ -2466,6 +2629,47 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// While a `Prefill` chunk is executing on the GPU and no immediate step can be submitted,
+    /// pre-instantiate and upload the next predicted lazy prefill/tail graph across all ranks so
+    /// the CPU work overlaps behind the in-flight GPU chunk instead of stalling the next chunk.
+    fn prewarm_next_prefill_graph(&self, executor: &mut RankExecutor) -> Result<bool> {
+        let hints = self.scheduler.prefill_prewarm_hints();
+        if hints.is_empty() {
+            return Ok(false);
+        }
+        for hint in hints {
+            let graph = {
+                let manifest = executor.manifest();
+                let Ok(base_graph) = crate::model::catalog::select_shape_with_drafts(
+                    self.config,
+                    manifest,
+                    hint.kind,
+                    hint.batch_capacity,
+                    hint.token_capacity,
+                    0,
+                    hint.packed_token_capacity,
+                    0,
+                    SamplingMode::General,
+                ) else {
+                    continue;
+                };
+                if hint.batch_capacity == 1 {
+                    crate::model::catalog::select_context_variant(
+                        manifest,
+                        base_graph,
+                        hint.start_position,
+                    )
+                } else {
+                    base_graph
+                }
+            };
+            if executor.prewarm_lazy_graph(graph)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn idle_wait(&self) -> std::time::Duration {
         if self
             .store
@@ -2492,11 +2696,104 @@ impl<'a> Worker<'a> {
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
+        self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
+        self.store_in_flight = false;
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
         }
         self.store = store;
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn attach_cost_cache(&mut self, cache: cost_cache::Cache) {
+        self.graph_cost_cache = Some(cache);
+        self.last_saved_cost_revision = self.scheduler.graph_cost_revision();
+        self.cost_cache_retry_after = None;
+        self.cost_cache_backoff = std::time::Duration::from_secs(10);
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn take_cost_cache(&mut self) -> Option<cost_cache::Cache> {
+        self.graph_cost_cache.take()
+    }
+
+    /// Atomically persist newly measured graph durations once the server has been
+    /// completely idle for 2 seconds, with exponential backoff on `save()` errors and cached
+    /// `profiler_active()` check so idle polling never busy-loops at 500 Hz.
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn maybe_flush_cost_cache_idle(&mut self) {
+        const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+        if cost_cache::profiler_active() {
+            return;
+        }
+        let Some(cache) = self.graph_cost_cache.as_ref() else {
+            return;
+        };
+        if !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+        {
+            self.idle_since = None;
+            return;
+        }
+        let revision = self.scheduler.graph_cost_revision();
+        if revision == self.last_saved_cost_revision {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.cost_cache_retry_after.is_some_and(|retry| now < retry) {
+            return;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < IDLE_FLUSH_GRACE {
+            return;
+        }
+        match cache.save(&self.scheduler) {
+            Ok(_) => {
+                self.last_saved_cost_revision = revision;
+                self.idle_since = None;
+                self.cost_cache_retry_after = None;
+                self.cost_cache_backoff = INITIAL_BACKOFF;
+            }
+            Err(_) => {
+                let backoff = self.cost_cache_backoff.max(INITIAL_BACKOFF);
+                self.cost_cache_retry_after = Some(now + backoff);
+                self.cost_cache_backoff = (backoff * 2).min(MAX_BACKOFF);
+                self.idle_since = None;
+            }
+        }
+    }
+
+    /// True iff `publish()` has any active slot with a ready conditioned window or a drained
+    /// `Finishing` request. When false, `publish()` is provably a no-op.
+    fn has_publishable_work(&self) -> Result<bool> {
+        let completed = self.scheduler.completed();
+        for active in self.active.iter().flatten() {
+            let live = self.scheduler.request(active.request)?;
+            if live.conditioned_window_ready()
+                || (live.phase == RequestPhase::Finishing && live.last_use() <= completed)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
+    /// `plan()`/`submit()`. When false, `service_store()` can safely run immediately after
+    /// `submit()` overlapped behind GPU execution with identical scheduler semantics.
+    fn store_needs_pre_plan(&self) -> bool {
+        self.store.is_some()
+            && (self.store_pooled
+                || self.store_in_flight
+                || !self.exports.is_empty()
+                || !self.deferred_stores.is_empty()
+                || !self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pending_publications()
+                || self.scheduler.has_inbound_waiting())
     }
 
     /// Queue arriving requests, starting each one's pool lookup so its answer is
@@ -2574,7 +2871,23 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn zero_reclaimed_kv_pages(&mut self, executor: &mut RankExecutor) -> Result<()> {
+        let pages = self.scheduler.take_reclaimed_snapshot_pages();
+        if !pages.is_empty() {
+            executor.zero_kv_pages(&pages)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        self.admit_with_executor(None)
+    }
+
+    fn admit_with_executor(
+        &mut self,
+        mut executor: Option<&mut RankExecutor>,
+    ) -> Result<std::ops::ControlFlow<(), bool>> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = self.complete_image_preparation()?;
@@ -2626,6 +2939,9 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
+        }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
         }
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
@@ -2709,11 +3025,22 @@ impl<'a> Worker<'a> {
                 incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let mut zero_error = None;
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
+                let mut zero_pages = |pages: &[u32]| {
+                    if let Some(executor) = executor.as_deref_mut()
+                        && let Err(error) = executor.zero_kv_pages(pages)
+                    {
+                        zero_error = Some(error.clone());
+                        return Err(error);
+                    }
+                    Ok(())
+                };
                 admit_with_host_store(
                     &mut self.scheduler,
+                    &mut zero_pages,
                     store.as_mut(),
                     HostAdmissionProbe {
                         spec,
@@ -2739,6 +3066,9 @@ impl<'a> Worker<'a> {
                 )
                 .map(|handle| HostAdmission::Admitted(handle, None))
             };
+            if let Some(error) = zero_error {
+                return Err(error);
+            }
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
                     if outcome.is_some() {
@@ -2769,6 +3099,9 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
+                self.store_in_flight = true;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -2929,6 +3262,9 @@ impl<'a> Worker<'a> {
             });
             progress = true;
         }
+        if let Some(executor) = executor.as_deref_mut() {
+            self.zero_reclaimed_kv_pages(executor)?;
+        }
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
                 for offset in 0..self.active.len() {
@@ -2973,14 +3309,59 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn flush_deferred_metrics(&mut self) {
+        let Some(m) = self.deferred_metrics.take() else {
+            return;
+        };
+        self.metrics.progress(
+            m.prefill,
+            m.generated_len,
+            m.accepted,
+            m.draft_rounds,
+            m.verification_drafts,
+            m.verification_rounds,
+        );
+        self.metrics
+            .replay_completed(m.completed_at_ns, m.timing, m.prefill);
+        self.metrics.scheduler_trace.completed(
+            m.completed_at_ns,
+            m.fence,
+            m.graph_index,
+            &m.measured_step,
+            m.timing,
+            m.selection,
+            m.credit_ns,
+        );
+        if let Some(records) = m.spec_records {
+            self.metrics.speculative_completed(
+                m.measured_step.batch_capacity,
+                m.measured_step.token_capacity,
+                m.measured_step.draft_tokens,
+                m.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
+                &records,
+            );
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn complete(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_with_defer(kind, completion, false)
+    }
+
+    fn complete_with_defer(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
+        defer_metrics: bool,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
         self.check_async_transfers()?;
+        self.flush_deferred_metrics();
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -3056,31 +3437,67 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
-        self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
-                verification_drafts, verification_rounds);
-        self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
-        self.metrics.scheduler_trace.completed(
-            super::observation::monotonic_ns(),
-            completion.fence,
-            completion.graph_index,
-            &measured_step,
-            completion.timing,
-            selection,
-            if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
-                self.scheduler.acceptance_credit_ns()
-            } else { self.scheduler.refresh_credit_ns() },
-        );
-        if kind == GraphKind::Speculative {
-            self.metrics.speculative_completed(
-                measured_step.batch_capacity, measured_step.token_capacity,
-                measured_step.draft_tokens,
-                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
-                &completion.records,
+        let credit_ns = if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
+            self.scheduler.acceptance_credit_ns()
+        } else {
+            self.scheduler.refresh_credit_ns()
+        };
+        let mut deferred_spec_meta: Option<DeferredCompleteMetrics> = None;
+        if defer_metrics {
+            deferred_spec_meta = Some(DeferredCompleteMetrics {
+                prefill,
+                generated_len: generated.len(),
+                accepted,
+                draft_rounds,
+                verification_drafts,
+                verification_rounds,
+                completed_at_ns,
+                timing: completion.timing,
+                fence: completion.fence,
+                graph_index: completion.graph_index,
+                measured_step: measured_step.clone(),
+                selection,
+                credit_ns,
+                spec_records: None,
+            });
+        } else {
+            self.metrics.progress(
+                prefill,
+                generated.len(),
+                accepted,
+                draft_rounds,
+                verification_drafts,
+                verification_rounds,
             );
+            self.metrics
+                .replay_completed(completed_at_ns, completion.timing, prefill);
+            self.metrics.scheduler_trace.completed(
+                completed_at_ns,
+                completion.fence,
+                completion.graph_index,
+                &measured_step,
+                completion.timing,
+                selection,
+                credit_ns,
+            );
+            if kind == GraphKind::Speculative {
+                self.metrics.speculative_completed(
+                    measured_step.batch_capacity,
+                    measured_step.token_capacity,
+                    measured_step.draft_tokens,
+                    completion
+                        .timing
+                        .gpu_ns
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .unwrap_or(0),
+                    &completion.records,
+                );
+            }
         }
         if kind == GraphKind::ScoredPrefill {
             let lane = &measured_step.lanes[0];
@@ -3111,6 +3528,12 @@ impl<'a> Worker<'a> {
                     });
                 }
             }
+        }
+        if let Some(mut m) = deferred_spec_meta {
+            if kind == GraphKind::Speculative {
+                m.spec_records = Some(completion.records);
+            }
+            self.deferred_metrics = Some(m);
         }
         let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
         for token in &generated {
@@ -3522,8 +3945,9 @@ impl<'a> Worker<'a> {
                     }
                 };
                 if request.incoming.publications.get() != before {
-                    self.scheduler
-                        .advance_to(super::observation::monotonic_ns())?;
+                    // Reuse `completed_at_ns` captured at top of `complete()` instead of
+                    // invoking up to 64x `clock_gettime` inside the generated-token loop.
+                    self.scheduler.advance_to(completed_at_ns)?;
                     self.scheduler
                         .published_output(token.request, completion.fence)?;
                 }
@@ -4253,7 +4677,17 @@ impl<'a> Worker<'a> {
         Ok((self.scheduler.plan(), false))
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_for_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_for_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -4291,6 +4725,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -4307,7 +4750,7 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
-        let graph = crate::model::catalog::select_shape_with_drafts(
+        let base_graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
             step.kind,
@@ -4318,6 +4761,25 @@ impl<'a> Worker<'a> {
             step.draft_tokens,
             SamplingMode::General,
         )?;
+        // A one-lane prefill chunk that starts at or past a context variant's minimum runs that
+        // variant (same shape and uploads). Resolve it before `can_submit_step` so cold-lazy
+        // queue-drain checks inspect the exact graph that will be instantiated and launched.
+        let (graph, variant_tokens) = match (step.kind, step.lanes.as_slice()) {
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, [lane])
+                if step.mixed.is_none() && step.batch_capacity == 1 =>
+            {
+                let variant = crate::model::catalog::select_context_variant(
+                    executor.manifest(),
+                    base_graph,
+                    lane.start_position,
+                );
+                (
+                    variant,
+                    (variant != base_graph).then_some(lane.tokens),
+                )
+            }
+            _ => (base_graph, None),
+        };
         let empty_queue = self.scheduler.plan_requires_empty_queue(step);
         let feedback = self.scheduler.plan_requires_feedback(step);
         if !executor.can_submit_step(graph, empty_queue, feedback)
@@ -4329,7 +4791,11 @@ impl<'a> Worker<'a> {
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_for_graph(step, fence, Some(base_graph))?;
+        self.zero_reclaimed_kv_pages(executor)?;
+        if let Some(tokens) = variant_tokens {
+            self.scheduler.record_context_variant(tokens);
+        }
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -4337,6 +4803,9 @@ impl<'a> Worker<'a> {
                 .map(|submitted| submitted.requires_feedback),
             Some(feedback),
         );
+        if let Some(read_ahead) = &mut self.read_ahead {
+            read_ahead.submit(step, fence.0, &self.scheduler, &self.admissions);
+        }
         let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
         let mut selections = Vec::new();
@@ -4386,14 +4855,25 @@ impl<'a> Worker<'a> {
                 });
             }
         }
+        let was_cold_spec = step.kind == GraphKind::Speculative
+            && self.scheduler.is_cold_spec_shape(
+                step.batch_capacity,
+                step.draft_tokens,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
         if executor.submit_step(
             graph,
             &uploads,
+            self.scheduler.cleared_pages(fence)?,
             empty_queue,
             feedback,
         )? != Some(fence)
         {
             return Err("executor refused a reserved scheduler submission".into());
+        }
+        if was_cold_spec {
+            sync_cold_spec_shapes(&mut self.scheduler, executor);
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
@@ -4709,7 +5189,9 @@ impl<'a> Worker<'a> {
         }
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let stats = store.stats();
+        self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
+        self.metrics.store(stats);
         for handle in requeued {
             self.requeue(handle, false);
         }
@@ -5078,6 +5560,7 @@ struct HostAdmissionProbe<'a> {
 /// checkpoint, and start a restore when the transfer beats recomputation.
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
+    mut zero_kv_pages: impl FnMut(&[u32]) -> Result<()>,
     store: &mut dyn flare_selene::HostStore,
     probe: HostAdmissionProbe<'_>,
     prefill_rate: f64,
@@ -5253,6 +5736,10 @@ fn admit_with_host_store(
         let key = ticket.key;
         let row_only = hit.pages == 0;
         let admitted_accounting = scheduler.request(admitted.handle)?.checkpoint_accounting();
+        let reclaimed = scheduler.take_reclaimed_snapshot_pages();
+        if !reclaimed.is_empty() {
+            zero_kv_pages(&reclaimed)?;
+        }
         if row_only {
             row_restore_latency.start(key, source);
         }
@@ -5336,6 +5823,32 @@ fn validate_sampling_admissions(
             .ok_or("sampling submission lacks its matching admission")?;
     }
     Ok(())
+}
+
+/// Synchronize the scheduler's cold (non-resident) lazy speculative shape set
+/// from the rank-0 executor's deterministic lazy speculative cache.
+fn sync_cold_spec_shapes(scheduler: &mut RequestScheduler, executor: &RankExecutor) {
+    let manifest = executor.manifest();
+    if manifest.lazy_graphs.is_empty() {
+        scheduler.set_cold_spec_shapes(std::iter::empty());
+        return;
+    }
+    let cold = manifest
+        .graphs
+        .iter()
+        .enumerate()
+        .filter(|&(index, graph)| {
+            graph.kind == GraphKind::Speculative && !executor.is_graph_resident(index)
+        })
+        .map(|(_, graph)| {
+            (
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )
+        });
+    scheduler.set_cold_spec_shapes(cold);
 }
 
 fn observe_submission(
@@ -5554,6 +6067,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
@@ -5643,6 +6157,7 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 tml_guard: None,
+                tools: false,
                 preserve_message_anchor: false,
             },
             events,
@@ -5834,6 +6349,7 @@ mod tests {
             grammar_constrained,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         }
     }
@@ -6520,6 +7036,7 @@ mod tests {
             grammar_constrained: false,
             prompt_logprobs: false,
             growable_output: false,
+            tools: false,
             preserve_message_anchor: false,
         };
         let active = scheduler.admit(spec()).unwrap();
@@ -6788,6 +7305,7 @@ mod tests {
 
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
+            host_embed: None,
             collectives: None,
             async_transfers: None,
             cache: None,
@@ -6803,6 +7321,7 @@ mod tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             peer_copy_graphs: Vec::new(),
+            lazy_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };
@@ -6811,17 +7330,20 @@ mod tests {
             Shared::layout_fixture(
                 Index {
                     tables: vec![Table {
+                        layer: 1,
                         planes: Planes::two(
                             Plane::single(partition.unwrap_or(0), 0, 2560, 256),
                             Plane::single(partition.unwrap_or(0), 2560, 80, 8),
                         ),
                         partition,
                         heads: 8,
+                        per_rank: false,
                         weights: "w".into(),
                         scales: Some("s".into()),
                         hashes: "h".into(),
                         event: "ready".into(),
                         request: Some("req".into()),
+                        hash: None,
                         prefetch: Some(("prefetch".into(), 64)),
                     }],
                 },

@@ -400,16 +400,24 @@ impl Bootstrap {
             None => crate::scheduler::PolicyConfig::default(),
             Some(Value::String(value)) if value == "balanced" => crate::scheduler::PolicyConfig::default(),
             Some(Value::String(value)) if value == "throughput" => crate::scheduler::PolicyConfig::throughput(),
-            Some(_) => return Err("scheduler_policy must be balanced or throughput".into()),
+            Some(Value::String(value)) if value == "interactive" => crate::scheduler::PolicyConfig::interactive(),
+            Some(_) => return Err("scheduler_policy must be balanced, throughput or interactive".into()),
         };
-        for (name, coefficient) in [
-            ("scheduler_terminal_value", &mut scheduling_policy.terminal_value),
-            ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price),
+        for (name, coefficient, positive) in [
+            ("scheduler_terminal_value", &mut scheduling_policy.terminal_value, false),
+            ("scheduler_terminal_age_price", &mut scheduling_policy.terminal_age_price, false),
+            ("scheduler_output_token_value", &mut scheduling_policy.output_token_value, true),
+            ("scheduler_token_fairness", &mut scheduling_policy.token_fairness, false),
+            ("scheduler_delivery_fairness", &mut scheduling_policy.delivery_fairness, false),
+            ("scheduler_decode_age_price", &mut scheduling_policy.decode_age_price, false),
+            ("scheduler_adaptation_ms", &mut scheduling_policy.adaptation_ms, true),
+            ("scheduler_ttft_target_ms", &mut scheduling_policy.ttft_target_ms, false),
         ] {
             if let Some(value) = object.get(name) {
                 *coefficient = value.as_f64()
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .ok_or_else(|| format!("{name} must be finite and nonnegative"))?;
+                    .filter(|value| value.is_finite() && *value >= 0.0 && (!positive || *value > 0.0))
+                    .ok_or_else(|| if positive { format!("{name} must be finite and positive") }
+                        else { format!("{name} must be finite and nonnegative") })?;
             }
         }
         if let Some(value) = object.get("scheduler_checkpoint_extra_work_fraction") {
@@ -417,10 +425,61 @@ impl Bootstrap {
                 .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
                 .ok_or("scheduler_checkpoint_extra_work_fraction must be finite and between zero and one")?;
         }
+        if let Some(value) = object.get("scheduler_ttft_max_chunk") {
+            scheduling_policy.ttft_max_chunk = value.as_u64().and_then(|v| usize::try_from(v).ok())
+                .ok_or("scheduler_ttft_max_chunk must be a nonnegative integer")?;
+        }
+        if let Some(value) = object.get("scheduler_ttft_decode_interleave") {
+            scheduling_policy.ttft_decode_interleave = value.as_u64().and_then(|v| u32::try_from(v).ok())
+                .ok_or("scheduler_ttft_decode_interleave must be a nonnegative 32-bit integer")?;
+        }
+        if let Some(value) = object.get("scheduler_ttft_order") {
+            use crate::scheduler::TtftOrder;
+            scheduling_policy.ttft_order = match value.as_str() {
+                Some("oldest") => TtftOrder::Oldest,
+                Some("shortest") => TtftOrder::Shortest,
+                _ => return Err("scheduler_ttft_order must be \"oldest\" or \"shortest\"".into()),
+            };
+        }
+        if let Some(value) = object.get("scheduler_prefill_tail_merge") {
+            use crate::scheduler::PrefillTailMerge;
+            scheduling_policy.prefill_tail_merge = match value {
+                serde_json::Value::Bool(false) => PrefillTailMerge::Off,
+                serde_json::Value::Bool(true) => PrefillTailMerge::On,
+                serde_json::Value::String(mode) if mode == "tools-only" => PrefillTailMerge::ToolsOnly,
+                _ => return Err("scheduler_prefill_tail_merge must be true, false or \"tools-only\"".into()),
+            };
+        }
+        if let Some(value) = object.get("scheduler_eager_message_offers") {
+            scheduling_policy.eager_message_offers = value.as_bool()
+                .ok_or("scheduler_eager_message_offers must be a boolean")?;
+        }
+        if let Some(value) = object.get("scheduler_prefill_merge_min_rows") {
+            scheduling_policy.prefill_merge_min_rows = value.as_u64().and_then(|v| usize::try_from(v).ok())
+                .ok_or("scheduler_prefill_merge_min_rows must be a nonnegative integer")?;
+        }
         if let Some(value) = object.get("mtp_adaptive_verification_alpha") {
-            scheduling_policy.adaptive_verification_alpha = value.as_f64()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .ok_or("adaptive verification alpha must be finite and greater than zero")?;
+            match value {
+                serde_json::Value::Number(_) => {
+                    scheduling_policy.adaptive_verification_alpha = value
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or("adaptive verification alpha must be finite and greater than zero")?;
+                    scheduling_policy.adaptive_verification_alpha_by_batch.clear();
+                }
+                serde_json::Value::String(spec) => {
+                    let (alpha, schedule) =
+                        crate::scheduler::PolicyConfig::parse_adaptive_verification_alpha(spec)?;
+                    scheduling_policy.adaptive_verification_alpha = alpha;
+                    scheduling_policy.adaptive_verification_alpha_by_batch = schedule;
+                }
+                _ => {
+                    return Err(
+                        "adaptive verification alpha must be a finite positive number or max_batch:alpha schedule"
+                            .into(),
+                    );
+                }
+            }
         }
         let server = ServerConfig {
             log_to_stderr: true,

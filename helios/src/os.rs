@@ -23,6 +23,75 @@ pub(crate) fn cuda_library() -> Result<libloading::Library, libloading::Error> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn online_cpus() -> usize {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n > 0 { n as usize } else { 1 }
+}
+
+/// Process-initial allowed CPU list from `sched_getaffinity`, so `taskset`/cgroup
+/// CPU sets are preserved instead of colliding multiple instances onto global CPUs `1..N`.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> &'static [usize] {
+    static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| {
+        let max_cpus = online_cpus().min(libc::CPU_SETSIZE as usize);
+        let mut cpus = Vec::new();
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                for cpu in 0..max_cpus {
+                    if libc::CPU_ISSET(cpu, &set) {
+                        cpus.push(cpu);
+                    }
+                }
+            }
+        }
+        if cpus.is_empty() {
+            cpus.extend(0..max_cpus);
+        }
+        cpus
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pin_current_thread(slot: usize) {
+    let allowed = allowed_cpus();
+    let Some(&cpu) = (allowed.len() >= 8).then(|| allowed.get(slot)).flatten() else {
+        return;
+    };
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn pin_current_thread(_cpu: usize) {}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unpin_current_thread() {
+    let allowed = allowed_cpus();
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in allowed {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn unpin_current_thread() {}
+
 #[cfg(unix)]
 pub(crate) fn terminal_size() -> (usize, usize) {
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };

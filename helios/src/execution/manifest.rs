@@ -86,8 +86,31 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    /// Whether submitting this graph prevents any subsequent graph from entering the
+    /// 2-frame pipeline until it completes (e.g. because host scheduling needs its
+    /// completion feedback or state transition before deciding what runs next).
+    pub fn blocks_following(self) -> bool {
+        !matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+    }
+
+    /// Whether this graph requires the execution queue to drain empty before it is
+    /// submitted. `TerminalPrefill`, `Init`, and `Resume` block *following* frames once
+    /// queued, but can overlap H2D/IPC preparation behind a preceding non-feedback frame
+    /// (subject to scheduler-enforced slot disjointness and fresh-cost/grammar guards).
+    pub fn requires_empty_queue(self) -> bool {
+        !matches!(
+            self,
+            Self::Decode
+                | Self::Speculative
+                | Self::Prefill
+                | Self::TerminalPrefill
+                | Self::Init
+                | Self::Resume
+        )
+    }
+
     pub fn pipelines(self) -> bool {
-        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        !self.blocks_following()
     }
 
     pub fn samples(self) -> bool {
@@ -466,6 +489,8 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// Present when this rank consumes CPU-staged host token embeddings (`host_embed_*`).
+    pub host_embed: Option<crate::host_embed::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHealth>,
     /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
@@ -491,6 +516,11 @@ pub struct ExecutionManifest {
     /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
     /// populated (e.g. non-core manifests); absent entries default to `false`.
     pub peer_copy_graphs: Vec<bool>,
+    /// Optional per-graph CUDA `CUgraph` templates deferred for on-demand instantiation
+    /// and upload in [`crate::execution::GraphExecutor`]. Empty when all graphs are eagerly
+    /// instantiated; when populated, length matches `graphs` and `Some(tpl)` identifies a
+    /// deferred graph whose `GraphDescriptor::handle` carries `tpl.template`.
+    pub lazy_graphs: Vec<Option<super::LazyGraphTemplate>>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
@@ -518,6 +548,12 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// True when this core declares device/host `AsyncTransfer` channels whose host worker
+    /// submits `cuMemcpy*Async` on the shared `CUcontext` while GPU kernels wait for completion.
+    pub fn has_async_transfers(&self) -> bool {
+        self.async_transfer_channels > 0 || self.async_transfers.is_some()
+    }
+
     /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
@@ -924,6 +960,33 @@ impl ExecutionManifest {
                 "peer_copy_graphs length must match graphs when populated",
             ));
         }
+        if let Some(binding) = &self.host_embed {
+            crate::host_embed::validate_manifest_binding(self, binding)?;
+        }
+        if !self.lazy_graphs.is_empty() {
+            if self.lazy_graphs.len() != self.graphs.len() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "lazy_graphs length must match graphs when populated",
+                ));
+            }
+            for (graph, entry) in self.graphs.iter().zip(&self.lazy_graphs) {
+                if let Some(template) = entry {
+                    if template.template == 0 {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph template handle must be nonzero",
+                        ));
+                    }
+                    if template.template != graph.handle {
+                        return Err(Error::execution(
+                            ExecutionError::Manifest,
+                            "lazy graph descriptor handle must match its template handle",
+                        ));
+                    }
+                }
+            }
+        }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
         for graph in &self.graphs {
@@ -993,7 +1056,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::Prefill | GraphKind::TerminalPrefill => {
                     if graph.batch_capacity == 1 {
-                        [1, 16].contains(&graph.token_capacity)
+                        [1, 16, 32].contains(&graph.token_capacity)
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64))
                     } else {
@@ -1003,7 +1066,7 @@ impl ExecutionManifest {
                 }
                 GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
-                        && ([1, 16].contains(&graph.token_capacity)
+                        && ([1, 16, 32].contains(&graph.token_capacity)
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64)))
                 }

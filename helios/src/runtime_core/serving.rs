@@ -47,6 +47,7 @@ impl NativeResources {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut peer_copy_graphs = Vec::with_capacity(execution.graphs.len());
+        let mut lazy_graphs = Vec::with_capacity(execution.graphs.len());
         let graphs = execution
             .graphs
             .iter()
@@ -57,6 +58,9 @@ impl NativeResources {
                     .position(|name| *name == g.name)
                     .ok_or_else(|| invalid("execution references an unknown graph"))?;
                 peer_copy_graphs.push(self.graph_uses_copy_gate(index));
+                let lazy = self.lazy_templates.get(index).copied().flatten();
+                lazy_graphs.push(lazy);
+                let handle = lazy.map_or(self.executables[index] as usize, |tpl| tpl.template);
                 Ok(GraphDescriptor {
                     tuned_bindings: g.tuned_bindings.iter().map(|binding| TunedBinding {
                         buffer: binding.buffer.clone(), tuning_graph: binding.tuning_graph.clone(),
@@ -73,7 +77,7 @@ impl NativeResources {
                     name: g.name.clone(),
                     kind: g.kind.as_str().try_into()?,
                     sampling_mode: g.sampling_mode.as_str().try_into()?,
-                    handle: self.executables[index] as usize,
+                    handle,
                     batch_capacity: size(g.batch_capacity)?,
                     token_capacity: size(g.token_capacity)?,
                     prefill_capacity: size(g.prefill_capacity)?,
@@ -209,12 +213,18 @@ impl NativeResources {
                 },
             ))
         });
+        let lazy_graphs = if lazy_graphs.iter().any(Option::is_some) {
+            lazy_graphs
+        } else {
+            Vec::new()
+        };
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
             collectives: None,
             async_transfers,
             engram: None,
+            host_embed: None,
             cache: self.cache.clone(),
             offload: None,
             abi_version: execution.abi_version,
@@ -230,8 +240,102 @@ impl NativeResources {
                 .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
+            lazy_graphs,
         };
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    /// Resolve per-rank CPU-staged host embedding delivery when the loaded core declares
+    /// `host_embed_table` + `host_embed_stage` + `host_embed_ready`. Returns `Ok(None)` for
+    /// cores without host-embedding staging.
+    pub fn host_embed_copy_bytes_for(&self, graph_name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|name| name == graph_name)
+            .and_then(|index| self.host_embed_copy_bytes.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn host_embed_binding(
+        &self,
+        rank: usize,
+        world: usize,
+        manifest: &ExecutionManifest,
+        peer_ranks: Option<&[Self]>,
+    ) -> Result<Option<crate::host_embed::Binding>> {
+        let has_stage = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::STAGE_BUFFER);
+        let has_table = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::TABLE_BUFFER);
+        let has_consumed = manifest
+            .buffers
+            .iter()
+            .any(|b| b.name == crate::host_embed::CONSUMED_BUFFER);
+        let has_event = self.events.contains_key(crate::host_embed::READY_EVENT);
+        let has_copies = self.host_embed_copy_bytes.iter().any(|&bytes| bytes > 0);
+        if !has_stage && !has_table && !has_consumed && !has_event && !has_copies {
+            return Ok(None);
+        }
+        let table = manifest.buffer(crate::host_embed::TABLE_BUFFER)?;
+        let stage = manifest.buffer(crate::host_embed::STAGE_BUFFER)?;
+        let ready_event = self
+            .events
+            .get(crate::host_embed::READY_EVENT)
+            .map(|event| *event as usize)
+            .ok_or_else(|| invalid("host_embed_ready event is missing"))?;
+        if table.shape.len() != 2 || stage.shape.len() != 2 {
+            return Err(invalid(
+                "host_embed_table and host_embed_stage must be 2D contiguous tensors",
+            ));
+        }
+        let row_bytes = table.shape[1]
+            .checked_mul(table.dtype.size())
+            .ok_or_else(|| invalid("host_embed row byte width overflow"))?;
+        let max_stage_rows = stage.shape[0];
+        let mut layouts = Vec::with_capacity(manifest.graphs.len());
+        let mut peer_buf = Vec::new();
+        for graph in &manifest.graphs {
+            let index = self
+                .names
+                .iter()
+                .position(|name| *name == graph.name)
+                .ok_or_else(|| invalid("execution references an unknown graph"))?;
+            let copy_bytes = self
+                .host_embed_copy_bytes
+                .get(index)
+                .copied()
+                .unwrap_or(0);
+            let peer_slice = peer_ranks.map(|peers| {
+                peer_buf.clear();
+                peer_buf.extend(
+                    peers
+                        .iter()
+                        .map(|p| p.host_embed_copy_bytes_for(&graph.name)),
+                );
+                peer_buf.as_slice()
+            });
+            layouts.push(crate::host_embed::resolve_graph_layout_with_peers(
+                copy_bytes,
+                row_bytes,
+                max_stage_rows,
+                crate::host_embed::effective_token_capacity(graph),
+                rank,
+                world,
+                peer_slice,
+            )?);
+        }
+        let binding = crate::host_embed::Binding {
+            rank,
+            world,
+            ready_event,
+            layouts,
+        };
+        crate::host_embed::validate_manifest_binding(manifest, &binding)?;
+        Ok(Some(binding))
     }
 }

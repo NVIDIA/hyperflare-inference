@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
+    core_envelope_digest: [u8; 32],
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -57,6 +58,7 @@ fn highest_fitting_slots(
 
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
 struct LoadCatalog {
+    core_envelope_digest: [u8; 32],
     cores: Vec<Core>,
     files: FilesRef,
     config: serde_json::Value,
@@ -64,6 +66,18 @@ struct LoadCatalog {
     roce: Vec<Option<RoceSpec>>,
     peer_memory: Vec<protobuf::wire::PeerMemory>,
     engram: Option<protobuf::wire::Engram>,
+    options: LoadOptions,
+    prepared_active: usize,
+}
+
+struct StagedCatalog {
+    prepared: crate::model::PreparedContract,
+    peer_readers: Vec<std::collections::HashMap<u64, Vec<usize>>>,
+    engram: Vec<(crate::engram::Index, Vec<usize>)>,
+    engram_tokens: Vec<usize>,
+    table_storage: super::EmbeddingTableStorage,
+    has_scale_planes: bool,
+    staging_bytes: u64,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -334,7 +348,7 @@ pub fn rank_needs(core: &AuthorizedCore) -> Vec<RankNeeds> {
                 .filter(|a| {
                     protobuf::wire::Memory::try_from(a.memory) == Ok(protobuf::wire::Memory::Device)
                 })
-                .map(|a| a.nbytes)
+                .map(|a| super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes))
                 .sum(),
         })
         .collect()
@@ -463,24 +477,39 @@ impl NativeModel {
             },
         }
     }
+}
 
-    /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
-    ///
-    /// # Safety
-    /// All rank bundles must be trusted and obey the CUDA execution contract.
-    pub unsafe fn load_agreeing(
+pub(super) struct Staged {
+    pub cores: Vec<Core>,
+    pub cluster: Option<ClusterRank>,
+    pub server_config: serde_json::Value,
+    pub active: usize,
+    pub engram: Vec<(crate::engram::Index, Vec<usize>)>,
+    pub table_storage: super::EmbeddingTableStorage,
+    pub has_scale_planes: bool,
+    pub staging_bytes: u64,
+    pub options: LoadOptions,
+}
+
+impl LoadCatalog {
+    fn open(
         authorized: AuthorizedCore,
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
-        agree: &mut dyn CacheAgreement,
-    ) -> Result<Self> {
+    ) -> Result<(Self, crate::startup::Phase)> {
         authorized.require_loadable()?;
+        let core_envelope_digest = authorized.envelope_digest();
+        let mut options = options.clone();
+        options.cuda_stack_limit = super::stack_limit::resolve_stack_limit(
+            options.cuda_stack_limit,
+            std::env::var(super::STACK_LIMIT_ENV).ok().as_deref(),
+        )?;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
         }
-        let mut phase = progress.phase("Prepare model", None);
+        let phase = progress.phase("Prepare model", None);
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
             AuthorizedKind::Legacy { archive, index } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
@@ -492,12 +521,9 @@ impl NativeModel {
                 (descriptor, None, Some(cores), FilesRef::Payload(source))
             }
         };
-        // A multi-host core holds every rank; each host keeps only the bundle it serves, so
-        // it never maps another rank's storage.
         let cluster = match (descriptor.cluster.take(), options.cluster_rank) {
             (Some(c), rank) => {
                 let rank = rank.unwrap_or(0);
-                // Verification checked that the core holds every rank of its cluster.
                 if !(2..=16).contains(&(c.world as usize)) || c.export_id.is_empty() {
                     return Err(invalid(
                         "a multi-host core must hold every rank of its cluster",
@@ -521,7 +547,6 @@ impl NativeModel {
                 if let Some(cores) = ready_cores.as_mut()
                     && position < cores.len()
                 {
-                    // A cluster host serves exactly the rank it selected.
                     let selected = cores.swap_remove(position);
                     *cores = vec![selected];
                 }
@@ -615,7 +640,8 @@ impl NativeModel {
         }
         server_config["assets"] = assets.into();
         let prepared_active = options.select(&mut cores, &mut server_config)?;
-        let mut catalog = LoadCatalog {
+        let catalog = Self {
+            core_envelope_digest,
             cores,
             files,
             config: server_config,
@@ -623,260 +649,24 @@ impl NativeModel {
             roce,
             peer_memory: descriptor.peer_memory,
             engram: descriptor.engram,
+            options,
+            prepared_active,
         };
-        let mut active = prepared_active;
-        loop {
-            match unsafe {
-                Self::load_catalog(
-                    &mut catalog,
-                    devices,
-                    options,
-                    progress,
-                    agree,
-                    active,
-                    prepared_active,
-                    phase,
-                )
-            }? {
-                ControlFlow::Break(model) => return Ok(model),
-                ControlFlow::Continue(smaller) => {
-                    active = smaller;
-                    phase = progress.phase("Prepare smaller batch graphs", None);
-                }
-            }
-        }
+        Ok((catalog, phase))
     }
 
-    fn prepare_batch_graphs(
-        &mut self,
-        cores: &[Core],
-        files: &FilesRef,
-        progress: &StartupProgress,
-        active: usize,
-        codec_gpu_module: Option<&str>,
-        reserve_codec_partition: bool,
-        free_before_upload: Option<&AtomicU64>,
-    ) -> Result<()> {
-        let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
-        let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
-        let phase = progress.phase("Prepare kernels", Some(kernels + modules));
-        let gpu_codec_cubins = self.gpu_codec_cubins.clone();
-        self.parallel(cores, files, |rank, core, path| unsafe {
-            let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
-            rank.prepare_kernels_with_codec(
-                path,
-                core,
-                &phase,
-                codec_gpu_module,
-                reserve_codec_partition,
-                codec_cubin,
-                free_before_upload,
-            )
-        })?;
-        let applied_stack_limits: Vec<_> = self
-            .ranks
-            .iter()
-            .filter_map(|rank| rank.applied_stack_limit.as_ref())
-            .collect();
-        if !applied_stack_limits.is_empty() {
-            let target = applied_stack_limits
-                .iter()
-                .map(|s| s.target)
-                .max()
-                .unwrap_or(0);
-            let largest = applied_stack_limits
-                .iter()
-                .map(|s| s.max_verified)
-                .max()
-                .unwrap_or(0);
-            let recorded = applied_stack_limits
-                .iter()
-                .map(|s| s.recorded)
-                .max()
-                .unwrap_or(0);
-            if applied_stack_limits.len() == cores.len() {
-                phase.finish(format!(
-                    "{kernels} kernels · stack {target} B (max {largest} B, recorded {recorded} B)"
-                ));
-            } else {
-                phase.finish(format!(
-                    "{kernels} kernels · stack {target} B ({}/{} ranks, max {largest} B, recorded {recorded} B)",
-                    applied_stack_limits.len(),
-                    cores.len(),
-                ));
-            }
-        } else {
-            phase.finish(format!("{kernels} kernels"));
-        }
-        let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        let nodes = cores
-            .iter()
-            .flat_map(|p| &p.graphs)
-            .map(|graph| graph.node_count as u64 + 1)
-            .sum();
-        let phase = progress.phase("Prepare execution", Some(nodes));
-        self.parallel(cores, files, |rank, core, files| unsafe {
-            rank.prepare_graphs(files, core, &phase)
-        })?;
-        let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
-        phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
-        Ok(())
-    }
-
-    /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
-    /// estimates larger catalogs. An optimistic check can rule out an upload. The final
-    /// choice uses the measured budget after upload.
-    fn fit_batch_graphs(
-        &mut self,
-        core: &mut Core,
-        files: &FilesRef,
-        progress: &StartupProgress,
-        maximum: usize,
-        estimate_first: bool,
-        contract: &crate::model::PreparedContract,
-        options: &LoadOptions,
-        initial: &[super::memory::MemorySnapshot],
-        embedding_host_bytes: u64,
-    ) -> Result<ControlFlow<usize, usize>> {
-        use super::memory::{CacheSizing, CacheSizingMode};
-        use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
-        let codec = super::selection::codec_gpu_module(&self.server_config).map(str::to_owned);
-        let codec = codec.as_deref();
-        let ranges = batch_catalog_ranges(core, maximum);
-        let catalog = BatchCatalog::take(core);
-        let fits = |model: &mut Self, core: &mut Core, slots, additional_device_bytes| {
-            let result = unsafe {
-                model.size_caches(
-                    std::slice::from_mut(core),
-                    contract,
-                    progress,
-                    slots,
-                    CacheSizingMode::Probe {
-                        additional_device_bytes,
-                    },
-                    &mut |local| Ok(local),
-                    options,
-                    initial,
-                    embedding_host_bytes,
-                )
-            }?;
-            match result {
-                CacheSizing::CandidateFits(fit) => Ok(fit),
-                _ => unreachable!("read-only cache sizing must return a vote"),
-            }
-        };
-        let free_before_upload = AtomicU64::new(0);
-        let mut index = 0;
-        let mut selected = 1;
-        let mut reload = false;
-        while let Some(&(first, last)) = ranges.get(index) {
-            catalog.select(core, last, codec)?;
-            if first > 1 && !fits(self, core, first, 0)? {
-                // If a projected jump was too large, try the unmeasured intermediate catalogs
-                // against the same live context. No additional code has been loaded yet.
-                if first > selected + 1 {
-                    index = ranges.partition_point(|&(_, end)| end <= selected);
-                    continue;
-                }
-                break;
-            }
-            match self.prepare_batch_graphs(
-                std::slice::from_ref(core),
-                files,
-                progress,
-                last,
-                codec,
-                false,
-                (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
-            ) {
-                Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
-                    if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
-                {
-                    selected = first - 1;
-                    reload = true;
-                    break;
-                }
-                result => result?,
-            }
-            let best = highest_fitting_slots(first, last, |slots| {
-                if slots == 1 {
-                    Ok(true)
-                } else {
-                    fits(self, core, slots, 0)
-                }
-            })?;
-            let Some(best) = best else {
-                // Even the first count in this catalog misses. A fresh context releases the
-                // uploaded resources. Search below this measured upper bound on the retry.
-                selected = first - 1;
-                reload = true;
-                break;
-            };
-            selected = best;
-            if best < last {
-                break;
-            }
-            index += 1;
-            if index == 1 && estimate_first && index < ranges.len() {
-                let resident = free_before_upload.load(Ordering::Relaxed)
-                    .saturating_sub(unsafe { self.ranks[0].available_memory()? } as u64);
-                if let Some(base_bytes) = batch_resource_bytes(core, codec).filter(|_| resident > 0)
-                {
-                    let mut predicted = selected;
-                    for candidate in (index..ranges.len()).rev() {
-                        let (_, slots) = ranges[candidate];
-                        catalog.select(core, slots, codec)?;
-                        let Some(bytes) = batch_resource_bytes(core, codec) else {
-                            break;
-                        };
-                        let extra = (u128::from(resident)
-                            * u128::from(bytes.saturating_sub(base_bytes)))
-                        .div_ceil(u128::from(base_bytes))
-                        .min(u128::from(u64::MAX)) as u64;
-                        if fits(self, core, slots, extra)? {
-                            index = candidate;
-                            predicted = slots;
-                            break;
-                        }
-                    }
-                    progress.phase("Estimate concurrency", None).finish(format!(
-                        "{predicted} of {maximum} · measured base catalog {} MiB",
-                        resident >> 20
-                    ));
-                }
-            }
-        }
-        // The last metadata-only probe can describe a larger catalog than the selected one.
-        catalog.select(core, selected, codec)?;
-        Ok(if reload {
-            ControlFlow::Continue(selected)
-        } else {
-            ControlFlow::Break(selected)
-        })
-    }
-
-    /// A cold retry releases CUDA memory retained by a rejected graph catalog.
-    unsafe fn load_catalog(
-        catalog: &mut LoadCatalog,
-        devices: &[i32],
-        options: &LoadOptions,
-        progress: &StartupProgress,
-        agree: &mut dyn CacheAgreement,
-        active: usize,
-        prepared_active: usize,
-        phase: crate::startup::Phase,
-    ) -> Result<ControlFlow<Self, usize>> {
-        let LoadCatalog {
+    fn stage(&mut self, devices: &[i32], phase: crate::startup::Phase) -> Result<StagedCatalog> {
+        let Self {
             cores,
             files,
             config: server_config,
             cluster,
-            roce,
             peer_memory,
             engram: tables,
-        } = catalog;
+            options,
+            ..
+        } = self;
         let files = &*files;
-        let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
         let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
         if let Some(catalog) = tables.as_ref() {
@@ -901,6 +691,29 @@ impl NativeModel {
                 }
             }
         }
+        let legacy_storage = if options.embedding_table_storage_per_table.is_none() {
+            let env_spec = super::selection::EmbeddingTableStorageSpec::from_legacy_env();
+            if let Ok(Some(spec)) = &env_spec {
+                options.embedding_table_storage_per_table = Some(spec.clone());
+            }
+            env_spec
+        } else {
+            Ok(None)
+        };
+        let tables_per_group: Vec<usize> =
+            engram.iter().map(|(index, _)| index.tables.len()).collect();
+        let table_storage = super::selection::resolve_embedding_table_storage(
+            options,
+            &tables_per_group,
+            &legacy_storage,
+        )?;
+        let has_disk_tables = table_storage
+            .iter()
+            .flatten()
+            .any(|&s| s == crate::engram::Storage::Disk);
+        if !engram.is_empty() {
+            options.validate_embedding_storage(has_disk_tables)?;
+        }
         if options
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
@@ -915,7 +728,7 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
-        let mut engram_tokens = engram.iter().map(|(_, ranks)| {
+        let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
                     .is_ok_and(crate::engram::consumes))
@@ -924,8 +737,11 @@ impl NativeModel {
                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
         }).collect::<Result<Vec<_>>>()?;
         let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, _), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens)?)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget")))?;
+            |total, ((index, ranks), tokens)| {
+                total
+                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+            })?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
@@ -1051,14 +867,424 @@ impl NativeModel {
         cores[0].reservations = merged;
         validate_peer_memory(cores, peer_memory)?;
         let peer_readers = actual_peer_readers(cores, peer_memory);
-        let mut va_guard = Some(super::va_guard::acquire(cores));
-        // Distribution and verification can fill shared DRAM before CUDA creates its context.
-        Files::release_page_cache(files);
         phase.finish(format!(
             "{} rank{}",
             devices.len(),
             if devices.len() == 1 { "" } else { "s" }
         ));
+        Ok(StagedCatalog {
+            prepared,
+            peer_readers,
+            engram,
+            engram_tokens,
+            table_storage,
+            has_scale_planes,
+            staging_bytes,
+        })
+    }
+}
+
+impl Staged {
+    /// Resolve `authorized` for `devices` under `options`, reporting the "Prepare model" phase.
+    pub(super) fn prepare(
+        authorized: AuthorizedCore,
+        devices: &[i32],
+        options: &LoadOptions,
+        progress: &StartupProgress,
+    ) -> Result<Self> {
+        let (mut catalog, phase) = LoadCatalog::open(authorized, devices, options, progress)?;
+        let staged = catalog.stage(devices, phase)?;
+        Ok(Self {
+            cores: catalog.cores,
+            cluster: catalog.cluster,
+            server_config: catalog.config,
+            active: catalog.prepared_active,
+            engram: staged.engram,
+            table_storage: staged.table_storage,
+            has_scale_planes: staged.has_scale_planes,
+            staging_bytes: staged.staging_bytes,
+            options: catalog.options,
+        })
+    }
+}
+
+impl NativeModel {
+    /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
+    ///
+    /// # Safety
+    /// All rank bundles must be trusted and obey the CUDA execution contract.
+    pub unsafe fn load_agreeing(
+        authorized: AuthorizedCore,
+        devices: &[i32],
+        options: &LoadOptions,
+        progress: &StartupProgress,
+        agree: &mut dyn CacheAgreement,
+    ) -> Result<Self> {
+        let (mut catalog, mut phase) = LoadCatalog::open(authorized, devices, options, progress)?;
+        let mut active = catalog.prepared_active;
+        loop {
+            match unsafe {
+                Self::load_catalog(&mut catalog, devices, progress, agree, active, phase)
+            }? {
+                ControlFlow::Break(model) => return Ok(model),
+                ControlFlow::Continue(smaller) => {
+                    active = smaller;
+                    phase = progress.phase("Prepare smaller batch graphs", None);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_batch_graphs(
+        &mut self,
+        cores: &[Core],
+        files: &FilesRef,
+        progress: &StartupProgress,
+        active: usize,
+        codec_gpu_module: Option<&str>,
+        reserve_codec_partition: bool,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
+        explicit_stack_limit: Option<usize>,
+        free_before_upload: Option<&AtomicU64>,
+    ) -> Result<()> {
+        let kernels = cores.iter().map(|p| p.functions.len() as u64).sum::<u64>();
+        let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
+        let phase = progress.phase("Prepare kernels", Some(kernels + modules));
+        let gpu_codec_cubins = self.gpu_codec_cubins.clone();
+        let recorded_stack_limit = cores
+            .first()
+            .and_then(|core| super::stack_limit::recorded_stack_limit(&core.context.limits));
+        let preloaded_slots = std::sync::Mutex::new(match preloaded_kernels.take() {
+            Some(items) => items.into_iter().map(Some).collect::<Vec<_>>(),
+            None => (0..cores.len()).map(|_| None).collect::<Vec<_>>(),
+        });
+        self.parallel(cores, files, |rank, core, path| unsafe {
+            let codec_cubin = gpu_codec_cubins.get(rank.rank).map(|c| c.as_slice());
+            let preloaded = preloaded_slots.lock().unwrap()[rank.rank].take();
+            rank.prepare_kernels_with_preloaded_and_codec(
+                path,
+                core,
+                &phase,
+                codec_gpu_module,
+                reserve_codec_partition,
+                preloaded,
+                codec_cubin,
+                explicit_stack_limit,
+                free_before_upload,
+            )
+        })?;
+        let format_max_stack = |bytes: u64, symbol: &str| {
+            if bytes > super::stack_limit::MIN_AUTO_STACK_LIMIT && !symbol.is_empty() {
+                format!("max {bytes} B in {symbol}")
+            } else {
+                format!("max {bytes} B")
+            }
+        };
+        match explicit_stack_limit {
+            Some(limit) => {
+                let mut largest: Option<(u64, String)> = None;
+                for rank in &self.ranks {
+                    if let Some((bytes, symbol)) = rank.check_stack_limit(limit)?
+                        && largest.as_ref().is_none_or(|(prev, _)| bytes > *prev)
+                    {
+                        largest = Some((bytes, symbol));
+                    }
+                }
+                let recorded = recorded_stack_limit
+                    .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                let (max_bytes, max_symbol) = largest.unwrap_or_else(|| (0, String::new()));
+                let auto_target = super::stack_limit::align_auto_stack_limit(max_bytes)
+                    .map(|aligned| {
+                        recorded_stack_limit.map_or(aligned, |rec| rec.min(aligned))
+                    })
+                    .map_or("none".to_owned(), |bytes| format!("{bytes} B"));
+                let max_desc = format_max_stack(max_bytes, &max_symbol);
+                phase.finish(format!(
+                    "{kernels} kernels · stack {limit} B override (auto {auto_target}, {max_desc}, recorded {recorded})"
+                ));
+            }
+            None => {
+                let applied_stack_limits: Vec<_> = self
+                    .ranks
+                    .iter()
+                    .filter_map(|rank| rank.applied_stack_limit.as_ref())
+                    .collect();
+                if !applied_stack_limits.is_empty() {
+                    let target = applied_stack_limits
+                        .iter()
+                        .map(|s| s.target)
+                        .max()
+                        .unwrap_or(0);
+                    let (largest, largest_sym) = applied_stack_limits
+                        .iter()
+                        .max_by_key(|s| s.max_verified)
+                        .map(|s| (s.max_verified, s.max_symbol.as_str()))
+                        .unwrap_or((0, ""));
+                    let recorded = applied_stack_limits
+                        .iter()
+                        .map(|s| s.recorded)
+                        .max()
+                        .unwrap_or(0);
+                    let max_desc = format_max_stack(largest, largest_sym);
+                    if applied_stack_limits.len() == cores.len() {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B ({max_desc}, recorded {recorded} B)"
+                        ));
+                    } else {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {target} B ({}/{} ranks, {max_desc}, recorded {recorded} B)",
+                            applied_stack_limits.len(),
+                            cores.len(),
+                        ));
+                    }
+                } else if let Some(recorded) = recorded_stack_limit {
+                    let mut max_verified: Option<(u64, String)> = None;
+                    let mut unbounded_reason: Option<&str> = None;
+                    for rank in &self.ranks {
+                        match &rank.kernel_stack {
+                            Ok(Some((bytes, sym))) => {
+                                if max_verified
+                                    .as_ref()
+                                    .is_none_or(|(prev, _)| *bytes > *prev)
+                                {
+                                    max_verified = Some((*bytes, sym.clone()));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) if unbounded_reason.is_none() => {
+                                unbounded_reason = Some(err.as_str());
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(reason) = unbounded_reason {
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {recorded} B (unbounded: {reason})"
+                        ));
+                    } else if let Some((bytes, sym)) = max_verified {
+                        let max_desc = format_max_stack(bytes, &sym);
+                        phase.finish(format!(
+                            "{kernels} kernels · stack {recorded} B ({max_desc})"
+                        ));
+                    } else {
+                        phase.finish(format!("{kernels} kernels"));
+                    }
+                } else {
+                    phase.finish(format!("{kernels} kernels"));
+                }
+            }
+        }
+        let loaded_before: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
+        let nodes = cores
+            .iter()
+            .flat_map(|p| &p.graphs)
+            .map(|graph| graph.node_count as u64 + 1)
+            .sum();
+        let phase = progress.phase("Prepare execution", Some(nodes));
+        self.parallel(cores, files, |rank, core, files| unsafe {
+            rank.prepare_graphs(files, core, &phase)
+        })?;
+        let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
+        let lazy_prefill = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_prefill_graph_count);
+        let lazy_spec = self
+            .ranks
+            .first()
+            .map_or(0, NativeResources::lazy_spec_graph_count);
+        if lazy_prefill > 0 || lazy_spec > 0 {
+            let prefill_slots = crate::execution::lazy_prefill_cache_slots();
+            let spec_slots = crate::execution::lazy_spec_cache_slots_for(lazy_spec);
+            let reserve_mib = self
+                .ranks
+                .iter()
+                .map(NativeResources::lazy_graph_reserve_bytes)
+                .max()
+                .unwrap_or(0)
+                .div_ceil(1 << 20);
+            if lazy_spec > 0 {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots) + {lazy_spec} lazy spec ({spec_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            } else {
+                phase.finish(format!(
+                    "concurrency {active} · {lazy_prefill} lazy prefill ({prefill_slots} slots, {reserve_mib} MiB reserve)"
+                ));
+            }
+        } else {
+            phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
+        }
+        Ok(())
+    }
+
+    /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
+    /// estimates larger catalogs. An optimistic check can rule out an upload. The final
+    /// choice uses the measured budget after upload.
+    #[allow(clippy::too_many_arguments)]
+    fn fit_batch_graphs(
+        &mut self,
+        core: &mut Core,
+        files: &FilesRef,
+        progress: &StartupProgress,
+        maximum: usize,
+        estimate_first: bool,
+        contract: &crate::model::PreparedContract,
+        options: &LoadOptions,
+        initial: &[super::memory::MemorySnapshot],
+        embedding_host_bytes: u64,
+        preloaded_kernels: &mut Option<Vec<super::PreloadedKernels>>,
+    ) -> Result<ControlFlow<usize, usize>> {
+        use super::memory::{CacheSizing, CacheSizingMode};
+        use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
+        let codec = super::selection::codec_gpu_module(&self.server_config).map(str::to_owned);
+        let codec = codec.as_deref();
+        let ranges = batch_catalog_ranges(core, maximum);
+        let catalog = BatchCatalog::take(core);
+        let fits = |model: &mut Self, core: &mut Core, slots, additional_device_bytes| {
+            let result = unsafe {
+                model.size_caches(
+                    std::slice::from_mut(core),
+                    contract,
+                    progress,
+                    slots,
+                    CacheSizingMode::Probe {
+                        additional_device_bytes,
+                    },
+                    &mut |local| Ok(local),
+                    options,
+                    initial,
+                    embedding_host_bytes,
+                )
+            }?;
+            match result {
+                CacheSizing::CandidateFits(fit) => Ok(fit),
+                _ => unreachable!("read-only cache sizing must return a vote"),
+            }
+        };
+        let free_before_upload = AtomicU64::new(0);
+        let mut index = 0;
+        let mut selected = 1;
+        let mut reload = false;
+        while let Some(&(first, last)) = ranges.get(index) {
+            catalog.select(core, last, codec)?;
+            if first > 1 && !fits(self, core, first, 0)? {
+                // If a projected jump was too large, try the unmeasured intermediate catalogs
+                // against the same live context. No additional code has been loaded yet.
+                if first > selected + 1 {
+                    index = ranges.partition_point(|&(_, end)| end <= selected);
+                    continue;
+                }
+                break;
+            }
+            match self.prepare_batch_graphs(
+                std::slice::from_ref(core),
+                files,
+                progress,
+                last,
+                codec,
+                false,
+                preloaded_kernels,
+                options.cuda_stack_limit,
+                (index == 0 && estimate_first && ranges.len() > 1).then_some(&free_before_upload),
+            ) {
+                Err(crate::Error::Execution(crate::ExecutionError::Driver(error)))
+                    if first > 1 && error.code == super::driver::CUDA_ERROR_OUT_OF_MEMORY =>
+                {
+                    selected = first - 1;
+                    reload = true;
+                    break;
+                }
+                result => result?,
+            }
+            let best = highest_fitting_slots(first, last, |slots| {
+                if slots == 1 {
+                    Ok(true)
+                } else {
+                    fits(self, core, slots, 0)
+                }
+            })?;
+            let Some(best) = best else {
+                // Even the first count in this catalog misses. A fresh context releases the
+                // uploaded resources. Search below this measured upper bound on the retry.
+                selected = first - 1;
+                reload = true;
+                break;
+            };
+            selected = best;
+            if best < last {
+                break;
+            }
+            index += 1;
+            if index == 1 && estimate_first && index < ranges.len() {
+                let resident = free_before_upload.load(Ordering::Relaxed)
+                    .saturating_sub(unsafe { self.ranks[0].available_memory()? } as u64);
+                if let Some(base_bytes) = batch_resource_bytes(core, codec).filter(|_| resident > 0)
+                {
+                    let mut predicted = selected;
+                    for candidate in (index..ranges.len()).rev() {
+                        let (_, slots) = ranges[candidate];
+                        catalog.select(core, slots, codec)?;
+                        let Some(bytes) = batch_resource_bytes(core, codec) else {
+                            break;
+                        };
+                        let extra = (u128::from(resident)
+                            * u128::from(bytes.saturating_sub(base_bytes)))
+                        .div_ceil(u128::from(base_bytes))
+                        .min(u128::from(u64::MAX)) as u64;
+                        if fits(self, core, slots, extra)? {
+                            index = candidate;
+                            predicted = slots;
+                            break;
+                        }
+                    }
+                    progress.phase("Estimate concurrency", None).finish(format!(
+                        "{predicted} of {maximum} · measured base catalog {} MiB",
+                        resident >> 20
+                    ));
+                }
+            }
+        }
+        // The last metadata-only probe can describe a larger catalog than the selected one.
+        catalog.select(core, selected, codec)?;
+        Ok(if reload {
+            ControlFlow::Continue(selected)
+        } else {
+            ControlFlow::Break(selected)
+        })
+    }
+
+    /// A cold retry releases CUDA memory retained by a rejected graph catalog.
+    unsafe fn load_catalog(
+        catalog: &mut LoadCatalog,
+        devices: &[i32],
+        progress: &StartupProgress,
+        agree: &mut dyn CacheAgreement,
+        active: usize,
+        phase: crate::startup::Phase,
+    ) -> Result<ControlFlow<Self, usize>> {
+        let StagedCatalog {
+            prepared,
+            peer_readers,
+            mut engram,
+            engram_tokens,
+            table_storage,
+            has_scale_planes,
+            staging_bytes,
+        } = catalog.stage(devices, phase)?;
+        let core_envelope_digest = catalog.core_envelope_digest;
+        let prepared_active = catalog.prepared_active;
+        let options = &catalog.options;
+        let cores = catalog.cores.as_mut_slice();
+        let files = &catalog.files;
+        let server_config = &catalog.config;
+        let cluster = catalog.cluster.clone();
+        let roce = catalog.roce.clone();
+        let device_labels = options.device_labels.as_deref().unwrap_or(devices);
+        let mut va_guard = Some(super::va_guard::acquire(cores));
+        // Distribution and verification can fill shared DRAM before CUDA creates its context.
+        Files::release_page_cache(files);
         // Windows direct reads can stall while any buffered handle remains open.
         // Keep every shard's write/delete exclusion through unbuffered guards;
         // the buffered startup readers close when loading returns.
@@ -1095,6 +1321,7 @@ impl NativeModel {
             Vec::new()
         };
         let mut model = Self {
+            core_envelope_digest,
             _core_files: core_files,
             ranks: Vec::new(),
             server_config: server_config.clone(),
@@ -1184,35 +1411,16 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let engram_weight_bytes = engram
+            let has_engram = !engram.is_empty();
+            let has_prefetch_mailbox = engram
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
-                total
-                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-            })?;
-            let engram_plan = super::memory::plan_engram_host_memory(
-                !engram.is_empty(),
+                .any(|table| table.prefetch.is_some());
+            let engram_plan = super::memory::plan_engram_host_memory_per_table(
+                &engram,
+                &table_storage,
                 has_scale_planes,
-                engram_weight_bytes,
-                engram_scale_bytes,
                 staging_bytes,
-                engram_prefetch_queue_bytes,
                 model.ranks.iter().any(|rank| rank.integrated),
                 options,
             )?;
@@ -1221,6 +1429,167 @@ impl NativeModel {
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
             let embedding_host_bytes = engram_plan.total_bytes;
             let resident_bytes = engram_plan.resident_bytes;
+            #[cfg(target_os = "linux")]
+            let embedding_thp = if resident_bytes == 0 {
+                ThpAdvice::Default
+            } else {
+                crate::os::shmem_thp_advice(resident_bytes as usize)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let embedding_thp = ThpAdvice::Default;
+
+            struct EngramBgGuard {
+                handle: Option<
+                    thread::JoinHandle<
+                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                    >,
+                >,
+                cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl EngramBgGuard {
+                fn none() -> Self {
+                    Self {
+                        handle: None,
+                        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    }
+                }
+                fn finish(
+                    &mut self,
+                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                    match self.handle.take() {
+                        None => Ok(Vec::new()),
+                        Some(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("background embedding table loader panicked"))?,
+                    }
+                }
+            }
+            impl Drop for EngramBgGuard {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.handle.take() {
+                        self.cancel
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
+                                       tokens_vec: &[usize]|
+             -> Result<EngramBgGuard> {
+                let cached_groups = table_storage
+                    .iter()
+                    .filter(|group| group.contains(&crate::engram::Storage::Disk))
+                    .count()
+                    .max(1) as u64;
+                let group_budget = embedding_table_cache_bytes / cached_groups;
+                let workers = options.embedding_workers();
+                let gather_threads = options.embedding_gather_threads();
+                let mut mapped_files = std::collections::BTreeMap::new();
+                let mut direct_files = Vec::new();
+                for (index, _) in engram_groups.iter_mut() {
+                    for table in &mut index.tables {
+                        for plane in table.planes.iter_mut() {
+                            for segment in &mut plane.segments {
+                                let target = match mapped_files.entry(segment.file) {
+                                    std::collections::btree_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        let next = direct_files.len();
+                                        direct_files.push(files.direct_file(segment.file)?);
+                                        *slot.insert(next)
+                                    }
+                                };
+                                segment.file = target;
+                            }
+                        }
+                    }
+                }
+                let bg_storage = table_storage.clone();
+                let bg_loaded_bytes = engram_loaded_bytes.clone();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let bg_cancel = cancel.clone();
+                let groups: Vec<_> = std::mem::take(engram_groups)
+                    .into_iter()
+                    .zip(tokens_vec.iter().copied())
+                    .collect();
+                let handle = thread::Builder::new()
+                    .name("flare-engram-load".into())
+                    .spawn(move || {
+                        let direct_files = &direct_files;
+                        let bg_storage = &bg_storage;
+                        let loaded_bytes = bg_loaded_bytes.as_ref();
+                        let cancel_ref = bg_cancel.as_ref();
+                        thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(groups.len());
+                            for (position, ((index, ranks), tokens)) in
+                                groups.into_iter().enumerate()
+                            {
+                                let group_storage = &bg_storage[position];
+                                let has_disk =
+                                    group_storage.contains(&crate::engram::Storage::Disk);
+                                let budget = if has_disk { group_budget } else { 0 };
+                                handles.push(
+                                    thread::Builder::new()
+                                        .name(format!("flare-engram-rank-{position}"))
+                                        .spawn_scoped(scope, move || {
+                                            crate::engram::Shared::load_readers_with_progress_cancel(
+                                                index,
+                                                direct_files,
+                                                tokens,
+                                                group_storage,
+                                                budget,
+                                                workers,
+                                                gather_threads,
+                                                embedding_table_resident_scales,
+                                                embedding_thp,
+                                                None,
+                                                Some(loaded_bytes),
+                                                Some(cancel_ref),
+                                            )
+                                            .map(|prepared| (ranks, tokens, prepared))
+                                        })
+                                        .map_err(|e| {
+                                            invalid(format!("start Engram rank loader: {e}"))
+                                        })?,
+                                );
+                            }
+                            let mut loaded = Vec::with_capacity(handles.len());
+                            let mut first_err = None;
+                            for handle in handles {
+                                match handle.join() {
+                                    Ok(Ok(item)) => loaded.push(item),
+                                    Ok(Err(err)) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        if first_err.is_none() {
+                                            first_err =
+                                                Some(invalid("Engram rank loader panicked"));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                return Err(err);
+                            }
+                            Ok(loaded)
+                        })
+                    })
+                    .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
+                Ok(EngramBgGuard {
+                    handle: Some(handle),
+                    cancel,
+                })
+            };
+            let mut engram_loader = EngramBgGuard::none();
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -1242,7 +1611,10 @@ impl NativeModel {
                     let stored = allocation.stored_bytes() as u64;
                     match allocation.memory {
                         Memory::Device => {
-                            gpu_bytes += allocation.nbytes as u64;
+                            let device_bytes =
+                                super::mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
+                            gpu_bytes += device_bytes as u64;
+                            host_bytes += (allocation.nbytes - device_bytes) as u64;
                             device_payload_bytes = device_payload_bytes.saturating_add(stored);
                         }
                         Memory::MappedHost => {
@@ -1277,6 +1649,11 @@ impl NativeModel {
             } else {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
                 model.ranks[0].reserve(&cores[0])?;
+                // Spawn RAM/disk Engram loader once `va_guard` and CUDA VMM reservations protect
+                // fixed VAs and `initial` memory snapshots are captured.
+                if has_engram && engram_loader.handle.is_none() {
+                    engram_loader = spawn_engram_loader(&mut engram, &engram_tokens)?;
+                }
                 model.parallel(cores, files, |rank, core, _| {
                     rank.allocate(core, &phase)
                 })?;
@@ -1291,6 +1668,9 @@ impl NativeModel {
                 let phase = progress.phase("Reach prefix cache pool", None);
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
+            }
+            if has_engram && engram_loader.handle.is_none() {
+                engram_loader = spawn_engram_loader(&mut engram, &engram_tokens)?;
             }
             let device_plans: Vec<super::payload::DeviceLoadPlan> = model
                 .ranks
@@ -1308,6 +1688,32 @@ impl NativeModel {
             let mut pending_registrations: Vec<super::PendingHostRegistration> = (0..devices.len())
                 .map(|_| super::PendingHostRegistration::default())
                 .collect();
+            let mut preloaded_kernels: Option<Vec<super::PreloadedKernels>> = None;
+            let preload_all_kernels = |files_ref: &FilesRef, cores_ref: &[Core]| -> Result<Vec<super::PreloadedKernels>> {
+                let skip_module = codec_gpu_module.as_deref();
+                thread::scope(|inner| {
+                    let mut workers = Vec::with_capacity(cores_ref.len());
+                    for (rank_idx, core) in cores_ref.iter().enumerate() {
+                        workers.push(
+                            thread::Builder::new()
+                                .name(format!("flare-kernel-preload-{rank_idx}"))
+                                .spawn_scoped(inner, move || {
+                                    super::PreloadedKernels::load(files_ref, core, skip_module)
+                                })
+                                .map_err(|e| invalid(format!("start kernel preloader: {e}")))?,
+                        );
+                    }
+                    let mut out = Vec::with_capacity(workers.len());
+                    for worker in workers {
+                        out.push(
+                            worker
+                                .join()
+                                .map_err(|_| invalid("kernel preloader panicked"))??,
+                        );
+                    }
+                    Ok(out)
+                })
+            };
             if overlap_host_alloc {
                 let collected = std::sync::Mutex::new(
                     (0..devices.len())
@@ -1315,17 +1721,33 @@ impl NativeModel {
                         .collect::<Vec<_>>(),
                 );
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let pending = rank.load_device_overlapping_mapped_host(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        devices.len(),
-                        &device_plans_ref[rank.rank],
-                    )?;
-                    collected.lock().unwrap()[rank.rank] = Some(pending);
-                    Ok(())
-                })?;
+                let (load_res, preload_res) = thread::scope(|scope| {
+                    let cores_ref: &[Core] = cores;
+                    let kernel_preloader = thread::Builder::new()
+                        .name("flare-kernel-preload".into())
+                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
+                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                        let pending = rank.load_device_overlapping_mapped_host(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            devices.len(),
+                            &device_plans_ref[rank.rank],
+                        )?;
+                        collected.lock().unwrap()[rank.rank] = Some(pending);
+                        Ok(())
+                    });
+                    let preload_res = match kernel_preloader {
+                        Ok(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                            .and_then(|res| res),
+                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+                    };
+                    (load_res, preload_res)
+                });
+                load_res?;
+                preloaded_kernels = Some(preload_res?);
                 pending_registrations = collected
                     .into_inner()
                     .unwrap()
@@ -1335,16 +1757,32 @@ impl NativeModel {
                 drop(va_guard.take());
             } else if device_planned_bytes > 0 {
                 let device_plans_ref = &device_plans;
-                model.parallel(cores, files, |rank, core, path| {
-                    let peer_tables = rank.load_device_plan(
-                        path.path(),
-                        core,
-                        &load_phase,
-                        &device_plans_ref[rank.rank],
-                    )?;
-                    rank.record_peer_tables(peer_tables);
-                    Ok(())
-                })?;
+                let (load_res, preload_res) = thread::scope(|scope| {
+                    let cores_ref: &[Core] = cores;
+                    let kernel_preloader = thread::Builder::new()
+                        .name("flare-kernel-preload".into())
+                        .spawn_scoped(scope, move || preload_all_kernels(files, cores_ref));
+                    let load_res = model.parallel(cores_ref, files, |rank, core, path| {
+                        let peer_tables = rank.load_device_plan(
+                            path.path(),
+                            core,
+                            &load_phase,
+                            &device_plans_ref[rank.rank],
+                        )?;
+                        rank.record_peer_tables(peer_tables);
+                        Ok(())
+                    });
+                    let preload_res = match kernel_preloader {
+                        Ok(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("kernel preloader coordinator panicked"))
+                            .and_then(|res| res),
+                        Err(e) => Err(invalid(format!("start kernel preloader: {e}"))),
+                    };
+                    (load_res, preload_res)
+                });
+                load_res?;
+                preloaded_kernels = Some(preload_res?);
             }
             // A changing embedding staging size, shared DRAM, or coordinated prefix-pool
             // registration can change the budget between catalogs. Those paths size a cold load.
@@ -1362,120 +1800,99 @@ impl NativeModel {
                 );
             let selected = std::cell::Cell::new(ControlFlow::Break(active));
             let mut prepare_embeddings = |model: &mut Self, stage_progress: &StartupProgress| -> Result<()> {
-                if !engram.is_empty() {
+                if has_engram {
                     let progress_total = (resident_bytes != 0).then_some(resident_bytes);
                     let phase = stage_progress.phase("Prepare embedding tables", progress_total);
-                    if resident_bytes != 0 {
-                        phase.advance_bytes(0);
-                    }
-                    let storage = options.embedding_table_storage.unwrap_or_default();
-                    let group_budget = embedding_table_cache_bytes / engram.len() as u64;
-                    // Open direct-I/O handles only for containers that actually carry embedding
-                    // planes rather than every weight companion in the deployment.
-                    let mut mapped_files = std::collections::BTreeMap::new();
-                    let mut direct_files = Vec::new();
-                    for (index, _) in &mut engram {
-                        for table in &mut index.tables {
-                            for plane in table.planes.iter_mut() {
-                                for segment in &mut plane.segments {
-                                    let target = match mapped_files.entry(segment.file) {
-                                        std::collections::btree_map::Entry::Occupied(entry) => {
-                                            *entry.get()
-                                        }
-                                        std::collections::btree_map::Entry::Vacant(slot) => {
-                                            let next = direct_files.len();
-                                            direct_files.push(files.direct_file(segment.file)?);
-                                            *slot.insert(next)
-                                        }
-                                    };
-                                    segment.file = target;
-                                }
-                            }
-                        }
-                    }
-                    let has_prefetch_mailbox = engram
-                        .iter()
-                        .flat_map(|(index, _)| &index.tables)
-                        .any(|table| table.prefetch.is_some());
-                    #[cfg(target_os = "linux")]
-                    let embedding_thp = if resident_bytes == 0 {
-                        ThpAdvice::Default
+                    let initial_loaded = if resident_bytes != 0 {
+                        let loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(loaded);
+                        loaded
                     } else {
-                        crate::os::shmem_thp_advice(resident_bytes as usize)
+                        0
                     };
-                    #[cfg(not(target_os = "linux"))]
-                    let embedding_thp = ThpAdvice::Default;
-                    // Shard groups are independent. Load them concurrently, then join
-                    // in group order so binding order and final state stay deterministic.
+                    let loaded_groups = engram_loader.finish()?;
+                    if resident_bytes != 0 {
+                        let final_loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
+                    }
                     let mut bindings = Vec::new();
-                    let groups: Vec<_> = std::mem::take(&mut engram)
-                        .into_iter()
-                        .zip(std::mem::take(&mut engram_tokens))
-                        .collect();
-                    let direct_files = &direct_files;
-                    let embedding_workers = options.embedding_workers();
-                    let phase_ref = &phase;
-                    thread::scope(|scope| -> Result<()> {
-                        let mut handles = Vec::with_capacity(groups.len());
-                        for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
-                            let first = ranks[0];
-                            let context = model.ranks[first].context as usize;
-                            let device = devices[first];
-                            handles.push(
-                                thread::Builder::new()
-                                    .name(format!("flare-engram-rank-{group}"))
-                                    .spawn_scoped(scope, move || {
-                                        crate::engram::Shared::new(
-                                            index,
-                                            direct_files,
-                                            ranks.len(),
-                                            tokens,
-                                            context,
-                                            device,
-                                            storage,
-                                            group_budget,
-                                            embedding_workers,
-                                            embedding_table_resident_scales,
-                                            embedding_table_prefetch,
-                                            embedding_thp,
-                                            Some(phase_ref),
-                                        )
-                                        .map(|shared| (ranks, shared))
-                                    })
-                                    .map_err(|error| {
-                                        invalid(format!("start Engram rank loader: {error}"))
-                                    })?,
-                            );
-                        }
-                        // Join every loader before propagating an error. Leaving a
-                        // panicked scoped handle unjoined makes `thread::scope` panic.
-                        let results = handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle
-                                    .join()
-                                    .map_err(|_| invalid("Engram rank loader panicked"))
+                    // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
+                    // Each Engram reader worker receives a disjoint CPU core.
+                    let mut next_engram_cpu = 1 + devices.len();
+                    for (position, (ranks, tokens, prepared)) in
+                        loaded_groups.into_iter().enumerate()
+                    {
+                        let first = ranks[0];
+                        let pin_cpu_base = next_engram_cpu;
+                        let shared = crate::engram::Shared::attach_readers(
+                            prepared,
+                            ranks.len(),
+                            tokens,
+                            model.ranks[first].context as usize,
+                            devices[first],
+                            Some(pin_cpu_base),
+                            embedding_table_prefetch,
+                        )?;
+                        let group_workers: usize = shared
+                            .index
+                            .tables
+                            .iter()
+                            .zip(&table_storage[position])
+                            .map(|(table, storage)| {
+                                if table.per_rank
+                                    && ranks.len() > 1
+                                    && *storage == crate::engram::Storage::Ram
+                                {
+                                    ranks.len()
+                                } else {
+                                    1
+                                }
                             })
-                            .collect::<Vec<_>>();
-                        for result in results {
-                            let (ranks, shared) = result??;
-                            for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                                bindings.push((local, shared.clone(), delivery_rank));
-                            }
+                            .sum();
+                        next_engram_cpu += group_workers;
+                        for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                            bindings.push((local, shared.clone(), delivery_rank));
                         }
-                        Ok(())
-                    })?;
+                    }
                     bindings.sort_by_key(|(local, _, _)| *local);
                     model.engram = bindings
                         .into_iter()
                         .map(|(_, shared, rank)| (shared, rank))
                         .collect();
-                    let label = match storage {
+                    let describe = |storage: crate::engram::Storage| match storage {
                         crate::engram::Storage::Disk if embedding_table_resident_scales => {
                             "disk weights, RAM scales"
                         }
                         crate::engram::Storage::Disk => "disk",
                         crate::engram::Storage::Ram => "RAM",
+                    };
+                    let uniform = table_storage
+                        .iter()
+                        .flatten()
+                        .all(|s| *s == table_storage[0][0]);
+                    let label = if uniform {
+                        describe(table_storage[0][0]).to_owned()
+                    } else {
+                        table_storage
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(group, tables)| {
+                                if tables.iter().all(|s| *s == tables[0]) {
+                                    vec![format!("group {group} {}", describe(tables[0]))]
+                                } else {
+                                    tables
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(table, storage)| {
+                                            format!("{group}.{table} {}", describe(*storage))
+                                        })
+                                        .collect()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     };
                     let cache_bytes: u64 = model
                         .engram
@@ -1517,6 +1934,7 @@ impl NativeModel {
                         options,
                         &initial,
                         embedding_host_bytes,
+                        &mut preloaded_kernels,
                     )?);
                 } else {
                     model.prepare_batch_graphs(
@@ -1526,6 +1944,8 @@ impl NativeModel {
                         active,
                         codec_gpu_module.as_deref(),
                         reserve_codec_partition,
+                        &mut preloaded_kernels,
+                        options.cuda_stack_limit,
                         None,
                     )?;
                     prepare_embeddings(model, stage_progress)?;
@@ -1868,7 +2288,7 @@ impl NativeModel {
             )?;
             model.initialize_vmm_sleep(
                 files.path(),
-                &cores,
+                cores,
                 device_plans,
                 &prepared.capacity_publication,
             )?;
@@ -2054,6 +2474,9 @@ fn settle_overlap_results<T, U>(
 }
 
 impl NativeModel {
+    pub fn core_envelope_digest(&self) -> [u8; 32] {
+        self.core_envelope_digest
+    }
 
     /// Initialize and start any declared `Execution.async_transfers` channels across local ranks
     /// so startup tuning graphs observe populated pool geometry and live copy channels.
@@ -2349,6 +2772,14 @@ impl NativeModel {
                         events,
                     });
                 }
+                let (logical_rank, world) = self
+                    .cluster
+                    .as_ref()
+                    .map_or((index, self.ranks.len()), |c| (c.rank, c.world));
+                let peer_ranks = (self.cluster.is_none() && self.ranks.len() == world)
+                    .then_some(self.ranks.as_slice());
+                manifest.host_embed =
+                    rank.host_embed_binding(logical_rank, world, &manifest, peer_ranks)?;
                 Ok(manifest)
             })
             .collect()
@@ -2777,6 +3208,7 @@ mod tests {
     fn disabled_offload_needs_no_model_metadata_or_cuda_resources() {
         let progress = StartupProgress::silent();
         let mut model = NativeModel {
+            core_envelope_digest: [0; 32],
             _core_files: Vec::new(),
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,
