@@ -54,6 +54,7 @@ pub use manifest::{
     PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
     DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,
     resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS,
-    NARROW_GRAPH_PREFIX, PROMPT_FIELDS, REQUEST_LANES, SamplingMode, SpeculativeRole, WorkerState,
-    is_narrow_graph_name, is_split_proposal_shape,
+    NARROW_GRAPH_PREFIX, PACKED_GRAMMAR_DRAFTS, PACKED_GRAMMAR_MASK, PROMPT_FIELDS, REQUEST_LANES,
+    SamplingMode, SpeculativeRole, WorkerState, is_narrow_graph_name, is_split_proposal_shape,
+    is_split_verify_shape,
 };

@@ -15,9 +15,15 @@ See [the execution manifest](../helios/manifest.md),
 [the GPU prefix cache](gpu-prefix-cache.md), and
 [serving flags](cli-design.md#32-native-serving-flags) for ABI6 completion
 layouts, packed versus rectangular catalogs, funded acceptance learning, and
-runtime options. Standalone proposal and verification operations (identifiers
-`10`, `11`, and `13`) are reserved in `helios/proto/runtime_core.proto`, and
-Helios rejects any prepared contract declaring them.
+runtime options. Standalone proposal and verification protobuf operation
+identifiers (`10`, `11`, and `13`) remain reserved in
+`helios/proto/runtime_core.proto`, and Helios rejects any prepared contract
+declaring them. Cores may instead declare structurally paired `SplitProposal`
+(`P == B`, `confidence_width == D`) and `SplitVerify` (`P > B`,
+`confidence_width == 0`) graphs over `GraphKind::Speculative` (with optional
+paired `packed_grammar_drafts` / `packed_grammar_mask` buffers) as specified in
+[the execution manifest](../helios/manifest.md#serving-graph-transport) and
+[the prepared model contract](../helios/model-contract.md#complete-and-paired-split-speculative-generation).
 
 Recursive draft states are proposal-only: even when proposed tokens are
 accepted, cached draft projections may depend on approximate draft hidden

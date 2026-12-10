@@ -174,13 +174,22 @@ Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
 completing lane), packs active tokens contiguously within `P`, and rejects
 image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
 
-### Complete speculative generation
+### Complete and paired split speculative generation
 
-`SPECULATIVE` runs proposal generation, optional GPU confidence/prefix
-allocation, verification, and commit in one captured graph (no standalone
-proposal or verification operations exist); `DECODE` is single-token generation,
-and width-one speculative graphs draw zero proposals (`D = 0`) while keeping
-draft context. Physical extents `B`, `D`, `W`, and `P` are declared in
+`SPECULATIVE` ordinarily runs proposal generation, optional GPU
+confidence/prefix allocation, verification, and commit in one captured graph
+(`SpeculativeRole::Fused`), while `DECODE` is single-token generation and
+width-one speculative graphs (`SpeculativeRole::WidthOne`) draw zero proposals
+(`D = 0`) while keeping draft context. Cores may also declare structurally
+paired two-phase speculative graphs over `SPECULATIVE` (no standalone protobuf
+proposal or verification kind exists): within a matching `(family,
+sampling_mode, B, W, D)` key with `D > 0`, a `SpeculativeRole::SplitProposal`
+graph (`P == B`, `confidence_width == D`) generates proposals and writes
+`proposal_confidence` (and optional output-only `packed_grammar_drafts`), and
+one or more paired `SpeculativeRole::SplitVerify` graphs (`P > B`,
+`confidence_width == 0`) verify those device-resident proposals and commit
+within the same round without retaining proposals across rounds. Physical
+extents `B`, `D`, `W`, and `P` are declared in
 [manifest.md#serving-graph-transport](manifest.md#serving-graph-transport). Lane
 limits cannot exceed `min(D + 1, W)` or request output/context limits; the host
 selects cohort and program from completed observations before proposal draws.
@@ -197,7 +206,14 @@ allocation uses no RNG draws. Confidence-producing graphs set
 `confidence_width == D` and write contiguous FP32
 `proposal_confidence[2, request_capacity, draft_capacity]` (`request_capacity =
 Execution.max_active.next_power_of_two()`, `draft_capacity` in
-`1..=completion_token_capacity - 1`) by frame and submission row.
+`1..=completion_token_capacity - 1`) by frame and submission row; paired
+`SplitVerify` graphs binding `SPECULATIVE_PREFIX_LIMIT` are exempt from
+`confidence_width == D` (`confidence_width == 0`) because proposal confidence
+is supplied by their paired `SplitProposal` graph. Paired `SplitVerify` graphs
+may additionally bind `packed_grammar_mask` (`int32[batch, width, words]`) when
+declared alongside output-only `packed_grammar_drafts` (`int32[batch,
+draft_depth]`) and `mask_words == ceil(vocab_size / 32)` (see
+[manifest.md#serving-graph-transport](manifest.md#serving-graph-transport)).
 
 The terminal completion reports offers, accepted drafts, and emitted tokens,
 validated against lane ceilings and `P` before advancing state. Compatible

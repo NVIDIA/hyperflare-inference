@@ -763,12 +763,7 @@ impl ActionCosts {
             );
             if graph.is_split_proposal() {
                 split_proposals.insert(pair_key);
-            } else if graph.kind == GraphKind::Speculative
-                && graph.token_capacity > 1
-                && graph.confidence_width == 0
-                && graph.draft_tokens > 0
-                && graph.packed_token_capacity > graph.batch_capacity
-            {
+            } else if graph.is_split_verify_shape() {
                 split_verifiers.insert(pair_key);
             }
         }
@@ -776,9 +771,31 @@ impl ActionCosts {
             .intersection(&split_verifiers)
             .copied()
             .collect();
-        let split_batch_widths: std::collections::HashSet<_> = split_pairs
+        // Only suppress a coexisting Fused graph when its exact 6-tuple cost key collides with
+        // a paired SplitVerify in the same (is_narrow, sampling_mode) family; never drop live
+        // non-colliding Fused shapes that differ in draft depth or packed token capacity.
+        let split_verify_cost_keys: std::collections::HashSet<_> = graphs
             .iter()
-            .map(|&(narrow, mode, batch, width, _)| (narrow, mode, batch, width))
+            .filter(|graph| {
+                graph.is_split_verify_shape()
+                    && split_pairs.contains(&(
+                        graph.is_narrow(),
+                        graph.sampling_mode,
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.draft_tokens,
+                    ))
+            })
+            .map(|graph| {
+                (
+                    graph.is_narrow(),
+                    graph.sampling_mode,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.draft_tokens,
+                    graph.packed_token_capacity,
+                )
+            })
             .collect();
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
@@ -798,11 +815,13 @@ impl ActionCosts {
                 && graph.confidence_width > 0
                 && !graph.is_split_proposal();
             if is_fused
-                && split_batch_widths.contains(&(
+                && split_verify_cost_keys.contains(&(
                     graph.is_narrow(),
                     graph.sampling_mode,
                     graph.batch_capacity,
                     graph.token_capacity,
+                    graph.draft_tokens,
+                    graph.packed_token_capacity,
                 ))
             {
                 continue;

@@ -57,7 +57,12 @@ allocation requires adaptive selection.
   frontier.
 
 Both paths price the complete physical program including unused rows and never
-split proposal/verification dispatches or retain proposals across rounds.
+retain proposals across rounds. Fused speculative programs run proposal and
+verification in one launch; structurally paired `SplitProposal` (`P == B`,
+`confidence_width = D`) and `SplitVerify` (`P > B`, `confidence_width = 0`)
+graphs reuse `GraphKind::Speculative` to read back `proposal_confidence` (and
+optional `packed_grammar_drafts`) between proposal and verification within the
+same round ([execution manifest](../helios/manifest.md#serving-graph-transport)).
 
 ## Completed confidence and acceptance
 
@@ -66,8 +71,10 @@ For prefix-survival estimates `s_i`, expected output at width `W` is
 selection raises each `s_i` to `adaptive_verification_alpha` (default `1`).
 Accepted prefixes supply positive observations, rejection zeroes longer offered
 prefixes, termination censors the suffix, and width-one rounds measure cost
-without acceptance observations. Confidence-producing programs declare
-`confidence_width = D` and write FP32 `proposal_confidence`
+without acceptance observations. Confidence-producing programs (fused
+confidence graphs and paired `SplitProposal` graphs; paired `SplitVerify`
+graphs set `confidence_width = 0` and consume the paired proposal's state)
+declare `confidence_width = D` and write FP32 `proposal_confidence`
 `[2, request_capacity, draft_capacity]` (`request_capacity =
 Execution.max_active.next_power_of_two()`, depths `1..=completion_token_capacity
 - 1`). Only completed rounds update forecasts; rank zero drives host decisions

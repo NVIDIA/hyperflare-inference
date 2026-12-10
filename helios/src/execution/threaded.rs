@@ -1341,10 +1341,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let Some(kind) = self.local.manifest().graphs.get(graph).map(|g| g.kind) else {
+        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
             return Ok(None);
         };
-        let blocks_following = blocks_following || !kind.pipelines();
+        let kind = descriptor.kind;
+        let is_split_proposal = self.local.manifest().is_split_proposal(descriptor);
+        let requires_empty_queue = requires_empty_queue || is_split_proposal;
+        let blocks_following = blocks_following || !kind.pipelines() || is_split_proposal;
         if self.poison.is_some()
             || self.shutdown.is_some()
             || !protocol::can_submit_pending_step(

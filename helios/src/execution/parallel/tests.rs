@@ -1692,4 +1692,126 @@ mod coordinator_tests {
         assert!(coord.close().drained);
         assert!(peer1_handle.join().unwrap().drained);
     }
+
+    #[test]
+    fn parallel_coordinator_enforces_split_proposal_barrier_and_peer_idle_record_decode() {
+        let mut manifest = crate::execution::tests::manifest();
+        manifest.completion_token_capacity = 4;
+        let proposal_idx = manifest.graphs.len();
+        let mut proposal = manifest.graphs[0].clone();
+        proposal.name = "spec_split_prop_b4_t4".into();
+        proposal.kind = crate::execution::GraphKind::Speculative;
+        proposal.batch_capacity = 4;
+        proposal.token_capacity = 4;
+        proposal.packed_token_capacity = 4;
+        proposal.draft_tokens = 3;
+        proposal.confidence_width = 3;
+        manifest.graphs.push(proposal);
+
+        let verify_idx = manifest.graphs.len();
+        let mut verify = manifest.graphs[0].clone();
+        verify.name = "spec_split_ver_b4_t4_p8".into();
+        verify.kind = crate::execution::GraphKind::Speculative;
+        verify.batch_capacity = 4;
+        verify.token_capacity = 4;
+        verify.packed_token_capacity = 8;
+        verify.draft_tokens = 3;
+        verify.confidence_width = 0;
+        manifest.graphs.push(verify);
+
+        assert!(manifest.is_split_proposal(&manifest.graphs[proposal_idx]));
+        assert!(!manifest.graph_pipelines(proposal_idx));
+
+        // Peer completion decode for SplitProposal synthesizes idle records even on stale bytes.
+        let capacity = manifest.request_capacity();
+        let fields = manifest.completion_fields();
+        let stale_bytes = vec![0x7fu8; capacity * fields * 8];
+        let idle = crate::execution::decode_frame_records(
+            manifest.is_split_proposal(&manifest.graphs[proposal_idx]),
+            &stale_bytes,
+            Fence(2),
+            capacity,
+            fields,
+            manifest.completion_token_capacity,
+        )
+        .expect("peer SplitProposal decode must synthesize idle records");
+        assert_eq!(idle.len(), capacity);
+        assert!(idle.iter().all(|r| r.status == 0));
+
+        let local_release = Arc::new(AtomicU64::new(0));
+        let peer_release = Arc::new(AtomicU64::new(0));
+        let (mut local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&local_release));
+        let m_for_local = manifest.clone();
+        local.on_complete = Some(Box::new(move |fence, graph| {
+            if graph == proposal_idx {
+                Ok(FrameCompletion {
+                    fence,
+                    graph_index: graph,
+                    records: crate::execution::transport::CompletionRecords::idle(
+                        m_for_local.request_capacity(),
+                        m_for_local.completion_token_capacity,
+                    ),
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    packed_grammar_drafts: None,
+                    timing: Default::default(),
+                })
+            } else {
+                Ok(ok_completion(&m_for_local, fence, graph))
+            }
+        }));
+        let (peer1, _) = FakeParallelEngine::new(manifest, Arc::clone(&peer_release));
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // SplitProposal must block behind an in-flight pipelined Decode frame.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        assert_eq!(coord.submit(proposal_idx, &[], false).unwrap(), None);
+
+        // Drain fence 1.
+        local_release.store(1, Ordering::Release);
+        peer_release.store(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.poll().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Submit SplitProposal on empty queue; must set grammar=true on Pending so following
+        // SplitVerify is refused while peer 1 has not yet completed fence 2.
+        assert_eq!(coord.submit(proposal_idx, &[], false).unwrap(), Some(Fence(2)));
+        assert!(coord.pending[0].grammar);
+        local_release.store(2, Ordering::Release);
+        assert!(coord.poll().unwrap().is_none());
+        assert_eq!(coord.submit(verify_idx, &[], false).unwrap(), None);
+
+        peer_release.store(2, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.poll().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(coord.submit(verify_idx, &[], false).unwrap(), Some(Fence(3)));
+        local_release.store(3, Ordering::Release);
+        peer_release.store(3, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.poll().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(coord.close().drained);
+        assert!(peer1_handle.join().unwrap().drained);
+    }
 }

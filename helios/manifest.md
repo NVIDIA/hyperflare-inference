@@ -212,14 +212,24 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
   (at most 64); `decode` processes one token per lane.
-- `speculative` executes complete proposal, optional confidence/allocation,
-  verification, and commit, declaring explicit extents `B` (`batch_capacity`),
-  `D` (`draft_tokens`), `W` (`token_capacity` / `verify_tokens` in `1..=T`), and
+- `speculative` declares explicit extents `B` (`batch_capacity`), `D`
+  (`draft_tokens`), `W` (`token_capacity` / `verify_tokens` in `1..=T`), and
   `P` (`packed_token_capacity` in `B..=B * W`). Omitted or zero
   `packed_token_capacity` resolves to `B * W` during core decoding;
   `ExecutionManifest::validate` requires the resolved value. Width-one
-  speculative graphs set `D = 0` and preserve draft context. No standalone
-  proposal, verification, or packed-speculative kind exists.
+  speculative graphs (`SpeculativeRole::WidthOne`) set `D = 0` and preserve
+  draft context. Ordinary fused speculative graphs (`SpeculativeRole::Fused`)
+  execute complete proposal, optional confidence/allocation, verification, and
+  commit in one captured graph. Cores may also embed structurally paired
+  two-phase speculative graphs reusing `GraphKind::Speculative` with zero
+  Protobuf schema changes (no standalone proposal/verification protobuf kind
+  exists): within the same `(family, sampling_mode, B, W, D)` key with `D > 0`,
+  a `SpeculativeRole::SplitProposal` graph declares `P == B` and
+  `confidence_width == D` (classified as `CollectiveClass::DraftOnly` for
+  DP-EP coordination), and one or more paired `SpeculativeRole::SplitVerify`
+  graphs declare `P > B` and `confidence_width == 0`, consuming device-resident
+  proposal state from the immediately preceding `SplitProposal` without
+  retaining proposals across rounds. Unpaired shapes remain `Fused`.
 - `mixed` uses `batch_capacity` in `2..=request_slots`, `W` in `1..=T`,
   `prefill_capacity` as a positive multiple of `64`, and binds `int32[1]`
   `prefill_row`; every other kind sets `prefill_capacity` to `0`.
@@ -283,6 +293,21 @@ remain measurement error; reported CUDA intervals and service charges retain all
 elapsed time. Cores without this output estimate costs from raw replay
 intervals.
 
+Optional paired per-position packed-grammar buffers (`packed_grammar_drafts` and
+`packed_grammar_mask`) must be declared together when present (orphan
+declarations fail `ExecutionManifest::validate`) and are reserved transport
+buffers excluded from startup tuning outputs/status aliasing:
+
+- `packed_grammar_drafts`: output-only contiguous row-major
+  `int32[batch, draft_depth]` (`1 <= batch <= request_capacity`,
+  `1 <= draft_depth < completion_token_capacity`), read back on the completion
+  stream after `SplitProposal` (with every `SplitProposal` bounded by
+  `batch_capacity <= batch` and `draft_tokens <= draft_depth`).
+- `packed_grammar_mask`: contiguous row-major `int32[batch, width, words]`
+  (`1 <= batch <= request_capacity`, `2 <= width <= completion_token_capacity`,
+  `words >= 1`), bindable only by paired `SplitVerify` graphs whose
+  `batch_capacity <= batch` and `token_capacity <= width`.
+
 Each completion lane begins with eight signed 64-bit fields: (0) positive
 request generation (`<= INT64_MAX`), (1) submission sequence, (2) consumed-token
 count, (3) generated-token count, (4) sampled token ID or `-1`, (5) status (`0`
@@ -309,7 +334,12 @@ non-sampling prefill emit zero tokens. The executor validates vector bounds,
 padding, epochs, and transport-reserved fields before delivery, and the model
 contract validates field 12 before advancing request state. Speculative
 completions require a token vector with field 15 equal to the graph's
-`token_capacity` and consumed-token delta equal to `emitted_count`.
+`token_capacity` and consumed-token delta equal to `emitted_count`, except
+paired `SplitProposal` launches, which skip `completion_records`,
+`completion_speculative_survival`, logprob readback, and target-layer embedding
+consumption, read back `proposal_confidence` (and `packed_grammar_drafts` when
+declared), and synthesize idle `CompletionRecords` uniformly across rank 0 and
+peer ranks.
 
 Optional `completion_speculative_survival` (`float32[2,capacity,T-1]`, output
 only) records the cumulative product of `min(1, p(token)/q(token))` through each
@@ -317,10 +347,10 @@ draft-prefix depth using the stochastic verification distributions. Observed
 values must be finite, in `[0, 1]`, and nonincreasing; unobserved suffixes,
 inactive/error slots, and prefill rows in mixed graphs hold `-1`. Termination
 inside an accepted prefix censors later positions. Transport reads this output
-for speculative and mixed graphs with `W > 1` on the completion stream; every
-rank validates values, rank zero feeds scheduling without additional
-collectives, and absent buffers fall back to binary feedback. These values
-influence future scheduling only, never sampling or acceptance.
+for non-proposal speculative and mixed graphs with `W > 1` on the completion
+stream; every rank validates values, rank zero feeds scheduling without
+additional collectives, and absent buffers fall back to binary feedback. These
+values influence future scheduling only, never sampling or acceptance.
 
 Lane index equals physical request slot; captured finalizers scatter packed rows
 and mark unused lanes inactive. Active lanes carry the submitted sequence and
@@ -330,9 +360,13 @@ vision require an active completion for every submitted live lane.
 The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
-consumed. `decode`, complete `speculative`, and non-terminal `prefill` (when no
-active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
-or prompt/prefill-limit boundary exists) can occupy both frames.
+consumed. `decode`, complete fused `speculative`, paired `SplitVerify`, and
+non-terminal `prefill` (when no active age-priced stream, checkpoint capture
+barrier, prompt-logprobs barrier, or prompt/prefill-limit boundary exists) can
+occupy both frames. Paired `SplitProposal` graphs are non-pipelined across
+single-rank, `ThreadedExecutor`, and `TensorParallelExecutor` boundaries: they
+require an empty frame window before launch and block following launches until
+proposal readback drains (`must_be_empty = true`, `blocks_following = true`).
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
 until completion (`blocks_following = true`) but may chain behind an in-flight
 non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process

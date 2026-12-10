@@ -1667,3 +1667,77 @@ fn threaded_coordinator_migrate_kv_pages_dispatches_peers_before_local_copy() {
     }
     assert!(coord.close().drained);
 }
+
+#[test]
+fn threaded_coordinator_enforces_split_proposal_empty_queue_and_blocking_under_peer_skew() {
+    let mut manifest = test_manifest();
+    manifest.completion_token_capacity = 4;
+    let proposal_idx = manifest.graphs.len();
+    let mut proposal = manifest.graphs[0].clone();
+    proposal.name = "spec_split_prop_b4_t4".into();
+    proposal.kind = GraphKind::Speculative;
+    proposal.batch_capacity = 4;
+    proposal.token_capacity = 4;
+    proposal.packed_token_capacity = 4;
+    proposal.draft_tokens = 3;
+    proposal.confidence_width = 3;
+    manifest.graphs.push(proposal);
+
+    let verify_idx = manifest.graphs.len();
+    let mut verify = manifest.graphs[0].clone();
+    verify.name = "spec_split_ver_b4_t4_p8".into();
+    verify.kind = GraphKind::Speculative;
+    verify.batch_capacity = 4;
+    verify.token_capacity = 4;
+    verify.packed_token_capacity = 8;
+    verify.draft_tokens = 3;
+    verify.confidence_width = 0;
+    manifest.graphs.push(verify);
+
+    assert!(manifest.is_split_proposal(&manifest.graphs[proposal_idx]));
+    assert!(!manifest.graph_pipelines(proposal_idx));
+    assert!(manifest.graph_pipelines(verify_idx));
+
+    // Separate local vs peer completion release gates to model cross-rank completion skew.
+    let local_release = Arc::new(AtomicU64::new(0));
+    let peer_release = Arc::new(AtomicU64::new(0));
+    let (local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&local_release));
+    let (peer1, _) = FakeRankEngine::new(manifest, Arc::clone(&peer_release));
+    let mut coord = spawn_coordinator(local, vec![peer1], TEST_TIMEOUT);
+
+    // 1. A SplitProposal must require an empty queue and refuse to pipeline behind a Decode frame.
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(1)));
+    assert!(!coord.can_submit_step(proposal_idx, false, false));
+    assert_eq!(coord.submit_step(proposal_idx, &[], false, false).unwrap(), None);
+
+    // Drain fence 1 cleanly.
+    local_release.store(1, Ordering::Release);
+    peer_release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+
+    // 2. Submit SplitProposal on empty queue; let rank 0 complete while peer 1 still has it
+    //    in flight. Coordinator must keep blocking the following SplitVerify until peer 1
+    //    finishes (returning Ok(None) instead of dispatching and poisoning peer 1).
+    assert!(coord.can_submit_step(proposal_idx, false, false));
+    assert_eq!(
+        coord.submit_step(proposal_idx, &[], false, false).unwrap(),
+        Some(Fence(2))
+    );
+    local_release.store(2, Ordering::Release);
+    assert!(coord.poll().unwrap().is_none());
+    assert!(!coord.can_submit_step(verify_idx, false, false));
+    assert_eq!(coord.submit_step(verify_idx, &[], false, false).unwrap(), None);
+
+    // Once peer 1 drains fence 2, SplitVerify submits and completes cleanly without poison.
+    peer_release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    assert!(coord.can_submit_step(verify_idx, false, false));
+    assert_eq!(
+        coord.submit_step(verify_idx, &[], false, false).unwrap(),
+        Some(Fence(3))
+    );
+    local_release.store(3, Ordering::Release);
+    peer_release.store(3, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
+    assert!(coord.close().drained);
+}

@@ -410,6 +410,22 @@ impl TensorParallelExecutor {
         self.0.can_submit(grammar)
     }
 
+    pub fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Some(descriptor) = self.0.manifest().graphs.get(graph) else {
+            return false;
+        };
+        let barrier = requires_empty_queue
+            || blocks_following
+            || !descriptor.kind.pipelines()
+            || self.0.manifest().is_split_proposal(descriptor);
+        self.0.can_submit(barrier)
+    }
+
     pub fn next_fence(&self) -> Result<Fence> {
         self.0.next_fence()
     }
@@ -565,13 +581,14 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
-        let barrier = grammar
-            || !self
-                .local
-                .manifest()
-                .graphs
-                .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
+        let is_split_proposal = self
+            .local
+            .manifest()
+            .graphs
+            .get(graph)
+            .is_some_and(|g| self.local.manifest().is_split_proposal(g));
+        let grammar = grammar || is_split_proposal;
+        let barrier = grammar || !self.local.manifest().graph_pipelines(graph);
         if !self.can_submit(barrier) { return Ok(None); }
         let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
             return Ok(None);

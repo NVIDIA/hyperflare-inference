@@ -458,9 +458,12 @@ pub fn scheduler_capabilities_for_graphs<'a>(
     if config.completion_token_capacity != manifest.completion_token_capacity {
         return Err("model completion capacity differs from its execution manifest".into());
     }
+    let split_pairs = manifest.split_pair_keys();
     let mut capabilities = scheduler_capabilities(config);
     for graph in graphs {
-        if manifest.is_split_proposal(graph) {
+        if ExecutionManifest::speculative_role_with_pairs(graph, &split_pairs)
+            == Some(crate::execution::SpeculativeRole::SplitProposal)
+        {
             continue;
         }
         let semantics = config.contract.graph(&graph.name)?;
@@ -473,7 +476,17 @@ pub fn scheduler_capabilities_for_graphs<'a>(
             let key = (graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
                 graph.prefill_capacity);
-            if !capabilities.completion_inputs.iter().any(|(existing, _)| *existing == key) {
+            if let Some((_, existing_inputs)) = capabilities
+                .completion_inputs
+                .iter_mut()
+                .find(|(existing, _)| *existing == key)
+            {
+                for input in inputs {
+                    if !existing_inputs.contains(&input) {
+                        existing_inputs.push(input);
+                    }
+                }
+            } else {
                 capabilities.completion_inputs.push((key, inputs));
             }
         }
@@ -484,10 +497,34 @@ pub fn scheduler_capabilities_for_graphs<'a>(
             } else {
                 crate::execution::PrefixAllocation::Host
             };
-            let entry = (graph.batch_capacity,
-                graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation);
-            if !capabilities.speculative_allocations.contains(&entry) {
-                capabilities.speculative_allocations.push(entry);
+            if let Some((_, _, _, _, existing_alloc)) = capabilities
+                .speculative_allocations
+                .iter()
+                .find(|&&(b, d, t, p, _)| {
+                    b == graph.batch_capacity
+                        && d == graph.draft_tokens
+                        && t == graph.token_capacity
+                        && p == graph.packed_token_capacity
+                })
+            {
+                if *existing_alloc != allocation {
+                    return Err(format!(
+                        "coexisting speculative graphs for shape ({}, {}, {}, {}) disagree on prefix allocation",
+                        graph.batch_capacity,
+                        graph.draft_tokens,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                    )
+                    .into());
+                }
+            } else {
+                capabilities.speculative_allocations.push((
+                    graph.batch_capacity,
+                    graph.draft_tokens,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                    allocation,
+                ));
             }
         }
     }

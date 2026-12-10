@@ -1008,19 +1008,19 @@ impl NativeModel {
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
         let mut engram_tokens = engram.iter().map(|(_, ranks)| {
-            ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
-                .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                    .is_ok_and(|kind| {
+            ranks.iter().flat_map(|rank| {
+                let graphs = &cores[*rank].execution.as_ref().unwrap().graphs;
+                let split_pairs = super::selection::wire_split_pair_keys(graphs);
+                graphs.iter().filter(move |graph| {
+                    crate::execution::GraphKind::try_from(graph.kind.as_str()).is_ok_and(|kind| {
                         crate::engram::consumes(kind)
-                            && !crate::execution::is_split_proposal_shape(
-                                kind,
-                                graph.batch_capacity as usize,
-                                graph.token_capacity as usize,
-                                graph.packed_token_capacity as usize,
-                                graph.draft_tokens.unwrap_or(0) as usize,
-                                graph.confidence_width as usize,
-                            )
-                    }))
+                            && super::selection::wire_speculative_role_with_pairs(
+                                graph,
+                                &split_pairs,
+                            ) != Some(crate::execution::SpeculativeRole::SplitProposal)
+                    })
+                })
+            })
                 .map(|graph| super::protobuf::size(graph.packed_tokens()))
                 .collect::<Result<Vec<_>>>()?.into_iter().max()
                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
