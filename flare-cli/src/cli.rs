@@ -678,6 +678,8 @@ impl OrbitPush {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            dry_run: false,
+            dry_run_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: None,
             scheduler_policy: "balanced".into(),
@@ -685,6 +687,7 @@ impl OrbitPush {
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
             bypass_performance_check: false,
+            scheduler: SchedulerOptions::default(),
             serving: self.serving.clone(),
         }
     }
@@ -785,9 +788,9 @@ pub struct OrbitRun {
     #[arg(long, help_heading = "Serving options")]
     pub no_advertise: bool,
 
-    /// Favor throughput or output cadence [default: saved group or balanced].
+    /// Favor throughput or output cadence, or bound first-token waits [default: saved group or balanced].
     #[arg(long, value_name = "MODE",
-        value_parser = ["balanced", "throughput"], help_heading = "Serving options")]
+        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: Option<String>,
 
     /// Value per terminal retirement in prompt-token units [default: 256].
@@ -806,6 +809,9 @@ pub struct OrbitRun {
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub scheduler: SchedulerOptions,
 
     #[command(flatten)]
     pub serving: ServingOptions,
@@ -861,6 +867,7 @@ impl OrbitRun {
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
+        options.extend(self.scheduler.options());
         options
     }
 
@@ -883,6 +890,8 @@ impl OrbitRun {
             controller_key: None,
             transfer_streams: self.transfer_streams,
             stage_only: false,
+            dry_run: false,
+            dry_run_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: self.api_key_file.clone(),
             scheduler_policy: self
@@ -893,6 +902,7 @@ impl OrbitRun {
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
             bypass_performance_check: false,
+            scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
         }
     }
@@ -1028,6 +1038,27 @@ pub struct Run {
     #[arg(long, help_heading = "Multi-host options")]
     pub stage_only: bool,
 
+    /// Print the memory plan and KV capacity this configuration would get on the selected GPUs,
+    /// then exit without creating a CUDA context, allocating GPU memory, or reading weights.
+    #[arg(
+        long,
+        conflicts_with_all = ["hosts", "rank", "rendezvous", "stage_only"],
+        help_heading = "Planning options"
+    )]
+    pub dry_run: bool,
+
+    /// Free GPU memory the dry run assumes before loading: one size for every GPU or one per
+    /// selected GPU [default: each GPU's CUDA driver total minus 606 MiB].
+    #[arg(
+        long,
+        value_name = "SIZE[,SIZE...]",
+        value_delimiter = ',',
+        value_parser = parse_size,
+        requires = "dry_run",
+        help_heading = "Planning options"
+    )]
+    pub dry_run_free_memory: Vec<u64>,
+
     /// Use independently acquired, rank-local cores without distributing other ranks' files.
     #[arg(
         long,
@@ -1041,9 +1072,10 @@ pub struct Run {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
-    /// Favor token throughput or balance it with output cadence; both retain token-service fairness.
+    /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
+    /// Interactive is balanced with a 50 ms first-token target.
     #[arg(long, value_name = "MODE", default_value = "balanced",
-        value_parser = ["balanced", "throughput"], help_heading = "Serving options")]
+        value_parser = ["balanced", "throughput", "interactive"], help_heading = "Serving options")]
     pub scheduler_policy: String,
 
     /// Value per terminal retirement in prompt-token units [default: 256].
@@ -1064,7 +1096,173 @@ pub struct Run {
     pub bypass_performance_check: bool,
 
     #[command(flatten)]
+    pub scheduler: SchedulerOptions,
+
+    #[command(flatten)]
     pub serving: ServingOptions,
+}
+
+fn serialize_tail_merge<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value.as_deref() {
+        Some("true") => serializer.serialize_bool(true),
+        Some("false") => serializer.serialize_bool(false),
+        Some(mode) => serializer.serialize_str(mode),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Scheduler utility coefficients and the first-token guard; omitted values keep the policy's.
+#[derive(Debug, Args, Clone, Default, PartialEq, serde::Serialize)]
+pub struct SchedulerOptions {
+    /// Value of one output token in prompt-token units [default: 64].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "VALUE", value_parser = scheduler_positive, help_heading = "Scheduler options")]
+    pub scheduler_output_token_value: Option<f64>,
+
+    /// Price of unserved token throughput relative to other requests [default: 16].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
+    pub scheduler_token_fairness: Option<f64>,
+
+    /// Price of unserved output deliveries [default: 4; throughput: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "VALUE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
+    pub scheduler_delivery_fairness: Option<f64>,
+
+    /// Waiting cost of a decoding request per ms of output age [default: 0.1; throughput: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "PRICE", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
+    pub scheduler_decode_age_price: Option<f64>,
+
+    /// Time constant of the served-rate estimates in ms [default: 100].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "MS", value_parser = scheduler_positive, help_heading = "Scheduler options")]
+    pub scheduler_adaptation_ms: Option<f64>,
+
+    /// Force the next round for a prompt still without output this long after arrival; 0 disables
+    /// [default: 0; interactive: 50].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "MS", value_parser = scheduler_coefficient, help_heading = "Scheduler options")]
+    pub scheduler_ttft_target_ms: Option<f64>,
+
+    /// Largest prefill chunk a forced round may use; 0 allows the largest prepared [default: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "TOKENS", help_heading = "Scheduler options")]
+    pub scheduler_ttft_max_chunk: Option<usize>,
+
+    /// Other rounds allowed between two forced rounds of one prompt [default: 1].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "N", help_heading = "Scheduler options")]
+    pub scheduler_ttft_decode_interleave: Option<u32>,
+
+    /// Which overdue prompt forced rounds serve: oldest (arrival order), or shortest (fewest
+    /// remaining prefill chunks first; after each forced chunk of another prompt the next forced
+    /// round goes to the oldest, so long prompts keep at least every second one) [default: oldest].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "ORDER", value_parser = ["oldest", "shortest"], help_heading = "Scheduler options")]
+    pub scheduler_ttft_order: Option<String>,
+
+    /// Absorb a final message segment of at most chunk/16 tokens (64-512) into the preceding
+    /// prefill chunk instead of running it as its own prefill graph (the prompt-end checkpoint is
+    /// still captured). true: every request except one without tools whose generation prompt
+    /// opens reasoning (a thinking chat's next turn resumes from its last message's checkpoint);
+    /// false; or tools-only: requests with tools [default: tools-only].
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_tail_merge")]
+    #[arg(long, value_name = "MODE", value_parser = ["true", "false", "tools-only"],
+        help_heading = "Scheduler options")]
+    pub scheduler_prefill_tail_merge: Option<String>,
+
+    /// Rebalance a penultimate single-request prefill chunk when remaining tokens would leave a
+    /// short trailing partial chunk (< min(4096, chunk_size / 4) tokens), splitting across two
+    /// balanced page-aligned catalog chunks [default: enabled].
+    #[serde(skip)]
+    #[arg(
+        long,
+        overrides_with = "no_scheduler_prefill_tail_balance",
+        help_heading = "Scheduler options"
+    )]
+    pub scheduler_prefill_tail_balance: bool,
+
+    /// Disable penultimate prefill tail rebalancing.
+    #[serde(skip)]
+    #[arg(
+        long,
+        overrides_with = "scheduler_prefill_tail_balance",
+        help_heading = "Scheduler options"
+    )]
+    pub no_scheduler_prefill_tail_balance: bool,
+
+    /// Offer message checkpoints to the host prefix cache at capture, even when the prompt
+    /// checkpoint follows within one KV page (upstream PR #227); false defers them until
+    /// exact reuse [default: true].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "BOOL", help_heading = "Scheduler options")]
+    pub scheduler_eager_message_offers: Option<bool>,
+
+    /// Run a prefill piece shorter than ROWS tokens together with the pieces after it instead of
+    /// as its own prefill graph, when the chunk starts at the request's own checkpoint (an agent
+    /// turn's one-token answer end joins its next message). Skipped message checkpoints are never
+    /// a linear next turn's resume point; the last message stays whenever the tail merge does not
+    /// apply. 0 = off [default: 0].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[arg(long, value_name = "ROWS", help_heading = "Scheduler options")]
+    pub scheduler_prefill_merge_min_rows: Option<usize>,
+}
+
+impl SchedulerOptions {
+    fn prefill_tail_balance_override(&self) -> Option<bool> {
+        if self.scheduler_prefill_tail_balance {
+            Some(true)
+        } else if self.no_scheduler_prefill_tail_balance {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn entries(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = match serde_json::to_value(self)
+            .expect("SchedulerOptions serializes to a JSON object")
+        {
+            serde_json::Value::Object(map) => map,
+            _ => unreachable!("SchedulerOptions always serializes as a JSON object"),
+        };
+        if let Some(enabled) = self.prefill_tail_balance_override() {
+            map.insert(
+                "scheduler_prefill_tail_balance".into(),
+                serde_json::Value::Bool(enabled),
+            );
+        }
+        map
+    }
+
+    /// The equivalent command-line flags, for forwarding to rank zero.
+    pub fn options(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        for (name, value) in self.entries() {
+            if name == "scheduler_prefill_tail_balance" {
+                flags.push(if value.as_bool() == Some(false) {
+                    "--no-scheduler-prefill-tail-balance".into()
+                } else {
+                    "--scheduler-prefill-tail-balance".into()
+                });
+            } else {
+                flags.push(format!("--{}", name.replace('_', "-")));
+                flags.push(value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+            }
+        }
+        flags
+    }
+
+    /// Writes the given values as `scheduler_*` server configuration keys.
+    pub fn configure(&self, config: &mut serde_json::Value) {
+        for (name, value) in self.entries() {
+            config[name] = value;
+        }
+    }
 }
 
 /// Options that select a core's trust, loading, speculation and caching; every rank of a
@@ -1246,10 +1444,12 @@ pub struct ServingOptions {
     )]
     pub no_mtp_adaptive_verification: bool,
 
-    /// Exponent on completed prefix-survival scores; below 1 favors longer prefixes [default: 1.0].
+    /// Exponent on completed prefix-survival scores, or a comma-separated `max_batch:alpha`
+    /// schedule with ascending batch limits (e.g. `8:0.8,16:0.55`); below 1 favors longer
+    /// prefixes [default: 1.0].
     #[arg(long, value_name = "ALPHA", value_parser = verification_alpha,
         help_heading = "Advanced speculation options")]
-    pub mtp_adaptive_verification_alpha: Option<f64>,
+    pub mtp_adaptive_verification_alpha: Option<AdaptiveVerificationAlpha>,
 
     /// Compress prefix checkpoints at the VRAM <-> DRAM boundary on CPU (`ZKV1`) or GPU (`GKV1`) [default: prefix_cache.compression, else off].
     #[arg(
@@ -1332,12 +1532,52 @@ fn checkpoint_extra_work_fraction(value: &str) -> Result<f64, String> {
         .ok_or_else(|| "checkpoint extra work fraction must be finite and between zero and one".into())
 }
 
-fn verification_alpha(value: &str) -> Result<f64, String> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or_else(|| "adaptive verification alpha must be finite and greater than zero".into())
+fn scheduler_positive(value: &str) -> Result<f64, String> {
+    value.parse::<f64>().ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| "scheduler coefficient must be finite and positive".into())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AdaptiveVerificationAlpha {
+    Scalar(f64),
+    Schedule(Vec<(usize, f64)>),
+}
+
+impl AdaptiveVerificationAlpha {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Scalar(alpha) => serde_json::Value::from(*alpha),
+            Self::Schedule(_) => serde_json::Value::String(self.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for AdaptiveVerificationAlpha {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scalar(alpha) => write!(f, "{alpha}"),
+            Self::Schedule(entries) => {
+                for (index, (max_batch, alpha)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{max_batch}:{alpha}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn verification_alpha(value: &str) -> Result<AdaptiveVerificationAlpha, String> {
+    let (alpha, schedule) =
+        flare_helios::scheduler::PolicyConfig::parse_adaptive_verification_alpha(value)?;
+    if schedule.is_empty() {
+        Ok(AdaptiveVerificationAlpha::Scalar(alpha))
+    } else {
+        Ok(AdaptiveVerificationAlpha::Schedule(schedule))
+    }
 }
 
 impl std::ops::Deref for Run {
@@ -1436,7 +1676,7 @@ impl ServingOptions {
         if self.no_mtp_adaptive_verification {
             options.push("--no-mtp-adaptive-verification".into());
         }
-        if let Some(alpha) = self.mtp_adaptive_verification_alpha {
+        if let Some(alpha) = &self.mtp_adaptive_verification_alpha {
             options.extend([
                 "--mtp-adaptive-verification-alpha".into(),
                 alpha.to_string(),
@@ -1760,7 +2000,7 @@ mod tests {
             );
             assert_eq!(
                 effective.mtp_adaptive_verification_alpha,
-                Some(if explicit { 1.0 } else { 0.5 })
+                Some(AdaptiveVerificationAlpha::Scalar(if explicit { 1.0 } else { 0.5 }))
             );
             assert_eq!(
                 effective.host.to_string(),
@@ -2325,7 +2565,15 @@ mod tests {
 
     #[test]
     fn adaptive_verification_alpha_is_validated_and_forwarded() {
-        for value in ["0.5", "1.0", "2.0"] {
+        for (value, expected) in [
+            ("0.5", AdaptiveVerificationAlpha::Scalar(0.5)),
+            ("1.0", AdaptiveVerificationAlpha::Scalar(1.0)),
+            ("2.0", AdaptiveVerificationAlpha::Scalar(2.0)),
+            (
+                "8:0.8,16:0.55",
+                AdaptiveVerificationAlpha::Schedule(vec![(8, 0.8), (16, 0.55)]),
+            ),
+        ] {
             let args = run(&[
                 "flare",
                 "run",
@@ -2333,10 +2581,7 @@ mod tests {
                 "--mtp-adaptive-verification-alpha",
                 value,
             ]);
-            assert_eq!(
-                args.mtp_adaptive_verification_alpha,
-                Some(value.parse().unwrap())
-            );
+            assert_eq!(args.mtp_adaptive_verification_alpha, Some(expected));
             let mut forwarded = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
             forwarded.extend(args.rank_options());
             let Command::Run(peer) = Cli::try_parse_from(forwarded).unwrap().command else {
@@ -2347,7 +2592,9 @@ mod tests {
                 args.mtp_adaptive_verification_alpha
             );
         }
-        for value in ["0", "-0.5", "NaN", "inf", "-inf", "invalid"] {
+        for value in [
+            "0", "-0.5", "NaN", "inf", "-inf", "invalid", "8:0.8,8:0.6", "0:0.5",
+        ] {
             assert!(
                 Cli::try_parse_from([
                     "flare",
@@ -3381,5 +3628,59 @@ mod cache_cli_tests {
             "32M",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn scheduler_prefill_tail_balance_flags_override_forward_and_configure() {
+        let parse_run = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run(run) => *run,
+            other => panic!("expected Run command, got {other:?}"),
+        };
+
+        let default_args = parse_run(&["flare", "run", "model.safetensors"]);
+        assert!(default_args.scheduler.options().is_empty());
+        let mut default_cfg = serde_json::json!({});
+        default_args.scheduler.configure(&mut default_cfg);
+        assert!(default_cfg.get("scheduler_prefill_tail_balance").is_none());
+
+        let disabled = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-scheduler-prefill-tail-balance",
+        ]);
+        assert_eq!(
+            disabled.scheduler.options(),
+            vec!["--no-scheduler-prefill-tail-balance"]
+        );
+        let mut disabled_cfg = serde_json::json!({});
+        disabled.scheduler.configure(&mut disabled_cfg);
+        assert_eq!(
+            disabled_cfg["scheduler_prefill_tail_balance"],
+            serde_json::Value::Bool(false)
+        );
+        // Forwarded flag round-trips back through clap cleanly.
+        let mut forwarded = vec!["flare".into(), "run".into(), "model.safetensors".into()];
+        forwarded.extend(disabled.scheduler.options());
+        let reparsed = parse_run(&forwarded.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(reparsed.scheduler, disabled.scheduler);
+
+        let reenabled = parse_run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--no-scheduler-prefill-tail-balance",
+            "--scheduler-prefill-tail-balance",
+        ]);
+        assert_eq!(
+            reenabled.scheduler.options(),
+            vec!["--scheduler-prefill-tail-balance"]
+        );
+        let mut enabled_cfg = serde_json::json!({});
+        reenabled.scheduler.configure(&mut enabled_cfg);
+        assert_eq!(
+            enabled_cfg["scheduler_prefill_tail_balance"],
+            serde_json::Value::Bool(true)
+        );
     }
 }

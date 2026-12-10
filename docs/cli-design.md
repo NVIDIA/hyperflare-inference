@@ -54,14 +54,15 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options to paired
 peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
-to all ranks and rank-0 flags (`--host`, `--port`, `--served-model-name`,
-`--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
-`--scheduler-terminal-age-price`, `--scheduler-checkpoint-extra-work-fraction`,
-`--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
-default `8` or saved group value) sets parallel fabric TCP streams per
-destination file on `orbit push`/`orbit run` (`flare-cli/src/orbit/controller.rs`
-also forwards it to serving ranks) and per peer on `flare run` / multi-host
-`ignition export`.
+to all ranks and rank-0 flags (`--host`, `--port`,
+`--served-model-name`, `--no-advertise`, `--scheduler-policy`,
+`--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
+`--scheduler-checkpoint-extra-work-fraction`, the `--scheduler-*` utility/TTFT/
+prefill-merge overrides below, and `--api-key-file` read on rank 0) to rank 0.
+`--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
+parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
+(`flare-cli/src/orbit/controller.rs` also forwards it to serving ranks) and per
+peer on `flare run` / multi-host `ignition export`.
 
 ### GPU graph latency benchmark
 
@@ -138,7 +139,7 @@ errors, and resolved values serialize into `PreparationManifest`.
   `--speculative-token-capacity` caps physical target rows;
   `--speculative-graph-budget` caps packed round graphs (excluding width-one
   and ordinary graphs) and must cover both physical-row endpoints per eligible
-  bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 / 128 rows, or 20
+  bucket in `BATCH_CAPACITIES` (at least 14 at concurrency 32 / 128 rows, or 16
   at concurrency 64).
 - **Prompt scoring & tuning resources.** `--prompt-logprobs` captures scored
   prefill graphs ([prompt scoring](logprobs-design.md#prompt-scoring)).
@@ -172,8 +173,17 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   deployment directly by signed `deployment_id` from a payload-format core
   (rejected on legacy cores or with a conflicting `--tensor-parallel` size),
   skipping automatic capability selection and cluster re-negotiation.
-- **Scheduler controls.** `--scheduler-policy balanced|throughput` (default
-  `balanced`) preserves fairness. `--scheduler-terminal-value` (default `256`
+- **Offline memory planning (`--dry-run`, `--dry-run-free-memory`).** `flare run
+  --dry-run` computes the serving memory plan and KV capacity from authenticated
+  core metadata and exits without creating a CUDA context, allocating GPU
+  memory, or reading weights. `--dry-run-free-memory SIZE[,SIZE...]` sets the
+  assumed pre-load free memory (one size for all GPUs or one per selected GPU;
+  when omitted, uses each GPU's CUDA driver total minus the 606 MiB idle reserve;
+  when no GPU is visible, the explicit free size also stands in for device total).
+- **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
+  (default `balanced`) preserves token-service fairness; `interactive` uses
+  `balanced` coefficients with a `50 ms` first-token wait target
+  (`ttft_target_ms = 50`). `--scheduler-terminal-value` (default `256`
   prompt-token units) and `--scheduler-terminal-age-price` (default `1`
   value/ms²) accept finite `>= 0` (`0` disables).
   `--scheduler-checkpoint-extra-work-fraction` (default `0.05`, finite `[0,1]`,
@@ -185,14 +195,35 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   or best-effort last eligible message when timing estimates are absent and
   fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
-  discovery copy before snapshot cost is measured).
+  discovery copy before snapshot cost is measured). Advanced utility, TTFT-guard,
+  and prefill-merge overrides (each omitted value keeps the active policy's
+  default): `--scheduler-output-token-value VALUE` (default `64`),
+  `--scheduler-token-fairness VALUE` (default `16`),
+  `--scheduler-delivery-fairness VALUE` (default `4`; `throughput: 0`),
+  `--scheduler-decode-age-price PRICE` (default `0.1`; `throughput: 0`),
+  `--scheduler-adaptation-ms MS` (default `100`),
+  `--scheduler-ttft-target-ms MS` (default `0`; `interactive: 50`),
+  `--scheduler-ttft-max-chunk TOKENS` (default `0` = largest prepared),
+  `--scheduler-ttft-decode-interleave N` (default `1`),
+  `--scheduler-ttft-order oldest|shortest` (default `oldest`),
+  `--scheduler-prefill-tail-merge true|false|tools-only` (default `tools-only`,
+  absorbs a tiny final message segment `<= chunk/16`, clamped 64–512 tokens,
+  into the prior chunk across a message-checkpoint boundary),
+  `--scheduler-prefill-tail-balance` / `--no-scheduler-prefill-tail-balance`
+  (default enabled, rebalances a penultimate single-request non-terminal prefill
+  chunk across two balanced page-aligned catalog chunks when `chunk_size >= 12288`
+  and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
+  `--scheduler-eager-message-offers true|false` (default `true`), and
+  `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off).
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
   allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
   retaining draft weights (freeing weights needs `--no-mtp` export). GPU
   confidence allocation requires adaptive verification;
-  `--mtp-adaptive-verification-alpha` (default `1.0`, finite `> 0`) scores
+  `--mtp-adaptive-verification-alpha` (default `1.0`) accepts either a single
+  finite `> 0` exponent or a comma-separated `max_batch:alpha` schedule with
+  strictly ascending positive batch limits (for example `8:0.8,16:0.55`), scoring
   joint prefix-survival `p` as `p^alpha` (`< 1` favors longer prefixes, `> 1`
   shorter). On packed adaptive catalogs, `--mtp-max-verification-token-budget N`
   retains capacities `<= N` and `--mtp-verification-token-budget N` picks one

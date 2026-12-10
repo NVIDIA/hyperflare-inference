@@ -573,7 +573,8 @@ impl RequestScheduler {
     }
 
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || !(request.preserve_message_anchor && !request.tools)
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -899,24 +900,44 @@ impl RequestScheduler {
         (accounting, unknown, budget)
     }
 
-    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
-        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+    fn next_checkpoint_cut(
+        &self,
+        request: &LiveRequest,
+        accounting: &CheckpointAccounting,
+    ) -> Option<usize> {
         let start = Self::prefill_cursor(request);
+        let rows = self.policy.prefill_merge_min_rows;
+        let min_end = if rows > 0 && start as u64 == request.prefix_tokens {
+            start.saturating_add(rows)
+        } else {
+            0
+        };
+        let kept = if self
+            .policy
+            .prefill_tail_merge
+            .applies(request.tools, request.preserve_message_anchor)
+        {
+            None
+        } else {
+            request.message_boundaries.last().copied()
+        };
         accounting
             .cuts
             .iter()
-            .find(|cut| cut.endpoint > start)
             .map(|cut| cut.endpoint)
+            .find(|&end| {
+                end > start && (end >= min_end || Some(end) == kept || end == request.prompt_tokens)
+            })
+    }
+
+    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
+        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
         let (accounting, _, _) = self.checkpoint_selection(request);
-        let start = Self::prefill_cursor(request);
-        accounting
-            .cuts
-            .iter()
-            .find(|cut| cut.endpoint > start)
-            .map(|cut| cut.endpoint)
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn plan_checkpoints(&self, step: &ScheduledStep) -> Vec<CapturePlan> {
@@ -948,8 +969,13 @@ impl RequestScheduler {
                 .find(|cut| cut.role == RetentionRole::Anchor)
                 .map_or_else(|| request.checkpoint_anchor(), |cut| cut.endpoint);
             let end = lane.start_position as usize + lane.tokens;
-            let deferred_after =
-                (request.deferred_prefill || non_terminal) && kind != GraphKind::TerminalPrefill;
+            let deferred_after = (request.deferred_prefill || non_terminal)
+                && !self.completes_deferred_prefill_step(
+                    kind,
+                    step.batch_capacity,
+                    step.token_capacity,
+                    lane.tokens,
+                );
             let cut = accounting
                 .cuts
                 .iter()
@@ -1121,17 +1147,24 @@ impl RequestScheduler {
                 None
             };
             if destination.is_none() {
-                let mut quote = plan.quote.clone();
-                if cut.role == RetentionRole::Anchor {
+                let fresh_anchor = cut.role == RetentionRole::Anchor;
+                let quote = if fresh_anchor {
                     let rank = RetentionRank {
                         use_epoch: accounting.demand_epoch,
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
-                }
+                    self.quote_snapshots(1, 0, rank)
+                } else {
+                    plan.quote.clone()
+                };
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    let rows = if fresh_anchor {
+                        Some(self.apply_fresh_snapshot_quote(&quote)?)
+                    } else {
+                        self.apply_snapshot_quote(&quote)?
+                    };
+                    if let Some(mut rows) = rows {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -1150,9 +1183,8 @@ impl RequestScheduler {
                     consumed_tokens: plan.anchor as u64,
                 };
                 if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
-                        self.request_mut(handle)?.anchor_guard = rows.first().copied();
-                    }
+                    let rows = self.apply_fresh_snapshot_quote(&quote)?;
+                    self.request_mut(handle)?.anchor_guard = rows.first().copied();
                 }
             }
             if let Some(snapshot) = destination {
@@ -1281,7 +1313,7 @@ impl RequestScheduler {
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => Some(self.apply_fresh_snapshot_quote(&quote)?),
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
