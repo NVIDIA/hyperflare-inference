@@ -90,7 +90,9 @@ pub use model::{
     CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
-pub use selection::LoadOptions;
+pub use selection::{
+    EmbeddingTableStorage, EmbeddingTableStorageSpec, LoadOptions, TableSelector,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;

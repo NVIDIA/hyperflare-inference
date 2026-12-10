@@ -1325,6 +1325,91 @@ pub(super) fn plan_engram_host_memory(
     })
 }
 
+/// Host RAM bytes required by RAM-resident embedding tables (and resident scale planes of
+/// disk-backed tables) under a resolved per-table `[group][table]` storage layout.
+pub(super) fn engram_resident_bytes(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    table_storage: &super::selection::EmbeddingTableStorage,
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut total = 0u64;
+    for ((index, _), group_storage) in engram.iter().zip(table_storage) {
+        for (table, storage) in index.tables.iter().zip(group_storage) {
+            match storage {
+                crate::engram::Storage::Ram => {
+                    for plane in table.planes.iter() {
+                        total = total
+                            .checked_add(plane.resident_bytes()? as u64)
+                            .ok_or_else(|| {
+                                invalid("resident embedding tables exceed the memory budget")
+                            })?;
+                    }
+                }
+                crate::engram::Storage::Disk if resident_scales => {
+                    if let Some(scale_plane) = &table.planes.scales {
+                        total = total
+                            .checked_add(scale_plane.resident_bytes()? as u64)
+                            .ok_or_else(|| {
+                                invalid("resident embedding tables exceed the memory budget")
+                            })?;
+                    }
+                }
+                crate::engram::Storage::Disk => {}
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Per-table-aware host memory plan for Engram embedding tables (supports mixed RAM/disk layouts).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory_per_table(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    table_storage: &super::selection::EmbeddingTableStorage,
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
+    if engram.is_empty() {
+        return Ok(EngramHostPlan::default());
+    }
+    let has_disk_tables = table_storage
+        .iter()
+        .flatten()
+        .any(|&s| s == crate::engram::Storage::Disk);
+    let resident_scales =
+        options.embedding_resident_scales_for_disk(has_disk_tables, has_scale_planes, integrated);
+    let resident_bytes = engram_resident_bytes(engram, table_storage, resident_scales)?;
+    let cache_bytes = options.embedding_cache_bytes_for_disk(has_disk_tables, integrated);
+    let prefetch_enabled = options.embedding_prefetch_for_disk(has_disk_tables, cache_bytes);
+    let prefetch_queue_bytes = if prefetch_enabled {
+        engram.iter().try_fold(0u64, |total, (index, _)| {
+            total
+                .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+        })?
+    } else {
+        0
+    };
+    let total_bytes = resident_bytes
+        .checked_add(staging_bytes)
+        .and_then(|bytes| bytes.checked_add(cache_bytes))
+        .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
+        .ok_or_else(|| {
+            invalid("embedding tables, staging, and row cache exceed the memory budget")
+        })?;
+    Ok(EngramHostPlan {
+        resident_scales,
+        resident_bytes,
+        staging_bytes,
+        cache_bytes,
+        prefetch_enabled,
+        prefetch_queue_bytes,
+        total_bytes,
+    })
+}
+
 /// Pre-KV device and host memory reservations planned for prefix-cache offload, checkpoint
 /// compression, and vision input windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

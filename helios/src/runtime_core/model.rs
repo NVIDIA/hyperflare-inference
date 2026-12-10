@@ -947,6 +947,16 @@ impl NativeModel {
                 }
             }
         }
+        let tables_per_group: Vec<usize> =
+            engram.iter().map(|(index, _)| index.tables.len()).collect();
+        let table_storage = options.embedding_table_storage(&tables_per_group)?;
+        let has_disk_tables = table_storage
+            .iter()
+            .flatten()
+            .any(|&s| s == crate::engram::Storage::Disk);
+        if !engram.is_empty() {
+            options.validate_embedding_storage(has_disk_tables)?;
+        }
         if options
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
@@ -961,7 +971,7 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
-        let mut engram_tokens = engram.iter().map(|(_, ranks)| {
+        let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
                     .is_ok_and(crate::engram::consumes))
@@ -970,8 +980,11 @@ impl NativeModel {
                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
         }).collect::<Result<Vec<_>>>()?;
         let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, _), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens)?)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget")))?;
+            |total, ((index, ranks), tokens)| {
+                total
+                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+            })?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
@@ -1230,35 +1243,16 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let engram_weight_bytes = engram
+            let has_engram = !engram.is_empty();
+            let has_prefetch_mailbox = engram
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
-                total
-                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-            })?;
-            let engram_plan = super::memory::plan_engram_host_memory(
-                !engram.is_empty(),
+                .any(|table| table.prefetch.is_some());
+            let engram_plan = super::memory::plan_engram_host_memory_per_table(
+                &engram,
+                &table_storage,
                 has_scale_planes,
-                engram_weight_bytes,
-                engram_scale_bytes,
                 staging_bytes,
-                engram_prefetch_queue_bytes,
                 model.ranks.iter().any(|rank| rank.integrated),
                 options,
             )?;
@@ -1267,6 +1261,167 @@ impl NativeModel {
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
             let embedding_host_bytes = engram_plan.total_bytes;
             let resident_bytes = engram_plan.resident_bytes;
+            #[cfg(target_os = "linux")]
+            let embedding_thp = if resident_bytes == 0 {
+                ThpAdvice::Default
+            } else {
+                crate::os::shmem_thp_advice(resident_bytes as usize)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let embedding_thp = ThpAdvice::Default;
+
+            struct EngramBgGuard {
+                handle: Option<
+                    thread::JoinHandle<
+                        Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>>,
+                    >,
+                >,
+                cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            }
+            impl EngramBgGuard {
+                fn none() -> Self {
+                    Self {
+                        handle: None,
+                        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    }
+                }
+                fn finish(
+                    &mut self,
+                ) -> Result<Vec<(Vec<usize>, usize, crate::engram::PreparedReaders)>> {
+                    match self.handle.take() {
+                        None => Ok(Vec::new()),
+                        Some(handle) => handle
+                            .join()
+                            .map_err(|_| invalid("background embedding table loader panicked"))?,
+                    }
+                }
+            }
+            impl Drop for EngramBgGuard {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.handle.take() {
+                        self.cancel
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let engram_loaded_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let spawn_engram_loader = |engram_groups: &mut Vec<(crate::engram::Index, Vec<usize>)>,
+                                       tokens_vec: &[usize]|
+             -> Result<EngramBgGuard> {
+                let cached_groups = table_storage
+                    .iter()
+                    .filter(|group| group.contains(&crate::engram::Storage::Disk))
+                    .count()
+                    .max(1) as u64;
+                let group_budget = embedding_table_cache_bytes / cached_groups;
+                let workers = options.embedding_workers();
+                let gather_threads = options.embedding_gather_threads();
+                let mut mapped_files = std::collections::BTreeMap::new();
+                let mut direct_files = Vec::new();
+                for (index, _) in engram_groups.iter_mut() {
+                    for table in &mut index.tables {
+                        for plane in table.planes.iter_mut() {
+                            for segment in &mut plane.segments {
+                                let target = match mapped_files.entry(segment.file) {
+                                    std::collections::btree_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        let next = direct_files.len();
+                                        direct_files.push(files.direct_file(segment.file)?);
+                                        *slot.insert(next)
+                                    }
+                                };
+                                segment.file = target;
+                            }
+                        }
+                    }
+                }
+                let bg_storage = table_storage.clone();
+                let bg_loaded_bytes = engram_loaded_bytes.clone();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let bg_cancel = cancel.clone();
+                let groups: Vec<_> = std::mem::take(engram_groups)
+                    .into_iter()
+                    .zip(tokens_vec.iter().copied())
+                    .collect();
+                let handle = thread::Builder::new()
+                    .name("flare-engram-load".into())
+                    .spawn(move || {
+                        let direct_files = &direct_files;
+                        let bg_storage = &bg_storage;
+                        let loaded_bytes = bg_loaded_bytes.as_ref();
+                        let cancel_ref = bg_cancel.as_ref();
+                        thread::scope(|scope| {
+                            let mut handles = Vec::with_capacity(groups.len());
+                            for (position, ((index, ranks), tokens)) in
+                                groups.into_iter().enumerate()
+                            {
+                                let group_storage = &bg_storage[position];
+                                let has_disk =
+                                    group_storage.contains(&crate::engram::Storage::Disk);
+                                let budget = if has_disk { group_budget } else { 0 };
+                                handles.push(
+                                    thread::Builder::new()
+                                        .name(format!("flare-engram-rank-{position}"))
+                                        .spawn_scoped(scope, move || {
+                                            crate::engram::Shared::load_readers_with_progress_cancel(
+                                                index,
+                                                direct_files,
+                                                tokens,
+                                                group_storage,
+                                                budget,
+                                                workers,
+                                                gather_threads,
+                                                embedding_table_resident_scales,
+                                                embedding_thp,
+                                                None,
+                                                Some(loaded_bytes),
+                                                Some(cancel_ref),
+                                            )
+                                            .map(|prepared| (ranks, tokens, prepared))
+                                        })
+                                        .map_err(|e| {
+                                            invalid(format!("start Engram rank loader: {e}"))
+                                        })?,
+                                );
+                            }
+                            let mut loaded = Vec::with_capacity(handles.len());
+                            let mut first_err = None;
+                            for handle in handles {
+                                match handle.join() {
+                                    Ok(Ok(item)) => loaded.push(item),
+                                    Ok(Err(err)) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        cancel_ref
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        if first_err.is_none() {
+                                            first_err =
+                                                Some(invalid("Engram rank loader panicked"));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                return Err(err);
+                            }
+                            Ok(loaded)
+                        })
+                    })
+                    .map_err(|e| invalid(format!("start background embedding loader: {e}")))?;
+                Ok(EngramBgGuard {
+                    handle: Some(handle),
+                    cancel,
+                })
+            };
+            let mut engram_loader = EngramBgGuard::none();
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -1326,6 +1481,11 @@ impl NativeModel {
             } else {
                 let phase = progress.phase("Allocate model memory", Some(gpu_bytes + host_bytes));
                 model.ranks[0].reserve(&cores[0])?;
+                // Spawn RAM/disk Engram loader once `va_guard` and CUDA VMM reservations protect
+                // fixed VAs and `initial` memory snapshots are captured.
+                if has_engram && engram_loader.handle.is_none() {
+                    engram_loader = spawn_engram_loader(&mut engram, &engram_tokens)?;
+                }
                 model.parallel(cores, files, |rank, core, _| {
                     rank.allocate(core, &phase)
                 })?;
@@ -1340,6 +1500,9 @@ impl NativeModel {
                 let phase = progress.phase("Reach prefix cache pool", None);
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
+            }
+            if has_engram && engram_loader.handle.is_none() {
+                engram_loader = spawn_engram_loader(&mut engram, &engram_tokens)?;
             }
             let device_plans: Vec<super::payload::DeviceLoadPlan> = model
                 .ranks
@@ -1411,120 +1574,99 @@ impl NativeModel {
                 );
             let selected = std::cell::Cell::new(ControlFlow::Break(active));
             let mut prepare_embeddings = |model: &mut Self, stage_progress: &StartupProgress| -> Result<()> {
-                if !engram.is_empty() {
+                if has_engram {
                     let progress_total = (resident_bytes != 0).then_some(resident_bytes);
                     let phase = stage_progress.phase("Prepare embedding tables", progress_total);
-                    if resident_bytes != 0 {
-                        phase.advance_bytes(0);
-                    }
-                    let storage = options.embedding_table_storage.unwrap_or_default();
-                    let group_budget = embedding_table_cache_bytes / engram.len() as u64;
-                    // Open direct-I/O handles only for containers that actually carry embedding
-                    // planes rather than every weight companion in the deployment.
-                    let mut mapped_files = std::collections::BTreeMap::new();
-                    let mut direct_files = Vec::new();
-                    for (index, _) in &mut engram {
-                        for table in &mut index.tables {
-                            for plane in table.planes.iter_mut() {
-                                for segment in &mut plane.segments {
-                                    let target = match mapped_files.entry(segment.file) {
-                                        std::collections::btree_map::Entry::Occupied(entry) => {
-                                            *entry.get()
-                                        }
-                                        std::collections::btree_map::Entry::Vacant(slot) => {
-                                            let next = direct_files.len();
-                                            direct_files.push(files.direct_file(segment.file)?);
-                                            *slot.insert(next)
-                                        }
-                                    };
-                                    segment.file = target;
-                                }
-                            }
-                        }
-                    }
-                    let has_prefetch_mailbox = engram
-                        .iter()
-                        .flat_map(|(index, _)| &index.tables)
-                        .any(|table| table.prefetch.is_some());
-                    #[cfg(target_os = "linux")]
-                    let embedding_thp = if resident_bytes == 0 {
-                        ThpAdvice::Default
+                    let initial_loaded = if resident_bytes != 0 {
+                        let loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(loaded);
+                        loaded
                     } else {
-                        crate::os::shmem_thp_advice(resident_bytes as usize)
+                        0
                     };
-                    #[cfg(not(target_os = "linux"))]
-                    let embedding_thp = ThpAdvice::Default;
-                    // Shard groups are independent. Load them concurrently, then join
-                    // in group order so binding order and final state stay deterministic.
+                    let loaded_groups = engram_loader.finish()?;
+                    if resident_bytes != 0 {
+                        let final_loaded =
+                            engram_loaded_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                        phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
+                    }
                     let mut bindings = Vec::new();
-                    let groups: Vec<_> = std::mem::take(&mut engram)
-                        .into_iter()
-                        .zip(std::mem::take(&mut engram_tokens))
-                        .collect();
-                    let direct_files = &direct_files;
-                    let embedding_workers = options.embedding_workers();
-                    let phase_ref = &phase;
-                    thread::scope(|scope| -> Result<()> {
-                        let mut handles = Vec::with_capacity(groups.len());
-                        for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
-                            let first = ranks[0];
-                            let context = model.ranks[first].context as usize;
-                            let device = devices[first];
-                            handles.push(
-                                thread::Builder::new()
-                                    .name(format!("flare-engram-rank-{group}"))
-                                    .spawn_scoped(scope, move || {
-                                        crate::engram::Shared::new(
-                                            index,
-                                            direct_files,
-                                            ranks.len(),
-                                            tokens,
-                                            context,
-                                            device,
-                                            storage,
-                                            group_budget,
-                                            embedding_workers,
-                                            embedding_table_resident_scales,
-                                            embedding_table_prefetch,
-                                            embedding_thp,
-                                            Some(phase_ref),
-                                        )
-                                        .map(|shared| (ranks, shared))
-                                    })
-                                    .map_err(|error| {
-                                        invalid(format!("start Engram rank loader: {error}"))
-                                    })?,
-                            );
-                        }
-                        // Join every loader before propagating an error. Leaving a
-                        // panicked scoped handle unjoined makes `thread::scope` panic.
-                        let results = handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle
-                                    .join()
-                                    .map_err(|_| invalid("Engram rank loader panicked"))
+                    // Rank 0 runs on CPU 1 and ranks 1..N-1 on CPUs 2..N, leaving CPU 0 free for OS IRQs.
+                    // Each Engram reader worker receives a disjoint CPU core.
+                    let mut next_engram_cpu = 1 + devices.len();
+                    for (position, (ranks, tokens, prepared)) in
+                        loaded_groups.into_iter().enumerate()
+                    {
+                        let first = ranks[0];
+                        let pin_cpu_base = next_engram_cpu;
+                        let shared = crate::engram::Shared::attach_readers(
+                            prepared,
+                            ranks.len(),
+                            tokens,
+                            model.ranks[first].context as usize,
+                            devices[first],
+                            Some(pin_cpu_base),
+                            embedding_table_prefetch,
+                        )?;
+                        let group_workers: usize = shared
+                            .index
+                            .tables
+                            .iter()
+                            .zip(&table_storage[position])
+                            .map(|(table, storage)| {
+                                if table.per_rank
+                                    && ranks.len() > 1
+                                    && *storage == crate::engram::Storage::Ram
+                                {
+                                    ranks.len()
+                                } else {
+                                    1
+                                }
                             })
-                            .collect::<Vec<_>>();
-                        for result in results {
-                            let (ranks, shared) = result??;
-                            for (delivery_rank, local) in ranks.into_iter().enumerate() {
-                                bindings.push((local, shared.clone(), delivery_rank));
-                            }
+                            .sum();
+                        next_engram_cpu += group_workers;
+                        for (delivery_rank, local) in ranks.into_iter().enumerate() {
+                            bindings.push((local, shared.clone(), delivery_rank));
                         }
-                        Ok(())
-                    })?;
+                    }
                     bindings.sort_by_key(|(local, _, _)| *local);
                     model.engram = bindings
                         .into_iter()
                         .map(|(_, shared, rank)| (shared, rank))
                         .collect();
-                    let label = match storage {
+                    let describe = |storage: crate::engram::Storage| match storage {
                         crate::engram::Storage::Disk if embedding_table_resident_scales => {
                             "disk weights, RAM scales"
                         }
                         crate::engram::Storage::Disk => "disk",
                         crate::engram::Storage::Ram => "RAM",
+                    };
+                    let uniform = table_storage
+                        .iter()
+                        .flatten()
+                        .all(|s| *s == table_storage[0][0]);
+                    let label = if uniform {
+                        describe(table_storage[0][0]).to_owned()
+                    } else {
+                        table_storage
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(group, tables)| {
+                                if tables.iter().all(|s| *s == tables[0]) {
+                                    vec![format!("group {group} {}", describe(tables[0]))]
+                                } else {
+                                    tables
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(table, storage)| {
+                                            format!("{group}.{table} {}", describe(*storage))
+                                        })
+                                        .collect()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ")
                     };
                     let cache_bytes: u64 = model
                         .engram

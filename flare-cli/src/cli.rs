@@ -1510,6 +1510,7 @@ impl ServingOptions {
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
             embedding_table_storage: self.embedding_table_storage,
+            embedding_table_storage_per_table: None,
             embedding_table_cache_bytes: self.embedding_table_cache_size,
             embedding_table_resident_scales: if self.embedding_table_resident_scales {
                 Some(true)
