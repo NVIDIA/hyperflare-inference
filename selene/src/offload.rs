@@ -265,15 +265,16 @@ fn target_intake_slots(
 }
 
 /// Per-owner headroom for transfer streams, events, and their driver allocations on each GPU
-/// for uncompressed or CPU-compressed offload; eight streams take 4 MiB, leaving 2 MiB of
-/// headroom per owner. `device_bytes()` charges this margin once for local tiers and once for
-/// the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB` total per GPU, vs
-/// `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
+/// for uncompressed or CPU-compressed offload (`RankWorker::open` creates one stream and one
+/// event per rank per copier: 1 per GPU for a single local store or pool, 2 per GPU for a local
+/// `CompositeStore`). `headroom_inner()` / `headroom_with_inputs()` charge this margin once for
+/// local tiers and once for the remote pool when both are enabled (`2 owners × 6 MiB = 12 MiB`
+/// total per GPU, vs `2 × 16 MiB = 32 MiB` for GPU-compressed offload).
 const STORE_DEVICE_MARGIN_BYTES: u64 = 6 << 20;
 
-/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch/streams
-/// (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local tiers and pool
-/// are enabled).
+/// GPU-codec offload retains a wider per-owner GPU margin for codec scratch, streams, and
+/// driver allocations (`16 MiB` per owner; `2 × 16 MiB = 32 MiB` total per GPU when both local
+/// tiers and a remote pool are enabled in `headroom_inner()` / `headroom_with_inputs()`).
 const GPU_CODEC_STORE_DEVICE_MARGIN_BYTES: u64 = 16 << 20;
 
 /// Parse a byte count with an optional binary K, M, G, or T suffix, with or
