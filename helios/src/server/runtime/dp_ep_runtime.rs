@@ -3455,6 +3455,70 @@ mod tests {
     }
 
     #[test]
+    fn dp4_ep4_rejects_sleep_wake_and_cache_reset_as_unsupported_feature() {
+        let (config, manifest, _frontend) = dp_ep_test_config_and_manifest();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let mut senders = Vec::new();
+        let mut _receivers = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            senders.push(tx);
+            _receivers.push(rx);
+        }
+        let runtime = ModelRuntime {
+            ingress: RuntimeIngress::DpEp {
+                senders,
+                router,
+                coordinator,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            healthy: Arc::new(AtomicBool::new(true)),
+            config: Arc::new(config),
+            event_capacity: 16,
+            input_store: None,
+            admin_tx: disabled_dp_ep_admin_tx(),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            capacity: Arc::new(tokio::sync::Semaphore::new(16)),
+            threads: Mutex::new(Vec::new()),
+            shutdown: Mutex::new(Some(Shutdown {
+                drained: true,
+                error: None,
+            })),
+            finished: Arc::new((Mutex::new(true), Condvar::new())),
+            metrics,
+        };
+        assert!(runtime.healthy());
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert!(matches!(
+            runtime.validate_sleep(crate::execution::SleepLevel::Level1),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.sleep(crate::execution::SleepLevel::Level1, Duration::from_secs(1)),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.wake_up(),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.reset_cache(),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(runtime.healthy());
+    }
+
+    #[test]
     fn dp4_ep4_rejects_prompt_logprobs_at_admission_without_partial_mutation() {
         let (config, manifest, _frontend) = dp_ep_test_config_and_manifest();
         let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
