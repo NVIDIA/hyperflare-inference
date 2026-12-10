@@ -1422,11 +1422,6 @@ fn without_zero_ranges(allocation: &mut Allocation, zero: &[(u64, u64)]) {
     }
 }
 
-#[cfg(test)]
-fn external_allocations(spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
-    external_allocations_isolating(spans, granule, &[])
-}
-
 /// Groups recorded external allocations into granule-aligned export allocations. A span lying wholly inside one of
 /// `isolated` (sorted, merged ranges: the request's inactive ranges, e.g. cuBLAS's own pool)
 /// never joins a neighbour that is merely adjacent at a granule boundary, and no neighbour joins its group: otherwise a
@@ -3327,94 +3322,6 @@ fn validate_external_extents(
 
 type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
 
-struct CanonicalStatelessModule {
-    name: String,
-    cubin: Vec<u8>,
-    symbols: HashMap<String, FunctionSignature>,
-}
-
-/// Deduplicate stateless (`globals.is_empty()`), kernel-referenced CUmodules whose
-/// exported cubins are byte-identical (SHA-256 + exact byte equality) and whose
-/// referenced functions agree on `(parameter_sizes, attributes)` for every shared symbol.
-/// Rewrites duplicate functions' `module` references to the canonical module name so Helios
-/// loads a single `CUmodule` handle instead of thousands of duplicate driver modules.
-#[derive(Default)]
-struct StatelessModuleDeduplicator {
-    by_sha256: HashMap<[u8; 32], Vec<CanonicalStatelessModule>>,
-    deduped_modules: usize,
-    deduped_bytes: u64,
-}
-
-impl StatelessModuleDeduplicator {
-    fn function_signature(function: &wire::Function) -> FunctionSignature {
-        let mut attrs: Vec<(i32, i32)> = function
-            .attributes
-            .iter()
-            .map(|attr| (attr.id, attr.value))
-            .collect();
-        attrs.sort_unstable();
-        (function.parameter_sizes.clone(), attrs)
-    }
-
-    fn try_deduplicate(
-        &mut self,
-        name: &str,
-        exported: &[u8],
-        functions: &mut [wire::Function],
-    ) -> Option<String> {
-        use sha2::{Digest, Sha256};
-
-        let mut incoming: HashMap<String, FunctionSignature> = HashMap::new();
-        for function in functions.iter().filter(|f| f.module == name) {
-            let sig = Self::function_signature(function);
-            if let Some(existing) = incoming.get(&function.symbol) {
-                if existing != &sig {
-                    return None;
-                }
-            } else {
-                incoming.insert(function.symbol.clone(), sig);
-            }
-        }
-        // Standalone modules (e.g. CodecLayout.gpu_module) have no captured functions and are
-        // looked up by exact module name; never collapse or rename them.
-        if incoming.is_empty() {
-            return None;
-        }
-        let digest: [u8; 32] = Sha256::digest(exported).into();
-        let bucket = self.by_sha256.entry(digest).or_default();
-        for canonical in bucket.iter_mut() {
-            if canonical.cubin.as_slice() != exported {
-                continue;
-            }
-            let compatible = incoming.iter().all(|(symbol, sig)| {
-                canonical
-                    .symbols
-                    .get(symbol)
-                    .is_none_or(|existing| existing == sig)
-            });
-            if compatible {
-                for (symbol, sig) in incoming {
-                    canonical.symbols.entry(symbol).or_insert(sig);
-                }
-                for function in functions.iter_mut() {
-                    if function.module == name {
-                        function.module = canonical.name.clone();
-                    }
-                }
-                self.deduped_modules += 1;
-                self.deduped_bytes += exported.len() as u64;
-                return Some(canonical.name.clone());
-            }
-        }
-        bucket.push(CanonicalStatelessModule {
-            name: name.to_owned(),
-            cubin: exported.to_vec(),
-            symbols: incoming,
-        });
-        None
-    }
-}
-
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3464,41 +3371,51 @@ fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i3
     sticky
 }
 
-/// Deduplicate auto-discovered cubin modules that declare no `.nv.global*` or
-/// `.nv.constant*` symbols (`cubin::global_symbols`) when their ELF bytes match and
-/// every shared symbol agrees on sticky load-time `CUfunction` attributes (`id != 8`,
-/// i.e. `[9, 14, 15]`). Modules declaring `.nv.global*` or `.nv.constant*` symbols keep
-/// distinct entries to preserve per-instance addresses and initializers; modules whose
-/// shared symbols diverge on sticky attributes stay separate so sequential
-/// `cuFuncSetAttribute` calls at load time cannot overwrite each other.
+/// Deduplicate auto-discovered cubin modules that declare no module-level state
+/// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
+/// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
+/// `.nv.constant*`, `.bss*`, `.data*`, or their Mercury counterparts) when their ELF bytes
+/// match and every shared symbol agrees on `(parameter_sizes, sticky_function_attributes)`
+/// (`id != 8`, i.e. `[9, 14, 15]`).
+///
+/// Called both on raw discovered modules (avoiding redundant `strip_and_prune` work) and
+/// again after `strip_and_prune` (collapsing modules that differed only in stripped debug
+/// metadata or pruned unreachable functions). Only `discovered` module names are eligible, so
+/// explicit `request.modules` entries are always preserved under their declared names. Both
+/// `kernels` and `functions` are remapped identically to preserve
+/// `kernels[i].module == functions[i].module`.
 fn deduplicate_discovered_modules(
     discovered: &[String],
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     kernels: &mut [Kernel],
     functions: &mut [wire::Function],
-) -> ExportResult<()> {
+) -> ExportResult<(usize, u64)> {
     struct CanonicalModule {
         name: String,
         image: Arc<[u8]>,
-        symbol_attrs: HashMap<String, Vec<(i32, i32)>>,
+        symbol_sigs: HashMap<String, FunctionSignature>,
     }
 
-    let mut module_symbols: HashMap<&str, HashMap<String, Vec<(i32, i32)>>> = HashMap::new();
+    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
     let mut self_conflicting: HashSet<&str> = HashSet::new();
     for function in functions.iter() {
-        let attrs = sticky_function_attributes(&function.attributes);
+        let sig = (
+            function.parameter_sizes.clone(),
+            sticky_function_attributes(&function.attributes),
+        );
         let entry = module_symbols.entry(function.module.as_str()).or_default();
         if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &attrs {
+            if existing != &sig {
                 self_conflicting.insert(function.module.as_str());
             }
         } else {
-            entry.insert(function.symbol.clone(), attrs);
+            entry.insert(function.symbol.clone(), sig);
         }
     }
 
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
+    let mut deduped_bytes = 0u64;
 
     for name in discovered {
         if self_conflicting.contains(name.as_str()) {
@@ -3507,12 +3424,13 @@ fn deduplicate_discovered_modules(
         let Some(image) = modules.get(name) else {
             continue;
         };
-        let has_globals = if image.starts_with(b"\x7fELF") {
-            !cubin::global_symbols(image)?.is_empty()
+        let is_stateful = if image.starts_with(b"\x7fELF") {
+            let (globals, has_state_sections) = cubin::inspect_module_state(image)?;
+            !globals.is_empty() || has_state_sections
         } else {
             true
         };
-        if has_globals {
+        if is_stateful {
             continue;
         }
         let symbols = module_symbols.get(name.as_str());
@@ -3521,32 +3439,34 @@ fn deduplicate_discovered_modules(
         if let Some(target) = buckets.iter_mut().find(|candidate| {
             candidate.image.as_ref() == image.as_ref()
                 && symbols.is_none_or(|syms| {
-                    syms.iter().all(|(symbol, attrs)| {
+                    syms.iter().all(|(symbol, sig)| {
                         candidate
-                            .symbol_attrs
+                            .symbol_sigs
                             .get(symbol)
-                            .is_none_or(|existing| existing == attrs)
+                            .is_none_or(|existing| existing == sig)
                     })
                 })
         }) {
             if let Some(syms) = symbols {
-                for (symbol, attrs) in syms {
+                for (symbol, sig) in syms {
                     target
-                        .symbol_attrs
+                        .symbol_sigs
                         .entry(symbol.clone())
-                        .or_insert_with(|| attrs.clone());
+                        .or_insert_with(|| sig.clone());
                 }
             }
+            deduped_bytes += image.len() as u64;
             remap.insert(name.clone(), target.name.clone());
         } else {
             buckets.push(CanonicalModule {
                 name: name.clone(),
                 image: Arc::clone(image),
-                symbol_attrs: symbols.cloned().unwrap_or_default(),
+                symbol_sigs: symbols.cloned().unwrap_or_default(),
             });
         }
     }
 
+    let deduped_modules = remap.len();
     if !remap.is_empty() {
         for old in remap.keys() {
             modules.remove(old);
@@ -3562,7 +3482,7 @@ fn deduplicate_discovered_modules(
             }
         }
     }
-    Ok(())
+    Ok((deduped_modules, deduped_bytes))
 }
 
 pub(crate) fn capture_rank(
@@ -3853,7 +3773,7 @@ pub(crate) fn capture_rank(
         });
         layouts.push(layout);
     }
-    deduplicate_discovered_modules(
+    let (raw_deduped_modules, raw_deduped_bytes) = deduplicate_discovered_modules(
         &discovered_modules,
         &mut modules,
         &mut kernels,
@@ -4023,16 +3943,32 @@ pub(crate) fn capture_rank(
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
-    let mut module_dedup = StatelessModuleDeduplicator::default();
-    for (index, (name, image)) in modules.into_iter().enumerate() {
-        let file = format!("module-{index}.cubin");
-        let keep_functions: BTreeSet<&str> = output.index.ranks[0]
-            .functions
-            .iter()
-            .filter(|f| f.module == name)
-            .map(|f| f.symbol.as_str())
+    let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for function in &output.index.ranks[0].functions {
+        keep_by_module
+            .entry(function.module.clone())
+            .or_default()
+            .insert(function.symbol.clone());
+    }
+    let mut stripped_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+    for (name, image) in modules {
+        let keep_functions: BTreeSet<&str> = keep_by_module
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
             .collect();
         let exported = cubin::strip_and_prune(&image, &keep_functions)?;
+        stripped_modules.insert(name, Arc::from(exported));
+    }
+    let (post_prune_deduped_modules, post_prune_deduped_bytes) = deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut stripped_modules,
+        &mut kernels,
+        &mut output.index.ranks[0].functions,
+    )?;
+    for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
+        let file = format!("module-{index}.cubin");
         let global_symbols = cubin::global_symbols(&exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
@@ -4043,7 +3979,7 @@ pub(crate) fn capture_rank(
             }
             module_bytes += exported.len() as u64;
             module_phase.advance_bytes(exported.len() as u64);
-            fs::write(stage.path.join(&file), &exported)?;
+            fs::write(stage.path.join(&file), exported.as_ref())?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -4052,17 +3988,9 @@ pub(crate) fn capture_rank(
             other_resources.push((file.clone(), file_source(stage.path.join(file))?));
             continue;
         };
-        if global_symbols.is_empty()
-            && !cubin::has_module_state_sections(&exported)?
-            && module_dedup
-                .try_deduplicate(&name, &exported, &mut output.index.ranks[0].functions)
-                .is_some()
-        {
-            continue;
-        }
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), &exported)?;
+        fs::write(stage.path.join(&file), exported.as_ref())?;
         let mut module = std::ptr::null_mut();
         cu!(
             &cuda,
@@ -4140,10 +4068,11 @@ pub(crate) fn capture_rank(
         });
         other_resources.push((file.clone(), file_source(stage.path.join(file))?));
     }
-    let dedup_note = if module_dedup.deduped_modules > 0 {
+    let total_deduped_modules = raw_deduped_modules + post_prune_deduped_modules;
+    let total_deduped_bytes = raw_deduped_bytes + post_prune_deduped_bytes;
+    let dedup_note = if total_deduped_modules > 0 {
         format!(
-            ", {} duplicate stateless modules collapsed ({} bytes saved)",
-            module_dedup.deduped_modules, module_dedup.deduped_bytes
+            ", {total_deduped_modules} duplicate stateless modules collapsed ({total_deduped_bytes} bytes saved; {post_prune_deduped_modules} post-prune)"
         )
     } else {
         String::new()
@@ -4823,8 +4752,11 @@ mod tests {
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[0], 0x37, size)?;
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[1], 0xa5, size)?;
             cuda.synchronize()?;
-            let allocations = external_allocations(
-                vec![(pair[0], size as u64), (pair[1], size as u64)], size as u64)?;
+            let allocations = external_allocations_isolating(
+                vec![(pair[0], size as u64), (pair[1], size as u64)],
+                size as u64,
+                &[],
+            )?;
             assert_eq!(allocations.len(), 1);
             let allocation = &allocations[0];
             let mut actual = vec![0; 2 * size];
@@ -5934,7 +5866,7 @@ mod tests {
     }
     #[test]
     fn external_pages_preserve_only_live_byte_spans() {
-        let spans = external_allocations(
+        let spans = external_allocations_isolating(
             vec![
                 (0x1500, 0x100),
                 (0x1a00, 0x200),
@@ -5942,6 +5874,7 @@ mod tests {
                 (0x5100, 0x80),
             ],
             0x1000,
+            &[],
         )
         .unwrap();
         assert_eq!(spans.len(), 2);
@@ -6432,7 +6365,7 @@ mod tests {
             let off_sym = shstrtab.len() as u32;
             shstrtab.extend_from_slice(b".symtab\0");
             let off_glob = shstrtab.len() as u32;
-            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".nv.global"));
+            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".text.kern"));
             shstrtab.push(0);
 
             let mut strtab = vec![0u8];
@@ -6782,7 +6715,8 @@ mod tests {
 
     #[test]
     fn library_scratch_never_merges_into_an_adjacent_neighbour() {
-        let merged = external_allocations(rank0_external_spans(), RANK0_GRANULE).unwrap();
+        let merged =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &[]).unwrap();
         let group = scratch_group(&merged);
         assert_eq!(
             (group.address, group.nbytes),
@@ -6805,6 +6739,58 @@ mod tests {
     }
 
     #[test]
+    fn external_allocations_isolating_covers_both_edges_and_intra_granule_taint() {
+        let g = 0x1000u64;
+
+        // 1. Isolated span BEFORE an adjacent normal span (!group.3 branch).
+        let isolated_first = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(isolated_first.len(), 2);
+        assert_eq!((isolated_first[0].address, isolated_first[0].nbytes), (0x1000, 0x1000));
+        assert_eq!((isolated_first[1].address, isolated_first[1].nbytes), (0x2000, 0x1000));
+
+        // 2. Intra-granule normal + isolated spans MUST merge (start < group.1) AND taint the
+        // group (group.3 |= alone) so a subsequent granule-adjacent normal span stays separate.
+        let tainted = external_allocations_isolating(
+            vec![(0x1000, 0x800), (0x1800, 0x800), (0x2000, 0x1000)],
+            g,
+            &[(0x1800, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(tainted.len(), 2);
+        assert_eq!((tainted[0].address, tainted[0].nbytes), (0x1000, 0x1000));
+        assert_eq!(
+            tainted[0].snapshot_spans,
+            Some(vec![(0x0, 0x800), (0x800, 0x800)])
+        );
+        assert_eq!((tainted[1].address, tainted[1].nbytes), (0x2000, 0x1000));
+
+        // 3. Adjacent isolated spans stay separate from each other.
+        let two_isolated = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x3000)],
+        )
+        .unwrap();
+        assert_eq!(two_isolated.len(), 2);
+
+        // 4. Partially-inactive span (not wholly inside inactive) is NOT isolated and still
+        // merges with an adjacent normal span.
+        let partial = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x1800)],
+        )
+        .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!((partial[0].address, partial[0].nbytes), (0x1000, 0x2000));
+    }
+
+    #[test]
     fn reached_neighbour_no_longer_retains_library_scratch() -> ExportResult<()> {
         let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
         for (isolate, retained) in [(false, true), (true, false)] {
@@ -6824,52 +6810,154 @@ mod tests {
     }
 
     #[test]
-    fn stateless_module_dedup_merges_identical_cubins_and_preserves_conflicts_and_standalones() {
-        let func = |module: &str, symbol: &str, params: &[u64], attrs: &[(i32, i32)]| wire::Function {
-            module: module.into(),
-            symbol: symbol.into(),
-            parameter_sizes: params.to_vec(),
-            attributes: attrs
-                .iter()
-                .map(|&(id, value)| wire::FunctionAttribute { id, value })
-                .collect(),
+    fn deduplicate_discovered_modules_guards_state_sections_and_collapses_post_strip_duplicates()
+    -> ExportResult<()> {
+        fn build_elf(extra: Option<(&[u8], &[u8])>, debug_payload: &[u8]) -> Arc<[u8]> {
+            let mut shstr = vec![0u8];
+            let mut add_sh = |name: &[u8]| -> u32 {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(name);
+                shstr.push(0);
+                off
+            };
+            let strtab = b"\0kern\0".to_vec();
+            let mut symtab = vec![0u8; 48];
+            symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+            symtab[28] = 0x12; // STB_GLOBAL | STT_FUNC
+            symtab[30..32].copy_from_slice(&4u16.to_le_bytes());
+            symtab[40..48].copy_from_slice(&16u64.to_le_bytes());
+
+            let off_shstr = add_sh(b".shstrtab");
+            let off_str = add_sh(b".strtab");
+            let off_sym = add_sh(b".symtab");
+            let off_text = add_sh(b".text.kern");
+            let off_debug = add_sh(b".debug_info");
+            let off_extra = extra.map(|(name, _)| add_sh(name));
+
+            let mut img = vec![0u8; 64];
+            img[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            let mut put_sec = |data: &[u8]| -> usize {
+                let off = img.len();
+                img.extend_from_slice(data);
+                off
+            };
+            let shstr_off = put_sec(&shstr);
+            let str_off = put_sec(&strtab);
+            let sym_off = put_sec(&symtab);
+            let text_off = put_sec(&[0x42u8; 16]);
+            let debug_off = put_sec(debug_payload);
+            let extra_off = extra.map(|(_, data)| put_sec(data));
+
+            let shoff = img.len();
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, stride: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&stride.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstr.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_text, 1, 0x6, text_off, 16, 0, 0);
+            push_shdr(off_debug, 1, 0, debug_off, debug_payload.len(), 0, 0);
+            let mut shnum = 6u16;
+            if let (Some(name_off), Some((_, data)), Some(data_off)) = (off_extra, extra, extra_off) {
+                push_shdr(name_off, 1, 0x3, data_off, data.len(), 0, 0);
+                shnum += 1;
+            }
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&shnum.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        // Two stateless modules whose raw bytes differ ONLY in .debug_info (must NOT collapse
+        // before strip_and_prune, MUST collapse after strip_and_prune).
+        let debug_a = build_elf(None, b"/tmp/build_a/kern.py\0");
+        let debug_b = build_elf(None, b"/tmp/build_b/kern.py\0");
+        // Stateful modules with NO .symtab global symbols (only unnamed state sections) must
+        // NEVER collapse even when their raw bytes are identical.
+        let texref = build_elf(Some((b".nv.texref", b"texstate")), b"/tmp/tex/kern.py\0");
+        let merc_glob = build_elf(Some((b".nv.merc.nv.global", b"mercstat")), b"/tmp/m/k.py\0");
+        let const3 = build_elf(Some((b".nv.constant3", b"constval")), b"/tmp/c/k.py\0");
+
+        let mut modules = BTreeMap::new();
+        let mut discovered = Vec::new();
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |name: &str, image: &Arc<[u8]>, is_discovered: bool, dyn_smem: i32| {
+            modules.insert(name.to_owned(), Arc::clone(image));
+            if is_discovered {
+                discovered.push(name.to_owned());
+            }
+            kernels.push(Kernel {
+                function: kernels.len() + 1,
+                module: name.to_owned(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name.to_owned(),
+                symbol: "kern".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![
+                    wire::FunctionAttribute { id: 8, value: dyn_smem },
+                    wire::FunctionAttribute { id: 9, value: 50 },
+                ],
+            });
         };
-        let mut functions = vec![
-            func("module-0", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
-            func("module-1", "kern_a", &[8, 4], &[(9, 50), (8, 65536)]),
-            func("module-2", "kern_b", &[8], &[(8, 0)]),
-            func("module-3", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
-            func("module-4", "kern_a", &[8, 4], &[(8, 131072), (9, 50)]),
-            func("module-5", "kern_a", &[8, 4], &[(8, 65536), (9, 50)]),
-        ];
-        let cubin_a = b"\x7fELF-cubin-A-payload";
-        let cubin_b = b"\x7fELF-cubin-B-payload";
-        let mut dedup = StatelessModuleDeduplicator::default();
 
-        assert_eq!(dedup.try_deduplicate("kv_codec_gpu", cubin_a, &mut functions), None);
-        assert_eq!(dedup.try_deduplicate("module-0", cubin_a, &mut functions), None);
-        assert_eq!(
-            dedup.try_deduplicate("module-1", cubin_a, &mut functions),
-            Some("module-0".into())
-        );
-        assert_eq!(
-            dedup.try_deduplicate("module-2", cubin_a, &mut functions),
-            Some("module-0".into())
-        );
-        assert_eq!(dedup.try_deduplicate("module-3", cubin_a, &mut functions), None);
-        assert_eq!(
-            dedup.try_deduplicate("module-4", cubin_a, &mut functions),
-            Some("module-3".into())
-        );
-        assert_eq!(dedup.try_deduplicate("module-5", cubin_b, &mut functions), None);
+        // Explicit request module with identical code + captured kernel must never be dropped.
+        add("explicit_mod", &debug_a, false, 49_152);
+        add("module-0", &debug_a, true, 49_152);
+        add("module-1", &debug_b, true, 98_304); // differs in attr 8 (non-sticky) + debug path
+        add("module-2", &texref, true, 0);
+        add("module-3", &texref, true, 0);
+        add("module-4", &merc_glob, true, 0);
+        add("module-5", &merc_glob, true, 0);
+        add("module-6", &const3, true, 0);
+        add("module-7", &const3, true, 0);
 
-        assert_eq!(functions[0].module, "module-0");
-        assert_eq!(functions[1].module, "module-0");
-        assert_eq!(functions[2].module, "module-0");
-        assert_eq!(functions[3].module, "module-3");
-        assert_eq!(functions[4].module, "module-3");
-        assert_eq!(functions[5].module, "module-5");
-        assert_eq!(dedup.deduped_modules, 3);
-        assert_eq!(dedup.deduped_bytes, (3 * cubin_a.len()) as u64);
+        // Pass 1 (raw): debug_a != debug_b, and all unnamed-state pairs are rejected.
+        let (raw_count, _) =
+            deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert_eq!(raw_count, 0);
+        assert_eq!(modules.len(), 9);
+
+        // Strip and run Pass 2 (post-strip): module-1 collapses into module-0 despite differing
+        // attr 8, while explicit_mod and all unnamed-state modules stay distinct.
+        let keep = BTreeSet::from(["kern"]);
+        let mut stripped: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (name, img) in modules {
+            stripped.insert(name, Arc::from(cubin::strip_and_prune(&img, &keep)?));
+        }
+        let (post_count, post_bytes) = deduplicate_discovered_modules(
+            &discovered,
+            &mut stripped,
+            &mut kernels,
+            &mut functions,
+        )?;
+        assert_eq!(post_count, 1);
+        assert!(post_bytes > 0);
+        assert!(stripped.contains_key("explicit_mod"));
+        assert!(stripped.contains_key("module-0"));
+        assert!(!stripped.contains_key("module-1"));
+        assert_eq!(kernels[0].module, "explicit_mod");
+        assert_eq!(kernels[1].module, "module-0");
+        assert_eq!(kernels[2].module, "module-0");
+        for i in 3..9 {
+            assert_eq!(kernels[i].module, format!("module-{}", i - 1));
+        }
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
     }
 }
