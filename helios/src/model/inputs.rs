@@ -17,6 +17,7 @@ pub struct InputStep<'a> {
     pub config: &'a ModelConfig,
     pub scheduler: &'a RequestScheduler,
     pub step: &'a ScheduledStep,
+    pub graph_index: Option<usize>,
     pub admissions: &'a [Option<Admission>],
     pub slots: [i32; REQUEST_LANES],
     pub generations: [i64; REQUEST_LANES],
@@ -32,6 +33,54 @@ pub fn pack_inputs(
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
 ) -> Result<()> {
+    let frame = build_input_step(config, scheduler, step, admissions, None)?;
+    inputs.pack(&frame)
+}
+
+/// Pack inputs bound explicitly to `graph_index` in `manifest.graphs`.
+///
+/// Required whenever a manifest carries equal-shape wide and `narrow-*` graphs so input
+/// staging and mask-cache invalidation always follow the selected graph's own contract.
+pub fn pack_inputs_for_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+) -> Result<()> {
+    pack_inputs_for_graph_with_packed_grammar(
+        inputs,
+        config,
+        scheduler,
+        step,
+        admissions,
+        graph_index,
+        &[],
+    )
+}
+
+/// Pack inputs bound explicitly to `graph_index` with optional per-position packed grammar rows.
+pub fn pack_inputs_for_graph_with_packed_grammar(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+    packed_grammar_rows: &[crate::model::PackedGrammarRow<'_>],
+) -> Result<()> {
+    let frame = build_input_step(config, scheduler, step, admissions, Some(graph_index))?;
+    inputs.pack_for_graph_with_packed_grammar(graph_index, &frame, packed_grammar_rows)
+}
+
+fn build_input_step<'a>(
+    config: &'a ModelConfig,
+    scheduler: &'a RequestScheduler,
+    step: &'a ScheduledStep,
+    admissions: &'a [Option<Admission>],
+    graph_index: Option<usize>,
+) -> Result<InputStep<'a>> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
         if mixed.speculative != !config.speculative_widths.is_empty()
@@ -50,6 +99,7 @@ pub fn pack_inputs(
         config,
         scheduler,
         step,
+        graph_index,
         admissions,
         slots: [-1; REQUEST_LANES],
         generations: [0; REQUEST_LANES],
@@ -90,7 +140,7 @@ pub fn pack_inputs(
                     == Some(live.prompt_tokens as u64),
         );
     }
-    inputs.pack(&frame)
+    Ok(frame)
 }
 
 pub fn append_pages(
