@@ -298,3 +298,12 @@
     level-1 sleep and physical unified-DRAM reclamation plus post-wake serving
     under level-2 sleep (including an `Execution.async_transfers` core). Close
     when verified on physical GB10 or Jetson hardware.
+
+[ ] Support GPU sleep and wake for `Execution.async_transfers` cores on
+    multi-host distributed clusters (`RankExecutor::Parallel`) by splitting
+    multi-host wake into a cross-host VMM remap/channel-start barrier followed
+    by concurrent per-graph `TUNE`/`TUNED` replay with collective health
+    polling, then removing the multi-host `async_transfers` sleep admission
+    rejection in `helios/src/runtime_core/sleep.rs` and
+    `helios/src/server/runtime.rs`. Close when verified end-to-end on a
+    multi-host RoCE cluster.

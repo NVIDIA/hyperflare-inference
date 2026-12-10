@@ -445,7 +445,8 @@ impl ControlRegionGuard {
         // SAFETY: Holding the shared read guard guarantees `self.address..+control_bytes` stays
         // mapped, and the caller holds `AsyncTransferRuntime.inner` while in `ChannelState::Idle`
         // with no live worker thread or active GPU graphs accessing the ring. Cache line 0
-        // (startup geometry) and cache line 3 lifetime telemetry counters stay untouched.
+        // (startup geometry) and cumulative cache-line-3 lifetime counters stay untouched while
+        // resetting the `active_inflight` gauge.
         unsafe {
             std::ptr::write_bytes((self.address + HEADER_BYTES) as *mut u8, 0, ring_bytes);
             let host_comp_base = (self.address + host_comp_offset as usize) as *const AtomicU64;
@@ -4121,9 +4122,22 @@ mod unit_tests {
 
             runtime.pause().unwrap();
             assert_eq!(runtime.state(), ChannelState::Idle);
+            // Seed nonzero values across all cumulative cache-line-3 counters and the
+            // `active_inflight` gauge to prove reset preserves every cumulative counter while
+            // zeroing `active_inflight`.
+            rig.header().canceled_cmds.store(3, Ordering::Release);
+            rig.header().rejected_cmds.store(2, Ordering::Release);
+            rig.header().bytes_disk_to_host.store(8192, Ordering::Release);
+            rig.header().bytes_disk_to_dev.store(16384, Ordering::Release);
+            rig.header().active_inflight.store(5, Ordering::Release);
             let snap_before = runtime.snapshot();
             assert_eq!(snap_before.completed_cmds, 1);
+            assert_eq!(snap_before.canceled_cmds, 3);
+            assert_eq!(snap_before.rejected_cmds, 2);
+            assert_eq!(snap_before.bytes_disk_to_host, 8192);
             assert_eq!(snap_before.bytes_host_to_dev, 4096);
+            assert_eq!(snap_before.bytes_disk_to_dev, 16384);
+            assert_eq!(rig.header().active_inflight.load(Ordering::Acquire), 5);
             assert!(rig.header().cmd_tail.load(Ordering::Acquire) > 0);
             assert!(rig.header().cmd_head.load(Ordering::Acquire) > 0);
             assert_eq!(rig.header().active_epoch.load(Ordering::Acquire), 9);
@@ -4135,7 +4149,7 @@ mod unit_tests {
                 slot.store(0, Ordering::Release);
             }
 
-            // Geometry and lifetime telemetry counters must survive reset unchanged.
+            // Geometry and cumulative lifetime telemetry counters must survive reset unchanged.
             let hdr = rig.header();
             assert_eq!(hdr.abi_version, ABI_VERSION);
             assert_eq!(hdr.ring_capacity, 16);
@@ -4152,9 +4166,19 @@ mod unit_tests {
             let snap_after_reset = runtime.snapshot();
             assert_eq!(snap_after_reset.submitted_cmds, snap_before.submitted_cmds);
             assert_eq!(snap_after_reset.completed_cmds, snap_before.completed_cmds);
+            assert_eq!(snap_after_reset.canceled_cmds, snap_before.canceled_cmds);
+            assert_eq!(snap_after_reset.rejected_cmds, snap_before.rejected_cmds);
+            assert_eq!(
+                snap_after_reset.bytes_disk_to_host,
+                snap_before.bytes_disk_to_host
+            );
             assert_eq!(
                 snap_after_reset.bytes_host_to_dev,
                 snap_before.bytes_host_to_dev
+            );
+            assert_eq!(
+                snap_after_reset.bytes_disk_to_dev,
+                snap_before.bytes_disk_to_dev
             );
 
             // Restart worker and verify both lower cookies (100 < 500) and lower background epochs
@@ -4180,7 +4204,7 @@ mod unit_tests {
             assert_eq!(rig.dev_comp(1), 100);
             let snap_after_wake = runtime.snapshot();
             assert_eq!(snap_after_wake.completed_cmds, 2);
-            assert_eq!(snap_after_wake.canceled_cmds, 0);
+            assert_eq!(snap_after_wake.canceled_cmds, snap_before.canceled_cmds);
             assert_eq!(snap_after_wake.bytes_host_to_dev, 8192);
 
             // Invalidated control region and Stopped state must reject reset_control_for_wake.
