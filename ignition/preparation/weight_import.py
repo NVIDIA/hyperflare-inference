@@ -641,7 +641,7 @@ def check_weight_scope_compatibility(
         raise CatalogValidationError(
             "PreparedCoreSource catalog does not match the provided PreparedCoreCatalog"
         )
-    if catalog.preparation.recipe != recipe.name:
+    if recipe is not None and catalog.preparation.recipe != recipe.name:
         raise CatalogValidationError(
             f"source core was prepared by recipe {catalog.preparation.recipe!r}, "
             f"not {recipe.name!r}"
@@ -651,7 +651,7 @@ def check_weight_scope_compatibility(
             f"source core deployment has tensor_parallel={catalog.tensor_parallel}, "
             f"cannot rebuild for tensor_parallel={world_size}"
         )
-    if parameters is None:
+    if parameters is None and checkpoint is None:
         return
     eff_world = catalog.tensor_parallel if world_size is None else world_size
     expected = expected_preparation_manifest(
@@ -724,7 +724,7 @@ class PreparedWeightImporter:
                 f"importer expects recipe {self.recipe_name!r}, "
                 f"but core was prepared by {catalog.preparation.recipe!r}"
             )
-        if recipe is not None:
+        if recipe is not None or checkpoint is not None or parameters is not None:
             check_weight_scope_compatibility(
                 catalog,
                 recipe=recipe,
@@ -1084,12 +1084,23 @@ def expected_preparation_manifest(
     *,
     recipe,
     checkpoint,
-    parameters: ParameterGroup,
+    parameters: ParameterGroup | None,
     world_size: int,
 ) -> dict[str, Any]:
     """Build the expected `PreparationManifest` dict for Rust `compatible_for_weight_reuse`."""
     from dataclasses import replace as dc_replace
     from ignition.preparation.rebuild_manifest import _preparation_value
+
+    provenance = catalog.preparation
+    repository = provenance.checkpoint_repository if checkpoint is None else checkpoint.repository
+    local = provenance.local_checkpoint if checkpoint is None else Path(repository).is_absolute()
+    revision = provenance.checkpoint_revision if checkpoint is None else ("" if local else checkpoint.revision)
+    identity = {"checkpoint_repository": repository, "checkpoint_revision": revision, "local_checkpoint": local}
+    if parameters is None:
+        # No parameter comparison was requested; preserve the signed values and their protobuf kinds.
+        return provenance.to_proto_dict() | identity
+    if recipe is None:
+        raise CatalogValidationError("weight parameter comparison requires a recipe")
 
     params = parameters
     if getattr(params, "tensor_parallel", None) is None and hasattr(params, "tensor_parallel"):
@@ -1106,6 +1117,8 @@ def expected_preparation_manifest(
         if scope is ParameterScope.NONE or value is None:
             continue
         scope_name = scope.value if isinstance(scope, ParameterScope) else scope
+        if key in entries:
+            raise CatalogValidationError(f"duplicate preparation parameter key {key!r}")
         entries[key] = (scope_name, value)
     manifest_params = [
         {"key": key, "scope": scope, "value": _preparation_value(value)}
@@ -1115,9 +1128,7 @@ def expected_preparation_manifest(
         "version": 1,
         "recipe": recipe.name,
         "source_identity": catalog.preparation.source_identity or "rebuild",
-        "checkpoint_repository": catalog.preparation.checkpoint_repository,
-        "checkpoint_revision": catalog.preparation.checkpoint_revision,
-        "local_checkpoint": catalog.preparation.local_checkpoint,
+        **identity,
         "reproduction_args": [],
         "parameters": manifest_params,
     }

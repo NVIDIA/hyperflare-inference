@@ -222,19 +222,15 @@ After reachability pruning, retained recipe weight views serialize into
 `BundleIndex.rebuild_weights` and then `RankBody`'s `PreparedWeightCatalog`
 (stored inline or as a single zstd level-3 frame checked against decoded-size
 bounds before single-catalog decompression); meta tensors, discarded storage,
-and disposable scratch are marked unavailable. `ignition/preparation/weight_import.py` (`PreparedCoreSource`,
-`PreparedWeightImporter`, `WeightExpectation`) backed by
-`heliopause/src/export/weight_import.rs` (`export_open_prepared_weights`)
-authenticates a format-2 payload core, verifies SHA-256 digests of every required
-payload, validates each rank's `PreparedWeightCatalog`, checks weight-scope
-compatibility when a source recipe is registered, requires recipe importers to
-supply or explicitly ignore `unavailable` inputs, and materializes strided
-tensor views and Engram planes. `ignition rebuild CORE --validate-only`
-validates catalogs on CPU; `ignition rebuild CORE` dispatches to optional `Recipe.rebuild` (see
-[CLI design](cli-design.md#ignition-rebuild) and
-[preparation development](preparation-development.md#prepared-weight-catalog-import-and-core-rebuild);
-external model recipes do not yet declare `Recipe.rebuild`). `flare
-inspect` exposes `preparation` / `rebuild` (from the verified selected
+and disposable scratch are marked unavailable. `PreparedCoreSource` in
+`ignition/preparation/weight_import.py` opens a selected deployment of a signed
+format-2 payload core. Its native reader verifies signatures and required payload
+digests before exposing tensor views, Engram planes, or frontend assets.
+`PreparedWeightImporter` checks declared expectations and weight-scoped parameters
+and requires unavailable inputs to be supplied or explicitly ignored.
+Designed, not implemented: `Recipe.rebuild` and the `ignition rebuild` command.
+
+`flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
 `RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource

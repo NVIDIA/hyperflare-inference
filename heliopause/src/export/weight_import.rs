@@ -7,8 +7,10 @@
 //! Authenticated reader for prepared-weight catalogs and payload bytes in signed cores.
 //!
 //! Reads signed payload cores (packed `.safetensors`, payload directories, or shared
-//! cache entries) without CUDA initialization so recipe importers and `ignition rebuild`
-//! can validate `PreparedWeightCatalog` metadata and materialize prepared tensor bytes.
+//! cache entries) without CUDA initialization. Importers can validate the catalog
+//! and materialize prepared tensor bytes without reopening files by path.
+
+mod intervals;
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -44,9 +46,42 @@ trait SliceRead {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> helios_core::Result<()>;
 }
 
-impl SliceRead for container::Slice {
+struct BorrowedPayload<'a> {
+    payload: &'a container::Slice,
+    offset: u64,
+    nbytes: u64,
+}
+
+impl<'a> BorrowedPayload<'a> {
+    fn get(
+        files: &'a reader::PayloadFiles,
+        source: &pwire::PayloadSlice,
+    ) -> helios_core::Result<Self> {
+        let payload = files.get(&source.payload_id)?;
+        Self::new(payload, source.offset, source.nbytes)
+    }
+
+    fn new(payload: &'a container::Slice, offset: u64, nbytes: u64) -> helios_core::Result<Self> {
+        if offset.checked_add(nbytes).is_none_or(|end| end > payload.len()) {
+            return Err("source slice exceeds payload tensor".into());
+        }
+        Ok(Self {
+            payload,
+            offset,
+            nbytes,
+        })
+    }
+}
+
+impl SliceRead for BorrowedPayload<'_> {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> helios_core::Result<()> {
-        container::Slice::read_at(self, offset, dst)
+        if offset
+            .checked_add(dst.len() as u64)
+            .is_none_or(|end| end > self.nbytes)
+        {
+            return Err("read exceeds source payload slice".into());
+        }
+        self.payload.read_at(self.offset + offset, dst)
     }
 }
 
@@ -68,15 +103,13 @@ struct IndexedStridedField {
     inner_source_stride: u64,
     inner_destination_stride: u64,
     inner_dst_span: u64,
-    env_start: u64,
-    env_end: u64,
 }
 
 struct AllocationIndex {
     nbytes: u64,
     /// Sorted by `destination_offset`; validated disjoint by `schema::validate_rank`.
     initializers: Vec<IndexedInitializer>,
-    strided_fields: Vec<IndexedStridedField>,
+    strided_fields: Vec<intervals::Interval<IndexedStridedField>>,
 }
 
 struct LoadedRank {
@@ -149,7 +182,7 @@ impl NativePreparedCore {
             .map_err(|_| PyValueError::new_err("Engram plane exceeds addressable host memory"))?;
         PyBytes::new_with(py, len, |dst| {
             py.detach(|| {
-                let opened = self.state.payloads.slice(slice)?;
+                let opened = BorrowedPayload::get(&self.state.payloads, slice)?;
                 opened.read_at(0, dst)
             })
             .map_err(|error| PyValueError::new_err(error.to_string()))
@@ -352,7 +385,7 @@ fn build_allocation_indices(rank: &pwire::RankBody) -> Result<Vec<AllocationInde
                 .and_then(|n| n.checked_mul(validated.inner_destination_stride))
                 .and_then(|v| v.checked_add(field.nbytes))
                 .ok_or_else(|| invalid("strided initializer inner destination span overflow"))?;
-            indices[alloc_idx].strided_fields.push(IndexedStridedField {
+            let indexed = IndexedStridedField {
                 source: slice.clone(),
                 record_stride: strided.record_stride,
                 record_count: strided.record_count,
@@ -364,10 +397,16 @@ fn build_allocation_indices(rank: &pwire::RankBody) -> Result<Vec<AllocationInde
                 inner_source_stride: validated.inner_source_stride,
                 inner_destination_stride: validated.inner_destination_stride,
                 inner_dst_span,
-                env_start: validated.destination_start,
-                env_end: validated.destination_end,
-            });
+            };
+            indices[alloc_idx].strided_fields.push(intervals::Interval::new(
+                validated.destination_start,
+                validated.destination_end,
+                indexed,
+            ));
         }
+    }
+    for entry in &mut indices {
+        intervals::index(&mut entry.strided_fields);
     }
 
     Ok(indices)
@@ -483,7 +522,7 @@ fn open_prepared_core(
             })
             .collect();
         return Err(invalid(format!(
-            "source core contains multiple deployments ({}); select one with --deployment, --tensor-parallel, or --architecture",
+            "source core contains multiple deployments ({}); specify deployment, tensor_parallel, or architecture",
             choices.join(", ")
         )));
     }
@@ -501,7 +540,7 @@ fn open_prepared_core(
         deployment.rebuild.as_ref(),
     )?
     .ok_or_else(|| {
-        invalid("selected deployment has no preparation or rebuild metadata for core rebuild")
+        invalid("selected deployment has no preparation or rebuild metadata for weight import")
     })?
     .into_owned();
     runtime_core::validate_preparation_manifest(&preparation)?;
@@ -921,7 +960,7 @@ fn read_rank_view_into(
         .get(view.allocation as usize)
         .ok_or_else(|| invalid("prepared weight view references an absent allocation"))?;
     reconstruct_view_into(alloc_idx, view.offset, dst, |slice| {
-        state.payloads.slice(slice)
+        BorrowedPayload::get(&state.payloads, slice)
     })
 }
 
@@ -1009,10 +1048,7 @@ where
     }
 
     let mut chunk_buf: Vec<u8> = Vec::new();
-    for field in &alloc.strided_fields {
-        if field.env_end <= view_offset || field.env_start >= view_end {
-            continue;
-        }
+    let mut scatter = |field: &IndexedStridedField| -> Result<()> {
         let first_rec = if view_offset <= field.destination_offset {
             0
         } else {
@@ -1021,11 +1057,10 @@ where
         let last_rec = ((view_end - 1 - field.destination_offset) / field.destination_stride)
             .min(field.record_count - 1);
         if first_rec > last_rec {
-            continue;
+            return Ok(());
         }
 
-        // Open the payload slice once per overlapping strided field (outside the record loop)
-        // so direct and batched reads issue only `pread` without per-record `fstat` syscalls.
+        // Bind the signed subrange once for both direct and batched reads.
         let opened = open_slice(&field.source)?;
 
         let useful_bytes_per_record = field.nbytes.saturating_mul(field.inner_count);
@@ -1089,7 +1124,7 @@ where
                     opened.read_at(src_offset, &mut dst[dst_offset..dst_offset + copy_len])?;
                 }
             }
-            continue;
+            return Ok(());
         }
 
         // Batch whole records into chunked reads (strictly <= STRIDED_CHUNK_BYTES, with
@@ -1170,9 +1205,9 @@ where
                 None => break,
             };
         }
-    }
-
-    Ok(())
+        Ok(())
+    };
+    intervals::visit(&alloc.strided_fields, view_offset, view_end, &mut scatter)
 }
 
 fn frontend_asset_slice<'a>(
@@ -1208,7 +1243,7 @@ fn frontend_asset_byte_len(state: &PreparedCoreState, name: &str) -> Result<usiz
 
 fn read_frontend_asset_into(state: &PreparedCoreState, name: &str, dst: &mut [u8]) -> Result<()> {
     let slice = frontend_asset_slice(state, name)?;
-    let opened = state.payloads.slice(slice)?;
+    let opened = BorrowedPayload::get(&state.payloads, slice)?;
     opened.read_at(0, dst)?;
     Ok(())
 }
@@ -1356,6 +1391,24 @@ fn extract_frontend_assets(state: &PreparedCoreState, destination: &Path) -> Res
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn borrowed_reads_respect_payload_and_signed_subrange_bounds() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"abcdefghij").unwrap();
+        let payload = container::Slice::new(Arc::new(file), 2, 6).unwrap();
+        let view = BorrowedPayload::new(&payload, 1, 3).unwrap();
+        let mut bytes = [0; 2];
+        view.read_at(1, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"ef");
+        assert!(view.read_at(2, &mut bytes).is_err());
+        assert!(view.read_at(u64::MAX, &mut bytes).is_err());
+        assert!(BorrowedPayload::new(&payload, 5, 2).is_err());
+        assert!(BorrowedPayload::new(&payload, u64::MAX, 2).is_err());
+    }
 
     #[test]
     fn prepared_weight_import_accepts_only_payload_format_two() {

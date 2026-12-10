@@ -269,14 +269,6 @@ class Recipe:
     for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
     `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
-    `rebuild`, when provided, is called as
-    `rebuild(prepared_core, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=True, core_storage=None, snapshot=None)`
-    by `ignition rebuild CORE` after authenticating the source payload core and
-    checking weight-scope compatibility. It must validate the catalog via
-    `PreparedWeightImporter`, supply or ignore any `unavailable` inputs,
-    materialize prepared tensors from `prepared_core`, capture graphs into
-    `core_storage`, and return a prepared model accepted by `usage` and
-    `export_core`.
     """
 
     name: str
@@ -304,15 +296,12 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
-    rebuild: Callable | None = None
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
-        if self.rebuild is not None and not callable(self.rebuild):
-            raise TypeError("recipe rebuild must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
