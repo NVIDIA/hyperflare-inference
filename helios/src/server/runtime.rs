@@ -1570,7 +1570,7 @@ impl ModelRuntime {
                 "prepared model runtime is unavailable",
             ));
         }
-        if matches!(self.ingress, RuntimeIngress::DpEp { .. }) {
+        if self.ingress.is_dp_ep() {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
@@ -1609,7 +1609,7 @@ impl ModelRuntime {
                 "prepared model runtime is unavailable",
             ));
         }
-        if matches!(self.ingress, RuntimeIngress::DpEp { .. }) {
+        if self.ingress.is_dp_ep() {
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
